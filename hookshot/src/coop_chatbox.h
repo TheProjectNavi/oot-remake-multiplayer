@@ -31,6 +31,16 @@ inline constexpr std::uint32_t kKeyBack = 0x08;
 // else (the caller keeps T and says so).
 std::optional<std::uint32_t> ParseOpenKey(std::string_view text);
 
+// The character a press of `vk` types with no Shift (a letter in lower case, a digit, Space), as Windows'
+// TranslateMessage makes it from the press; 0 for a key that types none. The play-test bridge's `key` sends it after
+// the press, as a real key does (row 356: the opening T's character never came, and the box dropped the first 't'
+// typed instead).
+inline std::uint32_t KeyChar(std::uint32_t vk) {
+    if (vk >= 'A' && vk <= 'Z') return vk + ('a' - 'A');
+    if ((vk >= '0' && vk <= '9') || vk == 0x20) return vk;
+    return 0;
+}
+
 // `cp` as UTF-8 ("" for a surrogate or a value past U+10FFFF).
 std::string Utf8(std::uint32_t cp);
 
@@ -58,11 +68,17 @@ public:
     // The key that opens the box (kKeyOpen unless set; 0: none).
     void SetOpenKey(std::uint32_t vk) { open_key_ = vk; }
     std::uint32_t open_key() const { return open_key_; }
+    // ui-known-0130: the box's line cannot show now (the game's menu is in front of the game's windows that show it,
+    // or the title is up). Meanwhile the open key is the game's (not taken), and a box open when it comes closes as
+    // Esc closes it: a box nobody sees would take every key behind the menu. True when this call closed the box.
+    bool SetHidden(bool hidden);
+    bool hidden() const { return hidden_; }
 
 private:
     void Close();
 
     bool open_ = false;
+    bool hidden_ = false;
     bool failed_ = false;
     std::uint32_t open_key_ = kKeyOpen;
     bool skip_open_char_ = false;  // the opening key's own character, right after it opened the box

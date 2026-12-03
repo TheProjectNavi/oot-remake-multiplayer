@@ -1,0 +1,182 @@
+// Row 294 family (B #212): Epona registered by co-op in the middle of an area is asked of the game's horse manager as
+// the area load asks (lichii/hook/coop_horse_call.h), so Epona's Song finds her there. Before this, the registration
+// only wrote the save's OwnedHorseList: nothing asked the manager, and the song found no horse until the next area
+// load (the first case below asks for that call).
+#include <doctest/doctest.h>
+
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <map>
+#include <optional>
+#include <string>
+
+#include "coop_horse_call.h"
+
+using namespace CoopHorseCall;
+
+namespace {
+
+constexpr std::uint64_t kMain = 0x80020000;
+constexpr std::uint64_t kGlobal = 0x2000000;
+constexpr std::uint64_t kSystem = 0x3000000;
+constexpr std::uint64_t kMgr = 0x5000000;
+
+class FakeGuest : public CoopPuppet::Guest {
+public:
+    bool Read(std::uint64_t address, void* out, std::size_t size) override {
+        auto* o = static_cast<std::uint8_t*>(out);
+        for (std::size_t i = 0; i < size; ++i) {
+            const auto it = bytes.find(address + i);
+            o[i] = it == bytes.end() ? 0 : it->second;
+        }
+        return true;
+    }
+    bool Write(std::uint64_t address, const void* in, std::size_t size) override {
+        const auto* b = static_cast<const std::uint8_t*>(in);
+        for (std::size_t i = 0; i < size; ++i) {
+            bytes[address + i] = b[i];
+        }
+        return true;
+    }
+    template <typename T>
+    void Put(std::uint64_t address, T value) {
+        Write(address, &value, sizeof value);
+    }
+    template <typename T>
+    T Get(std::uint64_t address) {
+        T v{};
+        Read(address, &v, sizeof v);
+        return v;
+    }
+    std::map<std::uint64_t, std::uint8_t> bytes;
+};
+
+// A game with its system and a manager built for this area (state: the reset's 1, no ask yet).
+FakeGuest Game(std::uint8_t built = 1, std::uint32_t state = 1) {
+    FakeGuest g;
+    g.Put<std::uint64_t>(kMain + kGameSystemGot, kGlobal);
+    g.Put<std::uint64_t>(kGlobal, kSystem);
+    g.Put<std::uint8_t>(kMgr + kMgrBuilt, built);
+    g.Put<std::uint32_t>(kMgr + kMgrState, state);
+    return g;
+}
+
+void Settle(Asker& a, bool owned = true, bool ready = true, int frames = kSettleFrames) {
+    for (int i = 0; i < frames; ++i) a.Frame(owned, ready);
+}
+
+bool NoteHas(Asker& a, const std::string& part) {
+    for (const auto& n : a.TakeNotes()) {
+        if (n.find(part) != std::string::npos) return true;
+    }
+    return false;
+}
+
+}  // namespace
+
+TEST_CASE("horse call: Epona registered mid-area is asked of the manager as the area load asks (row 294)") {
+    Asker a;
+    auto g = Game();
+    a.Want();
+    Settle(a);
+    auto c = a.Step(g, false, 0, kMain);
+    REQUIRE(c);
+    CHECK(c->function == kMain + 0xb3cc40);  // the OwnedHorseMgr getter
+    CHECK(c->x[0] == kSystem);
+    c = a.Step(g, true, kMgr, kMain);
+    REQUIRE(c);
+    CHECK(c->function == kMain + 0x329c010);  // the area load's own ask (SeqOneShotInitializeOwnedHorseMgr's call)
+    CHECK(c->x[0] == kMgr);
+    CHECK(c->x[1] == 0);
+    CHECK(c->x[2] == 0);
+    CHECK(c->x[3] == kMgr + kMgrPlace);
+    CHECK(std::isnan(g.Get<float>(kMgr + kMgrPlace)));  // NaN: her saved place, as the build passes it
+    CHECK_FALSE(a.Step(g, true, 0, kMain));
+    CHECK(NoteHas(a, "asked the game's horse manager for her"));
+    CHECK_FALSE(a.Waiting());
+    Settle(a);
+    CHECK_FALSE(a.Step(g, false, 0, kMain));  // once only
+}
+
+TEST_CASE("horse call: nothing before the want, the settle frames, a ready Link, or a game system") {
+    Asker a;
+    auto g = Game();
+    Settle(a);
+    CHECK_FALSE(a.Step(g, false, 0, kMain));  // no want: a won save's own horse is the game's
+    a.Want();
+    Settle(a, true, true, kSettleFrames - 1);
+    CHECK_FALSE(a.Step(g, false, 0, kMain));
+    Settle(a, true, false, 1);  // busy (event, menu, load, a child): the count starts again
+    Settle(a, true, true, kSettleFrames - 1);
+    CHECK_FALSE(a.Step(g, false, 0, kMain));
+    Settle(a, false, true, 1);  // the live list does not read her yet
+    Settle(a, true, true, kSettleFrames - 1);
+    CHECK_FALSE(a.Step(g, false, 0, kMain));
+    Settle(a, true, true, 1);
+    CHECK_FALSE(a.Step(g, false, 0, 0));  // no main
+    FakeGuest none;
+    CHECK_FALSE(a.Step(none, false, 0, kMain));  // no game system yet
+    CHECK(a.Step(g, false, 0, kMain));
+}
+
+TEST_CASE("horse call: an area build that asked already is never asked again (no second horse)") {
+    Asker a;
+    auto g = Game(1, 1 | kStateAsked);  // an area load after the registration made her
+    a.Want();
+    Settle(a);
+    REQUIRE(a.Step(g, false, 0, kMain));
+    CHECK_FALSE(a.Step(g, true, kMgr, kMain));
+    CHECK(NoteHas(a, "already asked"));
+    CHECK_FALSE(a.Waiting());
+    auto with_flag = Game(1, 1 | 0x500);  // the build's ask with its flag
+    a.Want();
+    Settle(a);
+    REQUIRE(a.Step(with_flag, false, 0, kMain));
+    CHECK_FALSE(a.Step(with_flag, true, kMgr, kMain));
+    CHECK_FALSE(a.Waiting());
+}
+
+TEST_CASE("horse call: no manager or one not built for this area waits, and asks later") {
+    Asker a;
+    auto g = Game(0);  // torn down (the area unloading): its load's build makes her
+    a.Want();
+    Settle(a);
+    REQUIRE(a.Step(g, false, 0, kMain));
+    CHECK_FALSE(a.Step(g, true, kMgr, kMain));
+    CHECK(a.Waiting());
+    CHECK_FALSE(a.Step(g, false, 0, kMain));  // the settle frames again
+    Settle(a);
+    REQUIRE(a.Step(g, false, 0, kMain));
+    CHECK_FALSE(a.Step(g, true, 0, kMain));  // the getter gave none
+    CHECK(a.Waiting());
+    g.Put<std::uint8_t>(kMgr + kMgrBuilt, 1);
+    Settle(a);
+    REQUIRE(a.Step(g, false, 0, kMain));
+    const auto c = a.Step(g, true, kMgr, kMain);
+    REQUIRE(c);
+    CHECK(c->function == kMain + kCreateFromSave);
+}
+
+TEST_CASE("horse call: the hook asks for it where co-op registers her (EnsureEpona), as its own caller") {
+    // Source check (as caller_orders_test): the registration's success arms the asker, the frame feeds it, and its
+    // caller is listed. Before this fix none of the three existed and the song found no horse until an area load.
+    const auto text = [](const char* rel) {
+        std::string path = std::string(COOP_TEST_SOURCE_DIR) + "/../" + rel;
+        std::FILE* f = std::fopen(path.c_str(), "rb");
+        REQUIRE(f != nullptr);
+        std::string s;
+        char buf[4096];
+        for (std::size_t n; (n = std::fread(buf, 1, sizeof buf, f)) > 0;) s.append(buf, n);
+        std::fclose(f);
+        return s;
+    };
+    const std::string hook = text("lichii/hook/coop_hook.cpp");
+    const auto ensure = hook.find("bool EnsureEpona(");
+    REQUIRE(ensure != std::string::npos);
+    const auto ensure_end = hook.find("\n}\n", ensure);
+    const std::string body = hook.substr(ensure, ensure_end - ensure);
+    CHECK(body.find("CoopHorseCall::TheAsker().Want()") != std::string::npos);
+    CHECK(hook.find("FollowHorseCall(") != std::string::npos);
+    CHECK(hook.find("CoopCallerOrders::kHorseCall") != std::string::npos);
+}

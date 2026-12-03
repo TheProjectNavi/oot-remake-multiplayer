@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <string>
 #include <thread>
 #include <tuple>
@@ -560,18 +561,18 @@ TEST_CASE("pause tab (0.11.9): the five entries' words, in at most a row's width
     host.s.hosting = host.s.in_one = true;
     host.players = 1;
     CHECK(RowTexts(host) ==
-          std::vector<std::string>{"Find a game", "Your game", "Join a game", "Players: just you", "Co-op settings"});
+          std::vector<std::string>{"Find a game", "Your game", "Join a game", "Players (just you)", "Co-op settings"});
     host.players = 3;
     host.asking = {"Saria"};
     CHECK(RowTexts(host)[kRowHost] == "Your game: Saria asks");
-    CHECK(RowTexts(host)[kRowPlayers] == "Players: 3");
+    CHECK(RowTexts(host)[kRowPlayers] == "Players (3)");
     host.asking = {"Saria", "Mido"};
     CHECK(RowTexts(host)[kRowHost] == "Your game: 2 ask");
     SessionView guest;
     guest.s.in_one = true;
     guest.players = 2;
     CHECK(RowTexts(guest) ==
-          std::vector<std::string>{"Find a game", "Host a game", "Your session", "Players: 2", "Co-op settings"});
+          std::vector<std::string>{"Find a game", "Host a game", "Your game", "Players (2)", "Co-op settings"});
     SessionView joining;
     joining.connecting = true;
     joining.s.in_one = true;
@@ -683,7 +684,7 @@ TEST_CASE("pause tab: co-op that came with the game's start, and a failed Host, 
     CHECK(ActionFor(View::kJoin, kJoinRowLeave, launcher) == RowAction::kConfirmLeave);
     SessionView lv;
     lv.s = launcher;
-    CHECK(RowTexts(lv)[kRowJoin] == "Your session");
+    CHECK(RowTexts(lv)[kRowJoin] == "Your game");
     CHECK(RowTexts(View::kJoin, lv)[kJoinRowLeave] == "Leave the game");
     lv.confirm_leave = true;
     CHECK(RowTexts(View::kJoin, lv)[kJoinRowLeave] == "A again: leave");
@@ -705,6 +706,20 @@ TEST_CASE("pause tab: a second A (Leave, Kick, Ban) is waited for only while the
     CHECK_FALSE(KeepConfirm(false, kHostRowStop, kHostRowStop));   // (System back: no second A waited for)
 }
 
+TEST_CASE("pause tab: row 365: on the - menu's tab of ours the second A is waited for while its cursor stays on the row") {
+    // (rc17f: - menu > Multiplayer > Your game > Leave the game: every update without the + page dropped the wait)
+    CHECK(KeepConfirmMinus(0, kJoinRowLeave, false, kJoinRowLeave, false));    // (Leave, Multiplayer tab)
+    CHECK(KeepConfirmMinus(1, kHostRowStop, false, kHostRowStop, false));      // (Stop hosting, Lobby tab)
+    CHECK(KeepConfirmMinus(0, 2, false, 2, false));                            // (Kick)
+    CHECK(KeepConfirmMinus(0, 3, false, 3, false));                            // (Ban)
+    CHECK_FALSE(KeepConfirmMinus(0, 0, false, kJoinRowLeave, false));          // (the cursor left the row)
+    CHECK_FALSE(KeepConfirmMinus(0, kJoinRowLeave, true, kJoinRowLeave, false));   // (the cursor in the list)
+    CHECK_FALSE(KeepConfirmMinus(-1, kJoinRowLeave, false, kJoinRowLeave, false)); // (no tab of ours: menu closed / Map)
+    CHECK_FALSE(KeepConfirmMinus(0, -1, false, -1, false));                    // (nothing waited for)
+    CHECK(KeepConfirmMinus(0, 0, false, kJoinRowLeave, true));                 // (a click's: until its time)
+    CHECK_FALSE(KeepConfirmMinus(-1, 0, false, kJoinRowLeave, true));          // (a click's, the tab gone)
+}
+
 TEST_CASE("pause tab: the rows' own views: Players, Let in and Join on the same five rows, Back last") {
     Session idle;
     Session host;
@@ -713,12 +728,15 @@ TEST_CASE("pause tab: the rows' own views: Players, Let in and Join on the same 
     SessionView pv;
     pv.s.in_one = true;
     pv.names = {"dauro (you)", "Saria (host)"};
-    CHECK(RowTexts(View::kPlayers, pv) == std::vector<std::string>{"dauro (you)", "Saria (host)", "", "", "Back"});
-    pv.names = {"a", "b", "c", "d", "e", "f"};
-    CHECK(RowTexts(View::kPlayers, pv) == std::vector<std::string>{"a", "b", "c", "More players (1/2)", "Back"});
+    CHECK(RowTexts(View::kPlayers, pv) == std::vector<std::string>{"dauro (you)", "Saria (host)", "", "Chat", "Back"});
+    pv.names = {"a", "b", "c", "d", "e", "f"};   // (in a session row 3 is Chat: two a page and the turn, row 340)
+    CHECK(RowTexts(View::kPlayers, pv) == std::vector<std::string>{"a", "b", "More players (1/3)", "Chat", "Back"});
     SessionView none;
     CHECK(RowTexts(View::kPlayers, none)[0] == "Not in a session");
-    for (int r = 0; r < kRows - 1; ++r) CHECK(ActionFor(View::kPlayers, r, host) == RowAction::kNone);
+    CHECK(RowTexts(View::kPlayers, none)[kPlayersRowChat].empty());   // (solo: no Chat row)
+    for (int r = 0; r < kRows - 1; ++r) CHECK(ActionFor(View::kPlayers, r, idle) == RowAction::kNone);
+    for (int r = 0; r < kPlayersRowChat; ++r) CHECK(ActionFor(View::kPlayers, r, host) == RowAction::kNone);
+    CHECK(ActionFor(View::kPlayers, kPlayersRowChat, host) == RowAction::kViewChat);
     CHECK(ActionFor(View::kPlayers, kRows - 1, host) == RowAction::kBack);
     // Let in: the oldest who asks, Let in (/allow) or Refuse (/deny); nobody: nothing to press.
     CHECK(ActionFor(View::kLetIn, 0, host) == RowAction::kNone);
@@ -847,7 +865,7 @@ TEST_CASE("pause tab: the Session view: the host's lines to copy, a guest's host
     hv.s = host;
     hv.players = 3;
     CHECK(RowTexts(View::kSession, hv) == std::vector<std::string>{"Hosting: 3 players", "Room: coming...",
-                                                                    "Copy same-network line", "Copy VPN line", "Back"});
+                                                                    "Copy network address", "Copy VPN address", "Back"});
     hv.s.code = true;
     hv.room = "forest-gang";
     hv.note = "Copied the room name";   // (what the last copy did, on the row the player looks at)
@@ -951,7 +969,7 @@ TEST_CASE("pause tab: the details list on the right: the session, why co-op fail
     CHECK(DetailLines(View::kMain, idle)[1].value == "kokiri");
     CHECK(DetailLines(View::kMain, idle)[2].value == "On");
     CHECK(DetailLines(View::kSession, idle)[0].name == "Not in a session");   // (the same on the Session view)
-    for (View w : {View::kPlayers, View::kJoin, View::kLetIn, View::kLan}) {
+    for (View w : {View::kPlayers, View::kLetIn, View::kLan}) {   // (row 339b: the Host and Join views have their card)
         for (const ListLine& l : DetailLines(w, idle)) CHECK(l.name.empty());   // (none on the other views)
     }
     // Failed: why as lines of text (no value) on the free lines, the release kept on the last.
@@ -1164,21 +1182,37 @@ TEST_CASE("pause tab: the Players view's pages and a player's view, with the hos
     CHECK(PlayerIndex(5, 1, 2) == -1);
     CHECK(PlayerIndex(5, 2, 0) == 0);    // (past the last page: the first again)
     CHECK(PlayerIndex(5, 0, kRows - 1) == -1);
+    // In a session (row 340) three slots: up to three a page; more: two a page, the third row turns it, row 3 Chat.
+    CHECK(PlayerPages(3, 3) == 1);
+    CHECK(PlayerPages(4, 3) == 2);
+    CHECK(PlayerPages(5, 3) == 3);
+    CHECK(PlayerPages(16, 3) == 8);
+    CHECK(PlayerIndex(3, 0, 2, 3) == 2);
+    CHECK(PlayerIndex(3, 0, 3, 3) == -1);   // (Chat's row)
+    CHECK(PlayerIndex(5, 0, 2, 3) == -1);   // (the page's turn)
+    CHECK(PlayerIndex(5, 1, 0, 3) == 2);
+    CHECK(PlayerIndex(5, 2, 0, 3) == 4);
+    CHECK(PlayerIndex(5, 2, 1, 3) == -1);
+    CHECK(PlayerIndex(5, 3, 0, 3) == 0);    // (past the last page: the first again)
+    Session solo;
+    CHECK(PlayerSlots(solo) == kRows - 1);
     Session list;
     list.in_one = true;
     list.listed = 5;
+    CHECK(PlayerSlots(list) == 3);
     CHECK(ActionFor(View::kPlayers, 0, list) == RowAction::kViewPlayer);
-    CHECK(ActionFor(View::kPlayers, 3, list) == RowAction::kMorePlayers);
+    CHECK(ActionFor(View::kPlayers, 2, list) == RowAction::kMorePlayers);
+    CHECK(ActionFor(View::kPlayers, 3, list) == RowAction::kViewChat);
     list.self = 1;   // (our own row: nothing to do to ourselves)
     CHECK(ActionFor(View::kPlayers, 1, list) == RowAction::kNone);
-    CHECK(ActionFor(View::kPlayers, 2, list) == RowAction::kViewPlayer);
+    CHECK(ActionFor(View::kPlayers, 0, list) == RowAction::kViewPlayer);
     list.self = -1;
-    list.page = 1;
-    CHECK(ActionFor(View::kPlayers, 2, list) == RowAction::kNone);
+    list.page = 2;
+    CHECK(ActionFor(View::kPlayers, 1, list) == RowAction::kNone);
     SessionView lv;
     lv.s = list;
     lv.names = {"a", "b", "c", "d", "e"};
-    CHECK(RowTexts(View::kPlayers, lv) == std::vector<std::string>{"d", "e", "", "More players (2/2)", "Back"});
+    CHECK(RowTexts(View::kPlayers, lv) == std::vector<std::string>{"e", "", "More players (3/3)", "Chat", "Back"});
 
     // Another player, as a guest: teleport and our own mutes; nothing more.
     Session other;
@@ -1238,15 +1272,49 @@ TEST_CASE("pause tab: the Players view's pages and a player's view, with the hos
     // Back (and B): the host's controls to the player, the player to the list, the rest to the five rows.
     CHECK(BackOf(View::kPlayerHost) == View::kPlayer);
     CHECK(BackOf(View::kPlayer) == View::kPlayers);
+    CHECK(BackOf(View::kChat) == View::kPlayers);
     for (View w : {View::kPlayers, View::kLetIn, View::kJoin, View::kSession, View::kMain}) {
         CHECK(BackOf(w) == View::kMain);
     }
     for (RowAction a : {RowAction::kViewSession, RowAction::kCopyLan, RowAction::kCopyVpn, RowAction::kResync,
                         RowAction::kViewPlayer, RowAction::kMorePlayers, RowAction::kHostControls,
                         RowAction::kTeleport, RowAction::kOwnVoice, RowAction::kOwnChat, RowAction::kHostVoice,
-                        RowAction::kHostChat, RowAction::kKick, RowAction::kBan}) {
+                        RowAction::kHostChat, RowAction::kKick, RowAction::kBan, RowAction::kViewChat,
+                        RowAction::kQuickChat}) {
         CHECK(std::string(ActionWords(a)).size() > 3);
     }
+}
+
+TEST_CASE("pause tab: chat-box-340 5/5: the Chat view, quick messages a row, the chat list on the right, Back") {
+    Session in;
+    in.in_one = true;
+    SessionView cv;
+    cv.s = in;
+    CHECK(RowTexts(View::kChat, cv) ==
+          std::vector<std::string>{"Hi!", "Follow me!", "Wait for me!", "Thanks!", "Back"});
+    for (int r = 0; r < kQuickChats; ++r) {
+        CHECK(ActionFor(View::kChat, r, in) == RowAction::kQuickChat);
+        REQUIRE(QuickChat(r) != nullptr);
+        CHECK(std::string(RowHelp(RowAction::kQuickChat)).size() > 3);
+    }
+    CHECK(QuickChat(kQuickChats) == nullptr);
+    CHECK(QuickChat(-1) == nullptr);
+    CHECK(ActionFor(View::kChat, kRows - 1, in) == RowAction::kBack);
+    CHECK(std::string(ViewWord(View::kChat)) == "chat");
+    // Out of a session (it ended while open): nothing to say, nothing sent; Back stays.
+    Session out;
+    SessionView ov;
+    CHECK(RowTexts(View::kChat, ov)[0] == "Not in a session");
+    for (int r = 0; r < kQuickChats; ++r) CHECK(ActionFor(View::kChat, r, out) == RowAction::kNone);
+    CHECK(ActionFor(View::kChat, kRows - 1, out) == RowAction::kBack);
+    // The chat list on the right, as the Players view's (times, newest page).
+    cv.chat = {"12:03 Saria: hi", "12:04 dauro: Hi!"};
+    const std::vector<ListLine> d = DetailLines(View::kChat, cv);
+    CHECK(d[1].name == "12:03 Saria: hi");
+    CHECK(d[2].name == "12:04 dauro: Hi!");
+    for (const ListLine& l : DetailLines(View::kChat, ov)) CHECK(l.name.empty());
+    // Every row fits its button.
+    for (const std::string& r : RowTexts(View::kChat, cv)) CHECK(r.size() <= kRowChars);
 }
 
 TEST_CASE("pause tab: a room name typed with a pad: Up and Down cycle a letter, Left and Right move, Y deletes") {
@@ -1895,6 +1963,91 @@ TEST_CASE("pause tab: the mouse's steps stop for the player's own, the cursor ou
     CHECK(m.Step(At(t += 16, -1100, 650, 3)) == 0);
 }
 
+namespace {
+
+// Player report 296's page: an option up on the left (row 0), a gap (rows 1 to 3 with nothing on them, hidden), and
+// one below it (row 4).
+RowBoxes GapRows() {
+    RowBoxes b = FiveRows();
+    for (int i = 1; i <= 3; ++i) b[static_cast<std::size_t>(i)].shown = false;
+    return b;
+}
+
+// Longshot's mouse, as the game's cursor sees it: at each move, the cursor goes onto the game's button under the mouse,
+// hidden ones too (FiveRows' slots, whether shown or not).
+int LongshotFocus(float y, int was) {
+    const RowBoxes all = FiveRows();
+    for (int i = 0; i < kRows; ++i) {
+        const RowBox& r = all[static_cast<std::size_t>(i)];
+        if (y >= r.y0 && y <= r.y1) return i;
+    }
+    return was;
+}
+
+}  // namespace
+
+TEST_CASE("pause tab (report 296): the mouse over a gap of the column, between an option up on the left and one below") {
+    const RowBoxes b = GapRows();
+    CHECK(MouseOverRowsGap(b, -1100, -100));    // (row 2's slot, hidden: the gap)
+    CHECK(MouseOverRowsGap(b, -1100, 100));     // (between the slots, still the gap)
+    CHECK_FALSE(MouseOverRowsGap(b, -1100, 600));    // (on the option up on the left)
+    CHECK_FALSE(MouseOverRowsGap(b, -1100, -900));   // (on the one below)
+    CHECK_FALSE(MouseOverRowsGap(b, 0, -100));       // (right of the column: the list's side)
+    CHECK_FALSE(MouseOverRowsGap(RowBoxes{}, -1100, -100));   // (no row read: no column)
+    // Every row shown, the gaps between them are shared (RowAt): no gap left.
+    CHECK_FALSE(MouseOverRowsGap(FiveRows(), -1100, 420));
+}
+
+TEST_CASE("pause tab (report 296): the hover never bounces between the rows on either side of a gap") {
+    // The bounce: the mouse onto the option up on the left gives MouseRows a target; it went on into the gap before the
+    // cursor got there, and each step of ours toward the old target was undone by Longshot's mouse at its next move.
+    MouseRows m;
+    std::uint64_t t = 1000;
+    auto at = [&](float y, int focused) {
+        MouseRows::In in = At(t += 16, -1100, y, focused);
+        in.boxes = GapRows();
+        return in;
+    };
+    int focus = 4;
+    CHECK(m.Step(at(600, focus)) == kPadUp);   // (onto row 0 from row 4: up)
+    focus = 3;
+    m.Step(at(600, focus));                    // (let go)
+    int ours = 0, changes = 0;
+    float y = -200;   // (row 2's slot, hidden: the gap)
+    for (int i = 0; i < 60; ++i) {              // (the mouse wobbles a little over the gap, 1.2 s)
+        y += (i % 2 == 0) ? 6.0f : -6.0f;
+        const int was = focus;
+        focus = LongshotFocus(y, focus);
+        const std::uint64_t step = m.Step(at(y, focus));
+        if ((step & (kPadUp | kPadDown)) != 0) ++ours, focus += (step & kPadUp) != 0 ? -1 : 1;
+        if (focus != was) ++changes;
+    }
+    CHECK(ours == 0);       // (no step of ours while Longshot's mouse has the cursor in the gap)
+    CHECK(focus == 2);      // (where Longshot's mouse put it, row 2's slot under the mouse)
+    CHECK(changes <= 1);    // (it went there once, and stayed)
+    // Onto the option below: one way down, no way back.
+    focus = LongshotFocus(-900, focus);
+    CHECK(m.Step(at(-900, focus)) == 0);   // (Longshot's mouse already put it there)
+    CHECK(focus == 4);
+}
+
+TEST_CASE("pause tab (report 296): MouseHold, the one guard every page's cursor steps go through") {
+    MouseHold h;
+    const RowBoxes b = GapRows();
+    std::uint64_t t = 1000;
+    CHECK_FALSE(h.Step(false, -1100, 600, t, b));          // (the mouse off the game: never held)
+    CHECK(h.Step(true, -1100, 600, t += 16, b));           // (first seen: a move)
+    CHECK(h.Step(true, -1100, 600, t += 100, b));          // (still within kSettleMs of it)
+    CHECK_FALSE(h.Step(true, -1100, 601, t += MouseHold::kSettleMs, b));   // (at rest on a row: our steps may go)
+    CHECK(h.Step(true, -1100, -100, t += 1000, b));         // (moved into the gap)
+    CHECK(h.Step(true, -1100, -100, t += 5000, b));         // (at rest in the gap: still held)
+    CHECK(h.Step(true, 0, 600, t += 16, b));                // (moved onto the list on the right)
+    CHECK_FALSE(h.Step(true, 0, 600, t += 1000, b));        // (at rest there, the page names no button there)
+    CHECK(h.Step(true, 0, 600, t += 16, b, true));          // (the Settings list's Options row under it: held)
+    h.Reset();
+    CHECK(h.Step(true, 0, 600, t += 16, b));                // (after a reset the next read is a move again)
+}
+
 TEST_CASE("pause tab: our page comes and goes at once, and the menu opening on it shows it at once") {
     Page p = UsablePage();
     std::uint64_t now = 1000;
@@ -2250,8 +2403,36 @@ TEST_CASE("pause tab: the Settings page's list: a category's settings, its pages
     lines = SettingLines(graphics, 1, "Graphics");
     CHECK(lines[0].name == "Graphics  < 2 of 2 >");
     CHECK(lines[1].name == "Graphics 6");
-    CHECK(lines[4].name == "Aspect ratio *");   // (a restart one)
+    CHECK(lines[4].name == "Aspect ratio (restart)");   // (a restart one: says so in words)
     CHECK(lines[5].name.empty());
+    CHECK(lines[4].name_tail == " (restart)");   // (kept whole by the module's width fit)
+    CHECK(lines[4].name_brief == " *");
+    CHECK(lines[1].name_tail.empty());           // (not a restart one: no tag)
+    {   // a long name keeps 0.11.12's room beside the tag (28), the tag on top, within the live text's bytes
+        SettingRow longer = res;
+        longer.key = "long", longer.name = "A very long setting name that cannot fit its box", longer.tab = "Audio";
+        const auto row = SettingLines(SettingsOf(std::vector<SettingRow>{longer}, 1), 0, "Audio");
+        CHECK(row[1].name == CoopTextFit::Fit(longer.name, kListNameChars - 2) + " (restart)");
+        CHECK(row[1].name.size() < kListTextBytes);
+    }
+    // menu-restart-c41 (regression C4-1): every restart row of Longshot 3.2 (gpu/vk/menu/*.cpp, ".restart = true")
+    // that 0.11.12 showed whole ("name *" fitted to kListNameChars) shows its whole name in 0.11.13: with " (restart)"
+    // when the pane holds both, else 0.11.12's own text (the brief tag), the cut only past what 0.11.12 showed.
+    for (const char* n : {"Speaker layout", "Button prompts", "Skip title screen", "GPU device", "Robust buffers",
+                          "ASTC as RGBA8", "Intel shader compiles", "Game language", "Aspect ratio", "Output resolution",
+                          "Profile", "Threaded rendering", "Present queue"}) {
+        SettingRow r = res;
+        r.key = n, r.name = n, r.tab = "Audio";
+        const ListLine l = SettingLines(SettingsOf(std::vector<SettingRow>{r}, 1), 0, "Audio")[1];
+        CHECK_MESSAGE(l.name == std::string(n) + " (restart)", n);
+        CHECK_MESSAGE(CoopTextFit::FitShown(l.name, l.name_tail, l.name_brief, true, 0) ==
+                          CoopTextFit::Fit(std::string(n) + " *", kListNameChars), n);   // (0.11.12's row, exactly)
+        CHECK(l.name.size() < kListTextBytes);
+    }
+    {   // the header's page arrows are its tail, kept whole as well
+        CHECK(SettingLines(graphics, 0, "Graphics")[0].name_tail == "  < 1 of 2 >");
+        CHECK(SettingLines(SettingsOf(all, 1), 0, "Audio")[0].name_tail.empty());
+    }
     CHECK(SettingLines(SettingsOf(all, 1), 0, "Audio")[0].name == "Audio");   // (one page: no page shown)
 
     CHECK(SettingNext(vol, 1) == 85);
@@ -2365,7 +2546,7 @@ TEST_CASE("pause tab: Settings and look shows co-op's own menu's pages on the li
     CoopPauseMenu::View m;
     m.rows.push_back(Row{"Tunic", "", RowKind::kHeading});
     for (int i = 0; i < 12; ++i) {
-        Row r{"Part " + std::to_string(i), "Game's own", RowKind::kChoice};
+        Row r{"Part " + std::to_string(i), "Default", RowKind::kChoice};
         r.right = true;
         m.rows.push_back(r);
     }
@@ -2379,7 +2560,7 @@ TEST_CASE("pause tab: Settings and look shows co-op's own menu's pages on the li
     CHECK(ml.rows[1] == 0);
     CHECK_FALSE(ml.selectable[1]);   // (a heading)
     CHECK(ml.lines[2].name == "Part 0");
-    CHECK(ml.lines[2].value == "Game's own >");
+    CHECK(ml.lines[2].value == "Default >");
     CHECK(ml.selectable[2]);
     CHECK(ml.picked == -1);   // (the rows have the pad: nothing picked)
     // The list has the pad: the selected row is picked, and the list scrolls to keep it in view.
@@ -2421,10 +2602,62 @@ TEST_CASE("pause tab: Settings and look shows co-op's own menu's pages on the li
     CHECK(ml.top == 13 - kMenuMost);
     CHECK(ml.lines[0].name == "Customize Link  < 2 of 2 >");
 
-    // A choice cut with its arrows shows its value alone ("< By player n..." was cut on the page).
+    // A choice cut with its arrows shows its value alone ("< By player n..." was cut on the page); row 357: a menu
+    // value's budget is kMenuValueChars, so "By player number" keeps its arrows now, a value too long for them does not.
     Row look{"Link's look", "By player number", RowKind::kChoice};
     look.left = look.right = true;
-    CHECK(MenuValue(look, false) == "By player number");
+    CHECK(MenuValue(look, false) == "< By player number >");
+    Row longer{"Link's look", std::string(kMenuValueChars - 1, 'y'), RowKind::kChoice};
+    longer.left = longer.right = true;
+    CHECK(MenuValue(longer, false) == std::string(kMenuValueChars - 1, 'y'));
+
+    // Row 339b (2e): a choice that goes both ways shows its value between the Options row's own arrows, not typed;
+    // at an end, too wide for the space between the arrows, or typed into: the typed form as before.
+    {
+        CoopPauseMenu::View c;
+        Row both{"Kokiri Tunic", "Red", RowKind::kChoice};
+        both.left = both.right = true;
+        Row end{"Goron Tunic", "Red", RowKind::kChoice};
+        end.right = true;
+        Row wide{"Link's look", std::string(kArrowValueChars + 1, 'w'), RowKind::kChoice};   // (wider than kArrowValueChars)
+        wide.left = wide.right = true;
+        Row fixed{"Hearts", "3", RowKind::kChoice};   // (fixed by the host: neither way)
+        Row sw{"Voice", "", RowKind::kToggle};
+        c.rows = {both, end, wide, fixed, sw};
+        MenuList al = MenuLines(c, 0, 0, false, kMenuMost);
+        CHECK(al.lines[1].value == "Red");
+        CHECK(al.lines[1].arrows);
+        CHECK(al.lines[2].value == "Red >");
+        CHECK_FALSE(al.lines[2].arrows);
+        CHECK(al.lines[3].value == std::string(kArrowValueChars + 1, 'w'));
+        CHECK_FALSE(al.lines[3].arrows);
+        CHECK(al.lines[4].value == "3");
+        CHECK_FALSE(al.lines[4].arrows);
+        CHECK_FALSE(al.lines[5].arrows);
+        CHECK_FALSE(al.lines[0].arrows);   // (the heading)
+        Row edge{"Part", std::string(kArrowValueChars, 'x'), RowKind::kChoice};
+        edge.left = edge.right = true;
+        CHECK(ArrowsFit(edge, false));
+        CHECK_FALSE(ArrowsFit(edge, true));   // (typed into: the typed field)
+        edge.value += "x";
+        CHECK_FALSE(ArrowsFit(edge, false));
+        Row empty{"Part", "", RowKind::kChoice};
+        empty.left = empty.right = true;
+        CHECK_FALSE(ArrowsFit(empty, false));
+        // No arrows in the row (an older pack): typed back as before; a line without arrows untouched.
+        ListLine l = al.lines[1];
+        TypedArrows(&l);
+        CHECK(l.value == "< Red >");
+        CHECK_FALSE(l.arrows);
+        ListLine full{"Part", std::string(kMenuValueChars - 3, 'x')};
+        full.arrows = true;
+        TypedArrows(&full);
+        CHECK(full.value == std::string(kMenuValueChars - 3, 'x'));   // (with "< " and " >" past the budget: the value alone)
+        CHECK_FALSE(full.arrows);
+        ListLine plain = al.lines[2];
+        TypedArrows(&plain);
+        CHECK(plain.value == "Red >");
+    }
 
     // The heading a row is under (Link turns his back for a shield's part).
     CHECK(MenuHeadingOf(m, 5) == "Tunic");
@@ -2504,8 +2737,10 @@ TEST_CASE("the - strip's tabs: one compact row by their words, centred where the
   const std::vector<float> w = {280.0f, 250.0f, 313.0f, 159.0f, 325.0f, 201.0f, 180.0f};
   const std::vector<float> x = TabRowX(-600.0f, 400.0f, 4, w);
   REQUIRE(x.size() == 7);
-  // the game's tightest gap: 400 - (250 + 313) / 2 = 118.5; every pair that far apart word to word
-  for (std::size_t i = 1; i < x.size(); ++i) CHECK(x[i] - x[i - 1] == doctest::Approx((w[i - 1] + w[i]) / 2 + 118.5));
+  // the game's tightest gap: 400 - (250 + 313) / 2 = 118.5; every pair that far apart word to word, and (row 357) the
+  // wider of the two clear of the other's lit box (one step wide): 200 + its half + 10
+  const auto apart = [](float a, float b) { return std::max((a + b) / 2 + 118.5f, 200.0f + std::max(a, b) / 2 + 10.0f); };
+  for (std::size_t i = 1; i < x.size(); ++i) CHECK(x[i] - x[i - 1] == doctest::Approx(apart(w[i - 1], w[i])));
   CHECK((x.front() + x.back()) / 2 == doctest::Approx(0.0f));   // centred on the game's -600..600
   // narrower than one step apart each (the 0.11.9 kit's row): 6 steps would be 2400
   CHECK(x.back() - x.front() < 6 * 400.0f);
@@ -2515,7 +2750,7 @@ TEST_CASE("the - strip's tabs: one compact row by their words, centred where the
   const std::vector<float> y = TabRowX(-600.0f, 400.0f, 4, w2);
   CHECK(y[5] - y[4] == doctest::Approx(400.0f));
   CHECK(y[6] - y[5] == doctest::Approx(400.0f));
-  CHECK(y[4] - y[3] == doctest::Approx((159.0f + 325.0f) / 2 + 118.5f));
+  CHECK(y[4] - y[3] == doctest::Approx(apart(159.0f, 325.0f)));
   // no game word known: every tab one step apart (the old row)
   const std::vector<float> z = TabRowX(-400.0f, 400.0f, 3, std::vector<float>(6, 0.0f));
   for (std::size_t i = 1; i < z.size(); ++i) CHECK(z[i] - z[i - 1] == doctest::Approx(400.0f));
@@ -2534,6 +2769,37 @@ TEST_CASE("pause tab (row 199): the menu is up while the tab strip is open or op
     CHECK_FALSE(MenuUpFrom(0, 1000, 1000));
     CHECK_FALSE(MenuUpFrom(2, 0, 50));                      // (never seen)
     CHECK_FALSE(MenuUpFrom(2, 2000, 1000));                 // (a clock that went back)
+}
+
+TEST_CASE("gate-ui-epona-0121: a stepped or hitching game keeps its menu-up and free-play readings") {
+    // (presents: the strip / free play stamped at present 10; a reader at present 11 = the first frame after the
+    // bridge held the game, or a hitch: no newer stamp could exist)
+    CHECK(MenuUpFrom(2, 1000, 1000 + 5000, 10, 11));                       // (held 5 s, then one present)
+    CHECK(MenuUpFrom(2, 1000, 1000 + 5000, 10, 10));                       // (held: no present at all)
+    CHECK_FALSE(MenuUpFrom(2, 1000, 1000 + kMenuUpMs, 10, 12));            // (presents went on: closed, or a load)
+    CHECK(MenuUpFrom(2, 1000, 1000 + kMenuUpMs - 1, 10, 40));              // (fresh by the clock)
+    CHECK_FALSE(MenuUpFrom(3, 1000, 1000, 10, 10));                        // (closing)
+    CHECK_FALSE(MenuUpFrom(2, 0, 50, 0, 0));                               // (never seen)
+    CHECK_FALSE(MenuUpFrom(2, 2000, 1000, 10, 10));                        // (a clock that went back)
+    // S 309d7180c gate-ui: free play 'yes' stamped, the bridge's `menu open` 12 s later at the next frame
+    CHECK(FreePlayFresh(true, 1000, 1000 + 12000, 10, 11));
+    CHECK_FALSE(FreePlayFresh(true, 1000, 1000 + kFreePlayFreshMs, 10, 12));   // (presents on, no stamp: a load)
+    CHECK(FreePlayFresh(true, 1000, 1000 + kFreePlayFreshMs - 1, 10, 50));
+    CHECK_FALSE(FreePlayFresh(false, 1000, 1000, 10, 10));                     // (stamped "no": at once)
+    CHECK_FALSE(FreePlayFresh(true, 0, 100, 0, 0));                            // (never stamped)
+    CHECK_FALSE(FreePlayFresh(true, 2000, 1000, 10, 10));
+}
+
+TEST_CASE("chartab-0121-5: a stepped or hitching game keeps its pause pages up for A on System's Longshot button") {
+    // (the pages updated at present 10; a reader at present 11 = the first frame after the bridge held the game)
+    CHECK(PagesUpFrom(1000, 1000, 10, 10));
+    CHECK(PagesUpFrom(1000, 1000 + kPagesUpMs - 1, 10, 40));              // (fresh by the clock)
+    CHECK(PagesUpFrom(1000, 1000 + 5000, 10, 11));                       // (held 5 s, then one present)
+    CHECK(PagesUpFrom(1000, 1000 + 5000, 10, 10));                       // (held: no present at all)
+    CHECK_FALSE(PagesUpFrom(1000, 1000 + kPagesUpMs, 10, 12));            // (presents went on: pages closed)
+    CHECK_FALSE(PagesUpFrom(1000, 1000 + 60000, 10, 4000));               // (the field long after: A is the game's)
+    CHECK_FALSE(PagesUpFrom(0, 50, 0, 0));                               // (never seen)
+    CHECK_FALSE(PagesUpFrom(2000, 1000, 10, 10));                        // (a clock that went back)
 }
 
 TEST_CASE("pause tab (0.11.9, lane 062917): Character Select's Customize screen is taken as open only in a menu that is up") {
@@ -2656,13 +2922,108 @@ TEST_CASE("pause tab (cs-customize-0119, lane gc198-l5b): a stall keeps Characte
     // Not yet open: a stall opens nothing (lane 062917's rule unchanged).
     CHECK(SnailEdgeFrom(false, 1000, 2, 990, 1000 + kMenuUpMs) == SnailEdge::kWait);
     // The pad: driven while his screen updates, the game's keys (co-op's page kept) in a stall, closed when long gone.
-    CHECK(SnailPadFrom(1000, 1000) == SnailPadState::kDrive);
-    CHECK(SnailPadFrom(1000, 1000 + kSnailPauseMs) == SnailPadState::kDrive);
-    CHECK(SnailPadFrom(1000, 1000 + kSnailPauseMs + 1) == SnailPadState::kPause);
-    CHECK(SnailPadFrom(1000, 1645) == SnailPadState::kPause);   // (the lane's stall: paused, not closed)
-    CHECK(SnailPadFrom(1000, 1000 + kSnailGoneMs) == SnailPadState::kPause);
-    CHECK(SnailPadFrom(1000, 1000 + kSnailGoneMs + 1) == SnailPadState::kGone);
-    CHECK(SnailPadFrom(2000, 1000) == SnailPadState::kDrive);   // (a clock that went back)
+    constexpr std::uint64_t kRan = kSnailStaleReads + 1;   // (the game ran on: its pad read without his update)
+    CHECK(SnailPadFrom(1000, 1000, kRan) == SnailPadState::kDrive);
+    CHECK(SnailPadFrom(1000, 1000 + kSnailPauseMs, kRan) == SnailPadState::kDrive);
+    CHECK(SnailPadFrom(1000, 1000 + kSnailPauseMs + 1, kRan) == SnailPadState::kPause);
+    CHECK(SnailPadFrom(1000, 1645, kRan) == SnailPadState::kPause);   // (the lane's stall: paused, not closed)
+    CHECK(SnailPadFrom(1000, 1000 + kSnailGoneMs, kRan) == SnailPadState::kPause);
+    CHECK(SnailPadFrom(1000, 1000 + kSnailGoneMs + 1, kRan) == SnailPadState::kGone);
+    CHECK(SnailPadFrom(2000, 1000, kRan) == SnailPadState::kDrive);   // (a clock that went back)
+    // chartab-0121-5 (lane chartab-fix-1346ef34): a game held still reads its pad first when it runs again, before his
+    // update: still driven, however long it was held (Y's page turn at that read reached the driver), until the game
+    // runs on without his screen.
+    CHECK(SnailPadFrom(1000, 1000 + kSnailPauseMs + 1, 1) == SnailPadState::kDrive);
+    CHECK(SnailPadFrom(1000, 1000 + kSnailGoneMs + 1, 1) == SnailPadState::kDrive);
+    CHECK(SnailPadFrom(1000, 1000 + kSnailGoneMs + 1, kSnailStaleReads) == SnailPadState::kDrive);
+    CHECK(SnailPadFrom(1000, 1000 + kSnailPauseMs + 1, kSnailStaleReads + 1) == SnailPadState::kPause);
+    CHECK(SnailPadFrom(1000, 1000 + kSnailGoneMs + 1, kSnailStaleReads + 1) == SnailPadState::kGone);
+    CHECK(SnailPadFrom(1000, 1000, 1000) == SnailPadState::kDrive);   // (many reads, just seen: driven)
+}
+
+TEST_CASE("pause tab (row 288): no tab key of the game's lands on the Characters page while its layouts are missing") {
+    using namespace CoopPauseTab;
+    const std::uint64_t other = kPadA | kPadUp;
+    {
+        CharactersHold h;
+        bool held = false;
+        // Key Items (6): L and ZL kept, the rest goes through; said at the press only.
+        CHECK(CharactersHoldPad(h, true, false, 6, kPadL | other, 1000, &held) == other);
+        CHECK(held);
+        CHECK(CharactersHoldPad(h, true, false, 6, kPadL | other, 1016, &held) == other);
+        CHECK_FALSE(held);
+        // Still kept when the category reads another tab: a held L is never a late press.
+        CHECK(CharactersHoldPad(h, true, false, 1, kPadL, 5000, &held) == 0);
+        CHECK(CharactersHoldPad(h, true, false, 1, 0, 5016, &held) == 0);
+        CHECK(CharactersHoldPad(h, true, false, 6, kPadZL, 5032, &held) == 0);
+        CHECK(held);
+    }
+    {
+        CharactersHold h;
+        bool held = false;
+        // Map (2): L is the game's, as a tap: the read it is pressed at, never while held (a step that repeated on a
+        // held L would walk Map, Threads of Time, Key Items, the page).
+        CHECK(CharactersHoldPad(h, true, false, 2, kPadL, 1000, &held) == kPadL);
+        CHECK_FALSE(held);
+        CHECK(CharactersHoldPad(h, true, false, 2, kPadL, 1016, &held) == 0);
+        CHECK(CharactersHoldPad(h, true, false, 1, kPadL, 2500, &held) == 0);
+        CHECK(CharactersHoldPad(h, true, false, 6, kPadL, 4000, &held) == 0);
+        CHECK_FALSE(held);   // (no press there: nothing asked for)
+        CHECK(CharactersHoldPad(h, true, false, 6, 0, 4016, &held) == 0);
+        // Threads of Time (1), a tap through; a second L before the slide ended is kept (the category is written at
+        // the slide's end: it may still read 1 on Key Items); kHoldSettleMs after the tap the reading counts again.
+        CHECK(CharactersHoldPad(h, true, false, 1, kPadL, 6000, &held) == kPadL);
+        CHECK(CharactersHoldPad(h, true, false, 1, 0, 6100, &held) == 0);
+        CHECK(CharactersHoldPad(h, true, false, 1, kPadL, 6200, &held) == 0);
+        CHECK_FALSE(held);   // (kept for the slide, not for the page: nothing said)
+        CHECK(CharactersHoldPad(h, true, false, 1, 0, 6300, &held) == 0);
+        CHECK(CharactersHoldPad(h, true, false, 1, kPadL, 6000 + kHoldSettleMs, &held) == kPadL);
+    }
+    {
+        CharactersHold h;
+        bool held = false;
+        // R: from Key Items and Threads of Time a tap; on Map (the game's last tab: a strip that went round would
+        // land on the page) and where the category is not known, kept. Our own tab taking R on Map is `ours`.
+        CHECK(CharactersHoldPad(h, true, false, 6, kPadR, 1000, &held) == kPadR);
+        CHECK(CharactersHoldPad(h, true, false, 6, kPadR, 1016, &held) == 0);
+        CHECK(CharactersHoldPad(h, true, false, 1, 0, 1032, &held) == 0);
+        CHECK(CharactersHoldPad(h, true, false, 1, kPadZR, 1000 + kHoldSettleMs, &held) == kPadZR);
+        CHECK(CharactersHoldPad(h, true, false, 1, 0, 2100, &held) == 0);
+        CHECK(CharactersHoldPad(h, true, false, 2, kPadR, 5000, &held) == 0);
+        CHECK_FALSE(held);
+        CHECK(CharactersHoldPad(h, true, false, 2, 0, 5016, &held) == 0);
+        CHECK(CharactersHoldPad(h, true, true, 2, kPadR, 6000, &held) == kPadR);
+        CHECK(CharactersHoldPad(h, true, true, 2, kPadR, 6016, &held) == kPadR);   // (on our tabs: Page's own pad)
+        CHECK(CharactersHoldPad(h, true, true, 2, 0, 6032, &held) == 0);
+        // L and R at once: only where both are safe (Threads of Time).
+        CHECK(CharactersHoldPad(h, true, false, 2, kPadL | kPadR, 8000, &held) == 0);
+        CHECK(CharactersHoldPad(h, true, false, 2, 0, 8016, &held) == 0);
+        CHECK(CharactersHoldPad(h, true, false, 1, kPadL | kPadR, 9000, &held) == (kPadL | kPadR));
+    }
+    {
+        CharactersHold h;
+        bool held = false;
+        // A category not readable or not known: kept, nothing said (not known to be the step onto the page).
+        CHECK(CharactersHoldPad(h, true, false, -1, kPadL, 1000, &held) == 0);
+        CHECK_FALSE(held);
+        CHECK(CharactersHoldPad(h, true, false, -1, 0, 1016) == 0);
+        CHECK(CharactersHoldPad(h, true, false, 9, kPadL, 1032, &held) == 0);
+        CHECK(CharactersHoldPad(h, true, false, 9, 0, 1048) == 0);
+        // Our own tabs, the + menu, no menu: never touched, held or not.
+        CHECK(CharactersHoldPad(h, true, true, 6, kPadL, 2000, &held) == kPadL);
+        CHECK_FALSE(held);
+        // ... but that L still down once a game tab shows (our first tab's L back to Map) is no press of the
+        // game's any more.
+        CHECK(CharactersHoldPad(h, true, false, 2, kPadL, 2016, &held) == 0);
+        CHECK(CharactersHoldPad(h, true, false, 2, 0, 2032) == 0);
+        CHECK(CharactersHoldPad(h, false, false, 6, kPadL | kPadZL, 3000, &held) == (kPadL | kPadZL));
+        CHECK(CharactersHoldPad(h, false, false, 6, kPadL | kPadZL, 3016, &held) == (kPadL | kPadZL));
+        CHECK_FALSE(held);
+        // Down before the - menu came and still down on Key Items: kept until let go.
+        CHECK(CharactersHoldPad(h, true, false, 6, kPadL | kPadZL, 3032, &held) == 0);
+        CHECK_FALSE(held);
+        CHECK(CharactersHoldPad(h, true, false, 6, 0, 3048) == 0);
+    }
 }
 
 TEST_CASE("pause tab (#322): the hop to the Characters tab taps L until the strip reads it, or the left edge") {
@@ -2787,6 +3148,11 @@ TEST_CASE("pause tab (0.11.9): the - menu's tabs: R on Map onto Multiplayer, R a
     d = p.OnScreen(Strip(0x9000, 8, kMapCategory, kMinusMode), now + 70);
     CHECK(d.minus_lit == -1);
     CHECK(d.minus_slide == -1);
+    // (row 339b: the footer's A key showed on ours, d.minus_lit 0 above; on Map again it goes, the game's guide alone)
+    CHECK(MinusGuideKeyShown(true, 0));
+    CHECK(MinusGuideKeyShown(true, 2));
+    CHECK_FALSE(MinusGuideKeyShown(d.minus_shown, d.minus_lit));
+    CHECK_FALSE(MinusGuideKeyShown(false, 1));   // (the strip not the - menu's, or closing: never)
     // R on another - page (Key Items): the game's.
     p.OnScreen(Strip(0x9000, 8, 6, kMinusMode), now + 80);
     CHECK(p.OnPad(kPadR, now + 82) == kPadR);
@@ -2884,7 +3250,7 @@ TEST_CASE("pause tab (0.11.9): a view on the - page: B steps back a view, on the
     CHECK(p.OnPad(kPadB, now + 14) == 0);
     CHECK(p.TakeMinusBack());
     CHECK_FALSE(p.TakeMinusBack());
-    CHECK(std::string(p.TakeStripSound()) == "button_cancel");
+    CHECK(std::string(p.TakeStripSound()) == std::string(CoopMenuNav::kSoundBack));
     CHECK(p.OnPad(kPadB, now + 16) == 0);   // (held: still ours)
     p.OnPad(0, now + 18);
     // The view's rows take A as the tab's did (the module acts on the view's row).
@@ -3036,7 +3402,8 @@ TEST_CASE("pause tab (0.11.9): the - menu's Lobby and Multiplayer pages: every r
     SessionView idle;
     CHECK(RowTexts(MinusPage::kLobby, idle) == std::vector<std::string>{"Find a game", "Host a game", "Join a game", "", ""});
     CHECK(RowTexts(MinusPage::kMultiplayer, idle) ==
-          std::vector<std::string>{"Players", "Co-op settings", "Local co-op", "", ""});   // (not in a game: no row 3)
+          std::vector<std::string>{"Players", "Co-op settings", "Local co-op", "Host a game", "Join a game"});
+    // (row 338: not in a game, Host and Join on the Multiplayer tab too, where F1 lands in free play)
     Session s;
     CHECK(ActionFor(MinusPage::kLobby, 0, s) == RowAction::kViewLan);
     CHECK(ActionFor(MinusPage::kLobby, 1, s) == RowAction::kViewHost);
@@ -3045,7 +3412,8 @@ TEST_CASE("pause tab (0.11.9): the - menu's Lobby and Multiplayer pages: every r
     CHECK(ActionFor(MinusPage::kMultiplayer, 0, s) == RowAction::kViewPlayers);
     CHECK(ActionFor(MinusPage::kMultiplayer, 1, s) == RowAction::kViewMenu);
     CHECK(ActionFor(MinusPage::kMultiplayer, 2, s) == RowAction::kViewLocal);
-    CHECK(ActionFor(MinusPage::kMultiplayer, 3, s) == RowAction::kNone);
+    CHECK(ActionFor(MinusPage::kMultiplayer, 3, s) == RowAction::kViewHost);
+    CHECK(ActionFor(MinusPage::kMultiplayer, 4, s) == RowAction::kViewJoin);
     // Hosting: the Multiplayer page has your game (Let in, Stop there); a guest: your session (Leave there).
     SessionView host;
     host.s.hosting = host.s.in_one = true;
@@ -3054,10 +3422,30 @@ TEST_CASE("pause tab (0.11.9): the - menu's Lobby and Multiplayer pages: every r
     CHECK(ActionFor(MinusPage::kMultiplayer, 3, host.s) == RowAction::kViewHost);
     SessionView guest;
     guest.s.in_one = true;
-    CHECK(RowTexts(MinusPage::kMultiplayer, guest)[3] == "Your session");
+    CHECK(RowTexts(MinusPage::kMultiplayer, guest)[3] == "Your game");
     CHECK(ActionFor(MinusPage::kMultiplayer, 3, guest.s) == RowAction::kViewJoin);
+    CHECK(ActionFor(MinusPage::kMultiplayer, 4, host.s) == RowAction::kNone);    // (row 338: in one, no second row)
+    CHECK(ActionFor(MinusPage::kMultiplayer, 4, guest.s) == RowAction::kNone);
+    // Row 338: a join waiting on the host, a failed co-op, co-op from the game's start: row 3 and 4 say what they open.
+    SessionView waiting;
+    waiting.s.wait_host = true;
+    CHECK(RowTexts(MinusPage::kMultiplayer, waiting)[4] == "Copy answer code");
+    CHECK(ActionFor(MinusPage::kMultiplayer, 4, waiting.s) == RowAction::kCopyAnswer);
+    SessionView failed;
+    failed.s.failed = true;
+    CHECK(RowTexts(MinusPage::kMultiplayer, failed)[3] == "Co-op failed: why");
+    CHECK(ActionFor(MinusPage::kMultiplayer, 3, failed.s) == RowAction::kViewSession);
+    SessionView launcher;
+    launcher.s.by_launcher = true;
+    CHECK(RowTexts(MinusPage::kMultiplayer, launcher)[4].empty());
+    CHECK(ActionFor(MinusPage::kMultiplayer, 3, launcher.s) == RowAction::kViewJoin);
+    SessionView starting;   // (hosting, the server still coming: Starting to host... on row 3 only)
+    starting.s.hosting = true;
+    starting.connecting = true;
+    CHECK(RowTexts(MinusPage::kMultiplayer, starting)[4].empty());
+    CHECK(ActionFor(MinusPage::kMultiplayer, 4, starting.s) == RowAction::kNone);
     // Every row with words opens something; every row without opens nothing.
-    for (const SessionView& v : {idle, host, guest}) {
+    for (const SessionView& v : {idle, host, guest, waiting, failed, launcher, starting}) {
         for (MinusPage p : {MinusPage::kLobby, MinusPage::kMultiplayer}) {
             const auto rows = RowTexts(p, v);
             for (int r = 0; r < kRows; ++r) {
@@ -3070,22 +3458,98 @@ TEST_CASE("pause tab (0.11.9): the - menu's Lobby and Multiplayer pages: every r
 }
 
 TEST_CASE("pause tab: co-op that came with the game: short rows, and the Lobby's Host and Join views say why") {
-    // (menu-parity-0119, a lane shot: "Co-op came with the game" ran past both edges of its button; the right half
+    // (menu-parity-0119, a lane shot: "Started with the game" ran past both edges of its button; the right half
     // of the Host and Join views was empty)
     SessionView v;
     v.s.by_launcher = true;
     for (const View view : {View::kHost, View::kJoin, View::kSession, View::kPassword, View::kLan}) {
         for (const std::string& row : RowTexts(view, v)) {
-            CHECK(row != "Co-op came with the game");
+            CHECK(row != "Started with the game");
             CHECK(row.size() <= kRowChars);
         }
     }
     for (const View view : {View::kHost, View::kJoin}) {
         const auto d = DetailLines(view, v);
-        CHECK(d[0].name == "Co-op came with the game");
+        CHECK(d[0].name == "Started with the game");
         CHECK(d[1].name == "Restart the game to change it");
     }
-    CHECK(DetailLines(View::kHost, SessionView{})[0].name.empty());   // (not by the launcher: the rows say it all)
+    CHECK(DetailLines(View::kHost, SessionView{})[0].name == "Not in a session");   // (row 339b: the status card)
+}
+
+TEST_CASE("pause tab (row 339b, 2b): the Host and Join views show the status card on the right") {
+    // Not in a session: the Host view's card has the host's settings (room name, the public list), the Join view's
+    // the join settings (the relay a room name joins through, auto-rejoin); both the release last.
+    SessionView idle;
+    idle.version = "Squadala! v0.13.0";
+    idle.room_name = "kokiri";
+    const std::vector<ListLine> h = DetailLines(View::kHost, idle);
+    REQUIRE(h.size() == static_cast<std::size_t>(kListRows));
+    CHECK(h[0].name == "Not in a session");
+    CHECK(h[1].name == "Room name");
+    CHECK(h[1].value == "kokiri");
+    CHECK(h[1].act == RowAction::kTypeRoomName);
+    CHECK(h[2].name == "List my room");
+    CHECK(h[2].act == RowAction::kListRoom);
+    CHECK(h[3].name == "Release");
+    CHECK(h[4].name.empty());
+    std::vector<ListLine> j = DetailLines(View::kJoin, idle);
+    REQUIRE(j.size() == static_cast<std::size_t>(kListRows));
+    CHECK(j[0].name == "Not in a session");
+    CHECK(j[1].name == "Relay");
+    CHECK(j[1].value == "None");
+    CHECK(j[1].act == RowAction::kNone);   // (a value to read)
+    CHECK(j[2].name == "Auto-rejoin");
+    CHECK(j[2].value == "Off");
+    CHECK(j[2].act == RowAction::kAutoRejoin);
+    CHECK(j[3].name == "Release");
+    for (const ListLine& l : j) CHECK(l.name != "Room name");   // (the host's, not the Join view's)
+    idle.relay_set = true;
+    idle.s.auto_rejoin = true;
+    j = DetailLines(View::kJoin, idle);
+    CHECK(j[1].value == "On");
+    CHECK(j[2].value == "On");
+    // The main view keeps all three settings.
+    const std::vector<ListLine> m = DetailLines(View::kMain, idle);
+    CHECK(m[1].name == "Room name");
+    CHECK(m[2].name == "List my room");
+    CHECK(m[3].name == "Auto-rejoin");
+    // Hosting: the Host view's card is the session's (state, room to copy, players, password, port), as the main
+    // view's; the key-item page stays the main and Session views' only (no ZL / ZR heading here).
+    SessionView host;
+    host.s.hosting = true, host.s.in_one = true, host.s.code = true;
+    host.room = "forest-gang";
+    host.players = 2;
+    host.port = 27510;
+    host.port_open = true;
+    host.tally_ok = true;
+    const std::vector<ListLine> hh = DetailLines(View::kHost, host);
+    CHECK(hh[0].name == "Hosting");
+    CHECK(hh[0].value == "Online");
+    CHECK_FALSE(hh[0].paged);
+    CHECK(hh[1].name == "Room");
+    CHECK(hh[1].value == "forest-gang");
+    CHECK(hh[1].act == RowAction::kCopyCode);
+    CHECK(hh[2].name == "Players in");
+    CHECK(hh[2].value == "2");
+    CHECK(DetailLines(View::kMain, host)[0].paged);   // (the main view: two pages with a game loaded)
+    // A failed join: the Join view's card says why (not only co-op's log), the settings left off.
+    SessionView failed;
+    failed.s.failed = true;
+    failed.why = "The host did not answer";
+    j = DetailLines(View::kJoin, failed);
+    CHECK(j[0].name == "Co-op failed");
+    CHECK(j[1].name == "The host did not answer");
+    CHECK(j[1].value.empty());
+    // Solo: nothing on either card starts or stops co-op (no Host, Join or Leave action).
+    for (const View w : {View::kHost, View::kJoin}) {
+        for (const ListLine& l : DetailLines(w, SessionView{})) {
+            CHECK(l.act != RowAction::kHost);
+            CHECK(l.act != RowAction::kJoinPaste);
+            CHECK(l.act != RowAction::kConfirmLeave);
+        }
+    }
+    // The card shows behind them (the list's panel, 2a): lines are there.
+    CHECK(ListCardShown(DetailLines(View::kJoin, SessionView{}), false, false));
 }
 
 TEST_CASE("pause tab (tabs-overhaul-01110 step 2): native mode leaves the Map's R / ZR and L from Multiplayer to the game's sequence") {
@@ -3166,6 +3630,56 @@ TEST_CASE("pause tab (tabs-overhaul-01110 step 2): the Map under CoopMenu_00 hid
     CHECK_FALSE(MapUnderHidden(false, true, false, true, 5000, 6000, 6000));   // (L: given back at once)
 }
 
+TEST_CASE("pause tab (menu-tab-0121): CoopMenu_00 held by the play-test bridge or a hitch is the same opening, never given up") {
+    // rc3 tour, lane 2 A's game-out 9678-12506: each held step read as a new opening (the page forgotten, 210 times),
+    // and 9308 / 10065: the strip gave our tab up for the Map while CoopMenu_00 was still drawn (a blank page).
+    // A new opening: none known, another screen, or a gap by wall time AND presents.
+    CHECK(CoopMenuNewOpening(false, true, 1000, 1010, 10, 11));
+    CHECK(CoopMenuNewOpening(true, false, 1000, 1010, 10, 11));
+    CHECK_FALSE(CoopMenuNewOpening(true, true, 1000, 1033, 10, 11));                       // (the next frame)
+    CHECK_FALSE(CoopMenuNewOpening(true, true, 1000, 1000 + 1500, 10, 11));                // (held 1.5 s, one step)
+    CHECK_FALSE(CoopMenuNewOpening(true, true, 1000, 1000 + 5000, 10, 10));                // (held: no present)
+    CHECK(CoopMenuNewOpening(true, true, 1000, 1000 + kCoopMenuGapMs, 10, 20));           // (presents went on: unloaded)
+    CHECK(CoopMenuNewOpening(true, true, 0, 1000, 0, 10));                                 // (never seen)
+    CHECK(CoopMenuNewOpening(true, true, 2000, 1000, 10, 11));                             // (a clock that went back)
+    // Given up: ours lit kCoopMenuWaitMs and kCoopMenuWaitPresents, CoopMenu_00 never seen or stale.
+    CHECK_FALSE(CoopMenuGivenUp(1000, 10, 0, 0, 1000 + kCoopMenuWaitMs - 1, 10 + kCoopMenuWaitPresents));
+    CHECK_FALSE(CoopMenuGivenUp(1000, 10, 0, 0, 1000 + 30000, 10 + 3));                  // (held after R: 3 steps)
+    CHECK(CoopMenuGivenUp(1000, 10, 0, 0, 1000 + kCoopMenuWaitMs, 10 + kCoopMenuWaitPresents));   // (another Map.module)
+    CHECK_FALSE(CoopMenuGivenUp(1000, 10, 9000, 99, 9000 + 1500, 100));                  // (open, held 1.5 s a step)
+    CHECK_FALSE(CoopMenuGivenUp(1000, 10, 9000, 99, 9000 + 40, 140));                    // (open, running)
+    CHECK(CoopMenuGivenUp(1000, 10, 9000, 99, 9000 + kCoopMenuWaitMs, 140));             // (it closed, presents on)
+    CHECK_FALSE(CoopMenuGivenUp(0, 0, 0, 0, 50000, 5000));                                 // (ours not lit)
+    // The Map's content under ours stays hidden while the game is held.
+    CHECK(MapUnderHidden(true, true, false, true, 5000, 5440, 5000 + 5000, 50, 51));
+    CHECK_FALSE(MapUnderHidden(true, true, false, true, 5000, 5440, 5440 + kMenuUpMs, 50, 60));
+    CHECK_FALSE(MapUnderHidden(true, true, false, true, 5000, 5000, 5000 + kMapUnderAfterMs - 1, 50, 50));
+}
+
+TEST_CASE("pause tab (row 295): L from co-op's - page gives the Map page's content back when the same Map screen opens again") {
+    // The player's case: R on the Map (native), co-op's Multiplayer page up, its content hidden under ours; L back:
+    // CoopMenu_00 closes and the Map sequence opens the same Map screen (2 -> 3 -> 1 at the same addresses). That
+    // opening is a look-again (LayoutLookAgain), and before row 295 it forgot "hidden" without showing a pane: the
+    // Map page stayed its backdrop only until the menu was opened again.
+    CHECK(LayoutLookAgain(true, 0x100, 3, 0x100, 1));
+    const MapPaneBack same = MapPaneOnLookAgain(0x5000, 0x5000, true, true, false);
+    CHECK(same.show);
+    CHECK_FALSE(same.place);
+    // A slide cut by the opening: the pane back at its own x (else it stays off to the side, the page as blank).
+    const MapPaneBack slid = MapPaneOnLookAgain(0x5000, 0x5000, false, true, true);
+    CHECK_FALSE(slid.show);
+    CHECK(slid.place);
+    // Not hidden by us, or hidden by the game itself before ours showed: left as it is.
+    CHECK_FALSE(MapPaneOnLookAgain(0x5000, 0x5000, false, true, false).show);
+    CHECK_FALSE(MapPaneOnLookAgain(0x5000, 0x5000, true, false, false).show);
+    // A new Map screen's panes (another address, or none found): never touched.
+    const MapPaneBack other = MapPaneOnLookAgain(0x5000, 0x6000, true, true, true);
+    CHECK_FALSE(other.show);
+    CHECK_FALSE(other.place);
+    CHECK_FALSE(MapPaneOnLookAgain(0x5000, 0, true, true, true).show);
+    CHECK_FALSE(MapPaneOnLookAgain(0, 0, true, true, true).place);
+}
+
 TEST_CASE("pause tab (charsel-native-0119, run 4620f3e7): a screen layout's verdict is looked at again at every opening") {
     // No verdict yet, or another screen object at that layout: look.
     CHECK(LayoutLookAgain(false, 0, -1, 0x100, 1));
@@ -3239,4 +3753,720 @@ TEST_CASE("pause tab: an A on Title Screen just after the cursor left Longshot S
     CHECK_FALSE(CoopPauseTab::CursorOnState(0));
     CHECK_FALSE(CoopPauseTab::CursorOnState(4));
     CHECK_FALSE(CoopPauseTab::CursorOnState(5));
+}
+
+TEST_CASE("pause tab: one cursor a page, the frame on the one row or line lit or on none (player report 276)") {
+    const std::uint32_t all = (1u << kRows) - 1;
+    // The rows have the pad: the frame on the row the cursor is on, the rows not dimmed, no line framed.
+    PageCursor c = CursorAt(2, all, false, 3);
+    CHECK(c.frame_row == 2);
+    CHECK(c.frame_line == -1);
+    CHECK_FALSE(c.list);
+    CHECK(MinusRowAlpha(c, 2) == 1.0f);
+    CHECK(MinusRowAlpha(c, 0) == 0.8f);
+    // A row with no words (not shown): no frame on it, so never an outline on a row that does not show.
+    CHECK(CursorAt(4, all & ~(1u << 4), false, -1).frame_row == -1);
+    CHECK(CursorAt(-1, all, false, -1).frame_row == -1);
+    CHECK(CursorAt(kRows, all, false, -1).frame_row == -1);
+    // The list has the pad: the frame on the line picked, none on the rows (the outline stayed on the row's button
+    // while a line of the list was the one lit), every row dimmed.
+    c = CursorAt(2, all, true, 3);
+    CHECK(c.frame_row == -1);
+    CHECK(c.frame_line == 3);
+    CHECK(c.list);
+    for (int r = 0; r < kRows; ++r) CHECK(MinusRowAlpha(c, r) == 0.45f);
+    // Nothing picked in the list (or past its panes): no frame anywhere rather than one on what is not lit.
+    CHECK(CursorAt(2, all, true, -1) == PageCursor{-1, -1, true});
+    CHECK(CursorAt(2, all, true, kCursorLines).frame_line == -1);
+    CHECK(CursorAt(2, all, true, kCursorLines - 1).frame_line == kCursorLines - 1);
+    // The same inputs, the same cursor: the frames and the alphas set from it agree at every update.
+    CHECK(CursorAt(1, all, false, -1) == CursorAt(1, all, false, 5));
+}
+
+TEST_CASE("pause tab: the - page's list's alphas come from the same pick as its frame (player report 276)") {
+    const std::uint32_t pickable = (1u << 1) | (1u << 2) | (1u << 3);   // three games; the heading (0) and a note (4) not
+    // The rows have the pad: the heading a little dim, a line of text dim, the lines that can be picked bright.
+    CHECK(MinusLineAlpha(0, pickable, -1, false) == 0.7f);
+    CHECK(MinusLineAlpha(4, pickable, -1, false) == 0.55f);
+    CHECK(MinusLineAlpha(2, pickable, -1, false) == 1.0f);
+    // The list has the pad on line 2: it bright, the other games dimmed; the framed line is that same one.
+    CHECK(MinusLineAlpha(2, pickable, 2, true) == 1.0f);
+    CHECK(MinusLineAlpha(1, pickable, 2, true) == 0.45f);
+    CHECK(MinusLineAlpha(3, pickable, 2, true) == 0.45f);
+    CHECK(CursorAt(0, 1u, true, 2).frame_line == 2);
+    // A field's keys (nothing in `pickable`): the key picked bright, as its frame.
+    CHECK(MinusLineAlpha(5, 0, 5, true) == 1.0f);
+    CHECK(MinusLineAlpha(6, 0, 5, true) == 0.55f);
+    // A heading that can be picked (co-op's menu's): as any line.
+    CHECK(MinusLineAlpha(0, 1u, 0, true) == 1.0f);
+    CHECK(MinusLineAlpha(0, 1u, 1, true) == 0.45f);
+}
+
+TEST_CASE("pause tab: the frames given back to the game after the list show only where its cursor is now (review-01112-h)") {
+    // The game's focused button's name: a row, a line of the list, or none.
+    CHECK(GameFrameOf("Pa_Button_03") == GameFrame{3, -1});
+    CHECK(GameFrameOf("Pa_List_02") == GameFrame{-1, 2});
+    CHECK(GameFrameOf("Pa_List_07") == GameFrame{-1, kCursorLines - 1});
+    CHECK(GameFrameOf("") == GameFrame{});
+    CHECK(GameFrameOf("Pa_Button_05") == GameFrame{});   // (System's own buttons: not one of our rows)
+    CHECK(GameFrameOf("Pa_List_08") == GameFrame{});
+    CHECK(GameFrameOf("Pa_Button_3") == GameFrame{});
+    CHECK(GameFrameOf("Pa_Button_0x") == GameFrame{});
+    CHECK(GameFrameOf("W_Pa_Button_01") == GameFrame{});
+    // The rows' cursor on row 1 at the opening, moved to row 3, Right into the list, B: back to the game, the frame on
+    // row 3 alone (as the opening had them, row 1 kept its frame beside row 3's: two outlines).
+    const GameFrame now = GameFrameOf("Pa_Button_03");
+    int shown = 0;
+    for (int r = 0; r < kRows; ++r) shown += GivenBackShown(false, r, now.row) ? 1 : 0;
+    CHECK(shown == 1);
+    CHECK(GivenBackShown(false, 3, now.row));
+    CHECK_FALSE(GivenBackShown(false, 1, now.row));
+    // No button focused for a moment: no frame of ours left shown (the game's next Select shows its own).
+    for (int r = 0; r < kRows; ++r) CHECK_FALSE(GivenBackShown(false, r, -1));
+    // A layout that showed every frame at the opening (the Select animation, not the pane, is what the focus moves):
+    // all shown again, as it had them.
+    for (int r = 0; r < kRows; ++r) CHECK(GivenBackShown(true, r, now.row));
+}
+
+TEST_CASE("pause tab: the Players view's list is the session's chat, paged with ZL and ZR (row 282)") {
+    SessionView out;   // (not in a session: nothing on the list)
+    out.chat = {"Saria: hi"};
+    for (const ListLine& l : DetailLines(View::kPlayers, out)) CHECK(l.name.empty());
+    SessionView pv;
+    pv.s.in_one = true;
+    std::vector<ListLine> d = DetailLines(View::kPlayers, pv);
+    REQUIRE(d.size() == static_cast<std::size_t>(kListRows));
+    CHECK(d[0].name == "Chat");
+    CHECK_FALSE(d[0].paged);
+    CHECK(d[0].act == RowAction::kNone);
+    CHECK(d[1].name == "No chat yet");
+    // One page: the heading alone, the lines as said (never looked up: a player called "Back" stays "Back").
+    pv.chat = {"Saria: hello", "Mido joined", "Back: Back"};
+    d = DetailLines(View::kPlayers, pv);
+    CHECK(d[0].name == "Chat");
+    CHECK(d[1].name == "Saria: hello");
+    CHECK(d[2].name == "Mido joined");
+    CHECK(d[3].name == "Back: Back");
+    CHECK(d[4].name.empty());
+    CHECK(d[1].own_name);
+    CHECK(d[1].value.empty());   // (no value box: the line has the whole row)
+    // Fifteen lines: three pages, on the newest; its heading pages (the game's ZL and ZR beside it) and its A goes older.
+    pv.chat.clear();
+    for (int i = 0; i < 15; ++i) pv.chat.push_back("P" + std::to_string(i) + ": line " + std::to_string(i));
+    d = DetailLines(View::kPlayers, pv);
+    CHECK(d[0].name == "Chat  Page 3/3");
+    CHECK(d[0].paged);
+    CHECK(d[0].act == RowAction::kChatPage);
+    CHECK(d[1].name == "P12: line 12");
+    CHECK(d[3].name == "P14: line 14");
+    CHECK(d[4].name.empty());
+    pv.s.chat_page = 0;
+    d = DetailLines(View::kPlayers, pv);
+    CHECK(d[0].name == "Chat  Page 1/3");
+    CHECK(d[1].name == "P0: line 0");
+    CHECK(d[6].name == "P5: line 5");
+    // A long line: on over the next rows, each within the row.
+    pv.s.chat_page = -1;
+    pv.chat = {"Saria: " + std::string(30, 'a') + " " + std::string(30, 'b') + " " + std::string(30, 'c')};
+    d = DetailLines(View::kPlayers, pv);
+    CHECK(d[1].name == "Saria: " + std::string(30, 'a'));
+    CHECK(d[2].name == "  " + std::string(30, 'b'));
+    CHECK(d[3].name == "  " + std::string(30, 'c'));
+    for (const ListLine& l : d) CHECK(l.name.size() <= kListLineChars);
+    CHECK(std::string(RowHelp(RowAction::kChatPage)).size() > 3);
+    CHECK(std::string(ActionWords(RowAction::kChatPage)).size() > 3);
+}
+
+TEST_CASE("row 223: the details list's second page is the key items, only with a game loaded") {
+    SessionView v;
+    // no game: the one page, no page line, no key items
+    CHECK(DetailLines(View::kMain, v)[0].name == "Not in a session");
+    CHECK_FALSE(DetailLines(View::kMain, v)[0].paged);
+    v.tally_ok = true;
+    v.tally.groups[static_cast<std::size_t>(coop::host::TallyGroup::songs)] = {8, 13};
+    v.tally.groups[static_cast<std::size_t>(coop::host::TallyGroup::medallions)] = {0, 6};
+    // page 1: the session's lines, the heading says there are two pages
+    auto d = DetailLines(View::kMain, v);
+    CHECK(d[0].name.ends_with("Page 1/2"));
+    CHECK(d[0].paged);
+    // page 2: the tally, 4 lines that fit the list
+    v.detail_page = 1;
+    d = DetailLines(View::kMain, v);
+    CHECK(d[0].name == "Not in a session  Page 2/2");   // (row 370: co-op's state on both pages)
+    CHECK(d[0].paged);
+    CHECK(d[0].state);
+    CHECK(d[0].state_word == "Not in a session");
+    CHECK(d[1].name == "Songs");
+    CHECK(d[1].value == "8 of 13");
+    CHECK(d[2].value == "0 of 6");
+    CHECK(d[4].name == "Dungeon items");
+    CHECK(d.size() == static_cast<std::size_t>(kListRows));
+    // the page wraps (ZR from the last is the first)
+    v.detail_page = 2;
+    CHECK(DetailLines(View::kMain, v)[0].name.ends_with("Page 1/2"));
+    // other views have no key items page
+    v.detail_page = 1;
+    CHECK_FALSE(DetailLines(View::kLan, v)[0].paged);
+}
+
+TEST_CASE("row 223: DetailPages is the details list's page rule (DetailLines and the play-test state)") {
+    SessionView v;
+    v.detail_page = 1;
+    CHECK(DetailPages(View::kMain, v).pages == 1);   // (no game: one page, shown as page 0)
+    CHECK(DetailPages(View::kMain, v).page == 0);
+    v.tally_ok = true;
+    CHECK(DetailPages(View::kSession, v).pages == 2);
+    CHECK(DetailPages(View::kSession, v).page == 1);
+    v.detail_page = 2;   // (wraps round)
+    CHECK(DetailPages(View::kMain, v).page == 0);
+    CHECK(DetailPages(View::kLan, v).pages == 0);
+    CHECK(DetailPages(View::kPassword, v).pages == 0);
+}
+
+TEST_CASE("pause tab: co-op's menu has the on-screen keys on the - menu's tabs too (row 297)") {
+    const int none = -1, mp = static_cast<int>(MinusPage::kMultiplayer), lobby = static_cast<int>(MinusPage::kLobby);
+    const int mods = static_cast<int>(MinusPage::kMods);
+    // System's page of ours, as before
+    CHECK(MenuKeysOn(true, none, -1, true, true));
+    // row 297: the - menu's Multiplayer tab (co-op's home in free play): Room name, Your name, Port... get the keys
+    CHECK(MenuKeysOn(false, mp, -1, true, true));
+    CHECK(MenuKeysOn(false, lobby, -1, true, true));
+    // the Mods tab types through its own field; nowhere shown, no keys
+    CHECK_FALSE(MenuKeysOn(false, mods, -1, true, true));
+    CHECK_FALSE(MenuKeysOn(false, none, -1, true, true));
+    // not typing, another view, or a field of the page itself typed into (its own keys): none of co-op's menu's
+    CHECK_FALSE(MenuKeysOn(false, mp, -1, true, false));
+    CHECK_FALSE(MenuKeysOn(false, mp, -1, false, true));
+    CHECK_FALSE(MenuKeysOn(false, mp, 6, true, true));
+    CHECK_FALSE(MenuKeysOn(true, none, 0, true, true));
+}
+
+TEST_CASE("pause tab: the page's title is the tab's name, and the view's in a view (row 339b)") {
+    const auto words = [](int tab, View view) {
+        const PageTitleWords t = PageTitle(tab, view);
+        return std::string(t.tab ? t.tab : "-") + "|" + (t.view ? t.view : "");
+    };
+    CHECK(words(0, View::kMain) == "Multiplayer|");
+    CHECK(words(1, View::kMain) == "Lobby|");
+    CHECK(words(2, View::kMain) == "Mods|");
+    CHECK(words(2, View::kJoin) == "Mods|");   // (the Mods tab has no views)
+    CHECK(words(0, View::kJoin) == "Multiplayer|Join");
+    CHECK(words(0, View::kHost) == "Multiplayer|Host a game");
+    CHECK(words(0, View::kLan) == "Multiplayer|Find a game");
+    CHECK(words(0, View::kLanGame) == "Multiplayer|Find a game");
+    CHECK(words(0, View::kMenu) == "Multiplayer|Co-op settings");
+    CHECK(words(1, View::kPlayers) == "Lobby|Players");
+    CHECK(words(1, View::kLetIn) == "Lobby|Players");
+    CHECK(words(0, View::kPlayerHost) == "Multiplayer|Players");
+    CHECK(words(0, View::kSession) == "Multiplayer|Session");
+    CHECK(words(0, View::kPassword) == "Multiplayer|Password");
+    CHECK(words(0, View::kChat) == "Multiplayer|Chat");   // (row 340: the Chat view has its word, -Wswitch)
+    CHECK(words(-1, View::kMain) == "-|");
+    CHECK(words(kMinusTabs, View::kMain) == "-|");
+    // (every view has its word: none falls through to the tab's name alone but the main view)
+    for (int v = 0; v <= static_cast<int>(View::kChat); ++v) {
+        if (static_cast<View>(v) != View::kMain) CHECK(PageTitle(0, static_cast<View>(v)).view != nullptr);
+    }
+}
+
+TEST_CASE("pause tab: no heading above the list, only a row (name and value box) at its foot, never a banner (rows 365, 370)") {
+    SessionView v;   // (this network, one page: "This network" with its Refresh box, a line to pick at the foot)
+    v.lan_list = {{"Mido's game", "1/4"}};
+    v.s.lan_listed = 1;
+    std::vector<ListLine> lines = ListLines(v);
+    REQUIRE_FALSE(lines[0].name.empty());
+    const ListLine refresh = BottomHeading(lines[0], false);
+    CHECK(refresh.name == lines[0].name);
+    CHECK_FALSE(refresh.value.empty());   // ("Refresh": B #196, the player still sees how to ask again)
+    CHECK(refresh.act == RowAction::kBrowseRefresh);
+    // (more games than a page: the page and the ZL / ZR keys at the foot, the Refresh box kept)
+    for (int i = 0; i < 3 * kCells; ++i) v.lan_list.push_back({"Game " + std::to_string(i), "1/4"});
+    v.s.lan_listed = static_cast<int>(v.lan_list.size());
+    lines = ListLines(v);
+    REQUIRE(lines[0].paged);
+    const ListLine foot = BottomHeading(lines[0], false);
+    CHECK(foot.name == lines[0].name);
+    CHECK(foot.paged);
+    CHECK(foot.value == lines[0].value);
+    CHECK(foot.act == RowAction::kBrowseRefresh);
+    // (row 370: a line of words alone, no value box, is the banner: never shown, whatever it says. The chat's pages:
+    // a row, "Chat" | "Page 3/3", nothing to pick; a plain title, co-op's menu's count: gone (the ZL / ZR keys still
+    // show while the list pages: the module)
+    ListLine chat{"Chat  Page 3/3", ""};
+    chat.paged = true, chat.act = RowAction::kChatPage, chat.name_tail = "  Page 3/3";
+    CHECK(BottomHeading(chat, false).name == "Chat");
+    CHECK(BottomHeading(chat, false).value == "Page 3/3");
+    CHECK(BottomHeading(chat, false).act == RowAction::kNone);
+    ListLine one_page{"Chat", ""};   // (one page: nothing)
+    CHECK(BottomHeading(one_page, false).name.empty());
+    CHECK(BottomHeading(ListLine{"Mods", ""}, false).name.empty());
+    ListLine counted{"Motion  < 2 of 5 >", ""};   // (no count in name_tail: nothing to show as a value)
+    counted.counted = true;
+    CHECK(BottomHeading(counted, false).name.empty());
+    counted.name_tail = "  < 2 of 5 >";   // (as MenuLines makes it: "Motion" | "< 2 of 5 >", B #197)
+    CHECK(BottomHeading(counted, false).name == "Motion");
+    CHECK(BottomHeading(counted, false).value == "< 2 of 5 >");
+    CHECK_FALSE(BottomHeading(counted, false).paged);
+    ListLine mods{"Mods", ""};   // (the Mods tab's heading replaced by "Mods": its count kept as the value)
+    mods.counted = true, mods.name_tail = "  < 1 of 2 >";
+    CHECK(BottomHeading(mods, false).name == "Mods");
+    CHECK(BottomHeading(mods, false).value == "< 1 of 2 >");
+    ListLine paged{"In a session  Page 1/2", ""};   // (a page line that is no state: gone too)
+    paged.paged = true;
+    CHECK(BottomHeading(paged, false).name.empty());
+    // (the Multiplayer page's details: co-op's state is kept at the foot as a row, "Co-op" | the state, or "Hosting" |
+    // who can reach it; on both of the details' pages, the page after the name)
+    const auto state = [](const SessionView& sv) { return BottomHeading(DetailLines(View::kMain, sv)[0], false); };
+    const auto row = [&](const SessionView& sv, const std::string& name, const std::string& value) {
+        const ListLine l = state(sv);
+        CHECK(l.name == name);
+        CHECK(l.value == value);
+        CHECK(l.act == RowAction::kNone);
+    };
+    SessionView d;
+    d.s.in_one = true;
+    row(d, "Co-op", "In a session");
+    SessionView solo;   // (solo: no session)
+    row(solo, "Co-op", "Not in a session");
+    SessionView connecting;
+    connecting.connecting = true;
+    row(connecting, "Co-op", "Connecting...");
+    SessionView waiting;
+    waiting.s.wait_host = true;
+    row(waiting, "Co-op", "Waiting for the host");
+    SessionView launcher;
+    launcher.s.by_launcher = true;
+    row(launcher, "Co-op", "Started with the game");
+    SessionView hosting;
+    hosting.s.hosting = true, hosting.s.in_one = true, hosting.port_open = true;
+    row(hosting, "Hosting", "Online");
+    SessionView turned;
+    turned.turned_away = "The host said no";
+    row(turned, "Co-op", "Turned away");
+    SessionView says;
+    says.says = "port in use";
+    row(says, "Co-op", "Could not start");
+    SessionView failed;
+    failed.s.failed = true;
+    row(failed, "Co-op", "Co-op failed");
+    // (two pages: the page after the name, on both; the state's words whole although the name's are cut)
+    SessionView two = launcher;
+    two.tally_ok = true;
+    row(two, "Co-op  Page 1/2", "Started with the game");
+    two.detail_page = 1;
+    row(two, "Co-op  Page 2/2", "Started with the game");
+    SessionView host2 = hosting;
+    host2.tally_ok = true;
+    row(host2, "Hosting  Page 1/2", "Online");
+    // (every row kept has its value box: a value)
+    for (const SessionView* sv : {&d, &solo, &connecting, &waiting, &launcher, &hosting, &turned, &says, &failed, &two}) {
+        CHECK_FALSE(state(*sv).value.empty());
+    }
+    // (a typing field: its name and what is typed, the only place that shows them; its box while nothing is typed)
+    const ListLine field = BottomHeading(ListLine{"Room name", "Mido"}, true);
+    CHECK(field.name == "Room name");
+    CHECK(field.value == "Mido");
+    CHECK_FALSE(BottomHeading(ListLine{"Room name", ""}, true).value.empty());
+    CHECK(BottomHeading(ListLine{}, true).name.empty());
+}
+
+TEST_CASE("pause tab: the - page's list: line 0 at the foot is last for the pad (row 365)") {
+    CHECK(FootOrder(0) == 31);
+    CHECK(FootOrder(3) == 2);
+    CHECK(FootLine(FootOrder(0)) == 0);
+    CHECK(FootLine(FootOrder(5)) == 5);
+    CHECK(FootOrderMask(0b1011u) == ((0b101u) | (1u << 31)));
+    std::uint64_t now = 1000;
+    Page p = MinusPageOn(now);
+    p.SetMinusRows(0b111);
+    p.SetMinusInView(true);
+    // (Find a game: the Refresh line 0 at the foot, games on lines 1 and 2): Right goes onto the top game, not Refresh
+    p.SetMinusLines(0b111, false);
+    p.OnPad(kPadRight, now + 10), p.OnPad(0, now + 12);
+    REQUIRE(p.MinusInList());
+    CHECK(p.MinusLine() == 1);
+    p.OnPad(kPadUp, now + 14), p.OnPad(0, now + 16);
+    CHECK(p.MinusLine() == 1);   // (the top: no wrap to the foot)
+    p.OnPad(kPadDown, now + 18), p.OnPad(0, now + 20);
+    CHECK(p.MinusLine() == 2);
+    p.OnPad(kPadDown, now + 22), p.OnPad(0, now + 24);
+    CHECK(p.MinusLine() == 0);   // (under the last game: Refresh)
+    p.OnPad(kPadDown, now + 26), p.OnPad(0, now + 28);
+    CHECK(p.MinusLine() == 0);
+    p.OnPad(kPadUp, now + 30), p.OnPad(0, now + 32);
+    CHECK(p.MinusLine() == 2);
+    // (no games: Refresh alone is picked)
+    p.SetMinusLines(0b1, false);
+    CHECK(p.MinusLine() == 0);
+    CHECK(p.OnPad(kPadA, now + 34) == 0);
+    CHECK(p.TakeMinusLineDecide() == 0);
+}
+
+TEST_CASE("pause tab: co-op's menu's list says its count when it scrolls (row 365)") {
+    using CoopPauseMenu::Row;
+    using CoopPauseMenu::RowKind;
+    CoopPauseMenu::View m;
+    for (int i = 0; i < 3; ++i) m.rows.push_back(Row{"Part " + std::to_string(i), "Default", RowKind::kChoice});
+    CHECK_FALSE(MenuLines(m, 0, 0, false).lines[0].counted);
+    for (int i = 3; i < 20; ++i) m.rows.push_back(Row{"Part " + std::to_string(i), "Default", RowKind::kChoice});
+    CHECK(MenuLines(m, 0, 0, false).lines[0].counted);
+    // (row 370, B #197: shown at the foot as a row, the menu page's name and its count in the value box)
+    const ListLine foot = BottomHeading(MenuLines(m, 0, 0, false).lines[0], false);
+    CHECK_FALSE(foot.name.empty());
+    CHECK(foot.name.find('<') == std::string::npos);
+    CHECK(foot.value.starts_with("< 1 of "));
+    CHECK(foot.value.ends_with(" >"));
+}
+
+TEST_CASE("pause tab: the list's lines move up one place and the heading's pane to the foot (row 365)") {
+    // (pause_menu.py: the rows ROW_STEP -172 apart from ROW_TOP 420, eight panes)
+    std::array<float, kMenuMost + 1> ys{};
+    for (int i = 0; i <= kMenuMost; ++i) ys[static_cast<std::size_t>(i)] = 420.0f - 172.0f * static_cast<float>(i);
+    const std::uint32_t all = (1u << (kMenuMost + 1)) - 1u;
+    const ListPlaces p = FootHeadingPlaces(ys, all);
+    REQUIRE(p.ok);
+    CHECK(p.y[1] == 420.0f);                                    // (line 1 on the top row)
+    CHECK(p.y[2] == 420.0f - 172.0f);
+    CHECK(p.y[0] == 420.0f - 172.0f * kMenuMost);               // (the heading's pane at the foot)
+    CHECK(p.head_drop == -172.0f * kMenuMost);
+    // (a layout opened again: the panes where the first call put them; the same places again)
+    const ListPlaces again = FootHeadingPlaces(p.y, all);
+    REQUIRE(again.ok);
+    CHECK(again.y == p.y);
+    CHECK(again.head_drop == p.head_drop);
+    // (seven panes, no Pa_List_07: the seventh place is the foot)
+    const ListPlaces seven = FootHeadingPlaces(ys, all >> 1);
+    REQUIRE(seven.ok);
+    CHECK(seven.y[0] == 420.0f - 172.0f * (kMenuMost - 1));
+    CHECK(seven.y[kMenuMost] == 0.0f);
+    // (a gap, one pane, or two panes at one y: left as they are)
+    CHECK_FALSE(FootHeadingPlaces(ys, all & ~2u).ok);
+    CHECK_FALSE(FootHeadingPlaces(ys, 1u).ok);
+    std::array<float, kMenuMost + 1> same = ys;
+    same[1] = same[0];
+    CHECK_FALSE(FootHeadingPlaces(same, all).ok);
+}
+
+TEST_CASE("pause tab: the list's card shows while any line shows, not on the chat page nor behind the note box (row 339b)") {
+    SessionView v;
+    v.lan_list = {{"Mido's game", "1/4"}};
+    v.s.lan_listed = 1;
+    const std::vector<ListLine> lines = ListLines(v);
+    CHECK(ListCardShown(lines, false, false));
+    CHECK_FALSE(ListCardShown(lines, true, false));    // (the Players view's chat page: the chat box's look)
+    CHECK_FALSE(ListCardShown(lines, false, true));    // (an empty list: the game's message box alone)
+    std::vector<ListLine> none(kListRows);             // (nothing shown: no card on the bare backdrop)
+    CHECK_FALSE(ListCardShown(none, false, false));
+    CHECK_FALSE(ListCardShown({}, false, false));
+    std::vector<ListLine> later(kListRows);            // (a line under an unset heading still has its card)
+    later[3].name = "Saria";
+    CHECK(ListCardShown(later, false, false));
+    SessionView d;   // (the Session view's details)
+    d.s.in_one = true, d.s.hosting = true;
+    CHECK(ListCardShown(DetailLines(View::kSession, d), false, false));
+}
+
+TEST_CASE("pause tab: Find a game in a session shows its card with one line, and its row a help (rc17 shot 365-lobby-find)") {
+    SessionView v;
+    v.s.in_one = true;
+    v.lan_list = {{"Mido's game", "1/4"}};   // (games heard before the session: never listed in it)
+    v.s.lan_listed = 1;
+    std::vector<ListLine> lines = ListLines(v);
+    REQUIRE(lines.size() == static_cast<std::size_t>(kListRows));
+    CHECK(lines[0].name.empty());             // (no Refresh: nothing to join from inside a session)
+    CHECK(lines[1].name == kFindInSessionLine);
+    CHECK(lines[1].value.empty());
+    CHECK(lines[1].act == RowAction::kNone);
+    CHECK_FALSE(lines[1].note);               // (on the card, not in the message box alone)
+    CHECK(lines[1].name.size() <= kListLineChars);
+    for (std::size_t i = 2; i < lines.size(); ++i) CHECK(lines[i].name.empty());
+    CHECK(NoteLine(lines) == -1);
+    CHECK(ListCardShown(lines, false, false));   // (the page's parchment card, as the other co-op pages)
+    v.s.in_one = false, v.s.by_launcher = true;  // (co-op that came with the game's start)
+    lines = ListLines(v);
+    CHECK(lines[1].name == kFindLauncherLine);
+    CHECK(lines[1].name.size() <= kListLineChars);
+    CHECK(ListCardShown(lines, false, false));
+    // (games heard before the session are no cells: nothing to pick, count, click or join from inside it)
+    for (const bool launcher : {false, true}) {
+        SessionView w = v;
+        w.s.in_one = !launcher, w.s.by_launcher = launcher;
+        w.online_list = {{"kokiri (Saria)", "1/4"}};
+        w.s.online_listed = 1;
+        for (const bool online : {false, true}) {
+            w.s.online = online;
+            for (int c = 0; c < kCells; ++c) CHECK(CellIndex(w.s, c) == -1);
+        }
+    }
+    v.s.by_launcher = false;                     // (out of a session: unchanged, the list and its Refresh)
+    CHECK(CellIndex(v.s, 0) == 0);
+    lines = ListLines(v);
+    CHECK(lines[0].act == RowAction::kBrowseRefresh);
+    CHECK(lines[1].name == "Mido's game");
+
+    Session s;
+    HelpAt at;
+    at.view = View::kLan, at.tab = MinusPage::kLobby, at.row = 0;
+    CHECK(MinusHelp(at, s) == RowHelp(RowAction::kBrowseList));   // (solo: the row's own help)
+    s.in_one = true;
+    CHECK(MinusHelp(at, s) == kFindInSessionHelp);
+    s.hosting = true;
+    CHECK(MinusHelp(at, s) == kFindInSessionHelp);
+    s.in_one = s.hosting = false, s.by_launcher = true;
+    CHECK(MinusHelp(at, s) == kFindLauncherHelp);
+    at.row = kRows - 1;                                           // (Back keeps its own)
+    CHECK(MinusHelp(at, s) == RowHelp(RowAction::kBack));
+}
+
+TEST_CASE("pause tab: an empty list's note is the one line the game's message box shows, a list with lines never (row 339b)") {
+    SessionView v;   // (this network, nothing heard yet: "Looking for games..." under the heading)
+    std::vector<ListLine> lines = ListLines(v);
+    CHECK(lines[1].note);
+    CHECK_FALSE(lines[0].note);   // (the heading and its Refresh box stay lines)
+    CHECK(NoteLine(lines) == 1);
+    v.browse_all_out = true;      // (none kept by the search or Show: said in the box too)
+    CHECK(NoteLine(ListLines(v)) == 1);
+    v.browse_all_out = false;
+    v.s.online = true;            // (no relay: A types one on that line, so it stays a line the cursor picks)
+    lines = ListLines(v);
+    CHECK(lines[1].act == RowAction::kTypeRelay);
+    CHECK_FALSE(lines[1].note);
+    CHECK(NoteLine(lines) == -1);
+    v.relay_set = true, v.online_state = "Asking the relay...";
+    CHECK(NoteLine(ListLines(v)) == 1);
+    v.s.online = false;           // (games heard: a list, no note)
+    v.lan_list = {{"Mido's game", "1/4"}};
+    v.s.lan_listed = 1;
+    lines = ListLines(v);
+    CHECK_FALSE(lines[1].note);
+    CHECK(NoteLine(lines) == -1);
+    SessionView pv;               // (the chat page's lines are chat-box-340's (B #184 03:01): never the box)
+    pv.s.in_one = true;
+    CHECK(NoteLine(DetailLines(View::kPlayers, pv)) == -1);
+    // (a note beside another shown line, or one A acts on: a line, never the box)
+    std::vector<ListLine> two(kListRows);
+    two[1].name = "Looking for games...", two[1].note = true;
+    CHECK(NoteLine(two) == 1);
+    two[2].name = "Mido's game";
+    CHECK(NoteLine(two) == -1);
+    two[2].name.clear(), two[1].act = RowAction::kBrowseRefresh;
+    CHECK(NoteLine(two) == -1);
+    CHECK(NoteLine(std::vector<ListLine>(kListRows)) == -1);   // (nothing shown: no box)
+}
+
+TEST_CASE("pause tab: the footer's A key hides when the game lays it on a shown key of its own (row 339b safety)") {
+    // (global matrices, 3 x 4 by column: scales at [0] / [4], place at [9] / [10]; our key 120 x 40 at scale 1)
+    auto at = [](float x, float y, float s = 1.0f) {
+        std::array<float, 12> m{};
+        m[0] = s, m[4] = s, m[8] = 1.0f, m[9] = x, m[10] = y;
+        return m;
+    };
+    const auto ours = at(400, -300);
+    CHECK_FALSE(FooterKeysClash(ours.data(), 120, 40, at(250, -300).data()));   // (beside "Back": 150 apart)
+    CHECK_FALSE(FooterKeysClash(ours.data(), 120, 40, at(400, -200).data()));   // (another row)
+    CHECK(FooterKeysClash(ours.data(), 120, 40, at(400, -300).data()));         // (on it: the same place)
+    CHECK(FooterKeysClash(ours.data(), 120, 40, at(300, -310).data()));         // (within its width)
+    // (scaled: the width is the drawn one)
+    CHECK(FooterKeysClash(at(400, -300, 2.0f).data(), 120, 40, at(250, -300).data()));
+    // Not trusted (no size, no scale, not finite): hidden, 0.12.0's footer.
+    CHECK(FooterKeysClash(ours.data(), 0, 40, at(250, -300).data()));
+    CHECK(FooterKeysClash(ours.data(), 120, 40, at(250, -300, 0.0f).data()));
+    auto bad = at(250, -300);
+    bad[9] = std::nanf("");
+    CHECK(FooterKeysClash(ours.data(), 120, 40, bad.data()));
+    CHECK(kGuideCheckFrames >= 2);
+}
+
+TEST_CASE("pause tab (row 339b, 2b): a copy's confirm in the help caption, and the Let in title names who asks") {
+    Session host;
+    host.hosting = host.in_one = host.code = true;
+    HelpAt at;
+    at.view = View::kHost, at.tab = MinusPage::kLobby, at.row = 0;
+    const std::string row_help = MinusHelp(at, host);
+    CHECK(row_help == RowHelp(RowAction::kCopyCode));
+    // a copy that worked: the caption confirms it while the row says what the copy did
+    CHECK(NoteSaysCopied("Copied the room name"));
+    CHECK(NoteSaysCopied("Copied the VPN line"));
+    CHECK_FALSE(NoteSaysCopied("No clipboard here"));
+    CHECK_FALSE(NoteSaysCopied("No VPN address found"));
+    CHECK_FALSE(NoteSaysCopied(""));
+    at.copied = true;
+    CHECK(MinusHelp(at, host) == kCopiedHelp);
+    // the Session view's copy rows too (room or code, this network, VPN)
+    at.view = View::kSession;
+    for (const int r : {1, 2, 3}) {
+        at.row = r;
+        CHECK(MinusHelp(at, host) == kCopiedHelp);
+    }
+    // a row that copies nothing keeps its own help; so does the list
+    at.view = View::kHost, at.row = 1;
+    CHECK(MinusHelp(at, host) == RowHelp(RowAction::kViewLetIn));
+    at.row = kHostRowStop;
+    CHECK(MinusHelp(at, host) == RowHelp(RowAction::kConfirmLeave));
+    at.row = 0, at.list = true, at.line = RowAction::kNone;
+    CHECK(MinusHelp(at, host).empty());
+    // solo: the Host view's Start hosting row is no copy row; its help is its own (no confirm, nothing started)
+    Session idle;
+    at.list = false, at.row = 0;
+    CHECK(MinusHelp(at, idle) == RowHelp(RowAction::kHost));
+
+    SessionView v;
+    v.s = host;
+    CHECK(LetInTitle(View::kLetIn, v).empty());   // (nobody asks: the tab's and view's words)
+    v.asking = {"Saria", "Mido"};
+    CHECK(LetInTitle(View::kLetIn, v) == "Let in Saria");
+    CHECK(LetInTitle(View::kHost, v).empty());
+    CHECK(LetInTitle(View::kPlayers, v).empty());
+    v.asking = {"Ganondorf the Great King"};
+    const std::string cut = LetInTitle(View::kLetIn, v);
+    CHECK(cut.rfind("Let in Ganondorf", 0) == 0);
+    CHECK(cut.size() <= std::string("Let in ").size() + kTitleNameChars);
+    v.asking = {""};
+    CHECK(LetInTitle(View::kLetIn, v).empty());
+}
+
+TEST_CASE("pause tab (row 339b, 2b): a heart beside each Players row that names a player") {
+    using H = std::array<bool, kHeartRows>;
+    SessionView v;
+    CHECK(PlayerHearts(View::kPlayers, v) == H{});   // (nobody listed: "Not in a session", no heart)
+    v.s.in_one = true;
+    v.names = {"Link (you)", "Saria (host)"};
+    CHECK(PlayerHearts(View::kPlayers, v) == H{true, true, false, false});
+    v.names = {"a", "b", "c"};
+    CHECK(PlayerHearts(View::kPlayers, v) == H{true, true, true, false});   // (row 3 is Chat in a session, row 340)
+    // more than three in a session (PlayerSlots 3): two a page and "More players (n/m)" on the third row, no heart
+    // there and none on the Chat row
+    v.names = {"a", "b", "c", "d", "e"};
+    CHECK(PlayerHearts(View::kPlayers, v) == H{true, true, false, false});
+    CHECK(RowTexts(View::kPlayers, v)[static_cast<std::size_t>(PlayerSlots(v.s) - 1)].rfind("More players", 0) == 0);
+    v.s.page = 1;   // (the second page: c and d)
+    CHECK(PlayerHearts(View::kPlayers, v) == H{true, true, false, false});
+    // every heart's row is a name RowTexts shows
+    const auto rows = RowTexts(View::kPlayers, v);
+    for (int r = 0; r < kHeartRows; ++r) {
+        if (PlayerHearts(View::kPlayers, v)[static_cast<std::size_t>(r)]) CHECK(!rows[static_cast<std::size_t>(r)].empty());
+    }
+    // other views: none (the Player, Let in, main views...)
+    for (const View other : {View::kMain, View::kPlayer, View::kPlayerHost, View::kLetIn, View::kHost, View::kJoin,
+                             View::kLan, View::kSession, View::kMenu})
+        CHECK(PlayerHearts(other, v) == H{});
+}
+
+TEST_CASE("pause tab (row 355 b): a Map pane MapType keys is not shown again once the Map is the HUD's minimap") {
+    // rc8 hand shot 12: the - menu closed from co-op's tab with B; the Map had become the minimap (MapType hid its
+    // N_LocalMap_00 and BG_00) before our give-back showed the parchment again over play, until MINUS.
+    CHECK(MapPaneGiveBack(true, false, false));    // (not MapType's: back as it was)
+    CHECK(MapPaneGiveBack(true, true, true));      // (MapType's, the Map still the pause page: back)
+    CHECK_FALSE(MapPaneGiveBack(true, true, false));   // (MapType's, the minimap now: left to the game)
+    CHECK_FALSE(MapPaneGiveBack(false, false, true));  // (hidden before ours: stays hidden)
+    CHECK_FALSE(MapPaneGiveBack(false, true, true));
+}
+
+TEST_CASE("pause tab (row 364): the Map screen made again with another layout: its old panes are never written") {
+    // A scene load from co-op's tab (Join, Resync, Teleport) while ours hid the Map page: the HUD screen is made again;
+    // the old layout's panes went with it, so the give-back must not write to them.
+    CHECK_FALSE(MapOldPanesTouched(0x1000, 0x2000, false));   // (another layout)
+    CHECK_FALSE(MapOldPanesTouched(0x1000, 0x2000, true));    // (another layout, even at an opening)
+    CHECK_FALSE(MapOldPanesTouched(0, 0x2000, false));        // (none known yet)
+    CHECK(MapOldPanesTouched(0x1000, 0x1000, true));          // (the same screen opening again: row 295's look-up)
+    CHECK_FALSE(MapOldPanesTouched(0x1000, 0x1000, false));   // (no change at all: nothing to look up)
+}
+
+TEST_CASE("pause tab (row 355 c): a value box's own bit is the first opening's, not the bit we set later") {
+    // rc8 hand shot 16 (join): the Mods tab hid lines 1 and 2's value boxes (lines without a value); at the next
+    // opening the page was looked up again and read those hidden bits as the layout's: Join's Host and Players lines
+    // never showed their values.
+    auto seen = NoneSeen<2>();
+    CHECK(seen[1][0] == -1);
+    CHECK(LayoutOwnShown(&seen[1][0], true));    // (first opening: the layout shows it)
+    CHECK(LayoutOwnShown(&seen[1][0], false));   // (later: hidden by us, still the layout's own "shown")
+    CHECK_FALSE(LayoutOwnShown(&seen[1][1], false));   // (a box the layout hides stays the layout's "hidden")
+    CHECK_FALSE(LayoutOwnShown(&seen[1][1], true));
+}
+
+TEST_CASE("pause tab (row 357): no tab's word runs under a neighbour's lit box") {
+  // rc11 hand shot 06-minus-map-tabs-A, in px at 1280 (step 153, the lit box as wide): Characters 105, Key Items 95,
+  // Threads of Time 150, Map 45, Multiplayer 110, Lobby 60, Mods 55. Packed by the words alone, Map sat 128 from
+  // Threads: its lit box began 51 right of Threads' centre, the word's half is 75 ("Threads of T").
+  const std::vector<float> w = {105.0f, 95.0f, 150.0f, 45.0f, 110.0f, 60.0f, 55.0f};
+  const float step = 153.0f;
+  const std::vector<float> x = TabRowX(0.0f, step, 4, w);
+  REQUIRE(x.size() == w.size());
+  for (std::size_t i = 1; i < x.size(); ++i) {
+    // (either lit: the other's word ends before the box's edge)
+    CHECK(x[i] - step / 2 >= x[i - 1] + w[i - 1] / 2);
+    CHECK(x[i - 1] + step / 2 <= x[i] - w[i] / 2);
+  }
+  // still a compact row, never wider than the game's one step apart each, centred where the game's four were
+  CHECK(x.back() - x.front() <= 6 * step);
+  CHECK((x.front() + x.back()) / 2 == doctest::Approx(3 * step / 2));
+}
+
+TEST_CASE("pause tab (row 357): the randomizer's preset names show whole on the Mods list") {
+  // rc11 hand shots 09-rando-*: "< Full shuffl...", "Open areas,...": the value was cut at 16 letters.
+  for (const char* name : {"Full shuffle (all open)", "Open areas, fast fortress", "Open world", "Keysanity"}) {
+    CoopPauseMenu::View v;
+    CoopPauseMenu::Row r{"Settings", name, CoopPauseMenu::RowKind::kChoice};
+    r.left = r.right = true;
+    r.own_value = true;
+    v.rows = {r};
+    const MenuList ml = MenuLines(v, -1, 0, false, kMenuMost);
+    CHECK(ml.lines[1].value == name);   // (whole, between the row's own arrows)
+    CHECK(ml.lines[1].arrows);
+    r.right = false;                    // (the last choice: the typed "<" form, still whole)
+    v.rows = {r};
+    CHECK(MenuLines(v, -1, 0, false, kMenuMost).lines[1].value == std::string("< ") + name);
+  }
+}
+
+// defaults-0130: a drop is tried again with Auto-rejoin off too (coop-options.ini reconnect, on by default): the row
+// says so while it tries, and Off again after.
+TEST_CASE("pause tab: Auto-rejoin's row shows Trying... while a drop is tried, with the setting off too") {
+    SessionView idle;
+    idle.version = "Squadala! v0.13.0";
+    idle.s.auto_rejoin = false;
+    idle.s.rejoining = true;
+    std::vector<ListLine> d = DetailLines(View::kMain, idle);
+    REQUIRE(d.size() == static_cast<std::size_t>(kListRows));
+    CHECK(d[3].name == "Auto-rejoin");
+    CHECK(d[3].value == "Trying...");
+    idle.s.rejoining = false;
+    CHECK(DetailLines(View::kMain, idle)[3].value == "Off");
+    idle.s.auto_rejoin = true;
+    CHECK(DetailLines(View::kMain, idle)[3].value == "On");
+}
+
+// defaults-0130 (lane 2 shot, b8c988337): the host ended the session on purpose: the Session view says so under
+// "Session ended", not "Could not start" (nothing failed); any other note keeps "Could not start".
+TEST_CASE("pause tab: the host ended the session: the Session view's row and header say Session ended") {
+    SessionView v;
+    v.says = kHostEndedSays;
+    auto rows = RowTexts(View::kSession, v);
+    CHECK(rows[0] == "Session ended");
+    CHECK(rows[kRows - 1] == "Back");
+    auto d = DetailLines(View::kSession, v);
+    CHECK(d[0].name == "Session ended");
+    CHECK(d[1].name.rfind("The host ended the session", 0) == 0);
+    v.says = "Co-op did not start.";
+    CHECK(RowTexts(View::kSession, v)[0] == "Could not start");
+    CHECK(DetailLines(View::kSession, v)[0].name == "Could not start");
+}
+
+TEST_CASE("pause tab: row 429: the lists' names are measured, their values teach the scale (coop_pause_tab_module FitPut)") {
+  // every list's row as the module names it (Pa_Coop_00 the browser, Pa_Settings_00, Pa_CoopMinus_00 the - page)
+  for (const char* page : {"Pa_Coop_00", "Pa_Settings_00", "Pa_CoopMinus_00"}) {
+    const std::string row = std::string(page) + "/Pa_List_03/";
+    CHECK(RowNamePane(row + "T_Option_00"));
+    CHECK_FALSE(RowValuePane(row + "T_Option_00"));
+    CHECK(RowValuePane(row + "T_Text_00"));
+    CHECK_FALSE(RowNamePane(row + "T_Text_00"));
+  }
+  // the buttons (centred: the game keeps their width) and the strip's tabs (another font) neither
+  for (const char* p : {"Pa_Settings_00/Pa_Button_02/T_Btn_00", "Pa_Category_04/T_Text_00", "T_Label_00"}) {
+    CHECK_FALSE(RowNamePane(p));
+    CHECK_FALSE(RowValuePane(p));
+  }
+  CHECK(kPaneTextWidth == 0x13c);
+  CHECK(kPaneTextLeft == 0x134);
+  CHECK(kPaneTextHeight == 0x140);
 }

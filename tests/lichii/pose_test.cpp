@@ -15,6 +15,30 @@
 #include "coop_puppet.h"
 
 namespace {
+// CoopPose keeps one state per process (received tracks by player and time, our outbox, the plan, SetAsShown). A
+// test case left it behind for the next one: fairy_test's row 316 case gives player 5 a Navi track at t = 80e6, and
+// pose_test's 'a stopped stream' case (player 5, t0 = 3e6) then saw it as fresh (Drives true): it failed only when
+// both ran, in file order. Every test case (and each subcase pass) starts from a fresh CoopPose, in every test file
+// (the Director's tests reach it too: PoseFrame, Drives).
+struct FreshPose : doctest::IReporter {
+    explicit FreshPose(const doctest::ContextOptions&) {}
+    void report_query(const doctest::QueryData&) override {}
+    void test_run_start() override {}
+    void test_run_end(const doctest::TestRunStats&) override {}
+    void test_case_start(const doctest::TestCaseData&) override { CoopPose::ResetForTests(); }
+    void test_case_reenter(const doctest::TestCaseData&) override { CoopPose::ResetForTests(); }
+    void test_case_end(const doctest::CurrentTestCaseStats&) override {}
+    void test_case_exception(const doctest::TestCaseException&) override {}
+    void subcase_start(const doctest::SubcaseSignature&) override {}
+    void subcase_end() override {}
+    void log_assert(const doctest::AssertData&) override {}
+    void log_message(const doctest::MessageData&) override {}
+    void test_case_skipped(const doctest::TestCaseData&) override {}
+};
+REGISTER_LISTENER("fresh-coop-pose", 1, FreshPose);
+}  // namespace
+
+namespace {
 
 using CoopPose::Quat;
 using CoopPose::Rows;
@@ -1019,6 +1043,42 @@ TEST_CASE("pose: jumps count a bone held between moves, not its first move after
     for (int i = 0; i <= 600 && !u; ++i) u = e.Step(at(a += 0.05f), now += 16);
     REQUIRE(u);
     CHECK(e.Last().jumps_per_s * static_cast<float>(CoopPose::kEvenReportMs) / 1000.0f == doctest::Approx(1.0f).epsilon(0.02));
+}
+
+// carry-smooth-0121 (b): a puppet not written for a while (carried: its AS shows the carried pose) is no frame step:
+// rc11 B 8392 'raw 6.13, jumps 33.2/s' was every bone held before the carry counted as one jump the frame after it.
+TEST_CASE("pose: a gap between Steps (a carry) is no jump: the count starts again after it") {
+    // 150 bones turning at 3 rad/s, each held a few frames before the gap (a pose held at the pick-up).
+    auto at = [](float a) {
+        CoopPose::Pose p;
+        p.skeleton = 7;
+        for (std::uint16_t i = 0; i < 150; ++i) {
+            CoopPose::BonePose b;
+            b.bone = i;
+            b.rotation = Quat{std::sin(a / 2), 0, 0, std::cos(a / 2)};
+            p.bones.push_back(b);
+        }
+        return p;
+    };
+    auto run = [&](std::uint64_t gap_ms) {
+        CoopPose::Evenness e;
+        std::uint64_t now = 1000;
+        float a = 0.0f;
+        std::optional<float> u;
+        for (int i = 0; i < 20; ++i) e.Step(at(a += 0.05f), now += 16);
+        for (int i = 0; i < 6; ++i) e.Step(at(a), now += 16);  // held (the pick-up)
+        now += gap_ms;                                          // not written: carried
+        a += 3.0f * static_cast<float>(gap_ms) / 1000.0f;
+        for (int i = 0; i <= 600 && !u; ++i) u = e.Step(at(a += 0.05f), now += 16);
+        REQUIRE(u);
+        return e.Last();
+    };
+    const auto carried = run(2000);
+    CHECK(carried.jumps_per_s == 0.0f);
+    CHECK(carried.raw < 0.1f);
+    // A short hold of the same bones within kEvenGapMs is still a stair-step: 150 jumps.
+    const auto held = run(CoopPose::kEvenGapMs / 2);
+    CHECK(held.jumps_per_s * static_cast<float>(CoopPose::kEvenReportMs) / 1000.0f > 100.0f);
 }
 
 // puppet-smooth-a-2: still bones (face, fingers) are sent together, so they age together; by age

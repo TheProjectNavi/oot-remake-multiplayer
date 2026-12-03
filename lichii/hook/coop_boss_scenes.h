@@ -117,6 +117,10 @@ struct Local {
     // death is asked as the boss's own death setting only once our copy does not (player report #105).
     // (Navi) Also read by the late death: a boss another player beat, alive in our game when we come later.
     std::optional<bool> boss_alive;
+    // Row 361: whether our game has made the room's boss (CoopObjects::LastBossAlive of CoopBoss::AppearBodies:
+    // true while one is there with life left; nothing when unread). Nobody is moved in where
+    // CoopBoss::MayMoveIn says no: that move skips the door's appear event, the only maker of the boss.
+    std::optional<bool> boss_made;
 };
 
 // One of our game's own event requests since the last tick.
@@ -225,6 +229,7 @@ private:
         unsigned late_tries = 0;     // (Navi) the late death asked so many times
         std::uint64_t late_at = 0;
         bool late_gave_up = false;
+        bool unmade_said = false;           // row 361: the no-move line was logged (once per fight)
     };
     struct Playing {
         std::uint8_t boss = 0;

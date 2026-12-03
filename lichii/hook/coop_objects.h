@@ -16,6 +16,8 @@
 #include <utility>
 #include <vector>
 
+#include "coop_hit_taken.h"  // CoopHitReplay::TakenCopy
+
 namespace Core {
 class System;
 }
@@ -31,7 +33,7 @@ namespace CoopObjects {
 // Called once per presented frame, before the co-op session's frame.
 void OnFrame(Core::System& system);
 
-// LICHII_COOP_OBJECTS=1: shares the enemies. Present thread, once per frame
+// LICHII_COOP_OBJECTS (on unless =0, coop_core_switches.h): shares the enemies. Present thread, once per frame
 // after the session's frame; `session` is null when not connected.
 void Share(Core::System& system, coop::host::Session* session,
            const std::optional<std::string>& scene, std::uint64_t server_now_us);
@@ -79,6 +81,19 @@ std::optional<std::int32_t> OurLinkLife();
 // Rows 93/103 (docs/items.md, "The game's own equip"): our Link's actor (Player_Child or Player_Adult) as the
 // object walk last saw it; nothing when no walk saw it in the last 1.5 s. Any thread.
 std::optional<std::uint64_t> OurLinkActor();
+// True PvP's U5 probe: our Link's two guard words as the last walk read them (coop_objects.cpp TheLinkGuardWords:
+// bits 0-7 player part +0x32, bits 8-39 EquipmentUser +0x13a0, bit 63 read); none while PvP native is off.
+std::optional<std::uint64_t> OurLinkGuardWords();
+// The play-test give and setflag (coop_cheat_give.h LinkBackedFlags): the addresses of the two words of our Link's
+// Life component (now, the most; quarter hearts), which the game draws the hearts from and mirrors into
+// PlayerStatus.Life/MaxLife each frame. Found now by a fresh walk of the actor list from `main` (the main module),
+// so it needs no session and no earlier walk (solo play, a held game); nothing when no Player_Child or
+// Player_Adult is listed (a load, the title). Test calls only (a held game: no frame runs under it).
+struct LinkLifeWords {
+    std::uint64_t life = 0;
+    std::uint64_t max = 0;
+};
+std::optional<LinkLifeWords> FindOurLinkLife(Core::System& system, std::uint64_t main);
 // Any thread: take `quarters` off our Link at the next walk, as the game's
 // own hit at `at` from `from` (Link flinches), or by writing the life when
 // the game does not take that hit within 0.4 s (LICHII_COOP_PVP_REPLAY=0:
@@ -92,20 +107,28 @@ inline constexpr std::size_t kPvpKindWords = 11;
 // stays not taken (docs/native-puppets.md 5.5). `quarters` 0: a no-life kind, the game's hit only. Any thread.
 void HurtOurLinkNative(std::int32_t quarters, const std::array<float, 3>& at, const std::array<float, 3>& from,
                        const std::array<std::uint32_t, kPvpKindWords>& kind);
-// Row 230: our own Link's Life step (patch 0007 LIFE_STEP, hookshot/src/coop_hookshot.cpp) saw a new hit id on it,
+// replay-handle-0122 (B #214): the LIFE_STEP hook, first thing for every Life step (game thread): the Mover's hit
+// replay notes whether this step took our last replay into `life` (CoopHitReplay::Replayer::StepRan), by the step's
+// whole copy of the record it took (Life+0x1b20.., CoopHitReplay::ReadTakenCopy), read now.
+// Returns our replay id newly taken, else 0xffffffff.
+std::uint32_t ReplayStepRan(std::uint64_t life, const CoopHitReplay::TakenCopy& taken_copy);
+// Any thread: our replay id the step of `life` has taken (Replayer::TakenId; 0xffffffff: none), and the replay last
+// written's own id (Replayer::ReplayedId), and the Fingerprint of its copy once taken (Replayer::Print).
+std::uint32_t ReplayTakenId(std::uint64_t life);
+std::uint32_t ReplayWrittenId(std::uint64_t life);
+std::uint64_t ReplayPrint(std::uint64_t life);
+// Row 230: our own Link's Life step (patch 0007 LIFE_STEP, hookshot/src/coop_hookshot.cpp) saw a new take on it
+// (`print`: the Fingerprint of the step's copy of the record it took),
 // with its incoming hit record (+0x240..+0x2d8, CoopHitReplay::Record) and the frame's damage sum. The step sets and
 // clears our Link's hit id inside one frame, so the walk can never read it there; the next walk takes these.
-// The record's +0x240 word is the hit's sensor, not an actor: the attacker is found by its place (+0x2a0). Any thread.
-void NoteOurLinkStepHit(std::uint32_t id, const std::array<std::uint32_t, 0x98 / 4>& record, std::int32_t sum);
+// The record's +0x240 word is a handle (CoopHitReplay::ResolveAttacker), not an actor: the screamer is found by the
+// attacker's place (+0x2a0). Any thread.
+void NoteOurLinkStepHit(std::uint64_t print, const std::array<std::uint32_t, 0x98 / 4>& record, std::int32_t sum);
 // Phase 4, every other screen (PVP_RESULT): the landed kind replayed on our `_Pvp` copy `actor` of the victim
 // (CoopPuppet::Director::LivePvpActor), as protocol 14 replays a hit on an enemy copy: its invincible Life shows
 // flash, sparks and sound, nothing is taken. Any thread.
 void ReplayOnCopy(std::uint64_t actor, std::int32_t amount, const std::array<float, 3>& at,
                   const std::array<std::uint32_t, kPvpKindWords>& kind);
-// Native puppets phase 3 (coop_lift_player.h; LICHII_COOP_LIFT_PLAYER=1): another player's Link holds ours.
-// Our Link is put at `at` by the next walk, the way copies are moved: its place written, then the game's own
-// physics-aware setter (kSetMatrix, vtable slot 0x218) on it. A place older than 200 ms is not used. Any thread.
-void PlaceOurLink(const std::array<float, 3>& at);
 
 // Emulator thread, each frame (G1, coop/host/event_owner.hpp): whether an event
 // runs in our game (`in_event`: the actors it binds here act for it and their
@@ -164,15 +187,21 @@ void ForgetKeptBreaks();
 
 // Test only (coop_testinput's "kill NAME" step): the nearest actor of that
 // name to our Link takes a hit of its whole life from our Link in the next
-// walk of LICHII_COOP_OBJECTS (logs "coop: test kill ..."). Any thread.
-void QueueTestKill(std::string name);
+// walk of LICHII_COOP_OBJECTS (logs "coop: test kill ..."). Any thread. `id` (the address `get_world` lists, from
+// "kill ID NAME"): exactly that actor, resolved in the walk against the walk's own list and refused when no actor
+// there has that name (CoopStrike::PickTarget). Returns the strike's number: the walk leaves its result under it
+// (CoopStrike::TheBook, the bridge's `state.strike`).
+std::uint64_t QueueTestKill(std::string name, std::uint64_t id = 0);
 // Test only ("place PLATFORM UP", #196): the place of the moving platform (a PlatformSync driver) of that name
 // nearest our Link at the last walk; nothing when none is here.
 std::optional<std::array<float, 3>> TestPlatformPlace(const std::string& name);
-// Test only ("hit NAME N"): as QueueTestKill, a hit of `amount` through the game's own Life step.
-void QueueTestHit(std::string name, std::int32_t amount);
-// Test only ("aim X Y Z", row 173): our next arrow (nocked within 10 s) is put on its way into the world point the
-// first frame it flies (the mover's AimStep); logs "coop: test aim ...".
+// Test only ("hit NAME N", "hit ID NAME N"): as QueueTestKill, a hit of `amount` through the game's own Life step.
+// 0 (no strike queued, no number) for an amount below 1 or a full queue.
+std::uint64_t QueueTestHit(std::string name, std::int32_t amount, std::uint64_t id = 0);
+// Test only ("aim X Y Z", row 173): our arrow or seed in Link's hands within 10 s (one listed before the aim counts:
+// the slingshot makes its next seed right after a shot) is watched; the first frame it flies, when its flight already
+// points within CoopTestInput::kAimNudgeDeg and kAimNudgeM of the world point, it is moved sideways onto the line
+// through it (the mover's AimStep, CoopTestInput::AimNudge). Link is not turned. Logs "coop: test aim ...".
 void QueueTestAim(float x, float y, float z);
 // Test only ("stun NAME"): our copy of the nearest boss of that name says its owner a stun (Sync::TestStun).
 void QueueTestStun(std::string name);
@@ -180,6 +209,9 @@ void QueueTestStun(std::string name);
 // down at the next placing (the set-matrix call the copies are placed with), so the fall guard and the copies' fall
 // line run in a game. A copy (or none here) is not moved. Logs "coop: test drop ...". Any thread.
 void QueueTestDrop(std::string name, float metres);
+// The `verb` step (row 287, test only): the boss of that name that our game owns runs this action verb (slot 0), asked
+// through the game's own request as a move started over is (CoopBossNative::Table::TestMove). Logged.
+void QueueTestVerb(const std::string& name, std::int32_t verb);
 
 // Present thread: the actors of the shared things this game owns now (for
 // coop_drops: a drop beside one of them is its owner's to decide).

@@ -359,3 +359,162 @@ TEST_CASE("colors (0.11.9): a puppet wears the tunic copy given to its player, e
     CHECK_FALSE(CoopPuppet::TunicCopyOf(4));
     CoopPuppet::SetTunicCopies({});
 }
+
+TEST_CASE("row 344: a copy's stun look is written as the game's setter does, and ended once") {
+    constexpr std::uint64_t kActor = 0x1000, kParts = 0x2000, kModel = 0x3000;
+    Memory m;
+    m.Put(kActor + addr::kActorParts, kParts);
+    m.Put(kParts + addr::kPartsModel, kModel);
+    m.Put(kModel + addr::kModelStun, 0.0f);
+    m.Put(kModel + addr::kModelStunShown, 0.0f);
+    m.Put(kModel + addr::kModelDirty, std::uint32_t{0x1});
+    CHECK(addr::kModelStun == 0x94);
+    CHECK(addr::kModelStunShown == 0x9c);
+    CHECK(addr::kDirtyStun == 0x8000);
+    REQUIRE(CoopColors::ReadStun(m, kActor));
+    CHECK(*CoopColors::ReadStun(m, kActor) == CoopColors::Stun{});
+    CHECK_FALSE(CoopColors::ReadStun(m, 0x9000));  // no model
+
+    CoopColors::StunLooks looks;
+    // Not 0 and not ours yet: nothing written (a copy's own stun in our game stays as it is).
+    CHECK(looks.Show(m, {{kActor, CoopColors::Stun{}}}) == 0);
+    m.Put(kModel + addr::kModelStun, 0.5f);  // its own stun in our game
+    CHECK(looks.Show(m, {{kActor, CoopColors::Stun{}}}) == 0);
+    CHECK(m.Get<float>(kModel + addr::kModelStun) == 0.5f);
+    m.Put(kModel + addr::kModelStun, 0.0f);
+
+    // The owner's stun: both floats and the dirty bit, the other bits kept; the same again writes nothing.
+    CHECK(looks.Show(m, {{kActor, CoopColors::Stun{1.0f, 0.75f}}}) == 1);
+    CHECK(m.Get<float>(kModel + addr::kModelStun) == 1.0f);
+    CHECK(m.Get<float>(kModel + addr::kModelStunShown) == 0.75f);
+    CHECK(m.Get<std::uint32_t>(kModel + addr::kModelDirty) == 0x8001);
+    CHECK(looks.Shown() == 1);
+    CHECK(looks.Show(m, {{kActor, CoopColors::Stun{1.0f, 0.75f}}}) == 0);
+    // Its own AI put its look back: written again.
+    m.Put(kModel + addr::kModelStun, 0.0f);
+    CHECK(looks.Show(m, {{kActor, CoopColors::Stun{0.5f, 0.5f}}}) == 1);
+    // Over (or it became ours): 0 once, then never again.
+    CHECK(looks.Show(m, {{kActor, std::nullopt}}) == 1);
+    CHECK(m.Get<float>(kModel + addr::kModelStun) == 0.0f);
+    CHECK(m.Get<float>(kModel + addr::kModelStunShown) == 0.0f);
+    CHECK(looks.Shown() == 0);
+    m.Put(kModel + addr::kModelStun, 0.25f);  // our own stun of it now
+    CHECK(looks.Show(m, {{kActor, CoopColors::Stun{}}}) == 0);
+    CHECK(m.Get<float>(kModel + addr::kModelStun) == 0.25f);
+
+    // Gone from the walk: forgotten, its memory never touched.
+    CHECK(looks.Show(m, {{kActor, CoopColors::Stun{1.0f, 1.0f}}}) == 1);
+    const int writes = m.writes;
+    CHECK(looks.Show(m, {}) == 0);
+    CHECK(m.writes == writes);
+    CHECK(looks.Shown() == 0);
+}
+
+TEST_CASE("row 344: stun looks are written only on live actors, and all ended when sharing stops") {
+    constexpr std::uint64_t kActor = 0x1000, kParts = 0x2000, kModel = 0x3000;
+    Memory m;
+    m.Put(kActor + addr::kActorParts, kParts);
+    m.Put(kParts + addr::kPartsModel, kModel);
+    m.Put(kModel + addr::kModelStun, 0.0f);
+    m.Put(kModel + addr::kModelStunShown, 0.0f);
+    m.Put(kModel + addr::kModelDirty, std::uint32_t{0});
+    CoopColors::StunLooks looks;
+    bool live = false;
+    const auto alive = [&](std::uint64_t) { return live; };
+    CHECK(looks.Show(m, {{kActor, CoopColors::Stun{1.0f, 1.0f}}}, alive) == 0);  // not alive: untouched
+    CHECK(m.Get<float>(kModel + addr::kModelStun) == 0.0f);
+    live = true;
+    CHECK(looks.Show(m, {{kActor, CoopColors::Stun{1.0f, 1.0f}}}, alive) == 1);
+    CHECK(looks.EndAll(m, alive) == 1);
+    CHECK(m.Get<float>(kModel + addr::kModelStun) == 0.0f);
+    CHECK(m.Get<float>(kModel + addr::kModelStunShown) == 0.0f);
+    CHECK(looks.Shown() == 0);
+    CHECK(looks.Show(m, {{kActor, CoopColors::Stun{1.0f, 1.0f}}}, alive) == 1);
+    live = false;  // gone (a scene change): forgotten, not written
+    const int writes = m.writes;
+    CHECK(looks.EndAll(m, alive) == 0);
+    CHECK(m.writes == writes);
+    CHECK(looks.Shown() == 0);
+}
+
+TEST_CASE("row 349: a copy's hurt look (the red hit flash, the damage look) is written as the game's setters do") {
+    constexpr std::uint64_t kActor = 0x1000, kParts = 0x2000, kModel = 0x3000;
+    Memory m;
+    m.Put(kActor + addr::kActorParts, kParts);
+    m.Put(kParts + addr::kPartsModel, kModel);
+    for (int i = 0; i < 4; ++i) m.Put(kModel + addr::kModelColor + 4 * i, 0.0f);
+    m.Put(kModel + addr::kModelDamage, 0.0f);
+    m.Put(kModel + addr::kModelDamageShown, 0.0f);
+    m.Put(kModel + addr::kModelDirty, std::uint32_t{0x1});
+    CHECK(addr::kModelColor == 0x20);
+    CHECK(addr::kModelDamage == 0x90);
+    CHECK(addr::kModelDamageShown == 0x98);
+    CHECK(addr::kDirtyDamage == 0x4000);
+    REQUIRE(CoopColors::ReadHurt(m, kActor));
+    CHECK(*CoopColors::ReadHurt(m, kActor) == CoopColors::Hurt{});
+    CHECK_FALSE(CoopColors::ReadHurt(m, 0x9000));  // no model
+
+    CoopColors::HurtLooks looks;
+    const CoopColors::Hurt red{{1.0f, 0.0f, 0.0f, 1.0f}, 0.0f, 0.0f};
+    // Its own flash in our game (our hit) is left alone while its owner's shows none.
+    m.Put(kModel + addr::kModelColor + 12, 0.25f);
+    CHECK(looks.Show(m, {{kActor, CoopColors::Hurt{}}}) == 0);
+    CHECK(m.Get<float>(kModel + addr::kModelColor + 12) == 0.25f);
+    m.Put(kModel + addr::kModelColor + 12, 0.0f);
+    // The owner's red flash: the colour and its dirty bit 0x4 only (the damage pair is the same).
+    CHECK(looks.Show(m, {{kActor, red}}) == 1);
+    CHECK(m.Get<float>(kModel + addr::kModelColor) == 1.0f);
+    CHECK(m.Get<float>(kModel + addr::kModelColor + 12) == 1.0f);
+    CHECK(m.Get<std::uint32_t>(kModel + addr::kModelDirty) == 0x5);
+    CHECK(looks.Show(m, {{kActor, red}}) == 0);  // the same: nothing written
+    // The damage look: its pair and bit 0x4000.
+    m.Put(kModel + addr::kModelDirty, std::uint32_t{0});
+    CHECK(looks.Show(m, {{kActor, CoopColors::Hurt{red.colour, 0.5f, 0.25f}}}) == 1);
+    CHECK(m.Get<float>(kModel + addr::kModelDamage) == 0.5f);
+    CHECK(m.Get<float>(kModel + addr::kModelDamageShown) == 0.25f);
+    CHECK(m.Get<std::uint32_t>(kModel + addr::kModelDirty) == 0x4000);
+    // Over: 0 once, then never again.
+    CHECK(looks.Show(m, {{kActor, std::nullopt}}) == 1);
+    CHECK(*CoopColors::ReadHurt(m, kActor) == CoopColors::Hurt{});
+    CHECK(looks.Shown() == 0);
+    CHECK(looks.Show(m, {{kActor, CoopColors::Hurt{}}}) == 0);
+    // Sharing stops: every flash written is ended on a live actor.
+    CHECK(looks.Show(m, {{kActor, red}}) == 1);
+    CHECK(looks.EndAll(m) == 1);
+    CHECK(m.Get<float>(kModel + addr::kModelColor) == 0.0f);
+    CHECK(looks.Shown() == 0);
+}
+
+TEST_CASE("colors (row 387): the colour each puppet's tunic is drawn in, for the name tags") {
+    using CoopColors::AssignTunicCopies;
+    using CoopColors::TunicsShown;
+    constexpr std::uint32_t kPlain = 0x4C8C3C;
+    // Repainted copies: each player's exact colour, custom hues included
+    std::vector<std::pair<std::uint8_t, std::uint32_t>> players{{2, 0xFF3030}, {3, 0x123456}, {4, 0x30D040}};
+    auto copies = AssignTunicCopies(players);
+    auto shown = TunicsShown(players, copies, true, kPlain);
+    CHECK(shown[2] == 0xFF3030u);
+    CHECK(shown[3] == 0x123456u);
+    CHECK(shown[4] == 0x30D040u);
+    // A colour change mid-game: the same copy, repainted in the new colour
+    players[1].second = 0xAB12EF;
+    copies = AssignTunicCopies(players, copies);
+    shown = TunicsShown(players, copies, true, kPlain);
+    CHECK(shown[3] == 0xAB12EFu);
+    // Past nine players the rest share the copy nearest their colour: shown as that copy is painted
+    std::vector<std::pair<std::uint8_t, std::uint32_t>> many;
+    for (std::uint8_t n = 1; n <= 9; ++n) many.emplace_back(n, 0xFF3030);
+    many.emplace_back(10, 0xFF3838);
+    copies = AssignTunicCopies(many);
+    REQUIRE_FALSE(copies[10].exact);
+    shown = TunicsShown(many, copies, true, kPlain);
+    std::uint32_t owner = 0;
+    for (const auto& [n, c] : copies) {
+        if (n != 10 && c.exact && c.suffix == copies[10].suffix) owner = many[n - 1].second;
+    }
+    CHECK(shown[10] == (owner != 0 ? owner : CoopColors::TunicColour(copies[10].suffix).value_or(kPlain)));
+    // A pack without the copies' files: the preset actor of their colour; green is the game's own tunic
+    shown = TunicsShown({{2, 0xFF3838}, {3, 0x30D040}}, {}, false, kPlain);
+    CHECK(shown[2] == 0xFF3030u);
+    CHECK(shown[3] == kPlain);
+}

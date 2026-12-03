@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "coop/protocol/messages.hpp"
+#include "coop/protocol/mod_world.hpp"
 
 namespace coop::host {
 class Session;
@@ -29,6 +30,15 @@ struct Event;
 }  // namespace coop::net
 
 namespace CoopModShare {
+
+// How a mod's hash was made, marked in its last three bytes ('S', 'Q', the way's number). Way 2 (0.12.0, row 274):
+// only what decides the mod's world: its game files, with the files the kit rewrites on each PC read from the mod's own
+// kept copies, and its size tables left out (they hold file sizes, and the kit, OOTRR and the button prompts merge the
+// other mods' entries into them on each PC). Unmarked: way 1 (every file as it was on that PC). Hashes made two ways
+// are not compared: the higher way is the newer kit.
+inline constexpr std::uint8_t kHashWay = coop::protocol::kHashWay;  // (coop/protocol/mod_world.hpp)
+void MarkHashWay(coop::protocol::ModHash& hash);
+std::uint8_t HashWay(const coop::protocol::ModHash& hash);
 
 // How two lists differ, in plain English, one line per mod (at most `max`, then "and N more"). Empty: the same. The
 // order of the mods is not compared (it decides which mod wins a file, but a different order of mods that share no
@@ -43,20 +53,46 @@ bool IsSeedId(std::string_view id);
 // game, another world, and nobody knew): its seed word in capitals; empty when the host plays no seed or the player
 // has it.
 std::string SeedMissing(const coop::protocol::ModList& host, const coop::protocol::ModList& theirs);
-// The host's seed that a player has with other files (both hashes known): built by another OOTRR (a player on another
-// co-op kit: the same seed word is another world) or beside other mods' size tables; its seed word, else empty.
+// The host's seed that a player has with other files (both hashes known and made the same way, HashWay): built by
+// another OOTRR (a player on another co-op kit: the same seed word is another world); its seed word, else empty.
 std::string SeedFilesOther(const coop::protocol::ModList& host, const coop::protocol::ModList& theirs);
+// The host's seed that a player has hashed another way (one of the two kits is older, HashWay): its seed word in
+// `seed`, and > 0 when the player's kit is the newer one (the host's is older), < 0 when the player's is older; 0: not
+// so (`seed` untouched).
+int SeedKitOther(const coop::protocol::ModList& host, const coop::protocol::ModList& theirs, std::string* seed);
 // The chat lines for it: to the host and the other players (about player `number`, `name` may be empty), to the
 // player itself, and when the player has the seed after all.
 std::string SeedlessLine(std::uint8_t number, std::string_view name, std::string_view seed);
 std::string SeedlessMineLine(std::string_view seed);
 std::string SeedOtherLine(std::uint8_t number, std::string_view name, std::string_view seed);
 std::string SeedOtherMineLine(std::string_view seed);
+// SeedKitOther's lines: about player `number` (`newer`: its kit is newer than the host's), and to the player itself
+// (`newer`: its kit is the newer one, so the host's is older).
+std::string SeedKitLine(std::uint8_t number, std::string_view name, std::string_view seed, bool newer);
+std::string SeedKitMineLine(std::string_view seed, bool newer);
 std::string SeedBackLine(std::uint8_t number, std::string_view name);
+// SeedExtraLine: about player `number`, who plays a seed the host does not. (Seed gate, docs/seed-gate.md: a game on
+// another seed than the host's is refused at join, so these lines are for a host who changed its seed mid-session.)
+inline constexpr const char* kRandoModId = coop::protocol::kRandoModId;  // (hookshot/src/coop_rando.h kId)
+std::string SeedExtraLine(std::uint8_t number, std::string_view name, std::string_view seed);
+// The host's randomizer settings as a line names them: its preset ("keysanity"), or "settings string OOTRR1-..." cut;
+// empty when the host's values have no randomizer (or are not known).
+std::string RandoSettingsName(const std::optional<std::vector<coop::protocol::ModSetting>>& host_values);
+
+// Seed gate (docs/seed-gate.md): the seeds HELLO names (coop::net::ClientConfig::seeds): this game's seed entries
+// (coop/protocol/mod_world.hpp seed_entries) once its mods are hashed; nullopt until then (the join waits). Without a
+// mod loader (no Provider): none, the base game. Any thread.
+std::optional<std::vector<coop::protocol::ModEntry>> HelloSeeds();
+// The host's world from the last join refused for its seed (REFUSED wrong_world), once; kept from the network thread
+// until the menu takes it (coop_seed_gate.h).
+std::optional<coop::protocol::JoinWorld> TakeRefusal();
 
 struct Provider {
-    // This game's list once its mods are hashed (any thread, often: cheap); nullopt until then.
+    // This game's list (any thread, often: cheap): its mods from the start, all hashes zero ("not known") until
+    // `hashed`, then with them; nullopt: this game shares none.
     std::function<std::optional<coop::protocol::ModList>()> mine;
+    // The mods are hashed: `mine` is final. Empty: it is from the start.
+    std::function<bool()> hashed;
     // This game's own values of its shared settings (the present thread).
     std::function<std::vector<coop::protocol::ModSetting>()> shared;
     // The host's values for a guest's game; nullopt when this game hosts, is alone or left (the present thread).
@@ -66,11 +102,16 @@ struct Provider {
     std::function<std::vector<std::string>()> notes;
 };
 void SetProvider(Provider provider);
+// Seed gate (release gate 0.13.0, seed-gate-0130): a mod loader is coming (Hookshot, before co-op starts): until its
+// SetProvider, HelloSeeds is nullopt (the join waits) instead of "none, the base game". Without it a join made at the
+// game's start (Join.bat, coop.ini's server, rejoin_once) sent no seed and the host refused it. SetProvider({})
+// (no loader) ends the wait too.
+void ExpectProvider();
 
 // Network thread, from the session's on_event (the network lock is held).
 void OnEvent(const coop::net::Event& event, coop::net::Client& client);
-// Present thread, once per frame: sends our list once per connection, the host's shared settings when they change,
-// hands the host's values on, and compares. `session` null when not connected.
+// Present thread, once per frame: sends our list on each connection (again once hashed), the host's shared
+// settings when they change, hands the host's values on, and compares. `session` null when not connected.
 void Frame(coop::host::Session* session);
 // The chat lines since the last call.
 std::vector<std::string> TakeLines();

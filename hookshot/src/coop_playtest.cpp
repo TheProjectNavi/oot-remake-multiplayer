@@ -9,7 +9,9 @@
 // - warp, flag, give: the module's test commands (CoopTestInput::PlayNow), the game's own sequence and flag
 //   setters and the cheats panel's give, on the game's calc thread inside the hold;
 // - dump: the shared flags (CoopTestInput::SharedFlags) and the state, as one JSON file in <game>/playtest/dumps.
+// - flag_read: one flag by name (CoopTestInput::ReadFlag), read only, inside the hold.
 // A client that leaves (closed, crashed) lets a held game go at once.
+#include "coop_map_icons.h"
 #include "coop_playtest.h"
 
 #include <atomic>
@@ -21,14 +23,32 @@
 #include <optional>
 #include <string>
 #include <thread>
+
 #include <vector>
 
 
 #include "common/logging.h"
+#include "coop/host/game_items.hpp"
+#include "coop_camera.h"
+#include "coop_exit_thread.h"
+#include "coop_cheat_give.h"
 #include "coop_cheats.h"
+#include "coop_fairy.h"
 #include "coop_hook.h"
+#include "coop_hookshot.h"
+#include "coop_map_drawn.h"
+#include "coop_menu_state.h"
+#include "coop_native_ui.h"
+#include "coop_pause.h"
+#include "coop_pause_tab.h"
+#include "coop_pause_world.h"
+#include "coop_navi_probe.h"
 #include "coop_playtest_core.h"
+#include "coop_talk_text.h"
+#include "coop_teleport_game.h"
 #include "coop_testinput.h"
+#include "hos_coop_pane_body.h"
+#include "hos_coop_pane_text.h"
 #include "core/core.h"
 
 // (the platform's sockets and pipe after our own headers, as coop_lan_net.cpp: no Windows macro reaches them)
@@ -65,7 +85,8 @@ using CoopModJson::Value;
 std::atomic<bool> g_enabled{false};
 std::atomic<bool> g_stop{false};
 std::unique_ptr<Gate> g_gate;
-std::thread g_thread;
+MoveHold g_move;  // `move`: the world yaw the pad hook turns into the stick (PadMove)
+CoopExitThread::Thread g_thread;   // (crash-age-0130: coop_exit_thread.h)
 Core::System* g_system = nullptr;
 std::filesystem::path g_dir;  // <game>/playtest
 SocketHandle g_listener = kNoSocket;
@@ -253,6 +274,8 @@ private:
 };
 
 Control g_control;  // (the bridge's thread only)
+EnumValues g_enum_values;   // the enum values flag_read read: the only hashes `flag` writes back
+bool g_verbs_runner = false, g_verbs_cheats = false;   // the gate for act, flag, warp and give (set at Start)
 
 // ---- the state ----
 
@@ -261,19 +284,93 @@ std::string Field(const Value* game, const char* key) {
     return v ? Compact(*v) : std::string("null");
 }
 
-// The state's members (no braces): Longshot's Link snapshot, then the module's equips, inventory and co-op.
-std::string StateMembers() {
+std::uint64_t BridgeFrame() { return g_gate ? g_gate->Frame() : 0; }
+std::uint64_t SteadyMs() {
+    return static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+}
+
+// The world list (docs/playtest.md, "State"). Held: the game stands at a frame, so wait up to 300 ms for the object
+// walk (the present thread keeps running) to publish a snapshot of that frame, but only when one is coming (there is a
+// fresh one, behind the frame); with none (solo) or a stale one it does not wait. Running: the newest one, with its
+// frame. `full`: the dump's whole list; else the nearest 40 known kinds.
+std::string WorldText(bool full) {
+    auto& store = CoopWorldSnapshot::TheStore();
+    if (!store.Enabled()) return "";
+    const std::uint64_t now = g_gate ? g_gate->Frame() : 0;
+    auto snap = store.Get();
+    if (g_gate && g_gate->Held()) {
+        const auto until = std::chrono::steady_clock::now() + 300ms;
+        while (CoopWorldSnapshot::WorthWaiting(snap, now, SteadyMs()) && std::chrono::steady_clock::now() < until) {
+            std::this_thread::sleep_for(10ms);
+            snap = store.Get();
+        }
+    }
+    return WorldMember(true, snap, now, SteadyMs(), full);
+}
+
+// Whether the objects walk has a usable world list now (a snapshot that is not stale): false in solo.
+bool WorldListNow() {
+    auto& store = CoopWorldSnapshot::TheStore();
+    return store.Enabled() && WorldListLive(store.Get(), SteadyMs(), g_gate ? g_gate->Frame() : 0);
+}
+
+// Whether the sharing walk (the one that runs strikes) made the list: a live list that is not the solo walk's.
+bool StrikeWalkNow() {
+    auto& store = CoopWorldSnapshot::TheStore();
+    if (!store.Enabled()) return false;
+    const auto snap = store.Get();
+    return WorldListLive(snap, SteadyMs(), g_gate ? g_gate->Frame() : 0) && !snap->solo;
+}
+
+constexpr auto kHoldWait = 5000ms;  // a hold (or a held job) that does not come in this time: timeout
+
+// Longshot's status with a Link snapshot that is not old (SnapshotIsOld) and not missing (SnapshotMissing). Longshot
+// takes that snapshot only in a running Link update while a status is asked, so a held game gives the one from its last
+// such status, and a game held since its start has none at all (the first state on a fresh hold). Old or missing and
+// held: ask a status, let ONE frame run (its Link update takes the snapshot) and read that reply. Still none after that
+// (a title, a pause, a load: no Link update runs): the reply as it is, which LinkMembers shows as null, with
+// `snapshot_stale` (old) and `not_ready` (the reason) saying why.
+std::optional<Value> LinkStatus() {
+    auto status = g_control.Call("\"cmd\":\"status\"}", 1500);
+    if (status && (SnapshotIsOld(&*status) || SnapshotMissing(&*status)) && g_gate && g_gate->Held()) {
+        const auto id = g_control.Send("\"cmd\":\"status\"}");
+        if (id && g_gate->Step(1, kHoldWait)) {
+            if (auto fresh = g_control.Await(*id, 1500)) status = std::move(fresh);
+        }
+    }
+    return status;
+}
+
+// The state's members (no braces): Longshot's Link snapshot, then the module's equips, inventory and co-op. `status`: a
+// status reply already read (input asks it before its last frame); none: LinkStatus() reads one.
+std::string StateMembers(bool full_world = false, std::optional<Value> status = std::nullopt) {
     std::string out;
-    const auto status = g_control.Call("\"cmd\":\"status\"}", 1500);
+    if (!status) status = LinkStatus();
     const Value* game = status ? status->Get("game") : nullptr;
     if (game && game->kind != Value::Kind::Object) game = nullptr;
     out += "\"scene\":" + (status && status->Get("map") ? Compact(*status->Get("map")) : Field(game, "map"));
-    out += ",\"room\":null";
-    for (const char* k : {"pos", "facing", "camera", "life", "max_life", "rupees", "age", "event", "loading", "prompt"}) {
-        out += ",\"" + std::string(k) + "\":" + Field(game, k);
+    {
+        // The rooms table (the puppet pack's coop_rooms.txt), read once; empty without a pack (room null).
+        static const CoopRooms::Table rooms = CoopFairy::RoomTable();
+        std::string scene;
+        if (status) {
+            if (const auto map = status->Text("map")) scene = *map;
+            else if (game) scene = game->Text("map").value_or("");
+        }
+        out += RoomMember(status ? &*status : nullptr, scene, rooms);
     }
-    // (Longshot's present count when the snapshot was taken; our frame count is the reply's `frame`)
-    out += ",\"snapshot_present\":" + Field(game, "frame");
+    out += LinkMembers(status ? &*status : nullptr);
+    {
+        auto& store = CoopWorldSnapshot::TheStore();
+        out += BodyMember(store.Enabled() ? store.Get() : std::nullopt, WorldListNow());
+    }
+    {
+        const auto camera = CoopCamera::Latest();
+        out += ViewMember(camera ? std::optional<std::array<float, 16>>(camera->clip_from_world) : std::nullopt,
+                          camera && camera->y_down);
+    }
     out += ",\"control\":" + std::string(status ? "true" : "false");
     Core::System& sys = *g_system;
     out += ",\"equips\":{";
@@ -281,15 +378,20 @@ std::string StateMembers() {
     for (const char* slot : {"weapon", "shield", "head", "armor", "boots"}) {
         const auto flag = CoopTestInput::WearFlag(slot);
         const auto v = flag ? CoopTestInput::FlagText(sys, "PlayerStatus." + *flag) : std::nullopt;
-        out += std::string(first ? "" : ",") + "\"" + slot + "\":" + (v ? Quote(*v) : "null");
+        // An empty slot (no mask: 'wear head none' empties the flag) is null, as docs/playtest.md "State" has it
+        // ("head":null) and the fake games answer: GameFlags::get_string64 reads an empty String64 as "", and a
+        // test waiting for null never saw the mask come off (B #148 gate-look 309d7180c hair_under_mask).
+        out += std::string(first ? "" : ",") + "\"" + slot + "\":" + (v && !v->empty() ? Quote(*v) : "null");
         first = false;
     }
     out += "},\"inventory\":{";
     first = true;
-    for (const auto& item : CoopCheats::Items()) {
-        const auto v = CoopTestInput::FlagInt(sys, item);
+    // Every item flag, the per-player counts too (bombs, arrows, seeds, rupees): the panel's list leaves those out.
+    for (const auto& item : coop::host::item_flags()) {
+        if (!item.on) continue;
+        const auto v = CoopTestInput::FlagInt(sys, item.name);
         if (!v) continue;
-        out += std::string(first ? "" : ",") + Quote(item) + ":" + std::to_string(*v);
+        out += std::string(first ? "" : ",") + Quote(std::string(item.name)) + ":" + std::to_string(*v);
         first = false;
     }
     out += "},\"coop\":{\"players\":[";
@@ -297,18 +399,46 @@ std::string StateMembers() {
     for (const auto& p : CoopHook::PlayerList()) {
         out += std::string(first ? "" : ",") + "{\"number\":" + std::to_string(p.number) + ",\"name\":" +
                Quote(p.name) + ",\"self\":" + (p.self ? "true" : "false") + ",\"state\":" + Quote(p.state) +
-               ",\"scene\":" + (p.scene ? Quote(*p.scene) : "null") + "}";
+               ",\"scene\":" + (p.scene ? Quote(*p.scene) : "null") +
+               ",\"status\":" + (p.status ? std::to_string(*p.status) : std::string("null")) + "}";
         first = false;
     }
     out += "]}";
+    out += ",\"coop_menu\":" + Quote(CoopPause::MenuState());
+    out += ",\"menu\":" + CoopMenuState::Json(CoopPause::MenuTab(), CoopPauseTab::CustomizeScreen(), CoopPauseTab::MinusNow(),
+                                             CoopPauseTab::MapPageNow());
+    {
+        std::uint64_t presents = 0;
+        const CoopMapDrawn::Frame drawn = CoopMapDrawn::Last(&presents);
+        out += ",\"map_icons\":" + CoopMapDrawn::Json(drawn, presents);
+    }
+    out += ",\"banner\":" + CoopNativeUi::StatsJson(CoopNativeUi::Stats());   // (typing-blink-0121: our banner's opens)
+    out += ",\"pause_world\":" + CoopPauseWorld::StateJson();   // (row 299: the PauseMgr's holds, reads only)
+    out += ",\"navi\":" + CoopNaviProbe::StateJson();   // (row 316 probes: our Npc_Navi + the fairies, reads only)
+    out += ",\"map_native\":" + CoopMapIcons::StateJson();   // (coop_map_icons.h State: the others on the game's map icons)
+    {   // hud-stepped-0121: the last party HUD and name-tag steps a second or more after the one before (coop_hookshot.h)
+        const auto slow = [](const CoopHookshot::SlowStep& x) {
+            return "{\"count\":" + std::to_string(x.count) + ",\"gap_ms\":" + std::to_string(x.gap_ms) +
+                   ",\"shown\":" + std::to_string(x.shown) + "}";
+        };
+        out += ",\"slow_steps\":{\"party_hud\":" + slow(CoopHookshot::PartySlow()) +
+               ",\"name_tags\":" + slow(CoopHookshot::TagsSlow()) + "}";
+    }
+    {   // nametags-300: our tags as the game holds them (open parts, the balloon screen's root pane shown)
+        const auto t = CoopHookshot::TagsSeen();
+        out += ",\"name_tags\":{\"shown\":" + std::to_string(t.shown) + ",\"open\":" + std::to_string(t.open) +
+               ",\"screen_root\":" + (t.screen_root ? "true" : "false") + "}";
+    }
+    out += WorldText(full_world);
+    out += StrikeMember(CoopStrike::TheBook().Last());
     return out;
 }
 
-std::string StateObject() { return "{" + StateMembers() + "}"; }
+std::string StateObject(bool full_world = false, std::optional<Value> status = std::nullopt) {
+    return "{" + StateMembers(full_world, std::move(status)) + "}";
+}
 
 // ---- the commands ----
-
-constexpr auto kHoldWait = 5000ms;  // a hold (or a held job) that does not come in this time: timeout
 
 std::string Handle(const Request& r) {
     Gate& gate = *g_gate;
@@ -317,9 +447,21 @@ std::string Handle(const Request& r) {
     const auto fail = [&](std::string_view code, std::string_view why) {
         return ErrorReply(r.id, gate.Frame(), gate.Held(), code, why);
     };
-    const auto played = [&](const std::string& lines, std::string& error) {
+    // `asked`: the strike numbers before and after the lines ran, read inside the held call (so a script that queues a
+    // strike between two calls cannot give an act with no strike a number).
+    struct Asked {
+        std::uint64_t before = 0, after = 0;
+    };
+    const auto played = [&](const std::string& lines, std::string& error,
+                            const std::vector<CoopTestInput::Kind>* allowed = nullptr, Asked* asked = nullptr) {
         bool done = false;
-        const bool ran = gate.RunHeld([&] { done = CoopTestInput::PlayNow(*g_system, lines, error); }, kHoldWait);
+        const bool ran = gate.RunHeld(
+            [&] {
+                if (asked) asked->before = CoopStrike::TheBook().LastAsked();
+                done = CoopTestInput::PlayNow(*g_system, lines, error, allowed);
+                if (asked) asked->after = CoopStrike::TheBook().LastAsked();
+            },
+            kHoldWait);
         if (!ran) error = "the game was not held in time (a load, or no frame hook)";
         return ran && done;
     };
@@ -341,46 +483,253 @@ std::string Handle(const Request& r) {
         if (!gate.Step(r.frames, kHoldWait, &from)) return fail("timeout", "the frames did not run in time");
         return ok("\"from\":" + std::to_string(from));
     }
+    // input and move: Longshot's sequence for `frames` frames, those frames run, then held. The status is asked before
+    // the last frame: that frame's Link update takes the snapshot, so the state in the reply is Link at the end of the
+    // step (a status asked after it would read an old snapshot). Empty on success (`from` and `status` set).
+    const auto run_pad = [&](const Request& pad, std::uint64_t& from, std::optional<Value>& status) -> std::string {
+        if (!g_control.SendLine(ControlInput(pad, g_control.NextId()))) return fail("no_control", "HOS_CONTROL unset or unreachable");
+        if (pad.frames > 1 && !gate.Step(pad.frames - 1, kHoldWait, &from)) {
+            return fail("timeout", "the frames did not run in time");
+        }
+        const auto asked = g_control.Send("\"cmd\":\"status\"}");
+        std::uint64_t last = 0;
+        if (!gate.Step(1, kHoldWait, &last)) return fail("timeout", "the frames did not run in time");
+        if (pad.frames == 1) from = last;
+        status = asked ? g_control.Await(*asked, 1500) : std::nullopt;
+        return {};
+    };
     if (r.cmd == "input") {
         if (!gate.Pause(kHoldWait)) return fail("timeout", "no frame came to hold at");
-        if (!g_control.SendLine(ControlInput(r, g_control.NextId()))) return fail("no_control", "HOS_CONTROL unset or unreachable");
         std::uint64_t from = 0;
-        if (!gate.Step(r.frames, kHoldWait, &from)) return fail("timeout", "the frames did not run in time");
-        return ok("\"from\":" + std::to_string(from) + ",\"state\":" + StateObject());
+        std::optional<Value> status;
+        if (auto failed = run_pad(r, from, status); !failed.empty()) return failed;
+        return ok("\"from\":" + std::to_string(from) + ",\"state\":" + StateObject(false, std::move(status)));
+    }
+    if (r.cmd == "move") {
+        // The world yaw becomes the stick at every pad read (PadMove, from hos_coop_pad) with the camera of the last
+        // drawn frame; Longshot's sequence only holds the real pad out (sticks centred) for the frames.
+        if (!gate.Pause(kHoldWait)) return fail("timeout", "no frame came to hold at");
+        const auto camera = CoopCamera::Latest();
+        if (!camera || !MoveAxes(camera->clip_from_world, r.yaw, r.strength)) {
+            return fail("no_camera", "no game camera to steer by (no frame drawn with the game's camera yet: a title, a "
+                                     "load): use input with a stick instead");
+        }
+        Request pad = r;
+        pad.stick.reset(), pad.rstick.reset(), pad.buttons.clear();
+        g_move.Start(r.yaw, r.strength);
+        std::uint64_t from = 0;
+        std::optional<Value> status;
+        const auto failed = run_pad(pad, from, status);
+        const auto did = g_move.Stop();
+        if (!failed.empty()) return failed;
+        std::string rest = "\"from\":" + std::to_string(from) + ",\"yaw\":" + Compact(Value::Of(r.yaw)) +
+                           ",\"reads\":" + std::to_string(did.reads) + ",\"no_camera\":" + std::to_string(did.no_camera);
+        rest += ",\"stick\":";
+        if (did.last) {
+            const double angle = std::atan2(did.last->x, did.last->y) * 180.0 / 3.14159265358979323846;
+            rest += "[" + Compact(Value::Of(std::round((angle < 0 ? angle + 360 : angle) * 100) / 100)) + "," +
+                    Compact(Value::Of(std::round(std::hypot(did.last->x, did.last->y) * 1000) / 1000)) + "]";
+        } else {
+            rest += "null";
+        }
+        rest += ",\"view\":" + (did.view ? Compact(Value::Of(std::round(*did.view * 10) / 10)) : std::string("null"));
+        return ok(rest + ",\"state\":" + StateObject(false, std::move(status)));
+    }
+    // The commands that change the game reach the wire and other players' games: only when the test runner asked for
+    // them (LICHII_COOP_PLAYTEST_VERBS) and cheats are on.
+    if (GatedCommand(r.cmd)) {
+        const std::string refusal = VerbRefusal(g_verbs_runner, g_verbs_cheats);
+        if (!refusal.empty()) return fail("refused", refusal);
+    }
+    if (r.cmd == "act") {
+        std::string error;
+        // An actor id is resolved in the sharing walk, which runs only in a session: without its list (none, or the
+        // solo walk's), refuse it here (never run it as a name, which would strike another actor).
+        const bool listed = StrikeWalkNow();
+        if (const std::string refusal = StrikeIdRefusal(r.lines, listed); !refusal.empty()) {
+            return fail("refused", refusal);
+        }
+        Asked asked;
+        if (!played(r.lines, error, &CoopTestInput::ActKinds(), &asked)) return fail("failed", error);
+        // The strikes this act queued: the walk leaves the result of the newest one in `state.strike` under this number.
+        // A kill or hit that got no number found the queue full (16 waiting): nothing was queued.
+        if (asked.after == asked.before && HasStrikeLine(r.lines)) {
+            return fail("refused", "the strike queue is full (16 wait for the walk): step a few frames and send it again");
+        }
+        return ok("\"lines\":" + Quote(r.lines) + ",\"note\":\"asked: the game does it on its next frames\"" +
+                  (asked.after != asked.before ? ",\"strike_seq\":" + std::to_string(asked.after) : std::string()));
     }
     if (r.cmd == "warp") {
-        std::string error;
-        const std::string line = "warp " + r.scene + (r.entrance.empty() ? "" : " " + r.entrance);
-        if (!played(line, error)) return fail("failed", error);
-        // Frames run (in steps of 10, held between them) until Link is in that scene with no event or load.
+        // Two ways (PlanWarp): while an event runs, the module's own scene request (the game takes it only then,
+        // docs/scenes.md "Free-play scene change"); in free play, Longshot's control `teleport` (taken at Link's next
+        // update, so frames must run). Refused at once, with the reason, when neither fits.
+        const auto now = LinkStatus();
+        WarpPlan plan = PlanWarp(now ? &*now : nullptr, !r.entrance.empty(), r.scene);
+        if (plan.route == WarpRoute::refuse) return fail(plan.code, plan.why);
+        if (!plan.set_age.empty()) {
+            // The age first, and frames for the game to take it (the lane recipe: setflag, wait, then warp).
+            std::string error;
+            if (!played(std::string("setflag Sequence_IsChildhood ") + (plan.set_age == "child" ? "1" : "0"), error)) return fail("failed", error);
+            if (!gate.Step(30, kHoldWait)) return fail("timeout", "the frames did not run in time");
+        }
         const auto until = std::chrono::steady_clock::now() + std::chrono::duration<double>(r.timeout_s);
+        std::string wait_for = r.scene;   // the map to wait for: the teleport route takes Longshot's (Link's age, its spelling)
+        // Free play, an entrance or a map Longshot's list lacks (a boss stage): the game's own map change event
+        // (CoopTeleport::MapChange). Refused with the reason when the scene or start is not one the game has.
+        const auto ask_map_event = [&]() -> std::string {
+            if (const std::string problem = CoopTestInput::WarpProblem(r.scene, r.entrance); !problem.empty()) return problem;
+            if (!CoopTeleport::MapChange(r.scene, r.entrance)) {
+                return "the map change event is off (LICHII_COOP_TELEPORT=0 or LICHII_COOP_TELEPORT_EVENT=0) or " + r.scene +
+                       " has no start point in the module's list: give an entrance";
+            }
+            return {};
+        };
+        if (plan.route == WarpRoute::map_event) {
+            if (const std::string why = ask_map_event(); !why.empty()) return fail("failed", why);
+        } else if (plan.route == WarpRoute::event) {
+            std::string error;
+            const std::string line = "warp " + r.scene + (r.entrance.empty() ? "" : " " + r.entrance);
+            if (!played(line, error)) return fail("failed", error);
+        } else {
+            const auto id = g_control.Send("\"cmd\":\"teleport\",\"to\":" + Quote(r.scene) +
+                                           ",\"wait\":true,\"timeout\":" + std::to_string(static_cast<int>(r.timeout_s)) + "}");
+            if (!id) return fail("no_control", "HOS_CONTROL unset or unreachable: the free-play warp needs Longshot's teleport");
+            std::optional<Value> taken;
+            while (!taken && std::chrono::steady_clock::now() < until) {
+                if (!gate.Step(2, kHoldWait)) return fail("timeout", "the frames did not run in time");
+                taken = g_control.Await(*id, 50);
+            }
+            if (!taken) {
+                return ErrorReply(r.id, gate.Frame(), gate.Held(), "timeout",
+                                  "Longshot did not take the teleport within " + std::to_string(static_cast<int>(r.timeout_s)) +
+                                      " s (it takes it at Link's next update, in play)");
+            }
+            if (taken->Bool("ok") != true) {
+                const std::string code = taken->Text("error").value_or("failed");
+                const std::string message = taken->Text("message").value_or("");
+                if (code == "not_found") {
+                    // Not in Longshot's list (a boss stage): the module's map change event takes any scene it knows.
+                    if (const std::string why = ask_map_event(); !why.empty()) {
+                        return fail("not_in_event", r.scene + " is not in Longshot's teleport list (" + message +
+                                                        ") and the module's map change event cannot take it: " + why);
+                    }
+                    plan.route = WarpRoute::map_event;
+                } else {
+                    return fail("failed", TeleportFailure(code, message));
+                }
+            }
+            if (plan.route != WarpRoute::map_event) {
+                const TeleportWait wait = ReadTeleport(*taken, r.scene);
+                if (wait.failed) return fail(wait.code, wait.why);
+                wait_for = wait.wait_for;
+            }
+        }
+        // Frames run (in steps of 10, held between them) until Link is in that scene with no event or load.
         while (std::chrono::steady_clock::now() < until) {
             if (!gate.Step(10, kHoldWait)) return fail("timeout", "the frames did not run in time");
-            const auto s = g_control.Call("\"cmd\":\"status\"}", 1500);
-            const Value* game = s ? s->Get("game") : nullptr;
-            const auto map = s ? s->Text("map") : std::nullopt;
-            if (map && *map == r.scene && game && game->Bool("event") == false && game->Bool("loading") == false) {
-                return ok("\"arrived\":true,\"state\":" + StateObject());
+            auto s = LinkStatus();
+            if (s && WarpArrived(&*s, wait_for)) {
+                return ok("\"arrived\":true,\"map\":" + Quote(wait_for) + ",\"via\":" + Quote(plan.route == WarpRoute::event ? "event" : plan.route == WarpRoute::map_event ? "map_event" : "teleport") +
+                          ",\"state\":" + StateObject(false, std::move(s)));
             }
         }
         return ErrorReply(r.id, gate.Frame(), gate.Held(), "timeout",
-                          "not in " + r.scene + " after " + std::to_string(static_cast<int>(r.timeout_s)) +
-                              " s; held; the state: " + StateObject());
+                          "not in " + wait_for + " after " + std::to_string(static_cast<int>(r.timeout_s)) +
+                              " s (via " + (plan.route == WarpRoute::event ? "event" : plan.route == WarpRoute::map_event ? "map_event" : "teleport") +
+                              "); held; the state: " + StateObject());
     }
     if (r.cmd == "flag") {
         std::string error;
-        const bool number = !r.value.empty() && (r.value[0] == '-' || (r.value[0] >= '0' && r.value[0] <= '9'));
+        if (r.name.ends_with(']')) {
+            // Row 294: NAME[i] is a String64Array element; the value is its text (through the game's queue).
+            bool done = false;
+            if (!gate.RunHeld([&] { done = CoopTestInput::SetStringArrayElement(*g_system, r.name, r.value); },
+                              kHoldWait)) {
+                return fail("timeout", "the game was not held in time");
+            }
+            if (!done) {
+                return fail("failed", "the text was not queued (" + r.name +
+                                          ": not a String64Array element, past its count, or the queue full)");
+            }
+            return ok("\"name\":" + Quote(r.name) + ",\"value\":" + Quote(r.value));
+        }
+        const bool number = IsWholeNumber(r.value);
+        if (!number && HashValue(r.value)) {
+            // An Enum's value by hash: only one flag_read read from this flag in this run (never a raw number).
+            if (const std::string why = EnumHashRefusal(g_enum_values, r.name, r.value); !why.empty()) {
+                return fail("bad_request", why);
+            }
+            const auto hash = *HashValue(r.value);
+            bool done = false;
+            if (!gate.RunHeld([&] { done = CoopTestInput::SetEnumHash(*g_system, r.name, hash); }, kHoldWait)) {
+                return fail("timeout", "the game was not held in time");
+            }
+            if (!done) return fail("failed", "the enum write was not queued (" + r.name + " unknown, or the queue full)");
+            return ok("\"name\":" + Quote(r.name) + ",\"value\":" + Quote(HashText(hash)));
+        }
+        if (!number && r.value.size() > 1 && r.value[0] == '0' && (r.value[1] == 'x' || r.value[1] == 'X')) {
+            return fail("bad_request", EnumHashRefusal(g_enum_values, r.name, r.value));
+        }
         const auto was = CoopTestInput::FlagInt(*g_system, r.name);
         const std::string line = (number ? "setflag " : "setenum ") + r.name + " " + r.value;
         if (!played(line, error)) return fail("failed", error);
         const auto now = CoopTestInput::FlagInt(*g_system, r.name);
+        if (number) {   // the read-back (StickProblem): a value the game keeps elsewhere comes back at its next frame
+            if (!gate.Step(kStickFrames, kHoldWait)) return fail("timeout", "the frames did not run in time");
+            const std::string lost =
+                StickProblem({{r.name, was, now, CoopTestInput::FlagInt(*g_system, r.name)}});
+            if (!lost.empty()) return fail("did_not_stick", lost);
+        }
         return ok("\"name\":" + Quote(r.name) + ",\"was\":" + (was ? std::to_string(*was) : "null") +
                   ",\"value\":" + (number ? (now ? std::to_string(*now) : "null") : Quote(r.value)));
     }
+    if (r.cmd == "flag_read") {
+        // Read only: nothing is written, so it is not gated (it exists only where the bridge does: a play-test run).
+        FlagValue v;
+        const bool ran = gate.RunHeld([&] {
+            auto got = CoopTestInput::ReadFlag(*g_system, r.name);
+            v.kind = std::move(got.kind);
+            v.number = got.number;
+            v.hash = got.hash;
+            v.text = std::move(got.text);
+            v.live = got.live;
+        }, kHoldWait);
+        if (!ran) return fail("timeout", "the game was not held in time");
+        if (v.kind == "enum" && v.hash) g_enum_values.Remember(r.name, *v.hash);
+        return ok(FlagReadMembers(r.name, v));
+    }
+    if (r.cmd == "text") {
+        // Read only: the texts the game set in its text panes since `since` (coop_talk_text.h; the wraps of
+        // patches 0041 and 0042 fill them while the bridge is on). No frame is held: the log is the wrap's, under its own lock.
+        bool lost = false;
+        const auto texts = CoopTalkText::TheLog().Since(r.since, r.layout, &lost);
+        return ok(CoopTalkText::Members(CoopHookshot::HasWrap(HOS_COOP_WRAP_PANE_TEXT),
+                                        CoopHookshot::HasWrap(HOS_COOP_WRAP_PANE_BODY), CoopTalkText::TheLog().Last(),
+                                        lost, texts));
+    }
     if (r.cmd == "give") {
         std::string error;
+        // Not while a load runs, and not without a fresh Link sample (a load sends no Link update, so the old sample
+        // still says `loading` false): one frame is run to take it, as `state` does; a pause or load stays refused.
+        const auto status = LinkStatus();
+        if (const std::string why = GiveRefusal(status ? &*status : nullptr); !why.empty()) return fail("not_ready", why);
+        std::vector<StickRead> reads;   // the read-back (StickProblem): each item flag before, now, after the frames
+        for (const auto& name : CoopCheatGive::Names(r.item)) {
+            reads.push_back({name, CoopTestInput::FlagInt(*g_system, name), std::nullopt, std::nullopt});
+        }
         if (!played("give " + r.item, error)) return fail("failed", error);
-        return ok("\"item\":" + Quote(r.item) + ",\"note\":\"queued: in the inventory after the next frame\"");
+        // Written at once inside the held call (CoopTestInput::Give): the reply says what each flag was and is.
+        const std::string result = CoopTestInput::LastGive();
+        if (result.find("NOT given") != std::string::npos) return fail("failed", result);
+        for (auto& read : reads) read.written = CoopTestInput::FlagInt(*g_system, read.name);
+        if (!gate.Step(kStickFrames, kHoldWait)) return fail("timeout", "the frames did not run in time");
+        for (auto& read : reads) read.after = CoopTestInput::FlagInt(*g_system, read.name);
+        if (const std::string lost = StickProblem(reads); !lost.empty()) return fail("did_not_stick", lost + " (" + result + ")");
+        // PARTLY given: the item is in, a later flag (IsGet, a grant) was not written: ok, with `partial` and the text.
+        const bool partial = result.find("PARTLY given") != std::string::npos;
+        return ok("\"item\":" + Quote(r.item) + ",\"partial\":" + (partial ? "true" : "false") +
+                  ",\"result\":" + Quote(result) +
+                  ",\"note\":\"written now and read back after the frames (kept): the inventory shows it\"");
     }
     if (r.cmd == "dump") {
         std::string body, error;
@@ -399,7 +748,7 @@ std::string Handle(const Request& r) {
         std::filesystem::create_directories(g_dir / "dumps", ec);
         const auto path = g_dir / "dumps" / (r.tag + ".json");
         std::ofstream f(path, std::ios::binary | std::ios::trunc);
-        f << "{\"frame\":" << gate.Frame() << ",\"tag\":" << Quote(r.tag) << ",\"state\":" << StateObject() << ","
+        f << "{\"frame\":" << gate.Frame() << ",\"tag\":" << Quote(r.tag) << ",\"state\":" << StateObject(true) << ","
           << body << "}\n";
         if (!f) return fail("failed", "the dump file could not be written");
         LOG_INFO(Core, "coop: playtest: dump {} at frame {}: {} flags", r.tag, gate.Frame(), count);
@@ -423,6 +772,27 @@ std::string Handle(const Request& r) {
         if (!reply || reply->Bool("ok") != true) return fail("failed", "no shot came back");
         return ok("\"path\":" + Quote(path.generic_string()) + ",\"width\":" + Field(&*reply, "width") +
                   ",\"height\":" + Field(&*reply, "height") + ",\"advanced\":" + std::to_string(advanced));
+    }
+    if (r.cmd == "key") {
+        // A host key (port-g7, f1-event C3-1; B #137): the window's own entry, hos_coop_key, as Longshot's WM_KEYDOWN
+        // calls it (ls32-src/host/display.c), so what it does and logs is a real press's (F1's "coop: F1: ..." route).
+        // No frame runs (F1's parts are atomics and their own locks: coop_hookshot.cpp MenuNow, CoopPause::Want*;
+        // Longshot calls it on its window thread, not the game's): menus move at the next frames. Not gated: a key
+        // reaches no wire. A key co-op leaves is Longshot's, and the bridge never plays Longshot's own keys, with one
+        // exception: F1 left while co-op's tab shows is Longshot's F1 closing its menu (gpu/vk/vk_menu.cpp, F1 toggles
+        // it), done here as HOS_COOP_MENU_WANT_CLOSE does it, so a test can shut what its F1 opened.
+        if (!r.chars.empty()) {   // typed characters (typing-blink-0121): hos_coop_char's steps, one per byte
+            const std::size_t taken = CoopHookshot::BridgeChars(r.chars);
+            return ok("\"text\":" + Quote(r.chars) + ",\"taken\":" + std::to_string(taken));
+        }
+        const bool shown = CoopPause::TabShown();
+        const std::string head = "\"key\":" + Quote(r.key) + ",\"vk\":" + std::to_string(r.vk);
+        if (CoopHookshot::BridgeKey(r.vk)) return ok(head + ",\"taken\":true");
+        if (r.vk == 0x70 && shown) {
+            CoopPause::WantClose();
+            return ok(head + ",\"taken\":false,\"longshot\":\"close\"");
+        }
+        return ok(head + ",\"taken\":false,\"longshot\":\"none\"");
     }
     return fail("bad_request", "unknown cmd");
 }
@@ -537,11 +907,29 @@ void Start(Core::System& system, const std::filesystem::path& game_dir) {
     g_system = &system;
     g_dir = game_dir / "playtest";
     g_gate = std::make_unique<Gate>(IdleFrom(Env("LICHII_COOP_PLAYTEST_IDLE")));
+    // A held game runs no frame and sends no sample: co-op's network thread sends the last one again, so the
+    // others keep a still puppet of this player (docs/playtest.md "Frame control").
+    g_gate->OnHeld([](bool held) { CoopHook::SetHeld(held); });
     g_enabled.store(true);
+    CoopCamera::SetToolWanted(true);  // `move` steers by the camera when solo or before a session too
+    CoopWorldSnapshot::TheStore().Enable(&BridgeFrame);  // the object walk fills the `world` list from now on
+    g_verbs_runner = EnvIsOn(Env("LICHII_COOP_PLAYTEST_VERBS"));
+    g_verbs_cheats = CoopCheats::On();
+    LOG_INFO(Core, "coop: playtest: {}", VerbGateLine(g_verbs_runner, g_verbs_cheats));
     g_thread = std::thread(Run);
     LOG_INFO(Core, "coop: playtest: listening on 127.0.0.1:{} (control {}; dumps and shots in {})", *port,
              Env("HOS_CONTROL").empty() ? "off: HOS_CONTROL unset" : "on", g_dir.generic_string());
 }
+
+bool PadMove(std::int32_t stick[4]) {
+    if (!g_move.On()) return false;
+    const auto camera = CoopCamera::Latest();
+    return g_move.Apply(camera ? std::optional(camera->clip_from_world) : std::nullopt, stick);
+}
+
+bool On() { return g_enabled.load(std::memory_order_acquire); }
+
+std::uint64_t Frame() { return On() ? BridgeFrame() : 0; }
 
 void AtFrame() {
     if (!g_enabled.load(std::memory_order_acquire)) return;
@@ -551,6 +939,8 @@ void AtFrame() {
 void Stop() {
     if (!g_enabled.exchange(false)) return;
     g_stop.store(true);
+    CoopCamera::SetToolWanted(false);
+    CoopWorldSnapshot::TheStore().Disable();
     g_gate->Resume();
     if (g_thread.joinable()) g_thread.join();
     CloseSocket(g_listener);

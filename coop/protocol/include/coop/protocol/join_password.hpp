@@ -47,6 +47,20 @@ inline constexpr std::string_view kPublicPasswordTag = "squadala-public-game:";
 std::string public_join_password(std::string_view room);
 bool is_public_join_password(std::string_view password);
 
+// (Navi) The invader password (Navi's INVASION.md): a host who allows invaders hosts with a relay room as well, and
+// its server takes this second password for one invader at a time (SessionConfig::invader_password). It is made from
+// the room name as a public game's is (kInvaderPasswordTag + the name in lower case), so a player whose song picked
+// that room from the relay's list can join it; the server gives that player no say over the world's progress. A
+// private password may never have this shape (is_invader_join_password), so it never opens a private game.
+inline constexpr std::string_view kInvaderPasswordTag = "navi-invader:";
+std::string invader_join_password(std::string_view room);
+bool is_invader_join_password(std::string_view password);
+// A room that allows invaders is listed on the relay's room list with this in front of the name shown, which is how
+// the invasion song finds one (a stock kit shows it as any room's name, so nothing changes for it).
+inline constexpr std::string_view kInvadersListingPrefix = "[Invade] ";
+std::string invaders_listing(std::string_view shown);
+bool is_invaders_listing(std::string_view shown);
+
 using Sha256Digest = std::array<std::uint8_t, 32>;
 using JoinNonce = std::array<std::uint8_t, kJoinNonceBytes>;
 using JoinProofBytes = std::array<std::uint8_t, kJoinProofBytes>;

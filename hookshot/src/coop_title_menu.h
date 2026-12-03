@@ -40,6 +40,20 @@ std::string IniSet(std::string_view text, std::string_view key, std::string_view
 // default comes back.
 std::string IniUnset(std::string_view text, std::string_view key);
 
+// One player's own settings where several games share one kit (local co-op's
+// <game>\local-players\playerN, Nucleus Co-op's instances): coop-player.ini
+// beside that game's longshot.exe holds them, the kit's coop-options.ini the
+// rest, so a setting changed in the kit reaches every game.
+// Whether `key` is one of them: the controller, the keyboard, the look.
+bool PlayerKey(std::string_view key);
+// The kit's text with the player's lines over it: each player key as
+// coop-player.ini has it, or unset (the kit's value is another player's).
+std::string WithPlayerOptions(std::string_view kit, std::string_view player);
+// `merged` (WithPlayerOptions' text after an edit) back into the two files:
+// `kit` (in: the kit's text before) gets every other line, its own player keys
+// kept as they were; `player` the player keys `merged` sets.
+void SplitPlayerOptions(std::string_view merged, std::string& kit, std::string& player);
+
 // ---------------------------------------------------------------------------
 // What the Settings page edits.
 
@@ -82,25 +96,35 @@ struct Options {
     bool hud = true;               // LICHII_COOP_HUD (0: the plain look)
     std::string chat_key = "T";    // LICHII_COOP_CHAT_KEY
     bool show_players = false;     // LICHII_COOP_SHOW_PLAYERS (the list always shown)
-    bool pvp = false;              // pvp (the host's)
+    bool pvp = true;               // pvp (the host's; no line: on, row 309)
+    bool party_wait = true;        // party_wait = off (the host's: wait for the party, docs/party-wait.md; no line: on)
     bool approve_joins = false;    // approve_joins (the host's: each new player waits for /allow or /deny); read only
+    bool gold_own = false;         // gold_skulltulas = own (the host's: Gold Skulltulas not shared; no line: shared)
+    bool race = false;             // race = on (the host's race mode, coop_race_mode.h; no line: off)
+    bool floor_switches = true;    // floor_switches = off (the host's: coop_switch_stand_mode.h; no line: on)
+    bool pause_world = true;       // pause_world = off (the host's: coop_pause_world_mode.h; no line: on)
     bool same_network_open = true;    // the host's: on, the default, players from a private address join without
                                       // the join password; off (same_network_password = on), they need it too
     bool auto_rejoin = false;      // auto_rejoin (join the last friend's game again by itself: coop_auto_rejoin.h)
+    bool reconnect = true;         // reconnect = off (a dropped friend's game tried again even with auto_rejoin off:
+                                   // on by default, defaults-0130; no menu row, the ini line only; never written)
     bool original_game = false;    // original_game (from the next start: the game as it came, coop_original.h)
     bool list_room = false;        // list_room (hosting with a relay room: the room on the relay's public list)
     // public_game (the Host view's choice, remembered): on, a public game (anyone can join with no password,
     // through the relay only, listed in Public games; HosCoopHostOptions::public_game); off, the default, a
     // private game (friends with the password).
     bool public_game = false;
+    // (Navi) invaders (INVASION.md): on, hosting with a relay room lets one invader at a time in through the relay's
+    // room list (HosCoopHostOptions::invaders); off, the default.
+    bool invaders = false;
     bool upnp = true;              // upnp (the host's router forward)
     std::string password;          // server_password ("": a new one each session)
     bool debug_panel = false;      // LICHII_COOP_DEBUG_PANEL
     bool cheats = false;           // LICHII_COOP_CHEATS
     int max_players = 4;           // max_players (the host's: 2 to kMaxPlayers)
     std::uint16_t host_port = kDefaultPort;  // server_port (the host's: 1 to 65535)
-    bool voice = false;            // LICHII_COOP_VOICE (open or ptt: proximity voice chat; unset, the default: off)
-    bool voice_ptt = false;        // push to talk: LICHII_COOP_VOICE=ptt (or an older on, 1); open: open mic, the menu's default
+    bool voice = false;            // LICHII_COOP_VOICE (open or ptt: proximity voice chat; off or unset, the default: off, row 401)
+    bool voice_ptt = false;        // push to talk: LICHII_COOP_VOICE=ptt (or an older on, 1); open: open mic, what turning it on gives
     std::string voice_key = "V";   // LICHII_COOP_VOICE_KEY as the Voice mode row names it (read only)
     std::string voice_mic;         // LICHII_COOP_VOICE_MIC: the voice's microphone by its name ("": the game's)
     bool map_players = true;       // LICHII_COOP_MAP (0: no other players on the minimap and the pause map)
@@ -116,6 +140,9 @@ struct Options {
     static std::string RandomRoomName(std::uint64_t seed);
     // From the two files' texts (a missing file: "").
     static Options Read(std::string_view coop_ini, std::string_view options_ini);
+    // The in-game Host's router forward (HosCoopHostOptions::upnp): coop-options.ini upnp = no counts there too, as
+    // Host.bat has it (defaults-0130: it asked the router whatever the line said); never for the autotest's host.
+    bool HostAsksRouter(bool test) const { return upnp && !test; }
     // The two files with these settings in them.
     void Write(std::string& coop_ini, std::string& options_ini) const;
     // The LICHII_COOP_* variables these settings stand for, as the kit's
@@ -169,6 +196,20 @@ bool AddressOk(std::string_view typed);
 std::optional<std::string> BareJoinName(std::string_view join_line);
 // That line through the relay: "<name>@<relay>[ <password>]".
 std::string RoomJoinLine(std::string_view join_line, std::string_view relay);
+// The line a host gives its friends for its relay room or join code ("<room or code>@<relay>", hos_coop_host.h's
+// relay_room / relay_code): with the join password after it, as Join reads a line (ReadJoin), so a friend's paste joins
+// at once. Without it a pasted room line was refused before the relay was ever asked ("type the join password"), and
+// almost no guest reached a private room (private-lobby-fix, 2026-11-24). `relay_line` as it is when it has no '@'
+// (an invite code holds its password already) or there is no password.
+std::string RelayShareLine(std::string_view relay_line, std::string_view password);
+// The code a host gives its friends: its relay room line, else the relay's join code line, else the invite code (which
+// holds its password); "" none yet. `copied` (the clipboard) puts the join password after a relay line
+// (RelayShareLine); shown (the Host page's Code row) it is bare: the password is shown only when the player asks.
+std::string HostShareText(std::string_view relay_room, std::string_view relay_code, std::string_view invite,
+                          std::string_view password, bool copied);
+// A Join line that names a relay room or join code ("<room or code>@<relay>") but no join password after it: the line
+// an older host copied. Join cannot use it alone; the guest types the host's password.
+bool RelayLineWithoutPassword(std::string_view join_line);
 // Valid UDP port in 1..65535 (after trimming ends), or empty.
 std::optional<std::uint16_t> ParsePort(std::string_view text);
 
@@ -242,8 +283,6 @@ std::vector<std::string> HomeLines(const std::vector<LanAddress>& home, std::uin
                                    bool copied, bool same_network_open = false);
 std::vector<std::string> VpnLines(const std::vector<LanAddress>& vpn, std::uint16_t port, std::string_view password,
                                   bool copied, bool same_network_open = false);
-// The Host dialog's first line while hosting with an invite code: the code is the way to host, the rows the others.
-std::string HostHeadline(bool copied);
 
 // After Join connects at the title: what the title's bottom-left line says
 // while the host's save (lichii/hook/coop_save.h, the co-op folder) comes.
@@ -260,6 +299,8 @@ std::string HostHeadline(bool copied);
 //   new game): wait again (Tick::rearm: the host's save is offered again).
 // - ready: the save is in and the game plays from the co-op folder: "load any
 //   save" until Link is in the game (done).
+// - own saves: race mode is on, so no host's save comes (row 378b): the line says whose save Continue plays, until
+//   Link is in the game or the session ends. Nothing waits.
 // - host none: the host has no save yet. host gone: the session ended while it
 //   waited. done: Link is in the game.
 class SaveWait {
@@ -283,10 +324,16 @@ public:
     void NoSave() {
         if (waiting()) phase_ = Phase::kHostNone;
     }
+    // Race mode: this guest plays its own save (CoopSave::KeepsOwnSaves): stop waiting, say so.
+    void OwnSaves() {
+        if (waiting()) phase_ = Phase::kOwnSaves;
+    }
     // Waiting with nothing late yet (the title's co-op rows wait).
     bool active() const { return phase_ == Phase::kWait; }
-    // Step is called: wait, late, chose or ready.
-    bool watching() const { return waiting() || phase_ == Phase::kChose || phase_ == Phase::kReady; }
+    // Step is called: wait, late, chose, ready or own saves.
+    bool watching() const {
+        return waiting() || phase_ == Phase::kChose || phase_ == Phase::kReady || phase_ == Phase::kOwnSaves;
+    }
     // For the host's save: wait or late.
     bool waiting() const { return phase_ == Phase::kWait || phase_ == Phase::kLate; }
     // The player picked a file on the title while it waited: no line (their choice), until Link is in the game or
@@ -315,7 +362,7 @@ public:
     }
 
 private:
-    enum class Phase { kOff, kWait, kLate, kChose, kReady, kDone, kHostNone, kHostGone };
+    enum class Phase { kOff, kWait, kLate, kChose, kReady, kDone, kOwnSaves, kHostNone, kHostGone };
     Phase phase_ = Phase::kOff;
     std::string host_;
     std::uint64_t last_ms_ = 0;          // the last look

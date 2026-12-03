@@ -11,6 +11,7 @@
 
 #include "coop/protocol/join_password.hpp"
 #include "coop/protocol/messages.hpp"
+#include "coop/protocol/mod_world.hpp"
 #include "join_helper.hpp"
 #include "options.hpp"
 #include "nat_net.hpp"
@@ -129,6 +130,10 @@ bool HostService::set_join_password(const std::string& password, std::string& er
     error = "that join password is kept for public games; choose another one";
     return false;
   }
+  if (protocol::is_invader_join_password(password)) {
+    error = "that join password is kept for invaders; choose another one";
+    return false;
+  }
   if (const char* why = password_problem(password)) {
     error = std::string("the join password is ") + why;
     return false;
@@ -175,6 +180,16 @@ bool HostService::start(std::string& error) {
   } else if (protocol::is_public_join_password(config_.session.join_password)) {
     return fail("that join password is kept for public games; choose another one", HostProblem::kNoPassword);
   }
+  if (protocol::is_invader_join_password(config_.session.join_password)) {
+    return fail("that join password is kept for invaders; choose another one", HostProblem::kNoPassword);
+  }
+  if (config_.invaders) {
+    if (config_.relay_via.empty() || config_.relay_room.empty()) {
+      return fail("allowing invaders needs the game list's server (Relay) and a room name", HostProblem::kRelay);
+    }
+    config_.session.invader_password = protocol::invader_join_password(config_.relay_room);
+    config_.relay_list = protocol::invaders_listing(config_.relay_list.empty() ? config_.relay_room : config_.relay_list);
+  }
   if (config_.session.join_password.empty()) {
     return fail("a join password is needed: every session has one, and it also encrypts the traffic",
                 HostProblem::kNoPassword);
@@ -220,6 +235,10 @@ bool HostService::start(std::string& error) {
     say("players must give the join password to join; the traffic is encrypted");
   }
   if (config_.session.pvp) say("PvP is on: players can hurt each other");
+  if (config_.invaders) {
+    say("invaders allowed: one player at a time may invade this world through the relay's room list; they change "
+        "nothing of its progress");
+  }
   if (config_.session.approve_joins) say("each new player waits until the host lets them in (/allow or /deny)");
   if (config_.session.same_network_open) {
     say("players from a private address (this network) join without the join password");
@@ -289,9 +308,15 @@ bool HostService::start(std::string& error) {
           const Session& session = server_->session();
           e.players = static_cast<std::uint8_t>(std::min<std::size_t>(session.player_count(), 255));
           e.max_players = config_.session.max_players;
-          e.version = config_.public_game ? protocol::public_listing_version() : protocol::kProtocolVersion;
+          // (the lobby's difficulty in the version's bits 8 to 10, protocol/difficulty.hpp: the list shows it, and it
+          // follows the host's changes, each listing round as the players)
+          e.version = protocol::with_listed_difficulty(
+              config_.public_game ? protocol::public_listing_version() : protocol::kProtocolVersion,
+              session.difficulty_choice());
           return e;
         };
+        static_assert(coop::protocol::kMaxWorldTagBytes == relay::kMaxRoomTagBytes);
+        c.tag = [this]() { return server_->session().world_tag(); };
         if (config_.public_game && config_.official_key) {
           const protocol::OfficialSeed key = *config_.official_key;
           const std::string signed_relay = config_.official_relay;
@@ -307,6 +332,16 @@ bool HostService::start(std::string& error) {
         }
       }
       c.log = [this](const std::string& text) { say("relay: " + text); };
+      // The direct way (issue 261): a guest's answer code through the relay, as if the host pasted it. Only with an
+      // invite code (a public game has none: nobody learns this PC's address), and only a code made with the join
+      // password gets the address back (add_answer checks its signature; then the punches start).
+      if (config_.invite) {
+        c.direct = [this](const std::string& answer) -> std::optional<relay::DirectAddress> {
+          if (!rendezvous_ || !invite_where_ || stopped_) return std::nullopt;
+          if (add_answer(answer) != nat::CodeError::kOk) return std::nullopt;
+          return relay::DirectAddress{invite_where_->ip, invite_where_->port};
+        };
+      }
       const std::string relay_text = config_.relay_via;
       c.on_room = [this, relay_text](const std::string& room) {
         say("relay: room \"" + room + "\" is yours. Friends join with " + room + "@" + relay_text);
@@ -422,13 +457,15 @@ void HostService::say_counts() {
   }
   if (now.rate_limited != shown_limited_ &&
       (shown_limited_ == 0 || now.rate_limited / 100 != shown_limited_ / 100)) {
-    say("messages over a player's rate dropped so far: " + count(now.rate_limited));
+    // Row 405: and whose and which (a puppet's stream cut shows as PLAYER_POSE / PLAYER_SAMPLE here).
+    const std::string by = rate_limited_text(now);
+    say("messages over a player's rate dropped so far: " + count(now.rate_limited) + (by.empty() ? "" : " (" + by + ")"));
   }
   shown_limited_ = now.rate_limited;
   // Enemy counts (issues 105, 133), at most every 5 s while they change.
   const std::uint64_t enemies =
       now.group_links + now.group_refused + now.damage_relayed + now.damage_dropped + now.damage_returned +
-      now.damage_held + now.dead_told + now.boss_turns + now.enemy_turns;
+      now.damage_held + now.dead_told + now.boss_turns + now.enemy_turns + now.keyed_dropped + now.boss_finish_kept;
   if (config_.counts && enemies != shown_enemies_ && now_ms() - enemies_at_ >= 5000) {
     shown_enemies_ = enemies;
     enemies_at_ = now_ms();
@@ -436,7 +473,9 @@ void HostService::say_counts() {
         "; damage relayed " + count(now.damage_relayed) + ", dropped " + count(now.damage_dropped) +
         ", given back across a hand-over " + count(now.damage_returned) + ", kept through the owner hold " +
         count(now.damage_held) + "; kills told late " + count(now.dead_told) +
-        "; boss turns " + count(now.boss_turns) + ", enemy turns " + count(now.enemy_turns));
+        "; boss turns " + count(now.boss_turns) + ", enemy turns " + count(now.enemy_turns) +
+        "; keyed values not kept (list full) " + count(now.keyed_dropped) +
+        "; boss finishes kept " + count(now.boss_finish_kept));  // row 215 (Session::keeps_finish)
   }
 }
 
@@ -469,9 +508,6 @@ void HostService::service(std::uint32_t wait_ms) {
 void HostService::stop() {
   if (!server_ || stopped_) return;
   stopped_ = true;
-  if (link_) link_->stop();
-  if (mapping_) mapping_->close();
-  if (pcp_) pcp_->close();
   const Stats& stats = server_->session().stats();
   say("stopping; relayed " + count(stats.relayed) + ", dropped " + count(stats.dropped()) + ", half-open refused " +
       count(stats.half_open_limited) + ", not allowed " + count(stats.not_allowed));
@@ -484,6 +520,15 @@ void HostService::stop() {
         ", turned away " + count(stats.joins_denied) + ", no answer " + count(stats.joins_unanswered) +
         ", in without asking " + count(stats.joins_remembered));
   }
+  // The host's own stop (its Leave; a dedicated server's Ctrl+C): its games are told, so they stop and say "the host
+  // ended the session" instead of trying again (defaults-0130). After the totals above (a held joiner dropped here is
+  // not counted as the session's), before the relay link goes: its games hear it too.
+  if (const std::size_t told = server_->end_session(); told != 0) {
+    say("told " + count(told) + " connection(s) the host ended the session");
+  }
+  if (link_) link_->stop();
+  if (mapping_) mapping_->close();
+  if (pcp_) pcp_->close();
   std::lock_guard lock(status_mutex_);
   status_.state = HostState::kStopped;
   status_.players = 0;

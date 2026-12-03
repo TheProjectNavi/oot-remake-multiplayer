@@ -4,6 +4,7 @@
 """
 import contextlib
 import hashlib
+import inspect
 import io
 import json
 import os
@@ -13,10 +14,13 @@ import struct
 import sys
 import tempfile
 import unittest
+import zlib
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
-from puppet_pack import asb_carry, build, byml, dumpcheck, dungeon_rooms, map_captures, nup, place_rooms, rstb, sarc, zs  # noqa: E402
+from puppet_pack import voices  # noqa: E402
+from puppet_pack import asb_carry, build, byml, dumpcheck, dungeon_rooms, map_captures, nup, place_rooms, rstb, sarc, skin, zs  # noqa: E402
 
 # The co-op HUD's tests run with these (CI runs this file).
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -105,6 +109,7 @@ def with_body(members):
                               "Name": "Default"}],
         "PathCharacterController": "Work/Phive/CharacterControllerParam/PBase.phive__CharacterControllerParam.gyml",
         "Cloth": [{"FilePath": "", "Name": "Default"}],
+        "ClothList": [{"Name": "Default", "Path": "Work/Phive/Cloth/Player_Child.phcl"}],
     })
     out[cs + "PC.phive__ControllerSetParam.bgyml"] = byml.dumps({
         "$parent": "Work/Phive/ControllerSetParam/PBase.phive__ControllerSetParam.gyml",
@@ -121,6 +126,9 @@ def with_body(members):
                  "Phive/RigidBodyControllerSensorParam/Tgt.phive__RigidBodyControllerSensorParam.bgyml",
                  "Phive/Ragdoll/Structure/P.phive__RagdollStructureParam.bgyml"):
         out[path] = byml.dumps({"X": 1})
+    out["Phive/CharacterMatterRigidBodyParam/P.phive__CharacterMatterRigidBodyParam.bgyml"] = byml.dumps(
+        {"LayerEntity": "Player", "Mass": 10.0, "MassForWater": 195.0, "WaterEffectiveHeight": 0.5,
+         "Shapes": [{"HeightStep": -1.0, "ShapeName": "Player_cct"}]})
     return out
 
 
@@ -242,6 +250,34 @@ def fake_asb(strings=("Root", "Eaten", "Eaten_F", "Eaten_B", "Wait"), refs=("Eat
     return bytes(head + body + pool)
 
 
+def fake_fres(model="Npc_Zora_ZU_Ruto_Child", file_name="Npc_Zora_ZU_Ruto_Child.Npc_Zora_ZU_Ruto_Child", models=1,
+              name_refs=2):
+    """A model file shaped as the game's (asb_carry.retarget_skeleton, read from Ruto's and the Skeleton files): header
+    (file name +0x20, models +0x28, their dictionary +0x30, u16 model count +0xDC), one FMDL at 0xF0 (name +0x08,
+    counts +0x68), a one-key dictionary at 0x198, then the strings ("_STR", u16 length + characters + NUL)."""
+    raw = bytearray(0x300)
+    raw[:8] = b"FRES    "
+    struct.pack_into("<I", raw, 8, 0x000A0400)
+    pool = 0x200
+    raw[pool:pool + 4] = b"_STR"
+    at = pool + 0x10
+    names = {}
+    for text in ("", model, file_name):
+        names[text] = at
+        struct.pack_into("<H", raw, at, len(text))
+        raw[at + 2:at + 2 + len(text)] = text.encode()
+        at += (2 + len(text) + 1 + 1) & ~1
+    struct.pack_into("<QQQ", raw, 0x20, names[file_name], 0xF0, 0x198)
+    struct.pack_into("<H", raw, 0xDC, models)
+    raw[0xF0:0xF4] = b"FMDL"
+    struct.pack_into("<Q", raw, 0xF8, names[model])
+    struct.pack_into("<HHHH", raw, 0xF0 + 0x68, 8, 8, 8, 1)
+    struct.pack_into("<iiIHHQIHHQ", raw, 0x198, 0, 1, 0xFFFFFFFF, 1, 0, names[""], 2, 0, 1, names[model])
+    if name_refs > 2:
+        struct.pack_into("<Q", raw, 0x1C8, names[model])
+    return bytes(raw)
+
+
 def fake_player_pack(variant):
     """A made-up player pack shaped like the game's: a child ActorParam with a $parent."""
     base = {
@@ -287,7 +323,21 @@ def fake_player_pack(variant):
         "Component/ModelInfo/P.engine__component__ModelInfo.bgyml": byml.dumps({"FmdbName": "P"}),
         f"Component/ModelInfo/{variant}.engine__component__ModelInfo.bgyml": byml.dumps({"FmdbName": variant}),
         "Component/AnimationParam/P.engine__component__AnimationParam.bgyml": byml.dumps({"A": []}),
-        "Component/Physics/P.engine__component__PhysicsParam.bgyml": byml.dumps({"Rigid": 1}),
+        # Shaped like the game's (Player_Child: its ControllerSet holds his body and his cloth, row 313).
+        "Component/Physics/P.engine__component__PhysicsParam.bgyml": byml.dumps(
+            {"ControllerSetPath": "Work/Phive/ControllerSetParam/PC.phive__ControllerSetParam.gyml"}),
+        "Phive/ControllerSetParam/PC.phive__ControllerSetParam.bgyml": byml.dumps(
+            {"$parent": "Work/Phive/ControllerSetParam/PBase.phive__ControllerSetParam.gyml",
+             "ClothList": [{"Name": "Default", "Path": "Work/Phive/Cloth/Player_Child.phcl"}],
+             "ClothReaction": [{"FilePath": "Work/Phive/ClothReaction/Linl_Hat.phive__ClothReaction.gyml",
+                                "Name": "SimulationMesh_Hood"}]}),
+        "Phive/ControllerSetParam/PBase.phive__ControllerSetParam.bgyml": byml.dumps(
+            {"InitializerName": "Character",
+             "PathCharacterController": "Work/Phive/CharacterControllerParam/PC.phive__CharacterControllerParam.gyml",
+             "Cloth": [{"FilePath": "Work/Phive/ClothParam/Player_Child.phive__ClothParam.gyml", "Name": "Default"}],
+             "ClothAdvandecOption": [{"FilePath": "", "Name": "SimulationMesh_Hood"}]}),
+        "Phive/ClothParam/Player_Child.phive__ClothParam.bgyml": byml.dumps({"Iteration": 4}),
+        "Phive/ClothReaction/Linl_Hat.phive__ClothReaction.bgyml": byml.dumps({"Wind": 1.0}),
         "Component/ELink/Player.engine__component__ELinkParam.bgyml": byml.dumps({"UserName": "Player"}),
         "Component/SLink/Player.engine__component__SLinkParam.bgyml": byml.dumps({"UserName": "Player"}),
         f"Component/SLink/Player_{variant}.engine__component__SLinkParam.bgyml": byml.dumps(
@@ -331,7 +381,40 @@ PVP_REFS = {
     "TargetRef": "?Component/TargetParam/Player.game__component__TargetParam.bgyml",
 }
 PVP_ATTACK = "GameBalance/AttackParam/Player.game__gamebalance__AttackParam.bgyml"
+# The player's position calculator (Player_Child pack: Player_Child -> Player; values from the dump romfs)
+PVP_CALC = "Component/ActorPositionCalculatorParam/Player_Child.game__component__ActorPositionCalculatorParam.bgyml"
+PVP_CALC_PARENT = "Component/ActorPositionCalculatorParam/Player.game__component__ActorPositionCalculatorParam.bgyml"
 PVP_DAMAGE = "GameParameter/DamageParameters/Player.game__DamageParameters.bgyml"
+# The player's Life params as the game's Player_Child / Player_Adult packs have them (dump romfs, row 367): the
+# LifeParam (its $parent outside the pack) names three params; every calculator extension is "Player".
+PVP_LIFE = {
+    "DamageParameters": "Life/DamageParameters/Player.game__life__DamageParameters.bgyml",
+    "HealParameters": "Life/HealParameters/Player.game__life__HealParameters.bgyml",
+    "LifeParameters": "Life/LifeParameters/Player.game__life__LifeParameters.bgyml",
+}
+PVP_LIFE_SYNC = "Life/LifeGameDataSyncParam/Player.game__life__LifeGameDataSyncParam.bgyml"
+EXT_PLAYER = 145979025  # murmur3("Player")
+
+
+def pvp_life_files(actor):
+    """The `_Pvp` copy's own Life files (row 367): its LifeParam and the three params it names."""
+    return [build.pvp_life_path(PVP_REFS["LifeRef"][1:], actor),
+            *(build.native_copy._own_path(PVP_LIFE[k], actor) for k in ("DamageParameters", "LifeParameters"))]
+
+
+def pvp_calc_file(actor):
+    """The `_Pvp` copy's own position calculator (pvp-aim-pos), cut from the player's PVP_CALC."""
+    return build.native_copy._own_path(PVP_CALC, actor)
+
+
+def pvp_ref(k, actor):
+    """The `_Pvp` copy's ref for PVP_REFS key `k`: the player's, but its Life (row 367) and Reaction (row 383) are
+    its own."""
+    if k == "LifeRef":
+        return "?" + build.pvp_life_path(PVP_REFS["LifeRef"][1:], actor)
+    if k == "ReactionRef":
+        return "?" + build.pvp_reaction_path(PVP_REFS["ReactionRef"][1:], actor)
+    return PVP_REFS[k]
 
 
 def with_pvp(members, variant="Child"):
@@ -365,9 +448,24 @@ def with_pvp(members, variant="Child"):
     ap = f"Actor/Player_{variant}.engine__actor__ActorParam.bgyml"
     actor = byml.loads(out[ap])
     actor["Components"].update(PVP_REFS)
+    actor["Components"]["ActorPositionCalculatorRef"] = "?" + PVP_CALC
     out[ap] = byml.dumps(actor)
+    out[PVP_CALC_PARENT] = byml.dumps({"AttackPosBone": "Root", "AttackPosOffset": {"X": 0.0, "Y": 1.2, "Z": 0.0},
+                                       "CursorNoticeIconBasePosBone": "Head", "AttentionPosBone": ""})
+    out[PVP_CALC] = byml.dumps({"$parent": build._work_ref(PVP_CALC_PARENT),
+                                "AttackPosOffset": {"X": 0.0, "Y": 0.8, "Z": 0.0}})
     out[PVP_REFS["SensorHitRef"][1:]] = byml.dumps({"TgHitInfoBufferSize": 8, "IsThroughSameAffiliation": False})
-    out[PVP_REFS["LifeRef"][1:]] = byml.dumps({"DamageParam": "Work/" + PVP_DAMAGE[:-len(".bgyml")] + ".gyml"})
+    out[PVP_REFS["LifeRef"][1:]] = byml.dumps({
+        "$parent": "Work/Component/LifeParam/Default.game__component__LifeParam.gyml",
+        **{k: build._work_ref(v) for k, v in PVP_LIFE.items()}})
+    out[PVP_LIFE["DamageParameters"]] = byml.dumps({
+        "DamageCalculatorExtensionType": byml.UInt(EXT_PLAYER), "GuardCalculatorExtensionType": byml.UInt(EXT_PLAYER),
+        "ExternalDamageParameters": {"IsForbidInstaKill": False}, "InternalDamageParameters": {"FallDamage": 2}})
+    out[PVP_LIFE["HealParameters"]] = byml.dumps({"HealCalculatorExtensionType": byml.UInt(EXT_PLAYER)})
+    out[PVP_LIFE["LifeParameters"]] = byml.dumps({"LifeGameDataSyncParam": build._work_ref(PVP_LIFE_SYNC),
+                                                  "MaxLife": 12, "MaxLifeAlternateSettings": {}})
+    out[PVP_LIFE_SYNC] = byml.dumps({"LifeGameDataHash": byml.UInt(833312128),
+                                     "MaxLifeGameDataHash": byml.UInt(4225768865)})
     out[PVP_REFS["ReactionRef"][1:]] = byml.dumps({"R": 1})
     out[PVP_REFS["TargetRef"][1:]] = byml.dumps({"T": 1})
     return out
@@ -397,6 +495,9 @@ def fake_ruto_pack():
         lift: byml.dumps({"$parent": "Work/" + base[:-len(".bgyml")] + ".gyml", "LiftGrade": byml.UInt(3069107721),
                           "LiftableType": byml.UInt(3056776872), "WeightForCalcThrowPower": 19.0}),
         base: byml.dumps({"LiftGrade": 1, "KeepSensorHitToParent": True}),
+        # Row 317 (a): her Lift attention client (ActionType murmur3 "Lift", CheckAffiliation murmur3 "Player")
+        build.LIFT_CLIENT_SRC: byml.dumps({"ActionType": byml.UInt(1217591945),
+                                           "CheckAffiliation": {"AffiliationType": byml.UInt(145979025)}}),
     }
 
 
@@ -446,7 +547,13 @@ class AinbTest(unittest.TestCase):
         n = ainb.oneshot_root(t, "CoopHit_SeedSpark.root", "Hit_AdditionalAttacker", elink=True, slink=False)
         self.assertEqual(ainb.describe(n), ("OneShotXLinkSearchAndEmit", "Hit_AdditionalAttacker", True,
                                             False, "CoopHit_SeedSpark.root"))
-        self.assertEqual(n[0x8C:0x8C + 4 * 0x3C], t[0x8C:0x8C + 4 * 0x3C])  # the nodes stay
+        # Issue 198: the root flag moves with the root (the game's root files all have it on their
+        # command's root node; without it the game dropped every create), all else in the nodes stays.
+        self.assertEqual(ainb.root_flags(t), ({0: True, 1: False, 2: False, 3: False}, 0))
+        self.assertEqual(ainb.root_flags(n), ({0: False, 1: False, 2: True, 3: False}, 2))
+        flags = [0x8C + 0x3C * i + ainb.NODE_FLAGS for i in range(4)]
+        strip = lambda b: bytes(v for a, v in enumerate(b[0x8C:0x8C + 4 * 0x3C], 0x8C) if a not in flags)
+        self.assertEqual(strip(n), strip(t))
         self.assertEqual(n[:len(t)][len(t) - 40:], t[len(t) - 40:])        # the old pool stays
         self.assertTrue(n.endswith(b"CoopHit_SeedSpark.root\0"))
         # A key already in the pool is not added twice.
@@ -476,8 +583,9 @@ class BuildPackTest(unittest.TestCase):
         self.assertNotIn("$parent", doc)
         self.assertEqual(comps["ModelInfoRef"], "?Component/ModelInfo/Child.engine__component__ModelInfo.bgyml")
         self.assertEqual(comps["ASRef"], "?AS/Player_Adult.root.asb")
-        for k in ("ActorNameRef", "PhysicsRef"):
-            self.assertNotIn(k, comps)
+        self.assertNotIn("ActorNameRef", comps)
+        # Row 313: a Physics of its own with Link's cloth only (assert_cloth_only).
+        self.assertEqual(comps["PhysicsRef"], "?" + build.cloth_paths("CoopPuppet_Child")[0])
         self.assertEqual(comps["ActorLogicNodeRef"], build.FIXED_COMPONENTS["ActorLogicNodeRef"])
         # Referenced members come along, through $parent too; the rest stay out.
         self.assertIn("Component/ASInfo/Base.engine__component__ASInfo.bgyml", out)
@@ -519,15 +627,15 @@ class BuildPackTest(unittest.TestCase):
         self.assertEqual(sorted(fs), ["$parent", "IsEnableGrass", "IsUseRayCast", "ProcType"])
         # The player's XLink param, for the property tables Link's SLink user reads (puppet-looks).
         self.assertEqual(comps["XLinkRef"], "?Component/XLink/Player.engine__component__XLinkParam.bgyml")
-        self.assertNotIn("ELinkRef", comps)
+        # Row 310: the player's ELink param, the puppet's own effect user.
+        self.assertEqual(comps["ELinkRef"], "?Component/ELink/Player.engine__component__ELinkParam.bgyml")
         for p in ("Component/SLink/Player_Child.engine__component__SLinkParam.bgyml",
                   "Component/SoundFootStepParam/Player_Child.game__component__SoundFootStepParam.bgyml",
                   "Component/SoundFootStepParam/Player.game__component__SoundFootStepParam.bgyml",
                   "Component/XLink/Player.engine__component__XLinkParam.bgyml"):
             self.assertIn(p, out)
-        for p in ("Component/SLink/Player.engine__component__SLinkParam.bgyml",
-                  "Component/ELink/Player.engine__component__ELinkParam.bgyml"):
-            self.assertNotIn(p, out)
+        self.assertNotIn("Component/SLink/Player.engine__component__SLinkParam.bgyml", out)
+        self.assertIn("Component/ELink/Player.engine__component__ELinkParam.bgyml", out)  # row 310
 
     def test_pack_basic_xlink_and_no_sound(self):
         members = fake_player_pack("Child")
@@ -562,7 +670,12 @@ class BuildPackTest(unittest.TestCase):
         self.assertEqual(byml.loads(out[own]), {"IsResidentEmitter": True, "SubLayerSensor": "PerceptionPlayer"})
         self.assertEqual(comps["AffiliationRef"],
                          "?Component/AffiliationParam/Player.game__component__AffiliationParam.bgyml")
-        self.assertEqual(comps["PhysicsRef"], "?" + build.PERCEPTION_PHYSICS)
+        # Row 313: perception's body-less Physics carries Link's cloth, under the puppet's own names.
+        phys, cs = build.cloth_paths("CoopPuppet_Child")
+        self.assertEqual(comps["PhysicsRef"], "?" + phys)
+        self.assertEqual(byml.loads(out[phys]), {**byml.loads(fake_perception_pack()[build.PERCEPTION_PHYSICS]),
+                                                 "ControllerSetPath": build._work_ref(cs)})
+        self.assertEqual(sorted(byml.loads(out[cs])), sorted(build.CLOTH_KEYS))
         for p in (build.PERCEPTION_PHYSICS, build.PERCEPTION_CONTROLLERS,
                   "Component/AffiliationParam/Player.game__component__AffiliationParam.bgyml"):
             self.assertIn(p, names)
@@ -575,13 +688,13 @@ class BuildPackTest(unittest.TestCase):
         members = with_body(fake_player_pack("Child"))
         pack, ap, names, _ = build.build_pack(members, "Child", body=True)
         out = sarc.read(pack)
-        phys, cs_path, cct_path = build.body_paths("CoopPuppet_Child")
+        phys, cs_path, cct_path, m_path = build.body_paths("CoopPuppet_Child")
         self.assertEqual(byml.loads(ap)["Components"]["PhysicsRef"], "?" + phys)
         self.assertEqual(byml.loads(out[phys]),
                          {"ControllerSetPath": "Work/Phive/ControllerSetParam/CoopPuppet_Child.phive__ControllerSetParam.gyml"})
         cs = byml.loads(out[cs_path])
         self.assertNotIn("$parent", cs)
-        self.assertEqual(sorted(cs), sorted(build.BODY_KEYS + ("Cloth", "PathCharacterController")))
+        self.assertEqual(sorted(cs), sorted(build.BODY_KEYS + ("Cloth", "ClothList", "PathCharacterController")))
         self.assertEqual([e["Name"] for e in cs["CColEntityNamePathAry"]], ["Contact_0_cct"])
         self.assertEqual(cs["PathCharacterController"],
                          "Work/Phive/CharacterControllerParam/CoopPuppet_Child.phive__CharacterControllerParam.gyml")
@@ -589,9 +702,15 @@ class BuildPackTest(unittest.TestCase):
         self.assertEqual(cct, {"GravityScale": 1.0, "UserContactCollectionName": "Contact_0_cct",
                                "UpdateComponentParam": {"Rotate": 1}, "DefaultMoveState": "Free"})
         for p in ("Phive/ShapeParam/P.phive__ShapeParam.bgyml",
-                  "Phive/CharacterMatterRigidBodyParam/P.phive__CharacterMatterRigidBodyParam.bgyml",
                   "Phive/ContactCollectionEntityParam/Block.phive__ContactCollectionEntityParam.bgyml"):
             self.assertIn(p, names)
+        # The main matter body is a character's (Npc_Default) with Link's shapes and water, not Link's own.
+        self.assertEqual(byml.loads(out[m_path]),
+                         {"$parent": build.MATTER_NPC_PARENT, "Shapes": [{"HeightStep": -1.0, "ShapeName": "Player_cct"}],
+                          "MassForWater": 195.0, "WaterEffectiveHeight": 0.5})
+        self.assertEqual(cs["MatterRigidBodyNamePathAry"],
+                         [{"FilePath": "Work/" + m_path[:-len(".bgyml")] + ".gyml", "Name": "MainMatterRigidBody"}])
+        self.assertNotIn("Phive/CharacterMatterRigidBodyParam/P.phive__CharacterMatterRigidBodyParam.bgyml", names)
         # Never the sensors, the ragdoll or the player's own physics files.
         for p in ("Phive/RigidBodyControllerSensorParam/Tgt.phive__RigidBodyControllerSensorParam.bgyml",
                   "Phive/Ragdoll/Structure/P.phive__RagdollStructureParam.bgyml",
@@ -650,8 +769,10 @@ class BuildPackTest(unittest.TestCase):
         members = with_body(fake_player_pack("Child"))
         self.assertEqual(build.build_pack(members, "Child"), build.build_pack(members, "Child", body=False))
         _, ap, names, _ = build.build_pack(members, "Child")
-        self.assertNotIn("PhysicsRef", byml.loads(ap)["Components"])
-        self.assertFalse([n for n in names if n.startswith("Phive/")])
+        # No body: the Physics is the cloth alone (row 313), no shape, character controller or ragdoll.
+        self.assertEqual(byml.loads(ap)["Components"]["PhysicsRef"], "?" + build.cloth_paths("CoopPuppet_Child")[0])
+        self.assertEqual([n for n in names if n.startswith("Phive/") and "Cloth" not in n],
+                         [build.cloth_paths("CoopPuppet_Child")[1]])
 
     def test_pack_liftable(self):
         # Native puppets phase 3 (--puppet-liftable), owner rule: only a young Link is liftable, carried as Ruto.
@@ -681,6 +802,158 @@ class BuildPackTest(unittest.TestCase):
             {build.actor_param_path("Npc_Zora_Ruto_Child_001"): byml.dumps({"Components": {}})}))
         self.assertIsNone(build.liftable_param({}))
 
+    def test_player_liftable(self):
+        # Row 419: the REAL Player_Child gets Ruto's LiftableRef (its own copy of the param), nothing else changes,
+        # and no Lift attention client (no prompt ever offers lifting a real Player).
+        lift = build.liftable_param(fake_ruto_pack())
+        members = fake_player_pack("Child")
+        files, path = build.add_player_liftable(members, lift)
+        self.assertEqual(path, "Component/LiftableParam/Player_Child.game__component__LiftableParam.bgyml")
+        ap = byml.loads(files[build.actor_param_path("Player_Child")])
+        self.assertEqual(ap["Components"]["LiftableRef"], "?" + path)
+        self.assertEqual(byml.loads(files[path]), lift[1])
+        before = byml.loads(members[build.actor_param_path("Player_Child")])
+        self.assertEqual({k: v for k, v in ap["Components"].items() if k != "LiftableRef"}, before["Components"])
+        self.assertEqual({k for k in files if k not in members}, {path})
+        self.assertFalse(any("Attention" in k for k in files if k not in members))
+        # A skin wearer's own Player_Child pack (write_skins, skin.self_pack) is liftable too: the LiftableRef stays
+        # when its ASRef moves to the skin's own AS copy, and its param file is in the pack.
+        ap_path = build.actor_param_path("Player_Child")
+        doc = byml.loads(members[ap_path])
+        doc["Components"]["ASRef"] = "?AS/Player_Child.as"
+        skinned = dict(members, **{ap_path: byml.dumps(doc)})
+        own, _ = build.add_player_liftable(skinned, lift)
+        worn = sarc.read(skin.self_pack(own, "Child", "AS/Player_Child_Skin_x.as"))
+        comps = byml.loads(worn[ap_path])["Components"]
+        self.assertEqual(comps["LiftableRef"], "?" + path)
+        self.assertEqual(comps["ASRef"], "?AS/Player_Child_Skin_x.as")
+        self.assertEqual(byml.loads(worn[path]), lift[1])
+        self.assertIn("lift_param=lift_param) if skins else []", inspect.getsource(build))
+
+    def test_player_liftable_entry_grows(self):
+        # rc12 (crash-20261202T1410*): Player_Child's ActorParam grew by the LiftableRef on the game's entry, kept at
+        # max(entry, bytes + 4 KB) = the game's: its parse ran out of heap at the save load and both games crashed.
+        # write_player_liftable gives it the game's entry plus the room it grew by (grown_entry), and the guard for
+        # the game packs we replace (size_guard.grown_entries) passes it and catches the old sizing.
+        from test_size_guard import GAME_ROOM, Table
+        from puppet_pack import size_guard
+
+        class Dicts:
+            def decompress(self, data):
+                return data
+
+            def compress(self, data, _name=None):
+                return data
+
+        lift = build.liftable_param(fake_ruto_pack())
+        members = fake_player_pack("Child")
+        ap = build.actor_param_path("Player_Child")
+        game_entry = len(members[ap]) + GAME_ROOM   # (the game's are some KB over the bytes: 2,264 -> 8,376 in the dump)
+        with tempfile.TemporaryDirectory() as d:
+            romfs, out = os.path.join(d, "romfs"), os.path.join(d, "out")
+            os.makedirs(os.path.join(romfs, "Pack", "Actor"))
+            with open(os.path.join(romfs, "Pack", "Actor", "Player_Child.pack.zs"), "wb") as f:
+                f.write(sarc.write(members))
+            table = Table({ap: game_entry, "Pack/Actor/Player_Child.pack": 1})
+            made = build.write_player_liftable(romfs, out, Dicts(), table, lift, [], log=lambda line: None)
+            with open(os.path.join(out, made["pack"]), "rb") as f:
+                files = sarc.read(f.read())
+        grown = len(files[ap]) - len(members[ap])
+        self.assertGreater(grown, 0)
+        self.assertEqual(table.get(ap), game_entry + 2 * grown + build.PACK_SIZE_MARGIN)
+        game_table = Table({ap: game_entry})
+        self.assertEqual(size_guard.grown_entries({"Player_Child": members}, game_table, {"Player_Child": files},
+                                                  table), [])
+        old = Table(dict(table.rows, **{ap: max(game_entry, len(files[ap]) + build.PACK_SIZE_MARGIN)}))
+        self.assertEqual([s.path for s in size_guard.grown_entries({"Player_Child": members}, game_table,
+                                                                   {"Player_Child": files}, old)], [ap])
+        # A member no longer than the game's (or one the game has no entry for) is left as it is.
+        self.assertEqual(size_guard.grown_entries({"Player_Child": files}, game_table, {"Player_Child": members},
+                                                  Table()), [])
+        self.assertEqual(size_guard.grown_entries({"Player_Child": members}, Table(), {"Player_Child": files},
+                                                  Table()), [])
+        # grown_entry grows from any entry, never lowers one (a file no longer than before keeps it), and with none
+        # to grow from it is the bytes and the margin.
+        self.assertEqual(build.grown_entry(Table({ap: 10 ** 6}), ap, members, files[ap]),
+                         10 ** 6 + 2 * grown + build.PACK_SIZE_MARGIN)
+        self.assertEqual(build.grown_entry(Table({ap: 10 ** 6}), ap, members, members[ap]), 10 ** 6)
+        self.assertEqual(build.grown_entry(Table(), ap, members, files[ap]), len(files[ap]) + build.PACK_SIZE_MARGIN)
+        # The skin wearer's own Player_Child (write_skins) is sized the same way.
+        src = inspect.getsource(build.write_skins)
+        self.assertIn("t.set(ap, grown_entry(t, ap, before, own[ap]))", src)
+        self.assertNotIn("len(own[ap]) + PACK_SIZE_MARGIN", src)
+        # And a skin's gear copy (the item's ActorParam with a longer ModelInfoRef): grown room over the item's entry.
+        self.assertIn("ap_size + grown_room(g_members, [actor_param_path(item)], ap)", src)
+
+    def test_pack_lift_prompt(self):
+        # Row 317 (a): the young copy's own attention sender with Ruto's Lift client (ActionType murmur3 "Lift"), so the
+        # game shows its own "Lift" prompt; adult copies, `_Pvp` copies and the plain pack stay as they were.
+        d, x = "Attention/ClientParam/", ".game__attention__ClientParam.bgyml"
+        base = f"{d}NpcBase_Grab{x}"
+        ruto = dict(fake_ruto_pack())
+        ruto[build.LIFT_CLIENT_SRC] = byml.dumps({"$parent": "Work/" + base[:-len(".bgyml")] + ".gyml",
+                                                  "ActionType": byml.UInt(1217591945),
+                                                  "CheckAffiliation": {"AffiliationType": byml.UInt(145979025)}})
+        ruto[base] = byml.dumps({"PriorityType": 2, "ActionType": 1})
+        client = build.lift_client(ruto)
+        self.assertEqual(client, {"PriorityType": 2, "ActionType": byml.UInt(1217591945),
+                                  "CheckAffiliation": {"AffiliationType": byml.UInt(145979025)}})
+        self.assertEqual(build.lift_client(fake_ruto_pack())["ActionType"], byml.UInt(1217591945))
+        no_client = {k: v for k, v in fake_ruto_pack().items() if k != build.LIFT_CLIENT_SRC}
+        self.assertIsNone(build.lift_client(no_client))          # no client: none
+        # Row 312 (lift-child-312-3): her four checks as the romfs has them (AreaFan, EachOtherArea, Line, BlackBoard
+        # "IsLiftable"): the blackboard one reads HER AI's bool, which no copy has, so the copy's client drops it and
+        # keeps the other three in order (a CheckList from the $parent too).
+        checks = [{"CheckType": byml.UInt(2867159376), "CheckTypeAreaFan": {"AttentionFanRadius": 0.75}},
+                  {"CheckType": byml.UInt(598285146)},
+                  {"CheckType": byml.UInt(136736535), "CheckLine": {"IsCheckByClientLayer": True}},
+                  {"CheckType": byml.UInt(3080474370), "CheckBlackBoard": {"BlackBloardName": "IsLiftable"}}]
+        ruto[build.LIFT_CLIENT_SRC] = byml.dumps({"ActionType": byml.UInt(1217591945), "CheckList": checks})
+        self.assertEqual(build.lift_client(ruto)["CheckList"], checks[:3])
+        ruto[build.LIFT_CLIENT_SRC] = byml.dumps({"$parent": "Work/" + base[:-len(".bgyml")] + ".gyml",
+                                                  "ActionType": byml.UInt(1217591945)})
+        ruto[base] = byml.dumps({"CheckList": checks})
+        self.assertEqual(build.lift_client(ruto)["CheckList"], checks[:3])
+        self.assertEqual(byml.loads(ruto[base])["CheckList"], checks)   # (her own file untouched)
+        ruto[base] = byml.dumps({"PriorityType": 2, "ActionType": 1})
+        ruto[build.LIFT_CLIENT_SRC] = byml.dumps({"ActionType": byml.UInt(1)})
+        self.assertIsNone(build.lift_client(ruto))                # not a Lift client: none
+        lift = build.liftable_param(fake_ruto_pack())
+        members = fake_player_pack("Child")
+        pack, ap, names, _ = build.build_pack(members, "Child", liftable=lift, lift_prompt=client)
+        sender, path = build.lift_prompt_paths("CoopPuppet_Child")
+        self.assertEqual(sender, "Component/AttentionSenderParam/CoopPuppet_Child.game__component__AttentionSenderParam.bgyml")
+        self.assertEqual(path, f"{d}CoopPuppet_Child_Lift{x}")
+        out = sarc.read(pack)
+        self.assertEqual(byml.loads(ap)["Components"]["AttentionSenderRef"], "?" + sender)
+        self.assertEqual(byml.loads(out[sender]), {"ClientList": [f"Work/{d}CoopPuppet_Child_Lift.game__attention__ClientParam.gyml"]})
+        self.assertEqual(byml.loads(out[path]), client)
+        self.assertNotIn(build.LIFT_CLIENT_SRC, names)          # never Ruto's own file
+        # Without liftable: nothing (the prompt rides on the LiftableRef only).
+        self.assertEqual(build.build_pack(members, "Child", lift_prompt=client), build.build_pack(members, "Child"))
+        # Adult: never.
+        adult = fake_player_pack("Adult")
+        self.assertEqual(build.build_pack(adult, "Adult", liftable=lift, lift_prompt=client), build.build_pack(adult, "Adult"))
+        # A sender that is not the copy's own (one of the game's) is left as it is.
+        doc = {"Components": {"AttentionSenderRef": "?mine"}}
+        self.assertIsNone(build.add_lift_prompt(doc, "CoopPuppet_Child_Pvp", {}, client))
+        self.assertEqual(doc["Components"]["AttentionSenderRef"], "?mine")
+        # Row 312 (lift-child-312): the young `_Pvp` copy (PvP on by default since rc17: every young copy shown) keeps
+        # its LockOn and AutoAim clients and gets the Lift client after them, so the game offers Lift at it too.
+        clients = build.attention_clients(fake_attention_pack())
+        pvp_members = with_pvp(fake_player_pack("Child"))
+        pack, ap, names, _ = build.build_pack(pvp_members, "Child", actor="CoopPuppet_Child_Pvp", pvp=clients,
+                                              liftable=lift, lift_prompt=client)
+        sender, path = build.lift_prompt_paths("CoopPuppet_Child_Pvp")
+        self.assertEqual(sender, build.attention_paths("CoopPuppet_Child_Pvp")[0])
+        out = sarc.read(pack)
+        self.assertEqual(byml.loads(ap)["Components"]["AttentionSenderRef"], "?" + sender)
+        pvp_clients = [build._work_ref(c) for c in build.attention_paths("CoopPuppet_Child_Pvp")[1].values()]
+        self.assertEqual(byml.loads(out[sender]), {"ClientList": [*pvp_clients, build._work_ref(path)]})
+        self.assertEqual(byml.loads(out[path]), client)
+        for c in build.attention_paths("CoopPuppet_Child_Pvp")[1].values():
+            self.assertIn(c, out)
+
     def test_pack_pvp(self):
         # Native puppets phase 4 (--puppet-pvp): the _Pvp copy's pieces, cut from the player's and EnemyCommon's.
         clients = build.attention_clients(fake_attention_pack())
@@ -692,11 +965,57 @@ class BuildPackTest(unittest.TestCase):
         pack, ap, names, _ = build.build_pack(members, "Child", actor=actor, pvp=clients)
         out = sarc.read(pack)
         comps = byml.loads(ap)["Components"]
-        for k, ref in PVP_REFS.items():
-            self.assertEqual(comps[k], ref)
-            self.assertIn(ref[1:], names)
-        self.assertIn(PVP_DAMAGE, names)  # what the Life param names comes along
+        for k in PVP_REFS:
+            self.assertEqual(comps[k], pvp_ref(k, actor))
+            self.assertIn(pvp_ref(k, actor)[1:], names)
+        # pvp-aim-pos (row 382, hot-pvp-study F2): its own position calculator, so the lock-on cursor, Navi and the
+        # lock-on camera point at the body, not the feet (the player's calculator names no Navi / next-attention /
+        # lock-on camera point). Child: Navi Skl_Root + 1.125, the cursor 0.125 above; camera at the player's AttackPos.
+        calc_path = pvp_calc_file(actor)
+        self.assertEqual(comps["ActorPositionCalculatorRef"], "?" + calc_path)
+        calc = byml.loads(out[calc_path])
+        self.assertNotIn("$parent", calc)   # (the player's chain merged)
+        self.assertEqual((calc["NaviPosBone"], calc["NaviPosYOffset"]), ("Skl_Root", 1.125))
+        self.assertEqual((calc["NextAttentionPosBone"], calc["NextAttentionPosYOffset"]), ("Skl_Root", 1.25))
+        self.assertEqual(calc["NaviPosOffset"], {"X": 0.0, "Y": 0.0, "Z": 0.0})
+        for cam in ("LockOnCameraLookPos", "BowLockOnCameraLookPos"):
+            self.assertEqual(calc[cam + "Bone"], "Root")
+            self.assertEqual(calc[cam + "Offset"]["Y"], 0.800000011920929)   # Player_Child's AttackPosOffset
+        self.assertEqual(calc["CursorNoticeIconBasePosBone"], "Head")   # the player's own fields kept
+        self.assertEqual(byml.loads(out[PVP_CALC] if PVP_CALC in out else members[PVP_CALC])["AttackPosOffset"]["Y"],
+                         0.800000011920929)   # the player's own file untouched
+        with self.assertRaises(build.BuildError):
+            build.pvp_position_calculator(members, {}, actor, "Child")
+        with self.assertRaises(build.BuildError):
+            build.pvp_position_calculator(members, {"ActorPositionCalculatorRef": "?" + PVP_CALC}, actor, "Teen")
+        # Row 367: the copy's own Life, nothing in it needs a Player part (the game's Player life helper read
+        # [[actor + 0x270] + 0x358] on a puppet and crashed), the damage rates the player's, no save sync.
+        life = byml.loads(out[pvp_ref("LifeRef", actor)[1:]])
+        self.assertEqual(life["$parent"], "Work/Component/LifeParam/Default.game__component__LifeParam.gyml")
+        none = byml.UInt(build.EXTENSION_NONE)
+        dmg = byml.loads(out[build.ref_to_member(life["DamageParameters"])])
+        self.assertEqual(dmg["DamageCalculatorExtensionType"], none)
+        self.assertEqual(dmg["GuardCalculatorExtensionType"], none)
+        self.assertEqual(dmg["InternalDamageParameters"], {"FallDamage": 2})   # the player's rates, kept
+        self.assertNotIn("HealParameters", life)   # (its one key was the heal extension "Player")
+        params = byml.loads(out[build.ref_to_member(life["LifeParameters"])])
+        self.assertNotIn("LifeGameDataSyncParam", params)
+        self.assertEqual(params["MaxLife"], 12)
+        for path in (*PVP_LIFE.values(), PVP_LIFE_SYNC, PVP_REFS["LifeRef"][1:]):
+            self.assertNotIn(path, names)   # never the player's own Life files
+        for path in out:
+            if path.startswith(("Life/", "Component/LifeParam/")):
+                doc = byml.loads(out[path])
+                self.assertNotIn(byml.UInt(EXT_PLAYER), list(doc.values()), path)
         self.assertIn(PVP_ATTACK, names)  # option i: the player's AttackParam rows
+        # Row 383: a hit on it plays an enemy's hit effect + sound (the game's HitEffect/HitSound tables pick their
+        # row by HitSetting: an enemy's slash `ダメージ`, not Link's hurt `被ダメージ`); the player's params kept.
+        react = byml.loads(out[pvp_ref("ReactionRef", actor)[1:]])
+        self.assertEqual(react["R"], 1)
+        self.assertEqual(react["ExtendedSettings"]["HitSetting"],
+                         {"$type": "game__reaction__HitSettingParam", "IsFollowAffiliation": False,
+                          "HitReactionUserNameEffect": "Enemy", "HitReactionUserNameSound": "Enemy"})
+        self.assertNotIn(PVP_REFS["ReactionRef"][1:], names)  # never the player's own Reaction file
         sender, client_paths = build.attention_paths(actor)
         self.assertEqual(comps["AttentionSenderRef"], "?" + sender)
         self.assertEqual(byml.loads(out[sender]), {"ClientList": [
@@ -710,7 +1029,16 @@ class BuildPackTest(unittest.TestCase):
         self.assertEqual([e["Name"] for e in cs["ControllerSensorNamePathAry"]], ["Tgt"])
         self.assertEqual([e["Name"] for e in cs["RigidBodySensorNamePathAry"]], ["Body_Tgt"])
         self.assertEqual([e["AliasSensor"] for e in cs["AliasSensorList"]], ["Tgt"])
-        self.assertIn("Phive/RigidBodySensorParam/Player_Tgt_Body.phive__RigidBodySensorParam.bgyml", names)
+        # Row 383: the target sensor and its collection are its own, on an enemy's layer and mask (the game's
+        # PhiveConfig never pairs PlayerAttack with the Player layer, so the player's own was never hit).
+        tgt_path = "Phive/RigidBodySensorParam/CoopPuppet_Child_Pvp_Tgt_Player_Tgt_Body.phive__RigidBodySensorParam.bgyml"
+        col_path = ("Phive/ContactCollectionSensorParam/CoopPuppet_Child_Pvp_Tgt_PlayerReceipt"
+                    ".phive__ContactCollectionSensorParam.bgyml")
+        self.assertEqual(cs["RigidBodySensorNamePathAry"][0]["FilePath"], build.native_copy._work(tgt_path))
+        self.assertEqual(cs["CColSensorNamePathAry"][0]["FilePath"], build.native_copy._work(col_path))
+        tgt = byml.loads(out[tgt_path])
+        self.assertEqual((tgt["LayerSensor"], tgt["EnableLayerHitMask"]), ("Enemy", "EnemyReceipt"))
+        self.assertEqual(byml.loads(out[col_path])["LayerHitMask"], "EnemyReceipt")
         for p in ("Phive/ContactCollectionSensorParam/PlayerAttackReceipt.phive__ContactCollectionSensorParam.bgyml",
                   "Phive/RigidBodySensorParam/Player_Atk_AtkPlayerBody.phive__RigidBodySensorParam.bgyml",
                   "Phive/RigidBodyControllerSensorParam/Atk.phive__RigidBodyControllerSensorParam.bgyml"):
@@ -724,9 +1052,11 @@ class BuildPackTest(unittest.TestCase):
         plain = build.build_pack(members, "Child")
         self.assertEqual(plain, build.build_pack(members, "Child", pvp=None))
         comps = byml.loads(plain[1])["Components"]
-        for k in tuple(PVP_REFS) + ("AttentionSenderRef", "PhysicsRef"):
+        for k in tuple(PVP_REFS) + ("AttentionSenderRef",):
             self.assertNotIn(k, comps)
-        self.assertFalse([n for n in plain[2] if n.startswith(("Phive/", "GameBalance/", "Attention/"))])
+        self.assertEqual(comps["PhysicsRef"], "?" + build.cloth_paths("CoopPuppet_Child")[0])   # the cloth (row 313)
+        self.assertEqual([n for n in plain[2] if n.startswith(("Phive/", "GameBalance/", "Attention/"))
+                          and "Cloth" not in n], [build.cloth_paths("CoopPuppet_Child")[1]])
         # --puppet-body alone: still no sensor.
         _, _, names, _ = build.build_pack(members, "Child", body=True)
         self.assertFalse([n for n in names if "Sensor" in n])
@@ -770,6 +1100,32 @@ class BuildPackTest(unittest.TestCase):
         have = fake_asb(strings=("Root", "Eaten", "Eaten_F", "Eaten_B", "Act_LiftRest_Wait"))
         self.assertEqual(len(asb_carry.carry_as(have)), len(have))
 
+    def test_retarget_skeleton(self):
+        # puppet-carry-0121: Ruto's model as `Npc_Zora_ZU_Ruto_Child_Animation.Skeleton.bfres`, set as the game's
+        # Skeleton files: model "Skeleton" (its dictionary key too, reference bit 1, children 0/1), file name
+        # "<project>.Skeleton", counts 0; nothing else changes (same length, the same bytes outside the names).
+        raw = fake_fres()
+        out = asb_carry.retarget_skeleton(raw)
+        self.assertEqual(len(out), len(raw))
+
+        def name(r, at):
+            n = struct.unpack_from("<H", r, at)[0]
+            return r[at + 2:at + 2 + n].decode()
+        self.assertEqual(name(out, struct.unpack_from("<Q", out, 0xF8)[0]), "Skeleton")
+        self.assertEqual(name(out, struct.unpack_from("<Q", out, 0x20)[0]), "Npc_Zora_ZU_Ruto_Child_Animation.Skeleton")
+        self.assertEqual(struct.unpack_from("<IHH", out, 0x198 + 0x18), (1, 0, 1))   # as Enemy_Stalchild's
+        self.assertEqual(struct.unpack_from("<HHHH", out, 0xF0 + 0x68), (0, 0, 0, 1))
+        changed = [i for i in range(len(raw)) if raw[i] != out[i]]
+        self.assertTrue(all(i >= 0x200 or 0x1B0 <= i < 0x1B8 or 0x158 <= i < 0x15E for i in changed), changed)
+        self.assertEqual(asb_carry.dict_ref_bit("Skeleton"), 1)
+        self.assertEqual(asb_carry.dict_ref_bit("Npc_Zora_ZU_Ruto_Child"), 2)   # (Ruto's own file: 2)
+        # Not shaped as expected: no skeleton (then no carry twins, Link's own Eaten).
+        self.assertIsNone(asb_carry.retarget_skeleton(b"not a model" * 40))
+        self.assertIsNone(asb_carry.retarget_skeleton(fake_fres(models=2)))
+        self.assertIsNone(asb_carry.retarget_skeleton(fake_fres(name_refs=3)))   # the name is used elsewhere too
+        self.assertIsNone(asb_carry.retarget_skeleton(fake_fres(model="Npc")))    # "Skeleton" does not fit
+        self.assertIsNone(asb_carry.retarget_skeleton(fake_fres(file_name="Short.bfres")))
+
     def test_pack_liftable_carry(self):
         # With the carry AS made, the young puppet's ASRef is the carry root and its AnimationParam adds Ruto's
         # animations, retargeted (as the game's own child Epona); adult and skin puppets keep theirs.
@@ -798,6 +1154,30 @@ class BuildPackTest(unittest.TestCase):
         # Carry without liftable does nothing.
         self.assertEqual(build.build_pack(members, "Child", carry=True), build.build_pack(members, "Child"))
 
+    def test_carry_and_pvp_copies_keep_the_retargeted_clips(self):
+        # Row 285: in their cutscene a puppet plays its own clips (no pose is written), and a character's puppet whose
+        # clips were not retargeted stood on Link's legs under the character's hips: in the air. Every copy of the
+        # young puppet keeps the retargeted sets the Character Select mod gives: the carry copy's own AnimationParam
+        # (asb_carry) adds Ruto's to them, and the _Pvp copy has both.
+        members = fake_player_pack("Child")
+        src = "Component/AnimationParam/P.engine__component__AnimationParam.bgyml"
+        sets = [{"IsRetarget": True, "ModelProjectName": f"Player_Child_{s}_Animation"} for s in ("Demo", "01", "04")]
+        members = {**with_pvp(members, "Child"), src: byml.dumps({"AnimationResources": sets})}
+        lift = build.liftable_param(fake_ruto_pack())
+        clients = build.attention_clients(fake_attention_pack())
+        name = "CoopPuppet_Child_C008"
+        for actor, pvp in ((name, None), (build.quiet_name(name), None), (build.pvp_name(name), clients)):
+            pack, ap, _, _ = build.build_pack(members, "Child", actor=actor, project="Player_Child_C008",
+                                              liftable=lift, carry=True, pvp=pvp)
+            own = asb_carry.carry_animation_path(actor)
+            self.assertEqual(byml.loads(ap)["Components"]["AnimationRef"], "?" + own)
+            got = byml.loads(sarc.read(pack)[own])["AnimationResources"]
+            self.assertEqual(got[:len(sets)], sets, actor)
+            self.assertTrue(all(r.get("IsRetarget") is True for r in got), actor)
+        # No carry: the pack's AnimationParam is the mod's, unchanged.
+        pack, _, _, _ = build.build_pack(members, "Child", actor="CoopPuppet_Child_C008", project="Player_Child_C008")
+        self.assertEqual(byml.loads(sarc.read(pack)[src])["AnimationResources"], sets)
+
     def test_pack_carry_and_pvp_together(self):
         # Lift-young (carry) and PvP on real bodies on one copy: the young _Pvp copy gets Ruto's LiftableRef and
         # carried pose AND the PvP pieces; the adult _Pvp copy gets the PvP pieces and is never liftable.
@@ -813,8 +1193,8 @@ class BuildPackTest(unittest.TestCase):
         self.assertIn(own, names)
         self.assertEqual(comps["ASRef"], "?" + asb_carry.CARRY_AS)
         self.assertEqual(comps["AnimationRef"], "?" + asb_carry.carry_animation_path(actor))
-        for k, ref in PVP_REFS.items():
-            self.assertEqual(comps[k], ref)
+        for k in PVP_REFS:
+            self.assertEqual(comps[k], pvp_ref(k, actor))
         self.assertEqual(comps["AttentionSenderRef"], "?" + build.attention_paths(actor)[0])
         self.assertIn(PVP_ATTACK, names)
         cs = byml.loads(out[build.body_paths(actor)[1]])
@@ -835,8 +1215,8 @@ class BuildPackTest(unittest.TestCase):
         a_comps = byml.loads(both[1])["Components"]
         self.assertNotIn("LiftableRef", a_comps)
         self.assertNotEqual(a_comps.get("ASRef"), "?" + asb_carry.CARRY_AS)
-        for k, ref in PVP_REFS.items():
-            self.assertEqual(a_comps[k], ref)
+        for k in PVP_REFS:
+            self.assertEqual(a_comps[k], pvp_ref(k, a_actor))
 
     def test_puppet_body_checks(self):
         pc = {"PhysicsRef": "?Component/Physics/P.engine__component__PhysicsParam.bgyml"}
@@ -887,11 +1267,83 @@ class BuildPackTest(unittest.TestCase):
         self.assertEqual(len(build.chain_paths(amos, build._client_src("LockOn"))), 2)
         self.assertEqual(len(build.chain_paths(amos, build._client_src("AutoAim"))), 1)
 
+    def test_grown_file_gets_room_for_what_it_grew(self):
+        # rc17 (crash-age-0130): CoopNative_Adult's ControllerSet is the game's Player one (15,256 bytes, entry
+        # 34,160) with longer paths, 15,560 bytes: on 34,160 alone the first adult copy ran out of its parse heap.
+        cs = "Phive/ControllerSetParam/Player.phive__ControllerSetParam.bgyml"
+        t = rstb.Rstb(by_name={cs: 34160})
+        members = {cs: b"x" * 15256}
+        grown = 15560 - 15256
+        self.assertEqual(build.chain_entry(t, [cs], b"x" * 15560, members),
+                         34160 + 2 * grown + build.PACK_SIZE_MARGIN)
+        # No longer than the game's files (a merge that dropped keys): their entries, as before.
+        self.assertEqual(build.chain_entry(t, [cs], b"x" * 15000, members), 34160)
+        self.assertEqual(build.chain_entry(t, [cs], b"x" * 15256, members), 34160)
+        # Without the pack the growth is unknown: the old rule.
+        self.assertEqual(build.chain_entry(t, [cs], b"x" * 15560), 34160)
+        # A merged chain counts every file it holds: 11,188 + 15,256 bytes held, a 15,004-byte merge has not grown.
+        pc = "Phive/ControllerSetParam/Player_Child.phive__ControllerSetParam.bgyml"
+        t2 = rstb.Rstb(by_name={cs: 34160, pc: 27008})
+        both = {cs: b"x" * 15256, pc: b"x" * 11188}
+        self.assertEqual(build.chain_entry(t2, [pc, cs], b"x" * 15004, both), 27008 + 34160)
+        # Paths outside the pack add no bytes held; with none held nothing is counted as grown.
+        self.assertEqual(build.grown_room(members, ["Not/In.pack.bgyml"], b"x" * 99999), 0)
+        self.assertEqual(build.grown_room(None, [cs], b"x" * 99999), 0)
+
+    def test_pack_cloth_only(self):
+        # Row 313: the puppet's own Physics holds Link's four cloth keys ($parent chain merged) and nothing of his body.
+        members = fake_player_pack("Child")
+        pack, ap, names, _ = build.build_pack(members, "Child")
+        out = sarc.read(pack)
+        phys, cs = build.cloth_paths("CoopPuppet_Child")
+        self.assertEqual(byml.loads(out[phys]), {"ControllerSetPath": build._work_ref(cs)})
+        own = byml.loads(out[cs])
+        self.assertEqual(sorted(own), sorted(build.CLOTH_KEYS))   # no InitializerName, character controller, ...
+        self.assertEqual(own["Cloth"], [{"FilePath": "Work/Phive/ClothParam/Player_Child.phive__ClothParam.gyml",
+                                         "Name": "Default"}])   # from the $parent
+        for p in ("Phive/ClothParam/Player_Child.phive__ClothParam.bgyml",
+                  "Phive/ClothReaction/Linl_Hat.phive__ClothReaction.bgyml"):
+            self.assertIn(p, names)
+        self.assertNotIn("Component/Physics/P.engine__component__PhysicsParam.bgyml", names)   # never the player's
+        # A character's own cloth file goes into its ClothList.
+        out = sarc.read(build.build_pack(members, "Child", cloth_path="Work/Phive/Cloth/Player_Child_CAF.phcl")[0])
+        self.assertEqual(byml.loads(out[cs])["ClothList"], [{"Name": "Default",
+                                                             "Path": "Work/Phive/Cloth/Player_Child_CAF.phcl"}])
+        # A body takes the character's cloth too.
+        out = sarc.read(build.build_pack(with_body(members), "Child", body=True,
+                                         cloth_path="Work/Phive/Cloth/Player_Child_CAF.phcl")[0])
+        self.assertEqual(byml.loads(out[build.body_paths("CoopPuppet_Child")[1]])["ClothList"][0]["Path"],
+                         "Work/Phive/Cloth/Player_Child_CAF.phcl")
+        # A player without cloth is an error, not a puppet silently without it.
+        bad = dict(members)
+        bad["Phive/ControllerSetParam/PC.phive__ControllerSetParam.bgyml"] = byml.dumps({"InitializerName": "X"})
+        bad["Phive/ControllerSetParam/PBase.phive__ControllerSetParam.bgyml"] = byml.dumps({})
+        with self.assertRaises(build.BuildError):
+            build.build_pack(bad, "Child")
+        self.assertEqual(build.build_pack(bad, "Child", cloth=False)[1],
+                         build.build_pack(members, "Child", cloth=False)[1])
+
+    def test_character_cloth_name(self):
+        # The mod's names (v0.2.2 romfs): C002 -> CAC, C115 -> CHD; letters A-P are base 16.
+        self.assertEqual(build.character_cloth_name("Adult", 2), "Player_Adult_CAC")
+        self.assertEqual(build.character_cloth_name("Child", 115), "Player_Child_CHD")
+        self.assertEqual(build.character_cloth_name("Child", 255), "Player_Child_CPP")
+        with self.assertRaises(build.BuildError):
+            build.character_cloth_name("Child", 256)
+        seen = []
+        self.assertEqual(build.character_cloth("Child", 5, lambda rel: seen.append(rel) or True),
+                         "Work/Phive/Cloth/Player_Child_CAF.phcl")
+        self.assertEqual(seen, ["Phive/Cloth/Player_Child_CAF.Nin_Ounce_NVN2.bphcl"])
+        self.assertIsNone(build.character_cloth("Child", 5, lambda rel: False))
+
     def test_pack_no_perception(self):
         _, ap, _, _ = build.build_pack(fake_player_pack("Child"), "Child")
         comps = byml.loads(ap)["Components"]
-        for k in ("AffiliationRef", "PerceptionEmitterRef", "PhysicsRef"):
+        for k in ("AffiliationRef", "PerceptionEmitterRef"):
             self.assertNotIn(k, comps)
+        self.assertEqual(comps["PhysicsRef"], "?" + build.cloth_paths("CoopPuppet_Child")[0])   # the cloth (row 313)
+        _, ap, _, _ = build.build_pack(fake_player_pack("Child"), "Child", cloth=False)
+        self.assertNotIn("PhysicsRef", byml.loads(ap)["Components"])   # --no-cloth: the pack before row 313
 
     def test_perception_members_checks(self):
         self.assertIsNone(build.perception_members({}))
@@ -921,10 +1373,15 @@ class BuildPackTest(unittest.TestCase):
 
     def test_pack_without_sound(self):
         members = fake_player_pack("Child")
-        pack, _, names, _ = build.build_pack(members, "Child", sound=False)
+        pack, _, names, _ = build.build_pack(members, "Child", sound=False, effects=False)
         comps = byml.loads(sarc.read(pack)["Actor/CoopPuppet_Child.engine__actor__ActorParam.bgyml"])["Components"]
         for k in ("SLinkRef", "SoundFootStepRef", "ELinkRef"):
             self.assertNotIn(k, comps)
+        # Without sound the effects stay (row 310), and --no-effects leaves them out on their own.
+        pack, _, _, _ = build.build_pack(members, "Child", sound=False)
+        comps = byml.loads(sarc.read(pack)["Actor/CoopPuppet_Child.engine__actor__ActorParam.bgyml"])["Components"]
+        self.assertIn("ELinkRef", comps)
+        self.assertNotIn("SLinkRef", comps)
         self.assertFalse([n for n in names if "SLink" in n or "SoundFootStep" in n])
 
     def test_no_equipment_fails(self):
@@ -977,7 +1434,8 @@ class BuildPackTest(unittest.TestCase):
         new = build.info_row(player, "C")
         self.assertEqual(new["FmdbName"], "Player_Child")
         self.assertNotIn("ActorName", new)
-        self.assertNotIn("ELinkUserName", new)
+        self.assertEqual(new["ELinkUserName"], "Player")  # the effect user (row 310)
+        self.assertNotIn("ELinkUserName", build.info_row(player, "C", effects=False))
         self.assertEqual(new["SLinkUserName"], "Player_Child")  # the sound user (issue 131)
         self.assertNotIn("SLinkUserName", build.info_row(player, "C", sound=False))
         self.assertEqual(new["CalcRadius"], 100000.0)
@@ -1027,7 +1485,50 @@ class BuildPackTest(unittest.TestCase):
         self.assertEqual([n for _, n in build.STAND_INS],
                          ["CoopShot_Seed", "CoopShot_Arrow", "CoopShot_Hook", "CoopShot_HookLong",
                           "CoopShot_Lure", "CoopShot_SinkingLure", "CoopShot_Bomb",
-                          "CoopShot_Boomerang", "CoopRide_Epona", "CoopShotFx_Seed", "CoopShotFx_Arrow"])
+                          "CoopShot_Boomerang", "CoopRide_Epona", "CoopShotFx_Seed", "CoopShotFx_Arrow",
+                          "CoopShotTrail_Seed"])
+
+    def test_field_stand_in_is_the_fields_effect_user_only(self):
+        # Row 343: another player's Din's Fire dome is a stand-in with ExpandFireField's ELink user and its LOD;
+        # none of the field's AI, physics, sensor, attack, chemical or shootable (it would burn and hit here).
+        field = {"Components": {
+            "AIInfoRef": "?AI/AIInfo/ExpandFireField.engine__actor__AIInfo.bgyml",
+            "ChemicalRef": "?Component/ChemicalParam/ExpandFireField.game__component__ChemicalParam.bgyml",
+            "ELinkRef": "?Component/ELink/ExpandFireField.engine__component__ELinkParam.bgyml",
+            "LODRef": "?Component/LODParam/Default.engine__component__LODParam.bgyml",
+            "PhysicsRef": "?Component/Physics/ExpandFireField.engine__component__PhysicsParam.bgyml",
+            "SensorHitRef": "?Component/SensorHitParam/ExplosionActorCommon.game__component__SensorHitParam.bgyml",
+            "ShootableRef": "?Component/ShootableParam/ExpandFireField.game__component__ShootableParam.bgyml",
+            "XLinkRef": "?Component/XLink/ActorBasic.engine__component__XLinkParam.bgyml",
+        }}
+        members = {
+            "Actor/ExpandFireField.engine__actor__ActorParam.bgyml": byml.dumps(field),
+            "Component/ELink/ExpandFireField.engine__component__ELinkParam.bgyml":
+                byml.dumps({"UserName": "ExpandFireField"}),
+            "Component/LODParam/Default.engine__component__LODParam.bgyml": byml.dumps({}),
+            "Component/Physics/ExpandFireField.engine__component__PhysicsParam.bgyml": byml.dumps({}),
+            "AI/AIInfo/ExpandFireField.engine__actor__AIInfo.bgyml": byml.dumps({}),
+        }
+        self.assertEqual(build.FIELD_STAND_INS, (("CoopFx_DinFire", "ExpandFireField"),))  # CoopSpawn::CastFieldStandIn
+        pack, ap, names = build.build_field_stand_in(members, "ExpandFireField", "CoopFx_DinFire")
+        comps = byml.loads(ap)["Components"]
+        self.assertEqual(comps["ELinkRef"], field["Components"]["ELinkRef"])
+        for k in ("AIInfoRef", "ChemicalRef", "PhysicsRef", "SensorHitRef", "ShootableRef", "ModelInfoRef"):
+            self.assertNotIn(k, comps)
+        self.assertEqual(comps["ActorLogicNodeRef"], build.FIXED_COMPONENTS["ActorLogicNodeRef"])
+        self.assertEqual(names, ["Actor/CoopFx_DinFire.engine__actor__ActorParam.bgyml",
+                                 "Component/ELink/ExpandFireField.engine__component__ELinkParam.bgyml",
+                                 "Component/LODParam/Default.engine__component__LODParam.bgyml"])
+        self.assertEqual(sorted(sarc.read(pack)), names)
+        row = build.impact_row({"__RowId": "ExpandFireField", "ActorName": "ExpandFireField",
+                                "ELinkUserName": "ExpandFireField", "FmdbName": "x"},
+                               "CoopFx_DinFire", "ExpandFireField", None)
+        self.assertEqual(row["ELinkUserName"], "ExpandFireField")
+        self.assertNotIn("ActorName", row)
+        self.assertEqual(row["__RowId"], "CoopFx_DinFire")
+        with self.assertRaises(build.BuildError):
+            build.build_field_stand_in({"Actor/X.engine__actor__ActorParam.bgyml": byml.dumps({"Components": {}})},
+                                       "X", "CoopFx_X")
 
     def test_effect_stand_in_keeps_the_shootables_xlink_users(self):
         # Issue 166: the hook plays the shootable's hit effect on this copy with the game's own
@@ -1052,11 +1553,13 @@ class BuildPackTest(unittest.TestCase):
             "Component/SLink/Seed.engine__component__SLinkParam.bgyml": byml.dumps({"UserName": "Shootable_DekuSeed"}),
             "Component/XLink/Seed.engine__component__XLinkParam.bgyml": byml.dumps({}),
         }
-        self.assertEqual(build.STAND_IN_XLINK, ("CoopShotFx_Seed", "CoopShotFx_Arrow"))
+        self.assertEqual(build.STAND_IN_XLINK, ("CoopShotFx_Seed", "CoopShotFx_Arrow", "CoopShotTrail_Seed"))
         pack, ap, names = build.build_stand_in(members, "Shootable_DekuSeed", "CoopShotFx_Seed")
         comps = byml.loads(ap)["Components"]
-        for k in ("ModelInfoRef", "ELinkRef", "SLinkRef", "XLinkRef"):
+        for k in ("ModelInfoRef", "ELinkRef", "XLinkRef"):
             self.assertEqual(comps[k], seed["Components"][k])
+        # Its sound user is the shared ReactionHit (the wall-hit sounds), in its own SLink param.
+        self.assertEqual(comps["SLinkRef"], "?" + build.slink_path("CoopShotFx_Seed"))
         for k in ("PhysicsRef", "AIInfoRef", "AttackRef", "ShootableRef", "SensorRef", "LifeRef"):
             self.assertNotIn(k, comps)
         # Nothing that can hit, be hit, sense or move by itself: only the model, the xlink users and
@@ -1066,7 +1569,10 @@ class BuildPackTest(unittest.TestCase):
         files = sarc.read(pack)
         self.assertIn("Component/ELink/Seed.engine__component__ELinkParam.bgyml", files)
         self.assertIn("Component/XLink/Seed.engine__component__XLinkParam.bgyml", files)
+        self.assertEqual(byml.loads(files[build.slink_path("CoopShotFx_Seed")]), {"UserName": "ReactionHit"})
         self.assertFalse([n for n in names if n.startswith("AI/")])
+        self.assertEqual(build.STAND_IN_SLINK_USER, {"CoopShotFx_Seed": "ReactionHit",
+                                                     "CoopShotFx_Arrow": "ReactionHit", "CoopShotTrail_Seed": "ReactionHit"})
         # The plain stand-in of the same shootable is unchanged: the shared XLink param, no users.
         _, plain, _ = build.build_stand_in(members, "Shootable_DekuSeed", "CoopShot_Seed")
         plain = byml.loads(plain)["Components"]
@@ -1076,45 +1582,116 @@ class BuildPackTest(unittest.TestCase):
                       "ELinkUserName": "Shootable_DekuSeed", "SLinkUserName": "Shootable_DekuSeed"}
         row = build.stand_in_row(source_row, "CoopShotFx_Seed")
         self.assertEqual(row["ELinkUserName"], "Shootable_DekuSeed")
-        self.assertEqual(row["SLinkUserName"], "Shootable_DekuSeed")
+        self.assertEqual(row["SLinkUserName"], "ReactionHit")
         self.assertNotIn("ActorName", row)
         self.assertEqual(row["__RowId"], "CoopShotFx_Seed")
         self.assertNotIn("ELinkUserName", build.stand_in_row(source_row, "CoopShot_Seed"))
 
     def test_seed_stand_in_plays_its_tail(self):
-        # Issue 198: with the impacts' AI template the seed stand-in also plays the seed's Tail.
+        # Issue 198 (row 8): with the impacts' AI template the trail stand-in is CoopShotFx_Seed (the seed's
+        # ELink, SLink and XLink, the shared ReactionHit sound user) plus an AI root that plays the seed's Tail.
         from puppet_pack import ainb
         seed = {"Components": {
             "ModelInfoRef": "?Component/ModelInfo/Seed.engine__component__ModelInfo.bgyml",
             "ELinkRef": "?Component/ELink/Seed.engine__component__ELinkParam.bgyml",
+            "SLinkRef": "?Component/SLink/Seed.engine__component__SLinkParam.bgyml",
+            "XLinkRef": "?Component/XLink/Seed.engine__component__XLinkParam.bgyml",
         }}
         members = {
             "Actor/Shootable_DekuSeed.engine__actor__ActorParam.bgyml": byml.dumps(seed),
             "Component/ModelInfo/Seed.engine__component__ModelInfo.bgyml": byml.dumps({"FmdbName": "Seed"}),
         }
-        pack, ap, names = build.build_stand_in(members, "Shootable_DekuSeed", "CoopShot_Seed",
+        self.assertEqual(list(build.STAND_IN_EFFECTS), ["CoopShotTrail_Seed"])
+        pack, ap, names = build.build_stand_in(members, "Shootable_DekuSeed", "CoopShotTrail_Seed",
                                                fake_emit_ainb())
         comps = byml.loads(ap)["Components"]
+        _, fx_ap, _ = build.build_stand_in(members, "Shootable_DekuSeed", "CoopShotFx_Seed", fake_emit_ainb())
+        fx = byml.loads(fx_ap)["Components"]
         self.assertEqual(comps["ModelInfoRef"], seed["Components"]["ModelInfoRef"])
+        self.assertEqual(comps["XLinkRef"], fx["XLinkRef"])
+        self.assertEqual(comps["SLinkRef"], "?" + build.slink_path("CoopShotTrail_Seed"))
         self.assertEqual(comps["ELinkRef"],
-                         "?Component/ELink/CoopShot_Seed.engine__component__ELinkParam.bgyml")
-        self.assertNotIn("SLinkRef", comps)
+                         "?Component/ELink/CoopShotTrail_Seed.engine__component__ELinkParam.bgyml")
         files = sarc.read(pack)
         self.assertEqual(sorted(files), names)
         self.assertEqual(byml.loads(files[comps["ELinkRef"][1:]]), {"UserName": "Shootable_DekuSeed"})
+        self.assertEqual(byml.loads(files[comps["SLinkRef"][1:]]), {"UserName": "ReactionHit"})
         self.assertEqual(byml.loads(files[comps["AIInfoRef"][1:]]),
-                         {"RootAIRef": "Work/AI/Root/CoopShot_Seed.root.ain"})
-        self.assertEqual(ainb.describe(files["AI/CoopShot_Seed.root.ainb"]),
-                         ("OneShotXLinkSearchAndEmit", "Tail", True, False, "CoopShot_Seed.root"))
-        row = build.stand_in_row({"__RowId": "Shootable_DekuSeed", "ELinkUserName": "Shootable_DekuSeed"},
-                                 "CoopShot_Seed", True)
+                         {"RootAIRef": "Work/AI/Root/CoopShotTrail_Seed.root.ain"})
+        root = files["AI/CoopShotTrail_Seed.root.ainb"]
+        self.assertEqual(ainb.describe(root),
+                         ("OneShotXLinkSearchAndEmit", "Tail", True, False, "CoopShotTrail_Seed.root"))
+        flags, at = ainb.root_flags(root)  # the game's root flag on the root node, and only there
+        self.assertEqual([i for i, f in flags.items() if f], [at])
+        row = build.stand_in_row({"__RowId": "Shootable_DekuSeed", "ActorName": "Item_DekuSeed",
+                                  "ELinkUserName": "Shootable_DekuSeed", "SLinkUserName": "Shootable_DekuSeed"},
+                                 "CoopShotTrail_Seed", True)
         self.assertEqual(row["ELinkUserName"], "Shootable_DekuSeed")
-        # Without the template (or for other stand-ins) it stays model-only.
-        _, plain, _ = build.build_stand_in(members, "Shootable_DekuSeed", "CoopShot_Seed")
+        self.assertEqual(row["SLinkUserName"], "ReactionHit")
+        self.assertNotIn("ActorName", row)
+        # The fallbacks stay as they were: no AI on CoopShot_Seed or CoopShotFx_Seed, even with the template.
+        self.assertNotIn("AIInfoRef", fx)
+        _, plain, _ = build.build_stand_in(members, "Shootable_DekuSeed", "CoopShot_Seed", fake_emit_ainb())
+        self.assertNotIn("AIInfoRef", byml.loads(plain)["Components"])
         self.assertNotIn("ELinkRef", byml.loads(plain)["Components"])
         _, arrow, _ = build.build_stand_in(members, "Shootable_DekuSeed", "CoopShot_Arrow", fake_emit_ainb())
         self.assertNotIn("AIInfoRef", byml.loads(arrow)["Components"])
         self.assertNotIn("ELinkUserName", build.stand_in_row({"ELinkUserName": "x"}, "CoopShot_Arrow", True))
+
+    def test_effect_files_have_the_room_of_the_sources_files(self):
+        # forms-pick-342: the trail stand-in's and the impacts' own params were sized as the file and 4 KB (an 84-byte
+        # ELinkParam: 4180, where the game's identical one has 5160); CoopShotTrail_Seed was dropped on every create.
+        # Each param gets the game's entry of the IMPACT_SOURCE file of its kind (the dump romfs' numbers here); the
+        # AI root keeps the template's entry and its bytes.
+        src = "Shootable_ScrubBusinessSees"
+        ap = f"Actor/{src}.engine__actor__ActorParam.bgyml"
+        game = {ap: 9768,
+                f"Component/ELink/{src}.engine__component__ELinkParam.bgyml": 5160,
+                "Component/SLink/Item_DekuNut.engine__component__SLinkParam.bgyml": 5320,
+                f"AI/AIInfo/{src}.engine__actor__AIInfo.bgyml": 5312,
+                build.IMPACT_TEMPLATE: 2200}
+        members = {p: byml.dumps({"Components": {}} if p == ap else {"UserName": "x"}) for p in game}
+        members[build.IMPACT_TEMPLATE] = fake_emit_ainb()
+        t = rstb.Rstb()
+        for p, n in game.items():
+            t.add_new(p, n)
+        want = {"ELink/": 5160, "SLink/": 5320, "AIInfo/": 5312, "Actor/": 9768}
+        for name, elink, slink, key in build.IMPACTS:
+            for path, data in build.impact_files(fake_emit_ainb(), name, elink, slink, key).items():
+                with self.subTest(path=path):
+                    entry = build.effect_entry(t, path, data, members)
+                    if path.endswith(".ainb"):
+                        self.assertEqual(entry, max(2200 + len(data), len(data) + build.PACK_SIZE_MARGIN))
+                    else:
+                        self.assertGreaterEqual(entry, next(n for k, n in want.items() if k in path), path)
+        # (no file of that kind in the source: the file and the margin, as before)
+        self.assertEqual(build.effect_entry(t, "Component/X/Y.z__X.bgyml", b"12", members),
+                         2 + build.PACK_SIZE_MARGIN)
+
+    def test_size_guard_trail_and_impacts(self):
+        # pack-size-guard: every file of the seed trail (CoopShotTrail_Seed) and the impacts (CoopHit_*) with an entry
+        # has the room the game gives its kind (size_guard), with the source's files given game-like entries; one
+        # shrunk to its bytes and 4 KB (their sizing before forms-pick-342) fails.
+        from test_size_guard import assert_guarded, game_like
+        src = build.IMPACT_SOURCE
+        ap = f"Actor/{src}.engine__actor__ActorParam.bgyml"
+        members = {p: byml.dumps({"Components": {}} if p == ap else {"UserName": "x"})
+                   for p in (ap, f"Component/ELink/{src}.engine__component__ELinkParam.bgyml",
+                             "Component/SLink/Item_DekuNut.engine__component__SLinkParam.bgyml",
+                             f"AI/AIInfo/{src}.engine__actor__AIInfo.bgyml")}
+        members[build.IMPACT_TEMPLATE] = fake_emit_ainb()
+        game = {src: members}
+        t = game_like(game)
+        new = {}
+        for name, elink, slink, key in build.IMPACTS:
+            new[name] = build.impact_files(fake_emit_ainb(), name, elink, slink, key)
+        for name, (elink, key) in build.STAND_IN_EFFECTS.items():
+            new[name] = build.effect_files(fake_emit_ainb(), name, elink, None, key)[0]
+        for files in new.values():
+            for path, data in files.items():
+                t.add_new(path, build.effect_entry(t, path, data, members))
+        own = [p for files in new.values() for p in files]
+        self.assertGreaterEqual(assert_guarded(self, game, game_like(game), new, t, want=own), len(own))
 
     def test_impact(self):
         # Issue 166: an impact actor plays one xlink key where a copy lands.
@@ -1315,7 +1892,7 @@ class TunicExtraTest(unittest.TestCase):
         with open(src, encoding="utf-8") as f:
             text = f.read()
         gear = text[text.index("kGear = {"):text.index("};", text.index("kGear = {"))]
-        names = re.findall(r'\{"(Mt_[A-Za-z0-9_.]+)", Format::', gear)
+        names = re.findall(r'\{"((?:Mt|Npc)_[A-Za-z0-9_.]+)", Format::', gear)
         self.assertEqual(tuple(names) + look_metal.TEXTURES, look_live.GEAR)
 
     def test_tunic_names_match_the_module(self):
@@ -1358,6 +1935,52 @@ class TunicExtraTest(unittest.TestCase):
         self.assertEqual(letters, {c: v[0] for c, v in tunic.COLORS.items()})
         boots = re.search(r"kBoots = \{([^}]*)\}", text).group(1)
         self.assertEqual(tuple(re.findall(r'"([^"]+)"', boots)), look_items.BODY_BOOTS)
+
+    def test_body_hair(self):
+        """hair-link: each colour's child model names a hair copy of its own (the child's name has no
+        file: the game's UnifyTex gives it the adult's), as the module names and marks it
+        (hookshot/src/coop_look_parts.cpp ChildHairName, BootsTexels)."""
+        from puppet_pack import look_items, look_live, tunic
+        self.assertIn(look_items.HAIR, look_items.BODY_BOOTS)
+        self.assertIn(look_items.HAIR, look_live.GEAR)
+        self.assertEqual(look_items.child_hair_name("pink"), "Coop_M_Child_Hairs_Alb")
+        self.assertEqual(len(look_items.child_hair_name("pink")), len(look_items.CHILD_HAIR))
+        self.assertEqual(look_items.child_hair_mark("pink"), ord("m"))
+        src = os.path.join(os.path.dirname(__file__), "..", "..", "..", "hookshot", "src", "coop_look_parts.cpp")
+        with open(src, encoding="utf-8") as f:
+            text = f.read()
+        self.assertIn('return std::string("Coop_") + letter + "_Child_Hairs_Alb";', text)
+        self.assertIn("l.letter - 'A' + 'a'", text)   # the lower-case mark
+        # the child's model: its hair renamed only when the pack has the hair copies
+        child = b"\0Mt_Hairs\0Player_Child_Hairs_Alb\0Mt_Leather_Player_Child_Alb\0"
+        self.assertEqual(look_items.body_model_for(child, "red"),
+                         b"\0Mt_Hairs\0Coop_R_Child_Hairs_Alb\0PR_Leather_Player_Child_Alb\0")
+        self.assertEqual(look_items.body_model_for(child, "red", ("Mt_Leather_Player_Child_Alb",)),
+                         b"\0Mt_Hairs\0Player_Child_Hairs_Alb\0PR_Leather_Player_Child_Alb\0")
+        adult = b"\0Mt_Hairs_Player_Adult_Alb\0"
+        self.assertEqual(look_items.body_model_for(adult, "red"), b"\0PR_Hairs_Player_Adult_Alb\0")
+
+    def test_renamed_bntx(self):
+        """hair-link: a one-texture BNTX under a name of another length, laid out as the game's hair
+        texture (dump: _STR at 416, 56 bytes; _DIC's entry bit 1); nothing after the strings moves."""
+        from puppet_pack import look_items, tunic
+        old = look_items.HAIR
+        strs = (b"_STR" + struct.pack("<III", 0x60, 0x60, 0) + struct.pack("<I", 1) + b"\0\0\0\0"
+                + struct.pack("<H", len(old)) + old.encode() + b"\0")
+        strs += b"\0" * (56 - len(strs))
+        data = b"BNTX" + b"\0" * 412 + strs + b"_DIC" + b"\x01\0\0\0" + b"\xff" * 4 + b"tail" * 8
+        out = tunic.renamed_bntx(data, old, "Coop_R_Child_Hairs_Alb")
+        self.assertEqual(len(out), len(data))
+        self.assertEqual(out[:440], data[:440])
+        self.assertEqual(out[440:442], struct.pack("<H", 22))
+        self.assertEqual(out[442:465], b"Coop_R_Child_Hairs_Alb\0")
+        self.assertEqual(out[472:], data[472:])
+        with self.assertRaises(tunic.TunicError):   # another dictionary bit ('a' ends in bit 0)
+            tunic.renamed_bntx(data, old, "Coop_R_Child_Hairs_Ala")
+        with self.assertRaises(tunic.TunicError):   # too long for the section
+            tunic.renamed_bntx(data, old, "Coop_R_Child_Hairs_Alb_and_more_b")
+        with self.assertRaises(tunic.TunicError):   # not its name
+            tunic.renamed_bntx(data, "Mt_Other", "Coop_R_Child_Hairs_Alb")
 
     def test_names(self):
         from puppet_pack import tunic_extra as te
@@ -1519,6 +2142,17 @@ class TunicTest(unittest.TestCase):
             self.assertTrue(tunic.tile_name(c).endswith("_Alb"))
 
 
+def pvp_body_files(actor):
+    """A _Pvp copy's body files in its manifest: body_paths and (row 383) its own target sensor and collection
+    (native_copy.pvp_targets: `<actor>_Tgt_<the player's file>`), cut from the test romfs' player files."""
+    own = build.native_copy._own_path
+    tgt = f"{actor}_{build.native_copy.PVP_TGT_INFIX}"
+    return sorted([*build.body_paths(actor),
+                   own("Phive/RigidBodySensorParam/Player_Tgt_Body.phive__RigidBodySensorParam.bgyml", tgt),
+                   own("Phive/ContactCollectionSensorParam/PlayerReceipt.phive__ContactCollectionSensorParam.bgyml",
+                       tgt)])
+
+
 class FullBuildTest(unittest.TestCase):
     """The whole tool on a made-up romfs with made-up dictionaries."""
 
@@ -1614,7 +2248,9 @@ class FullBuildTest(unittest.TestCase):
             t.set(anim, anim_entry)
             self.write("System/Resource/ResourceSizeTable.Product.999.Test.rsizetable.zs", plain.compress(t.dumps()))
         self.write(f"Pack/Actor/{item}.pack.zs", plain.compress(sarc.write(members)))
-        model = b"FRES" + bytes(12) + b"\x1b\x00Mt_Weapon_Shield_Hylian_Alb\x00" + f"{item}\x00".encode()
+        # (its strings as the game's: a u16 length, the name, a NUL; the model's name, then the file's)
+        model = (b"FRES" + bytes(12) + b"\x1b\x00Mt_Weapon_Shield_Hylian_Alb\x00" + struct.pack("<H", len(item)) +
+                 f"{item}\x00".encode() + struct.pack("<H", 2 * len(item) + 1) + f"{item}.{item}\x00".encode())
         self.write(f"Model/{item}.{item}.bfres.zs", plain.compress(model))
         tex = fake_bntx("Mt_Weapon_Shield_Hylian_Alb", [bc1_block(1, 2)], fmt=0x1A)
         self.write("Tex/Mt_Weapon_Shield_Hylian_Alb.bntx.zs", plain.compress(tex))
@@ -1634,11 +2270,10 @@ class FullBuildTest(unittest.TestCase):
         item, model, tex = self.add_hylian_shield()
         mod = os.path.join(self.dir, "mod")
         said = []
-        m = build.build(self.romfs, mod, log=said.append, tunics=("red",), look_slots=2)
+        m = build.build(self.romfs, mod, log=said.append, tunics=("red",), look_copies=4)
         d = zs.Dicts.from_romfs(self.romfs)
         out = os.path.join(mod, "romfs")
         self.assertIsNotNone(m["look_items"], said)
-        self.assertEqual(m["look_items"]["slots"], 2)
         self.assertEqual(m["look_items"]["actors"], [item])
         self.assertTrue(any("Weapon_Shield_Mirror" in line for line in said))   # not in this romfs: said
         rows = {r["__RowId"]: r for r in byml.loads(d.decompress(build.read(
@@ -1670,7 +2305,7 @@ class FullBuildTest(unittest.TestCase):
             for f in (f"Pack/Actor/{actor}.pack", f"Actor/{actor}.engine__actor__ActorParam.bgyml",
                       f"Model/{actor}.{item}.bfres", f"Tex/{name}.bntx"):
                 self.assertGreater(t.get(f) or 0, 0, f)
-        self.assertEqual(m["look_items"]["copies"], 4)   # two per slot
+        self.assertEqual(m["look_items"]["copies"], 4)   # the pool asked for
         # (row 198) and one more, the neutral copy: the game's colours, marked with its number, never painted
         self.assertEqual(m["look_items"]["neutral"], 5)
         name = look_items.tex_name("Mt_Weapon_Shield_Hylian_Alb", 5)
@@ -1685,7 +2320,7 @@ class FullBuildTest(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(out, f"Pack/Actor/{item}.pack.zs")))
         self.assertFalse(os.path.exists(os.path.join(out, "Tex/Mt_Weapon_Shield_Hylian_Alb.bntx.zs")))
         # None asked for: none made.
-        m = build.build(self.romfs, os.path.join(self.dir, "mod0"), log=lambda *_: None, tunics=("red",), look_slots=0)
+        m = build.build(self.romfs, os.path.join(self.dir, "mod0"), log=lambda *_: None, tunics=("red",), look_copies=0)
         self.assertIsNone(m["look_items"])
 
     def test_blade_copies(self):
@@ -1729,7 +2364,7 @@ class FullBuildTest(unittest.TestCase):
                    plain.compress(byml.dumps([{"__RowId": r["__RowId"]} for r in ai])))
         mod = os.path.join(self.dir, "modb")
         said = []
-        m = build.build(self.romfs, mod, log=said.append, tunics=(), look_slots=0, blade_copies=3)
+        m = build.build(self.romfs, mod, log=said.append, tunics=(), look_copies=0, blade_copies=3)
         out = os.path.join(mod, "romfs")
         self.assertIsNone(m["look_items"])
         self.assertEqual(m["blade_items"]["copies"], 3, said)
@@ -1779,6 +2414,31 @@ class FullBuildTest(unittest.TestCase):
             self.assertFalse(os.path.exists(os.path.join(out, f"Pack/Actor/{none}_Blade1.pack.zs")), none)
         m = build.build(self.romfs, os.path.join(self.dir, "modb0"), log=lambda *_: None, tunics=(), blade_copies=0)
         self.assertIsNone(m["blade_items"])
+
+    def test_navi_copies_name_navis_own_as(self):
+        # Row 316 (Status_Red): the fairy copies (Dm_Npc_Navi_Look<k>) name Navi's own AS file (its Mat_Status_Red
+        # command), the game's own Dm_Npc_Navi file has none; every other item keeps its own ASRef.
+        from puppet_pack import look_items
+        mi = "Component/ModelInfo/{}.engine__component__ModelInfo.bgyml"
+
+        def members_of(item):
+            return {
+                f"Actor/{item}.engine__actor__ActorParam.bgyml": byml.dumps(
+                    {"$parent": "Work/Actor/Dm_Npc_Base.engine__actor__ActorParam.gyml",
+                     "Components": {"ModelInfoRef": "?" + mi.format(item), "ASRef": f"?AS/{item}.root.asb"}}),
+                mi.format(item): byml.dumps({"FmdbName": item, "ModelProjectName": "Npc_Navi",
+                                             "ModelVariationAnims": [{"Fmab": "Npc_Navi_Color.fmab", "Frame": 0.0}]}),
+            }
+
+        self.assertIn(look_items.NAVI_ITEM, look_items.ITEMS)
+        for slot in (1, 5):
+            _, ap, _ = look_items.copy_pack(members_of("Dm_Npc_Navi"), "Dm_Npc_Navi", slot)
+            comps = byml.loads(ap)["Components"]
+            self.assertEqual(comps["ASRef"], "?AS/Npc_Navi.root.asb")
+            self.assertEqual(comps["ModelInfoRef"], "?" + mi.format(f"Dm_Npc_Navi_Look{slot}"))
+        other = "Armor_Adult_Zora"
+        _, ap, _ = look_items.copy_pack(members_of(other), other, 1)
+        self.assertEqual(byml.loads(ap)["Components"]["ASRef"], f"?AS/{other}.root.asb")
 
     def test_look_copy_keeps_the_whole_model_info(self):
         # held-piece: a copy's ModelInfo is the item's own with only the model project renamed,
@@ -1849,7 +2509,7 @@ class FullBuildTest(unittest.TestCase):
         item, _, _ = self.add_hylian_shield(anim_entry=5344)
         mod = os.path.join(self.dir, "mod")
         said = []
-        m = build.build(self.romfs, mod, log=said.append, tunics=("red",), look_slots=2)
+        m = build.build(self.romfs, mod, log=said.append, tunics=("red",), look_copies=4)
         self.assertIsNotNone(m["look_items"], said)
         d = zs.Dicts.from_romfs(self.romfs)
         out = os.path.join(mod, "romfs")
@@ -1866,6 +2526,175 @@ class FullBuildTest(unittest.TestCase):
             comps = byml.loads(files[look_items.actor_param_path(actor)])["Components"]
             self.assertEqual(comps["AnimationRef"], item_ref, actor)
             self.assertNotIn(b"IsRetarget", b"".join(v for n, v in files.items() if "AnimationParam" in n), actor)
+
+    def test_animated_look_copy_keeps_the_model_project(self):
+        # Row 320 (the row 184 back-hang, seen as "a Deku Shield": the child's Hylian Shield copy hung turned on a
+        # puppet's back, its wooden back face out): the game plays an item's clips on the model project they were
+        # made for, and a retargeted copy is refused (row 198). So a copy of an item whose AnimationParam names
+        # resources keeps the item's model project, with a model of its own in it (as the game's own doors and
+        # masks): FmdbName `L<k>_` + the item's [3:], as long, the same dictionary bit; the model's name and file
+        # name changed to it, its gear textures the slot's as before. The AnimationParam stays the item's.
+        from puppet_pack import look_items, tunic, zs
+        item, model, _ = self.add_hylian_shield(anim_entry=5344)
+        mod = os.path.join(self.dir, "mod")
+        said = []
+        m = build.build(self.romfs, mod, log=said.append, tunics=("red",), look_copies=4)
+        self.assertEqual(m["look_items"]["actors"], [item], said)
+        d = zs.Dicts.from_romfs(self.romfs)
+        out = os.path.join(mod, "romfs")
+        rows = {r["__RowId"]: r for r in byml.loads(d.decompress(build.read(
+            os.path.join(out, "RSDB/ActorInfo.Product.999.rstbl.byml.zs"))))}
+        t = rstb.Rstb.loads(d.decompress(build.read(os.path.join(
+            out, "System/Resource/ResourceSizeTable.Product.999.Test.rsizetable.zs"))))
+        game = sarc.read(d.decompress(build.read(os.path.join(self.romfs, f"Pack/Actor/{item}.pack.zs"))))
+        item_ref = byml.loads(game[look_items.actor_param_path(item)])["Components"]["AnimationRef"]
+        self.assertEqual(m["look_items"]["twins"], [item])
+        for k in range(1, m["look_items"]["neutral"] + 1):
+            # The 0.12.0 copy, as it was (the fallback): its own project, the item's FmdbName.
+            plain_copy = look_items.actor_name(item, k)
+            self.assertEqual((rows[plain_copy]["ModelProjectName"], rows[plain_copy]["FmdbName"]), (plain_copy, item))
+            files = sarc.read(d.decompress(build.read(os.path.join(out, f"Pack/Actor/{plain_copy}.pack.zs"))))
+            comps = byml.loads(files[look_items.actor_param_path(plain_copy)])["Components"]
+            self.assertEqual(byml.loads(files[comps["ModelInfoRef"][1:]]), {"FmdbName": item, "ModelProjectName": plain_copy})
+            got = d.decompress(build.read(os.path.join(out, f"Model/{plain_copy}.{item}.bfres.zs")))
+            self.assertEqual(got, model.replace(b"Mt_Weapon_Shield_Hylian_Alb\x00", f"C{k}_Weapon_Shield_Hylian_Alb\x00".encode()))
+            # Its twin in the item's own project.
+            actor = look_items.twin_name(plain_copy)
+            self.assertEqual(actor, f"{item}_Look{k}_A")
+            fm = f"L{k}_pon_Shield_Hylian"
+            self.assertEqual(look_items.copy_fmdb(item, look_items.look_tag(k)), fm)
+            self.assertEqual((len(fm), tunic._dict_bit(fm)), (len(item), tunic._dict_bit(item)))
+            self.assertEqual(rows[actor]["ModelProjectName"], item)   # the item's: its clips play on it
+            self.assertEqual(rows[actor]["FmdbName"], fm)
+            self.assertEqual(rows[actor]["ActorName"], actor)
+            files = sarc.read(d.decompress(build.read(os.path.join(out, f"Pack/Actor/{actor}.pack.zs"))))
+            comps = byml.loads(files[look_items.actor_param_path(actor)])["Components"]
+            self.assertEqual(byml.loads(files[comps["ModelInfoRef"][1:]]), {"FmdbName": fm, "ModelProjectName": item})
+            self.assertEqual(comps["AnimationRef"], item_ref)
+            self.assertNotIn(look_items.animation_param_path(actor), files)
+            m_rel = f"Model/{item}.{fm}.bfres"
+            got = d.decompress(build.read(os.path.join(out, m_rel + ".zs")))
+            self.assertEqual(len(got), len(model))
+            self.assertIn(struct.pack("<H", len(fm)) + fm.encode() + b"\x00", got)            # the model's name
+            self.assertIn(f"{item}.{fm}\x00".encode(), got)                                   # the file's
+            self.assertNotIn(struct.pack("<H", len(item)) + f"{item}\x00".encode(), got)
+            self.assertIn(f"C{k}_Weapon_Shield_Hylian_Alb\x00".encode(), got)                  # the slot's texture
+            self.assertIn(m_rel + ".zs", m["look_items"]["files"])
+            self.assertGreater(t.get(m_rel) or 0, 0)
+            self.assertFalse(os.path.exists(os.path.join(out, f"Model/{actor}.{item}.bfres.zs")))   # no own project
+            self.assertIn(f"Pack/Actor/{actor}.pack.zs", m["look_items"]["files"])
+        # The game's own model and pack are not in the pack.
+        self.assertFalse(os.path.exists(os.path.join(out, f"Model/{item}.{item}.bfres.zs")))
+        self.assertFalse(os.path.exists(os.path.join(out, f"Pack/Actor/{item}.pack.zs")))
+        # A model whose name is not there once: no twins (said); its 0.12.0 copies are made all the same.
+        self.write(f"Model/{item}.{item}.bfres.zs", zstandard.ZstdCompressor().compress(b"FRES" + bytes(12)))
+        said = []
+        out2 = os.path.join(self.dir, "mod2")
+        m = build.build(self.romfs, out2, log=said.append, tunics=("red",), look_copies=4)
+        self.assertEqual((m["look_items"]["actors"], m["look_items"]["twins"]), ([item], []))
+        self.assertTrue(any(item in line and "no twins" in line for line in said), said)
+        self.assertTrue(os.path.exists(os.path.join(out2, "romfs", f"Pack/Actor/{item}_Look1.pack.zs")))
+        self.assertFalse(os.path.exists(os.path.join(out2, "romfs", f"Pack/Actor/{item}_Look1_A.pack.zs")))
+
+    def test_animated_blade_copies_keep_the_model_project(self):
+        # Row 320, the wearer copies the same way: a held item whose AnimationParam names resources (the Deku Stick,
+        # the bottles, the fishing rod) keeps its model project; one model per number in it (`B<letter>_`), shared
+        # by the items on that model.
+        from puppet_pack import look_items, zs
+        plain = zstandard.ZstdCompressor()
+        d = zs.Dicts.from_romfs(self.romfs)
+        ai = byml.loads(d.decompress(build.read(os.path.join(self.romfs, "RSDB/ActorInfo.Product.999.rstbl.byml.zs"))))
+        project = "Item_DekuStick"
+        an = "Component/AnimationParam/Item_DekuStick.engine__component__AnimationParam.bgyml"
+        for name in ("Weapon_DekuStick", "Weapon_DekuStickTwin"):
+            info = f"Component/ModelInfo/{name}.engine__component__ModelInfo.bgyml"
+            members = {info: byml.dumps({"FmdbName": project, "ModelProjectName": project}),
+                       an: byml.dumps({"AnimationResources": [{"ModelProjectName": "Item_DekuStick_Animation"}]}),
+                       f"Actor/{name}.engine__actor__ActorParam.bgyml": byml.dumps(
+                           {"Components": {"WeaponRef": "?W", "ModelInfoRef": "?" + info, "AnimationRef": "?" + an}})}
+            self.write(f"Pack/Actor/{name}.pack.zs", plain.compress(sarc.write(members)))
+            ai.append({"__RowId": name, "ActorName": name, "FmdbName": project, "ModelProjectName": project})
+        model = b"FRES" + bytes(12) + struct.pack("<H", len(project)) + f"{project}\x00".encode()
+        self.write(f"Model/{project}.{project}.bfres.zs", plain.compress(model))
+        self.write(f"Model/{project}.{project}_Small.bfres.zs", plain.compress(model))   # (not its ModelInfo's)
+        self.write("RSDB/ActorInfo.Product.999.rstbl.byml.zs", plain.compress(byml.dumps(ai)))
+        self.write("RSDB/GameActorInfo.Product.999.rstbl.byml.zs",
+                   plain.compress(byml.dumps([{"__RowId": r["__RowId"]} for r in ai])))
+        mod = os.path.join(self.dir, "modd")
+        said = []
+        m = build.build(self.romfs, mod, log=said.append, tunics=(), look_copies=0, blade_copies=2)
+        out = os.path.join(mod, "romfs")
+        self.assertEqual(m["blade_items"]["actors"], ["Weapon_DekuStick", "Weapon_DekuStickTwin"], said)
+        rows = {r["__RowId"]: r for r in byml.loads(d.decompress(build.read(
+            os.path.join(out, "RSDB/ActorInfo.Product.999.rstbl.byml.zs"))))}
+        self.assertEqual(m["blade_items"]["twins"], ["Weapon_DekuStick", "Weapon_DekuStickTwin"])
+        self.assertEqual(sorted(f for f in m["blade_items"]["files"] if f.startswith("Model/")),
+                         [f"Model/{project}.Ba_m_DekuStick.bfres.zs", f"Model/{project}.Bb_m_DekuStick.bfres.zs",
+                          f"Model/{project}_Blade1.{project}.bfres.zs", f"Model/{project}_Blade1.{project}_Small.bfres.zs",
+                          f"Model/{project}_Blade2.{project}.bfres.zs", f"Model/{project}_Blade2.{project}_Small.bfres.zs"])
+        for n, fm in ((1, "Ba_m_DekuStick"), (2, "Bb_m_DekuStick")):
+            for name in ("Weapon_DekuStick", "Weapon_DekuStickTwin"):
+                plain_copy = look_items.blade_name(name, n)   # (0.12.0's, the fallback)
+                self.assertEqual((rows[plain_copy]["ModelProjectName"], rows[plain_copy]["FmdbName"]),
+                                 (f"{project}_Blade{n}", project))
+                actor = look_items.twin_name(plain_copy)
+                self.assertEqual((rows[actor]["ModelProjectName"], rows[actor]["FmdbName"]), (project, fm))
+                files = sarc.read(d.decompress(build.read(os.path.join(out, f"Pack/Actor/{actor}.pack.zs"))))
+                comps = byml.loads(files[f"Actor/{actor}.engine__actor__ActorParam.bgyml"])["Components"]
+                self.assertEqual(byml.loads(files[comps["ModelInfoRef"][1:]]), {"FmdbName": fm, "ModelProjectName": project})
+                self.assertEqual(comps["AnimationRef"], "?" + an)
+            got = d.decompress(build.read(os.path.join(out, f"Model/{project}.{fm}.bfres.zs")))
+            self.assertIn(struct.pack("<H", len(fm)) + f"{fm}\x00".encode(), got)
+            self.assertEqual(d.decompress(build.read(os.path.join(out, f"Model/{project}_Blade{n}.{project}.bfres.zs"))),
+                             model)   # (0.12.0's: the game's bytes)
+
+    def test_copy_fmdb_names(self):
+        # Row 320: a copy's FmdbName in the item's project, and what is refused rather than guessed.
+        from puppet_pack import look_items
+        self.assertEqual(look_items.copy_fmdb("Item_DekuStick", look_items.blade_tag(1)), "Ba_m_DekuStick")
+        self.assertEqual(look_items.copy_fmdb("Armor_Adult_Goron", look_items.look_tag(9)), "L9_or_Adult_Goron")
+        self.assertEqual(look_items.blade_tag(16), "Bp")
+        # G5 (0.13.0): the pool's 15 copies and the neutral 16th, one character each (CoopLookParts::kCopyChars).
+        self.assertEqual(look_items.COPIES, 15)
+        self.assertEqual(len(look_items.COPY_CHARS), look_items.COPIES + 1)
+        self.assertEqual(look_items.look_tag(10), "La")
+        self.assertEqual(look_items.look_tag(16), "Lg")
+        self.assertEqual(look_items.tex_name("Mt_Weapon_Shield_Hylian_Alb", 15), "Cf_Weapon_Shield_Hylian_Alb")
+        self.assertEqual(look_items.tex_name("Npc_Navi_Body_Alb", 12), "Ccn_Navi_Body_Alb")
+        names = {look_items.tex_name("Mt_Weapon_Shield_Hylian_Alb", k) for k in range(1, 17)}
+        self.assertEqual(len(names), 16)
+        self.assertEqual({len(n) for n in names}, {len("Mt_Weapon_Shield_Hylian_Alb")})   # as long
+        self.assertEqual(look_items.copy_fmdb("Armor_Adult_Goron", look_items.look_tag(13)), "Ld_or_Adult_Goron")
+        with self.assertRaises(look_items.TunicError):
+            look_items.tex_name("Mt_Weapon_Shield_Hylian_Alb", 17)
+        for bad in (lambda: look_items.copy_fmdb("Abc", "L1"), lambda: look_items.copy_fmdb("Abcd", "L"),
+                    lambda: look_items.copy_fmdb("L1_x", "L1"), lambda: look_items.look_tag(17), lambda: look_items.look_tag(0),
+                    lambda: look_items.blade_tag(17)):
+            with self.assertRaises(look_items.TunicError):
+                bad()
+        # The model's name must be there exactly once (u16 length + name + NUL); the file's name is changed with it.
+        model = b"FRES" + struct.pack("<H", 6) + b"Item_A\x00" + struct.pack("<H", 13) + b"Item_A.Item_A\x00"
+        got = look_items.model_in_project(model, "Item_A", "Item_A", "Bc")
+        self.assertEqual(got, b"FRES" + struct.pack("<H", 6) + b"Bc_m_A\x00" + struct.pack("<H", 13) + b"Item_A.Bc_m_A\x00")
+        for bad in (b"FRES", model + struct.pack("<H", 6) + b"Item_A\x00"):
+            with self.assertRaises(look_items.TunicError):
+                look_items.model_in_project(bad, "Item_A", "Item_A", "Bc")
+
+    def test_animated_items_keep_project_only_with_resources(self):
+        from puppet_pack import look_items
+        ap = "Actor/{}.engine__actor__ActorParam.bgyml"
+        an = "Component/AnimationParam/{}.engine__component__AnimationParam.bgyml"
+
+        def members(res):
+            m = {ap.format("X"): byml.dumps({"Components": {"AnimationRef": "?" + an.format("X")}})}
+            m[an.format("X")] = byml.dumps({"AnimationResources": res} if res is not None else {})
+            return m
+        self.assertTrue(look_items.keeps_project(members([{"ModelProjectName": "X_Animation"}]), "X"))
+        self.assertFalse(look_items.keeps_project(members([]), "X"))      # the swords' (no clips of their own)
+        self.assertFalse(look_items.keeps_project(members(None), "X"))
+        self.assertFalse(look_items.keeps_project({ap.format("X"): byml.dumps({"Components": {}})}, "X"))
+        self.retarget_on()   # (row 184's switch: the retargeted param instead)
+        self.assertFalse(look_items.keeps_project(members([{"ModelProjectName": "X_Animation"}]), "X"))
 
     def test_look_copy_retargets_its_animations(self):
         # Row 184: a copy names a model project of its own, so the item's animation project plays on it
@@ -1964,7 +2793,7 @@ class FullBuildTest(unittest.TestCase):
         item, _, _ = self.add_hylian_shield(anim_entry=5344)
         mod = os.path.join(self.dir, "mod")
         said = []
-        m = build.build(self.romfs, mod, log=said.append, tunics=("red",), look_slots=2)
+        m = build.build(self.romfs, mod, log=said.append, tunics=("red",), look_copies=4)
         self.assertIsNotNone(m["look_items"], said)
         d = zs.Dicts.from_romfs(self.romfs)
         out = os.path.join(mod, "romfs")
@@ -2001,6 +2830,43 @@ class FullBuildTest(unittest.TestCase):
         with self.assertRaises(look_items.TunicError):
             look_items.tex_name("Angin_Tile_A_Alb", 1)
         self.assertEqual(look_items.actor_name("Armor_Adult_Zora", 2), "Armor_Adult_Zora_Look2")
+        # Row 316: Navi's own textures (Npc_ -> C<k>n_, the module's SlotName) and the fairy's copies.
+        self.assertEqual(look_items.tex_name("Npc_Navi_Wings_Alb.00", 2), "C2n_Navi_Wings_Alb.00")
+        self.assertEqual(look_items.tex_name("Mt_Hair_Dm_Npc_Navi_Alb", 9), "C9_Hair_Dm_Npc_Navi_Alb")
+        self.assertIn("Dm_Npc_Navi", look_items.ITEMS)
+        for g in ("Npc_Navi_Body_Alb.00", "Npc_Navi_Wings_Emc.01", "Mt_Hair_Dm_Npc_Navi_Alb"):
+            self.assertIn(g, look_live.GEAR)
+
+    def test_build_liftable_auto_without_ruto(self):
+        # Row 317: the kit's pack asks for liftable="auto" (--puppet-liftable=auto): a romfs without Ruto's pack makes
+        # the pack without lifting (a note), never a failed pack; --puppet-liftable alone stays strict.
+        said = []
+        m = build.build(self.romfs, os.path.join(self.dir, "mod-auto"), log=said.append, liftable="auto")
+        self.assertNotIn("liftable", m)
+        self.assertTrue(any("--puppet-liftable auto" in s and "no lifting" in s for s in said), said)
+        with self.assertRaises(build.BuildError):
+            build.build(self.romfs, os.path.join(self.dir, "mod-strict"), log=lambda *_: None, liftable=True)
+
+    def test_build_cloth_falls_back(self):
+        # Row 313: cloth is on by default; a puppet whose cloth cannot be made is built without it (a note), never a
+        # failed pack (a failed pack shows no other player at all).
+        from unittest import mock
+        real = build.puppet_cloth
+
+        def no_cloth(members, player_components, actor, *a, **k):
+            if actor == "CoopPuppet_Adult":
+                raise build.BuildError("no cloth key")
+            return real(members, player_components, actor, *a, **k)
+        said = []
+        with mock.patch.object(build, "puppet_cloth", no_cloth):
+            build.build(self.romfs, os.path.join(self.dir, "mod-cloth"), log=said.append)
+        self.assertTrue(any("note: cloth: CoopPuppet_Adult" in s and "no cloth physics" in s for s in said), said)
+        self.assertFalse(any("note: cloth: CoopPuppet_Child:" in s for s in said), said)
+
+    def test_cloth_default_on(self):
+        # Row 313 DONE MEANS ON: build() and the command line make cloth unless --no-cloth is given.
+        import inspect
+        self.assertTrue(inspect.signature(build.build).parameters["cloth"].default)
 
     def test_build(self):
         from puppet_pack import zs
@@ -2142,11 +3008,11 @@ class FullBuildTest(unittest.TestCase):
         self.assertLess(child["size"], 5584 + 0x200)
 
     def test_main_no_seed_trail(self):
-        # Issue 198: the stand-ins are model-only by default (the game dropped every create of the
-        # seed copy with its Tail); --seed-trail asks for the trail, --no-seed-trail still works.
+        # Issue 198 (row 8): the seed trail stand-in is in the pack by default; --no-seed-trail leaves it
+        # out, --seed-trail (the default now) still works.
         from unittest import mock
         mod = os.path.join(self.dir, "mod7")
-        for extra, want in (([], False), (["--no-seed-trail"], False), (["--seed-trail"], True),
+        for extra, want in (([], True), (["--no-seed-trail"], False), (["--seed-trail"], True),
                             (["--seed-trail", "--no-seed-trail"], False)):
             with mock.patch.object(build, "build", return_value={}) as b:
                 build.main(["--romfs", self.romfs, "--mod-dir", mod, "--any-version"] + extra)
@@ -2235,7 +3101,7 @@ class FullBuildTest(unittest.TestCase):
         d = zs.Dicts.from_romfs(self.romfs)
         self.assertEqual(build.guard_scenes(self.romfs, d), {"Castle": ["Npc_Guard"]})
         mod = os.path.join(self.dir, "mod_quiet")
-        m = build.build(self.romfs, mod, log=lambda *_: None, tunics=("red",), look_slots=0, perception=True)
+        m = build.build(self.romfs, mod, log=lambda *_: None, tunics=("red",), look_copies=0, perception=True)
         self.assertTrue(m["perception"])
         self.assertEqual(m["quiet_scenes"], ["Castle"])
         self.assertEqual(m["guards"], {"Castle": ["Npc_Guard"]})
@@ -2250,8 +3116,11 @@ class FullBuildTest(unittest.TestCase):
             self.assertEqual(made[quiet]["tunic"], made[loud]["tunic"])
             files = sarc.read(d.decompress(build.read(os.path.join(mod, "romfs", made[quiet]["pack"]))))
             comps = byml.loads(files[build.actor_param_path(quiet)])["Components"]
-            for k in ("AffiliationRef", "PerceptionEmitterRef", "PhysicsRef"):
+            for k in ("AffiliationRef", "PerceptionEmitterRef"):
                 self.assertNotIn(k, comps)
+            # The quiet copy's Physics is the cloth alone (row 313).
+            self.assertEqual(comps["PhysicsRef"], "?" + build.cloth_paths(quiet)[0])
+            self.assertEqual(sorted(byml.loads(files[build.cloth_paths(quiet)[1]])), sorted(build.CLOTH_KEYS))
             loud_comps = byml.loads(sarc.read(d.decompress(build.read(os.path.join(
                 mod, "romfs", made[loud]["pack"]))))[build.actor_param_path(loud)])["Components"]
             self.assertIn("PerceptionEmitterRef", loud_comps)
@@ -2264,7 +3133,7 @@ class FullBuildTest(unittest.TestCase):
         m = build.build(self.romfs, os.path.join(self.dir, "mod_loud"), log=lambda *_: None, perception=False)
         self.assertFalse(m["perception"])
         # On by default since the lane proof (perception-on-a): the default pack is the perceived one with quiet copies.
-        d = build.build(self.romfs, os.path.join(self.dir, "mod_default"), log=lambda *_: None, look_slots=0)
+        d = build.build(self.romfs, os.path.join(self.dir, "mod_default"), log=lambda *_: None, look_copies=0)
         self.assertTrue(d["perception"])
         self.assertEqual(d["quiet_scenes"], ["Castle"])
         self.assertEqual(m["quiet_scenes"], [])
@@ -2278,15 +3147,61 @@ class FullBuildTest(unittest.TestCase):
             self.write(f"Pack/Actor/Player_{v}.pack.zs", zstandard.ZstdCompressor(dict_data=pack_dict).compress(
                 sarc.write(with_body(fake_player_pack(v)))))
         self.add_perception_and_guards()
-        m = build.build(self.romfs, os.path.join(self.dir, "mod_body"), log=lambda *_: None, look_slots=0, body=True)
+        m = build.build(self.romfs, os.path.join(self.dir, "mod_body"), log=lambda *_: None, look_copies=0, body=True)
         self.assertTrue(m["body"])
         self.assertTrue(m["actors"])
         for a in m["actors"]:
             self.assertEqual(sorted(a["body"]), sorted(build.body_paths(a["actor"])), a["actor"])
             self.assertTrue(all(size >= build.PACK_SIZE_MARGIN for size in a["body"].values()))
-        d = build.build(self.romfs, os.path.join(self.dir, "mod_nobody"), log=lambda *_: None, look_slots=0)
+        d = build.build(self.romfs, os.path.join(self.dir, "mod_nobody"), log=lambda *_: None, look_copies=0)
         self.assertFalse(d["body"])
         self.assertFalse([a for a in d["actors"] if a["body"]])
+
+    def test_size_guard_every_new_pack(self):
+        # pack-size-guard: the whole tool on this romfs, its game files given game-like size-table entries: every
+        # file of every pack actor it adds (puppets and their quiet and PvP twins, colour puppets, gear-colour copies
+        # ...) with an entry has the room the game gives its kind (size_guard); one shrunk to its bytes and 4 KB fails.
+        # (The gear copies' ModelInfo, renamed '<item>_LookN' and longer than the item's, had the item's entry alone.)
+        from puppet_pack import zs
+        from test_size_guard import assert_guarded, game_like
+        zsdic = sarc.read(zstandard.ZstdDecompressor().decompressobj().decompress(self.dicts_raw))
+        z = zstandard.ZstdCompressor(dict_data=zstandard.ZstdCompressionDict(zsdic["pack.zsdic"]))
+        for v in ("Child", "Adult"):
+            self.write(f"Pack/Actor/Player_{v}.pack.zs", z.compress(sarc.write(with_pvp(fake_player_pack(v), v))))
+        self.add_perception_and_guards()
+        self.write(f"Pack/Actor/{build.ATTENTION_SOURCE}.pack.zs", z.compress(sarc.write(fake_attention_pack())))
+        self.add_hylian_shield()
+        d = zs.Dicts.from_romfs(self.romfs)
+        actor_dir = os.path.join(self.romfs, "Pack", "Actor")
+        game = {f[:-len(".pack.zs")]: sarc.read(d.decompress(build.read(os.path.join(actor_dir, f))))
+                for f in os.listdir(actor_dir)}
+        rs = "System/Resource/ResourceSizeTable.Product.999.Test.rsizetable.zs"
+        game_table = game_like(game, rstb.Rstb.loads(d.decompress(build.read(os.path.join(self.romfs, rs)))))
+        self.write(rs, zstandard.ZstdCompressor().compress(game_table.dumps()))
+        mod = os.path.join(self.dir, "mod_guard")
+        build.build(self.romfs, mod, log=lambda *_: None, tunics=("red", "blue"), look_copies=2, pvp=True)
+        out = os.path.join(mod, "romfs", "Pack", "Actor")
+        new = {f[:-len(".pack.zs")]: sarc.read(d.decompress(build.read(os.path.join(out, f))))
+               for f in os.listdir(out) if f[:-len(".pack.zs")] not in game}
+        families = {n.split("_")[0] + ("_Look" if "_Look" in n else "") for n in new}
+        self.assertTrue({"CoopPuppet", "Weapon_Look"} <= families, sorted(new))
+        self.assertTrue(any(n.endswith(build.PVP_SUFFIX) for n in new), sorted(new))
+        table = rstb.Rstb.loads(d.decompress(build.read(os.path.join(mod, "romfs", rs))))
+        self.assertGreater(assert_guarded(self, game, game_table, new, table), len(new))
+
+    def test_build_body_auto(self):
+        # Row 317: the kit asks for body="auto" (--puppet-body=auto): a player file without the body's pieces (this
+        # romfs: no PhysicsRef) makes the pack with no body and no lift on that puppet (a note), never a failed pack;
+        # --puppet-body alone stays strict.
+        said = []
+        m = build.build(self.romfs, os.path.join(self.dir, "mod_body_auto"), log=said.append, look_copies=0, body="auto")
+        self.assertFalse(m["body"])
+        self.assertFalse([a for a in m["actors"] if a["body"]])
+        self.assertNotIn("liftable", m)
+        self.assertTrue(any("--puppet-body auto" in s and "no body and is not liftable" in s for s in said), said)
+        with self.assertRaises(build.BuildError):
+            build.build(self.romfs, os.path.join(self.dir, "mod_body_strict"), log=lambda *_: None, look_copies=0,
+                        body=True)
 
     def test_build_pvp(self):
         # --puppet-pvp: every puppet (and its quiet copy) has a _Pvp twin, each of its files in the size table.
@@ -2296,10 +3211,10 @@ class FullBuildTest(unittest.TestCase):
             self.write(f"Pack/Actor/Player_{v}.pack.zs", z.compress(sarc.write(with_pvp(fake_player_pack(v), v))))
         self.add_perception_and_guards()
         with self.assertRaises(build.BuildError):  # no ATTENTION_SOURCE pack
-            build.build(self.romfs, os.path.join(self.dir, "mod_nopvp_src"), log=lambda *_: None, look_slots=0,
+            build.build(self.romfs, os.path.join(self.dir, "mod_nopvp_src"), log=lambda *_: None, look_copies=0,
                         pvp=True)
         self.write(f"Pack/Actor/{build.ATTENTION_SOURCE}.pack.zs", z.compress(sarc.write(fake_attention_pack())))
-        m = build.build(self.romfs, os.path.join(self.dir, "mod_pvp"), log=lambda *_: None, look_slots=0, pvp=True)
+        m = build.build(self.romfs, os.path.join(self.dir, "mod_pvp"), log=lambda *_: None, look_copies=0, pvp=True)
         self.assertTrue(m["pvp"])
         names = [a["actor"] for a in m["actors"]]
         plain = [n for n in names if not n.endswith(build.PVP_SUFFIX)]
@@ -2308,13 +3223,14 @@ class FullBuildTest(unittest.TestCase):
         for a in m["actors"]:
             if a["actor"].endswith(build.PVP_SUFFIX):
                 sender, clients = build.attention_paths(a["actor"])
-                self.assertEqual(sorted(a["pvp"]), sorted([sender, *clients.values()]), a["actor"])
+                self.assertEqual(sorted(a["pvp"]), sorted([sender, *clients.values(), *pvp_life_files(a["actor"]), pvp_calc_file(a["actor"]), pvp_ref("ReactionRef", a["actor"])[1:]]),
+                                 a["actor"])
                 self.assertTrue(all(size >= build.PACK_SIZE_MARGIN for size in a["pvp"].values()))
-                self.assertEqual(sorted(a["body"]), sorted(build.body_paths(a["actor"])))
+                self.assertEqual(sorted(a["body"]), pvp_body_files(a["actor"]))  # row 383: + its own Tgt files
             else:
                 self.assertNotIn("pvp", a)
                 self.assertIsNone(a["body"])  # the plain puppet has no body without --puppet-body
-        off = build.build(self.romfs, os.path.join(self.dir, "mod_pvp_off"), log=lambda *_: None, look_slots=0)
+        off = build.build(self.romfs, os.path.join(self.dir, "mod_pvp_off"), log=lambda *_: None, look_copies=0)
         self.assertNotIn("pvp", off)
         self.assertEqual([a["actor"] for a in off["actors"]], plain)
         on_plain = {a["actor"]: a for a in m["actors"] if a["actor"] in plain}
@@ -2323,9 +3239,113 @@ class FullBuildTest(unittest.TestCase):
             self.assertEqual(build.read(os.path.join(self.dir, "mod_pvp_off", "romfs", a["pack"])),
                              build.read(os.path.join(self.dir, "mod_pvp", "romfs", a["pack"])), a["actor"])
 
+    def test_build_pvp_enemy_cursor(self):
+        # PvP gap 3 (pvp-cursor): every _Pvp actor has LockOnCursorAsEnemy in the pack's tag table (the game's enemy
+        # lock-on cursor), the plain puppets none (friendly co-op keeps the normal cursor), the size entry raised.
+        from puppet_pack import tag_table
+        zsdic = sarc.read(zstandard.ZstdDecompressor().decompressobj().decompress(self.dicts_raw))
+        z = zstandard.ZstdCompressor(dict_data=zstandard.ZstdCompressionDict(zsdic["pack.zsdic"]))
+        for v in ("Child", "Adult"):
+            self.write(f"Pack/Actor/Player_{v}.pack.zs", z.compress(sarc.write(with_pvp(fake_player_pack(v), v))))
+        self.add_perception_and_guards()
+        self.write(f"Pack/Actor/{build.ATTENTION_SOURCE}.pack.zs", z.compress(sarc.write(fake_attention_pack())))
+        rows = [(tag_table.ACTOR_PREFIX, n, tag_table.ACTOR_SUFFIX, frozenset(t)) for n, t in
+                (("Obj_AttentionRock_A_01", {tag_table.LOCK_ON_ENEMY}), ("Player_Child", {"IsGamePlayer"}))]
+        game_tags = byml.dumps(tag_table.table(rows, ["IsGamePlayer", tag_table.LOCK_ON_ENEMY]))
+        tag_rel = "RSDB/Tag.Product.999.rstbl.byml.zs"
+        self.write(tag_rel, zstandard.ZstdCompressor().compress(game_tags))
+        rs = "System/Resource/ResourceSizeTable.Product.999.Test.rsizetable.zs"
+        d = zs.Dicts.from_romfs(self.romfs)
+        sizes = rstb.Rstb.loads(d.decompress(build.read(os.path.join(self.romfs, rs))))
+        sizes.set(tag_rel[:-3], 300)
+        self.write(rs, zstandard.ZstdCompressor().compress(sizes.dumps()))
+        mod = os.path.join(self.dir, "mod_pvp_cursor")
+        m = build.build(self.romfs, mod, log=lambda *_: None, look_copies=0, pvp=True)
+        self.assertEqual(m["tag_table"], tag_rel)
+        out = d.decompress(build.read(os.path.join(mod, "romfs", tag_rel)))
+        names = [a["actor"] for a in m["actors"]]
+        pvp = [n for n in names if n.endswith(build.PVP_SUFFIX)]
+        self.assertTrue(pvp)
+        for n in names:
+            self.assertEqual(tag_table.has_tag(out, n), n in pvp, n)
+        self.assertTrue(tag_table.has_tag(out, "Obj_AttentionRock_A_01"))     # the game's own rows as they were
+        self.assertFalse(tag_table.has_tag(out, "Player_Child"))
+        got = rstb.Rstb.loads(d.decompress(build.read(os.path.join(mod, "romfs", rs))))
+        self.assertGreaterEqual(got.get(tag_rel[:-3]), 300 + len(out) - len(game_tags))
+        # PvP off: no _Pvp actor, the tag table untouched (not in the pack).
+        off = build.build(self.romfs, os.path.join(self.dir, "mod_pvp_cursor_off"), log=lambda *_: None,
+                          look_copies=0)
+        self.assertNotIn("tag_table", off)
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "mod_pvp_cursor_off", "romfs", tag_rel)))
+
+    def test_build_pvp_auto(self):
+        # Row 309: the kit asks for pvp="auto" (--puppet-pvp=auto, true PvP on by default). A romfs without a piece
+        # (no attention source; a player file without the body's pieces) makes the pack with no _Pvp copy and no
+        # "pvp" in the manifest (a note), never a failed pack; with every piece it is the strict pack.
+        said = []
+        m = build.build(self.romfs, os.path.join(self.dir, "mod_pvp_auto_none"), log=said.append, look_copies=0,
+                        pvp="auto")
+        self.assertNotIn("pvp", m)
+        self.assertFalse([a for a in m["actors"] if a["actor"].endswith(build.PVP_SUFFIX)])
+        self.assertTrue(any("--puppet-pvp auto" in s and "no _Pvp copies" in s for s in said), said)
+        zsdic = sarc.read(zstandard.ZstdDecompressor().decompressobj().decompress(self.dicts_raw))
+        z = zstandard.ZstdCompressor(dict_data=zstandard.ZstdCompressionDict(zsdic["pack.zsdic"]))
+        self.write(f"Pack/Actor/{build.ATTENTION_SOURCE}.pack.zs", z.compress(sarc.write(fake_attention_pack())))
+        said.clear()
+        # The attention source is there, the player files lack the body's pieces (this romfs: no PhysicsRef).
+        m = build.build(self.romfs, os.path.join(self.dir, "mod_pvp_auto_nobody"), log=said.append, look_copies=0,
+                        pvp="auto")
+        self.assertNotIn("pvp", m)
+        self.assertTrue(any("--puppet-pvp auto" in s and "no _Pvp copies" in s for s in said), said)
+        with self.assertRaises(build.BuildError):
+            build.build(self.romfs, os.path.join(self.dir, "mod_pvp_strict"), log=lambda *_: None, look_copies=0,
+                        pvp=True)
+        for v in ("Child", "Adult"):
+            self.write(f"Pack/Actor/Player_{v}.pack.zs", z.compress(sarc.write(with_pvp(fake_player_pack(v), v))))
+        self.add_perception_and_guards()
+        auto = build.build(self.romfs, os.path.join(self.dir, "mod_pvp_auto"), log=lambda *_: None, look_copies=0,
+                           pvp="auto")
+        strict = build.build(self.romfs, os.path.join(self.dir, "mod_pvp_strict2"), log=lambda *_: None, look_copies=0,
+                             pvp=True)
+        self.assertTrue(auto["pvp"])
+        self.assertEqual([a["actor"] for a in auto["actors"]], [a["actor"] for a in strict["actors"]])
+        for a, b in zip(auto["actors"], strict["actors"]):
+            self.assertEqual(a["pack_bytes"], b["pack_bytes"], a["actor"])
+
+    def test_build_liftable_without_carry_by_default(self):
+        # lift-create-0121: 0.13.0 rc1's young copies were never made (state 4) with the carried pose on. By default
+        # (no --puppet-carry) a young copy is liftable (Ruto's LiftableRef, its Lift prompt) but keeps Link's own AS
+        # root and AnimationParam: no carry AS file, no retargeted Ruto animations, in no pack.
+        zsdic = sarc.read(zstandard.ZstdDecompressor().decompressobj().decompress(self.dicts_raw))
+        z = zstandard.ZstdCompressor(dict_data=zstandard.ZstdCompressionDict(zsdic["pack.zsdic"]))
+        for v in ("Child", "Adult"):
+            self.write(f"Pack/Actor/Player_{v}.pack.zs", z.compress(sarc.write(with_pvp(fake_player_pack(v), v))))
+        self.add_perception_and_guards()
+        self.write(f"Pack/Actor/{build.LIFTABLE_SOURCE}.pack.zs", z.compress(sarc.write(fake_ruto_pack())))
+        zd = zstandard.ZstdCompressor(dict_data=zstandard.ZstdCompressionDict(zsdic[build.CARRY_AS_DICT]))
+        self.write(f"AS/Player_{asb_carry.CARRY_VARIANTS[0]}.root.asb.zs", zd.compress(fake_asb()))
+        out = os.path.join(self.dir, "mod_lift_nocarry")
+        m = build.build(self.romfs, out, log=lambda *_: None, look_copies=0, body=True, liftable=True)
+        self.assertFalse(os.path.exists(os.path.join(out, "romfs", asb_carry.CARRY_AS + ".zs")))
+        young = [a for a in m["actors"] if a["from"] == "Player_Child" and not a["skin"] and "no_lift_of" not in a]
+        self.assertTrue(young)
+        dicts = build.zs.Dicts.from_romfs(self.romfs)
+        for a in young:
+            self.assertNotIn("carry", a["liftable"], a["actor"])
+            pack = sarc.read(dicts.decompress(build.read(os.path.join(out, "romfs", a["pack"]))))
+            comps = byml.loads(pack[build.actor_param_path(a["actor"])])["Components"]
+            self.assertEqual(comps["LiftableRef"], "?" + a["liftable"]["param"], a["actor"])
+            self.assertNotEqual(comps["ASRef"], "?" + asb_carry.CARRY_AS, a["actor"])
+            self.assertNotIn(asb_carry.carry_animation_path(a["actor"]), pack, a["actor"])
+            for name, data in pack.items():
+                if "AnimationParam/" in name:
+                    res = byml.loads(data).get("AnimationResources", [])
+                    self.assertFalse([r for r in res if r.get("ModelProjectName") == asb_carry.RUTO_ANIMATION], name)
+
     def test_build_liftable_and_pvp_together(self):
-        # --puppet-liftable and --puppet-pvp in one pack: every young puppet and its _Pvp twin are liftable with the
-        # carried pose; the adult ones never; every _Pvp twin has its PvP files.
+        # --puppet-liftable and --puppet-pvp in one pack: every young puppet and its _Pvp twin are liftable; their
+        # carry twins (puppet-carry-0121) have the carried pose, the copies never; the adult ones are never liftable;
+        # every _Pvp twin has its PvP files.
         zsdic = sarc.read(zstandard.ZstdDecompressor().decompressobj().decompress(self.dicts_raw))
         z = zstandard.ZstdCompressor(dict_data=zstandard.ZstdCompressionDict(zsdic["pack.zsdic"]))
         for v in ("Child", "Adult"):
@@ -2335,27 +3355,155 @@ class FullBuildTest(unittest.TestCase):
         self.write(f"Pack/Actor/{build.LIFTABLE_SOURCE}.pack.zs", z.compress(sarc.write(fake_ruto_pack())))
         zd = zstandard.ZstdCompressor(dict_data=zstandard.ZstdCompressionDict(zsdic[build.CARRY_AS_DICT]))
         self.write(f"AS/Player_{asb_carry.CARRY_VARIANTS[0]}.root.asb.zs", zd.compress(fake_asb()))
-        m = build.build(self.romfs, os.path.join(self.dir, "mod_lift_pvp"), log=lambda *_: None, look_slots=0,
-                        liftable=True, pvp=True)
+        self.write(asb_carry.RUTO_MODEL + ".zs", zstandard.ZstdCompressor().compress(fake_fres()))
+        m = build.build(self.romfs, os.path.join(self.dir, "mod_lift_pvp"), log=lambda *_: None, look_copies=0,
+                        liftable=True, pvp=True, carry=True)
         self.assertTrue(m["pvp"])
         twins = [a for a in m["actors"] if a["actor"].endswith(build.PVP_SUFFIX)]
         self.assertTrue([a for a in twins if a["from"] == "Player_Child"])
         self.assertTrue([a for a in twins if a["from"] == "Player_Adult"])
         for a in m["actors"]:
-            if a["from"] == "Player_Child" and not a["skin"]:
+            if "no_lift_of" in a:   # (lift-create-0121-2: the no-lift twins, test_build_no_lift_twins)
+                self.assertNotIn("liftable", a, a["actor"])
+            elif a["from"] == "Player_Child" and not a["skin"] and "carry_of" not in a:
+                self.assertNotIn("carry", a["liftable"], a["actor"])   # (the copy: never the carry pieces)
+            elif a["from"] == "Player_Child" and not a["skin"]:
                 self.assertEqual(a["liftable"]["carry"]["as"], asb_carry.CARRY_AS, a["actor"])
                 pack = sarc.read(build.zs.Dicts.from_romfs(self.romfs).decompress(
                     build.read(os.path.join(self.dir, "mod_lift_pvp", "romfs", a["pack"]))))
                 comps = byml.loads(pack[build.actor_param_path(a["actor"])])["Components"]
                 self.assertEqual(comps["LiftableRef"], "?" + a["liftable"]["param"], a["actor"])
                 self.assertEqual(comps["ASRef"], "?" + asb_carry.CARRY_AS, a["actor"])
+                # Row 312: the plain young copy and its _Pvp twin both offer Lift: a sender with Ruto's Lift client,
+                # sized (the _Pvp twin's is its PvP sender, the Lift client after LockOn and AutoAim).
+                sender, client = build.lift_prompt_paths(a["actor"])
+                self.assertEqual(a["liftable"]["prompt"]["sender"], sender, a["actor"])
+                self.assertEqual(comps["AttentionSenderRef"], "?" + sender, a["actor"])
+                self.assertIn(client, pack)
+                self.assertIn(build._work_ref(client), byml.loads(pack[sender])["ClientList"], a["actor"])
+                if a in twins:
+                    self.assertEqual(len(byml.loads(pack[sender])["ClientList"]), 3, a["actor"])
+                    self.assertEqual(a["pvp"][sender], a["liftable"]["prompt"]["sizes"][0], a["actor"])
             elif a["from"] == "Player_Adult":
                 self.assertNotIn("liftable", a, a["actor"])
             if a in twins:
                 sender, clients = build.attention_paths(a["actor"])
-                self.assertEqual(sorted(a["pvp"]), sorted([sender, *clients.values()]), a["actor"])
+                self.assertEqual(sorted(a["pvp"]), sorted([sender, *clients.values(), *pvp_life_files(a["actor"]), pvp_calc_file(a["actor"]), pvp_ref("ReactionRef", a["actor"])[1:]]), a["actor"])
             else:
                 self.assertNotIn("pvp", a)
+
+    def test_build_carry_twins(self):
+        # puppet-carry-0121 (row 7): with --puppet-carry every lifting young copy (and its _Pvp copy) gets a carry
+        # twin `<copy>_Carry` (before `_Pvp`, as the hook's CarryActor) with the carried pose: the carry AS root, the
+        # AnimationParam retargeting Ruto's clips, and Ruto's skeleton file beside them. The copies themselves are
+        # byte for byte the packs made without --puppet-carry (0.13.0 rc2's, whose Links were seen). Without Ruto's
+        # model in the romfs: no skeleton, no carry twins (a note), the copies as before.
+        zsdic = sarc.read(zstandard.ZstdDecompressor().decompressobj().decompress(self.dicts_raw))
+        z = zstandard.ZstdCompressor(dict_data=zstandard.ZstdCompressionDict(zsdic["pack.zsdic"]))
+        for v in ("Child", "Adult"):
+            self.write(f"Pack/Actor/Player_{v}.pack.zs", z.compress(sarc.write(with_pvp(fake_player_pack(v), v))))
+        self.add_perception_and_guards()
+        self.write(f"Pack/Actor/{build.ATTENTION_SOURCE}.pack.zs", z.compress(sarc.write(fake_attention_pack())))
+        self.write(f"Pack/Actor/{build.LIFTABLE_SOURCE}.pack.zs", z.compress(sarc.write(fake_ruto_pack())))
+        zd = zstandard.ZstdCompressor(dict_data=zstandard.ZstdCompressionDict(zsdic[build.CARRY_AS_DICT]))
+        self.write(f"AS/Player_{asb_carry.CARRY_VARIANTS[0]}.root.asb.zs", zd.compress(fake_asb()))
+        args = dict(look_copies=0, body=True, liftable=True, pvp=True)
+        said = []
+        no_ruto = build.build(self.romfs, os.path.join(self.dir, "mod_carry_none"), log=said.append, carry=True, **args)
+        self.assertFalse([a for a in no_ruto["actors"] if "carry_of" in a])
+        self.assertTrue(any(asb_carry.RUTO_SKELETON in s and "Eaten" in s for s in said), said)
+        self.write(asb_carry.RUTO_MODEL + ".zs", zstandard.ZstdCompressor().compress(fake_fres()))
+        off = build.build(self.romfs, os.path.join(self.dir, "mod_carry_off"), log=lambda *_: None, **args)
+        said = []
+        out = os.path.join(self.dir, "mod_carry_on")
+        m = build.build(self.romfs, out, log=said.append, carry=True, **args)
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "mod_carry_off", "romfs", asb_carry.RUTO_SKELETON + ".zs")))
+        by_name = {a["actor"]: a for a in m["actors"]}
+        carry = [a for a in m["actors"] if "carry_of" in a]
+        self.assertTrue(carry)
+        self.assertTrue(any(f"{len(carry)} carry twins" in s for s in said), said)
+        # The copies (and the no-lift twins) are 0.13.0 rc2's, byte for byte; only the carry twins are added.
+        self.assertEqual([a["actor"] for a in m["actors"] if "carry_of" not in a], [a["actor"] for a in off["actors"]])
+        for a in off["actors"]:
+            self.assertEqual(build.read(os.path.join(out, "romfs", a["pack"])),
+                             build.read(os.path.join(self.dir, "mod_carry_off", "romfs", a["pack"])), a["actor"])
+        lifting = [a for a in off["actors"] if "liftable" in a]
+        self.assertEqual(len(carry), len(lifting))
+        dicts = build.zs.Dicts.from_romfs(self.romfs)
+        skel = dicts.decompress(build.read(os.path.join(out, "romfs", asb_carry.RUTO_SKELETON + ".zs")))
+        self.assertEqual(skel, asb_carry.retarget_skeleton(fake_fres()))
+        table = rstb.Rstb.loads(dicts.decompress(build.read(os.path.join(
+            out, "romfs", "System/Resource/ResourceSizeTable.Product.999.Test.rsizetable.zs"))))
+        self.assertIsNotNone(table.get(asb_carry.RUTO_SKELETON))
+        rows = {r["__RowId"] for r in byml.loads(dicts.decompress(build.read(
+            os.path.join(out, "romfs", "RSDB/ActorInfo.Product.999.rstbl.byml.zs"))))}
+        for a in lifting:
+            name = a["actor"]
+            pvp = name.endswith(build.PVP_SUFFIX)
+            twin = build.pvp_name(build.carry_name(name[:-len(build.PVP_SUFFIX)])) if pvp else build.carry_name(name)
+            self.assertIn(twin, by_name, name)
+            t = by_name[twin]
+            self.assertEqual(t["carry_of"], name)
+            self.assertIn(twin, rows)
+            self.assertEqual(t["liftable"]["carry"]["as"], asb_carry.CARRY_AS, twin)
+            pack = sarc.read(dicts.decompress(build.read(os.path.join(out, "romfs", t["pack"]))))
+            comps = byml.loads(pack[build.actor_param_path(twin)])["Components"]
+            self.assertEqual(comps["ASRef"], "?" + asb_carry.CARRY_AS, twin)
+            self.assertEqual(comps["LiftableRef"], "?" + t["liftable"]["param"], twin)
+            anim = byml.loads(pack[asb_carry.carry_animation_path(twin)])
+            self.assertIn({"IsRetarget": True, "ModelProjectName": asb_carry.RUTO_ANIMATION}, anim["AnimationResources"])
+
+    def test_build_no_lift_twins(self):
+        # lift-create-0121-2 (row 317 safety net): beside every lifting young copy (and its _Pvp twin) a no-lift twin
+        # `<copy>_NoLift` (before `_Pvp`, as the hook's NoLiftActor) built with liftable=None and no body of its own
+        # (the _Pvp twin keeps its PvP body): no LiftableRef, no Lift prompt, no carry, its own ActorInfo row. The
+        # hook switches a player to it after the game drops the lifting copy's create 3x. No twins without lifting.
+        zsdic = sarc.read(zstandard.ZstdDecompressor().decompressobj().decompress(self.dicts_raw))
+        z = zstandard.ZstdCompressor(dict_data=zstandard.ZstdCompressionDict(zsdic["pack.zsdic"]))
+        for v in ("Child", "Adult"):
+            self.write(f"Pack/Actor/Player_{v}.pack.zs", z.compress(sarc.write(with_pvp(fake_player_pack(v), v))))
+        self.add_perception_and_guards()
+        self.write(f"Pack/Actor/{build.ATTENTION_SOURCE}.pack.zs", z.compress(sarc.write(fake_attention_pack())))
+        self.write(f"Pack/Actor/{build.LIFTABLE_SOURCE}.pack.zs", z.compress(sarc.write(fake_ruto_pack())))
+        out = os.path.join(self.dir, "mod_lift_twins")
+        said = []
+        m = build.build(self.romfs, out, log=said.append, look_copies=0, body=True, liftable=True, pvp=True)
+        by_name = {a["actor"]: a for a in m["actors"]}
+        lifting = [a for a in m["actors"] if "liftable" in a]
+        twins = [a for a in m["actors"] if "no_lift_of" in a]
+        self.assertTrue([a for a in lifting if not a["actor"].endswith(build.PVP_SUFFIX)])
+        self.assertTrue([a for a in lifting if a["actor"].endswith(build.PVP_SUFFIX)])
+        self.assertEqual(len(twins), len(lifting))
+        self.assertTrue(any(f"{len(twins)} no-lift twins" in s for s in said), said)
+        rows = {r["__RowId"] for r in byml.loads(build.zs.Dicts.from_romfs(self.romfs).decompress(build.read(
+            os.path.join(out, "romfs", "RSDB/ActorInfo.Product.999.rstbl.byml.zs"))))}
+        dicts = build.zs.Dicts.from_romfs(self.romfs)
+        for a in lifting:
+            name = a["actor"]
+            pvp = name.endswith(build.PVP_SUFFIX)
+            twin = (build.pvp_name(build.nolift_name(name[:-len(build.PVP_SUFFIX)])) if pvp
+                    else build.nolift_name(name))
+            self.assertIn(twin, by_name, name)
+            t = by_name[twin]
+            self.assertEqual(t["no_lift_of"], name)
+            self.assertEqual(t["from"], "Player_Child")
+            self.assertIn(twin, rows)
+            self.assertNotIn("liftable", t, twin)
+            pack = sarc.read(dicts.decompress(build.read(os.path.join(out, "romfs", t["pack"]))))
+            comps = byml.loads(pack[build.actor_param_path(twin)])["Components"]
+            self.assertNotIn("LiftableRef", comps, twin)
+            self.assertNotIn(build.lift_prompt_paths(twin)[1], pack, twin)
+            if pvp:   # the _Pvp twin keeps its PvP body and files
+                self.assertEqual(sorted(t["body"]), pvp_body_files(twin), twin)
+                self.assertTrue(t["pvp"], twin)
+            else:     # the config of the runs that made young puppets: no body
+                self.assertIsNone(t["body"], twin)
+        self.assertFalse([a for a in twins if a["from"] != "Player_Child"])
+        # No lifting: no twins (the pack as before).
+        off = build.build(self.romfs, os.path.join(self.dir, "mod_lift_twins_off"), log=lambda *_: None,
+                          look_copies=0, body=True, pvp=True)
+        self.assertFalse([a for a in off["actors"] if "no_lift_of" in a or build.NOLIFT_SUFFIX in a["actor"]])
+        self.assertEqual(build.nolift_name("CoopPuppet_ChildQuiet_Red"), "CoopPuppet_ChildQuiet_Red_NoLift")
 
     def test_quiet_name(self):
         self.assertEqual(build.quiet_name("CoopPuppet_Child"), "CoopPuppet_ChildQuiet")
@@ -2766,11 +3914,11 @@ class FullBuildTest(unittest.TestCase):
             f.write(plain.compress(data))
         d = zs.Dicts.from_romfs(self.romfs)
         plain_mod = os.path.join(self.dir, "mod_no_effects")
-        [off] = build.build(self.romfs, plain_mod, log=lambda _l: None, skins=[("Mod", mod_src)], look_slots=0)["skins"]
+        [off] = build.build(self.romfs, plain_mod, log=lambda _l: None, skins=[("Mod", mod_src)], look_copies=0)["skins"]
         self.assertNotIn(rel, off["files"])
         self.assertFalse(os.path.exists(os.path.join(plain_mod, "romfs", *rel.split("/"))))
         fx_mod = os.path.join(self.dir, "mod_effects")
-        [on] = build.build(self.romfs, fx_mod, log=lambda _l: None, skins=[("Mod", mod_src)], look_slots=0,
+        [on] = build.build(self.romfs, fx_mod, log=lambda _l: None, skins=[("Mod", mod_src)], look_copies=0,
                            skin_effects=True)["skins"]
         self.assertIn(rel, on["files"])
         self.assertEqual(d.decompress(build.read(os.path.join(fx_mod, "romfs", *rel.split("/")))), data)
@@ -2798,7 +3946,7 @@ class FullBuildTest(unittest.TestCase):
                 f.write(plain.compress(body + bytes(56)))
         said = []
         mod = os.path.join(self.dir, "mod_effects_kinds")
-        [entry] = build.build(self.romfs, mod, log=said.append, skins=[("Mod", mod_src)], look_slots=0,
+        [entry] = build.build(self.romfs, mod, log=said.append, skins=[("Mod", mod_src)], look_copies=0,
                               skin_effects=True)["skins"]
         for rel in (replaced, new, table):
             self.assertEqual(entry["files"].count(rel), 1, rel)
@@ -2808,7 +3956,7 @@ class FullBuildTest(unittest.TestCase):
         self.assertTrue(any(other in line and "left out" in line for line in said), said)
         # Without the switch the new effect resource still comes (a new file), the game's copies do not.
         [off] = build.build(self.romfs, os.path.join(self.dir, "mod_effects_off"), log=lambda _l: None,
-                            skins=[("Mod", mod_src)], look_slots=0)["skins"]
+                            skins=[("Mod", mod_src)], look_copies=0)["skins"]
         self.assertEqual([f for f in off["files"] if f.startswith(("Effect/", "ELink2/"))], [new])
 
     def make_recolour_sword(self, mod_src, game_model=True):
@@ -2843,7 +3991,7 @@ class FullBuildTest(unittest.TestCase):
         mod_src = self.make_model_mod()
         sword, dark, info = self.make_recolour_sword(mod_src)
         mod = os.path.join(self.dir, "mod_skin_gear")
-        m = build.build(self.romfs, mod, log=lambda _l: None, skins=[("Mod", mod_src)], look_slots=0)
+        m = build.build(self.romfs, mod, log=lambda _l: None, skins=[("Mod", mod_src)], look_copies=0)
         d = zs.Dicts.from_romfs(self.romfs)
         out = os.path.join(mod, "romfs")
         [entry] = m["skins"]
@@ -2870,13 +4018,13 @@ class FullBuildTest(unittest.TestCase):
 
         def has(path):
             return path == f"Model/{dark}.{dark}.bfres.zs" or os.path.isfile(os.path.join(self.romfs, path))
-        m = build.build(self.romfs, mod, log=said.append, skins=[("Mod", mod_src)], look_slots=0,
+        m = build.build(self.romfs, mod, log=said.append, skins=[("Mod", mod_src)], look_copies=0,
                         game_has=has, game_read=lambda path: build.read(os.path.join(self.romfs, path)))
         self.assertIn(sword, m["skins"][0]["gear"])
         # The folder alone (no reader): the model is nowhere, so the sword is left out, said in the log.
         said = []
         m = build.build(self.romfs, os.path.join(self.dir, "mod_skin_folder"), log=said.append,
-                        skins=[("Mod", mod_src)], look_slots=0)
+                        skins=[("Mod", mod_src)], look_copies=0)
         self.assertNotIn(sword, m["skins"][0]["gear"])
         self.assertTrue(any(f"{sword} left out" in line and dark in line for line in said), said)
 
@@ -2885,7 +4033,7 @@ class FullBuildTest(unittest.TestCase):
         mod_src = self.make_model_mod()
         mod = os.path.join(self.dir, "mod_skin")
         said = []
-        m = build.build(self.romfs, mod, log=said.append, skins=[("Mod", mod_src)], look_slots=0)
+        m = build.build(self.romfs, mod, log=said.append, skins=[("Mod", mod_src)], look_copies=0)
         d = zs.Dicts.from_romfs(self.romfs)
         out = os.path.join(mod, "romfs")
         [entry] = m["skins"]
@@ -2964,7 +4112,7 @@ class FullBuildTest(unittest.TestCase):
         self.assertIsNone(m["test_skin"])
         # The same mod gives the same hash.
         m2 = build.build(self.romfs, os.path.join(self.dir, "mod_skin2"), log=lambda *_: None,
-                         skins=[("Mod", mod_src)], look_slots=0)
+                         skins=[("Mod", mod_src)], look_copies=0)
         self.assertEqual(m2["skins"][0]["sha256"], entry["sha256"])
         self.assertEqual(skin.actor_name("Adult", "Mod"), "CoopPuppet_Adult_Skin_Mod")
 
@@ -2973,7 +4121,7 @@ class FullBuildTest(unittest.TestCase):
         self.add_perception_and_guards()
         mod_src = self.make_model_mod()
         m = build.build(self.romfs, os.path.join(self.dir, "mod_skin_q"), log=lambda *_: None,
-                        skins=[("Mod", mod_src)], look_slots=0, perception=True)
+                        skins=[("Mod", mod_src)], look_copies=0, perception=True)
         actors = {a["actor"]: a for a in m["actors"]}
         self.assertTrue(actors["CoopPuppet_AdultQuiet_Skin_Mod"]["quiet"])
         self.assertEqual(actors["CoopPuppet_AdultQuiet_Skin_Mod"]["skin"], "Mod")
@@ -2983,7 +4131,7 @@ class FullBuildTest(unittest.TestCase):
         mod_src = self.make_model_mod()
         mod = os.path.join(self.dir, "mod_test_skin")
         m = build.build(self.romfs, mod, log=lambda *_: None, skins=[("Mod", mod_src)], test_skin="mod",
-                        tunics=["red"], look_slots=0)
+                        tunics=["red"], look_copies=0)
         d = zs.Dicts.from_romfs(self.romfs)
         out = os.path.join(mod, "romfs")
         self.assertEqual(m["test_skin"], "Mod")
@@ -2998,7 +4146,7 @@ class FullBuildTest(unittest.TestCase):
         self.assertNotIn("Player_Mod", comps["ModelInfoRef"])
         with self.assertRaises(build.BuildError):
             build.build(self.romfs, os.path.join(self.dir, "mod_x"), log=lambda *_: None,
-                        skins=[("Mod", mod_src)], test_skin="Other", look_slots=0)
+                        skins=[("Mod", mod_src)], test_skin="Other", look_copies=0)
 
     def test_find_characters_follows_models_and_mods_list(self):
         # C #58 (lane 051234): only the models there count (a UI-only Character Select gives no characters), and a mod
@@ -3060,6 +4208,84 @@ class FullBuildTest(unittest.TestCase):
             f.write("coop-mods 1\noff OoT Character Select\n")
         self.assertTrue(build.charsel_native_wanted(pack))   # switched off: ours
 
+    def test_build_cloth(self):
+        # Row 313: every puppet has a Physics of its own with Link's cloth only, sized in the table; a character of the
+        # Character Select mod names its own cloth file when the mod has one (Player_<Age>_C<two letters>), else Link's.
+        from puppet_pack import zs
+        mods = os.path.join(self.dir, "mods_cloth")
+        cs = os.path.join(mods, "OoT Character Select")
+        os.makedirs(os.path.join(cs, "romfs", "Model"))
+        os.makedirs(os.path.join(cs, "romfs", "Phive", "Cloth"))
+        for v in build.VARIANTS:
+            with open(os.path.join(cs, "romfs", "Model", f"Player_{v}_C005.Player_{v}.bfres.zs"), "wb") as f:
+                f.write(b"made up")
+        with open(os.path.join(cs, "romfs", "Phive", "Cloth", "Player_Adult_CAF.Nin_Ounce_NVN2.bphcl"), "wb") as f:
+            f.write(b"made up")
+        doc = {"format": 1, "mod": "OoT Character Select",
+               "actor_heaps": {v: {"InstanceHeapSize": 0x7000000, "PreActorRenderInfoHeapSize": 0x60000}
+                               for v in build.VARIANTS},
+               "characters": [{"number": 0, "name": "Link"}, {"number": 7, "name": "Made Up", "file": 5}]}
+        with open(os.path.join(cs, build.CHARACTERS_FILE), "w", encoding="utf-8") as f:
+            json.dump(doc, f)
+        mod = os.path.join(mods, "pack")
+        m = build.build(self.romfs, mod, log=lambda *_: None, look_copies=0,
+                        characters=build.find_characters(mod, log=lambda *_: None))
+        self.assertTrue(m["cloth"])
+        d = zs.Dicts.from_romfs(self.romfs)
+        rs = [n for n in os.listdir(os.path.join(mod, "romfs", "System", "Resource")) if n.endswith(".rsizetable.zs")]
+        table = rstb.Rstb.loads(d.decompress(build.read(os.path.join(mod, "romfs", "System", "Resource", rs[0]))))
+        actors = {a["actor"]: a for a in m["actors"]}
+        want = {"CoopPuppet_Adult_C005": "Work/Phive/Cloth/Player_Adult_CAF.phcl",   # the mod's own file
+                "CoopPuppet_Child_C005": None, "CoopPuppet_Child": None}             # no file / not a character
+        for actor, path in want.items():
+            made = actors[actor]
+            self.assertEqual(made["cloth"]["path"], path)
+            phys, cset = build.cloth_paths(actor)
+            self.assertEqual(sorted(made["cloth"]["files"]), sorted((phys, cset)))
+            for f, size in made["cloth"]["files"].items():
+                self.assertEqual(table.get(f), size)
+            files = sarc.read(d.decompress(build.read(os.path.join(mod, "romfs", made["pack"]))))
+            self.assertEqual(byml.loads(files[build.actor_param_path(actor)])["Components"]["PhysicsRef"], "?" + phys)
+            own = byml.loads(files[cset])
+            self.assertEqual(sorted(own), sorted(build.CLOTH_KEYS))
+            self.assertEqual(own["ClothList"], [{"Name": "Default", "Path": path or "Work/Phive/Cloth/Player_Child.phcl"}])
+            self.assertIn("Phive/ClothReaction/Linl_Hat.phive__ClothReaction.bgyml", files)   # what the cloth names
+        # Row 317 (review-rows-c130-13): with --puppet-body the character's own cloth goes into the body's ControllerSet
+        # (add_body), so its size-table entry is sized from that file (puppet_body with cloth_path), never Link's.
+        zsdic = sarc.read(zstandard.ZstdDecompressor().decompressobj().decompress(self.dicts_raw))
+        zc = zstandard.ZstdCompressor(dict_data=zstandard.ZstdCompressionDict(zsdic["pack.zsdic"]))
+        for v in ("Child", "Adult"):
+            self.write(f"Pack/Actor/Player_{v}.pack.zs", zc.compress(sarc.write(with_body(fake_player_pack(v)))))
+        bmod = os.path.join(mods, "pack_body")
+        seen = []
+        real = build.puppet_body
+
+        def spy(members, comps, actor, sensors=False, cloth_path=None):
+            seen.append((actor, cloth_path))
+            return real(members, comps, actor, sensors, cloth_path)
+        with mock.patch.object(build, "puppet_body", spy):
+            bm = build.build(self.romfs, bmod, log=lambda *_: None, look_copies=0, body=True,
+                             characters=build.find_characters(bmod, log=lambda *_: None))
+        # Every body made or sized for the character names its own cloth (the sizing call too, not only add_body).
+        c005 = [c for a, c in seen if a == "CoopPuppet_Adult_C005"]
+        self.assertTrue(c005)
+        self.assertEqual(set(c005), {"Work/Phive/Cloth/Player_Adult_CAF.phcl"})
+        brs = [n for n in os.listdir(os.path.join(bmod, "romfs", "System", "Resource")) if n.endswith(".rsizetable.zs")]
+        btable = rstb.Rstb.loads(d.decompress(build.read(os.path.join(bmod, "romfs", "System", "Resource", brs[0]))))
+        bmade = {a["actor"]: a for a in bm["actors"]}["CoopPuppet_Adult_C005"]
+        bfiles = sarc.read(d.decompress(build.read(os.path.join(bmod, "romfs", bmade["pack"]))))
+        cset = [f for f in bmade["body"] if "ControllerSetParam" in f]
+        self.assertTrue(cset, bmade["body"])
+        for f in cset:
+            self.assertEqual(byml.loads(bfiles[f])["ClothList"],
+                             [{"Name": "Default", "Path": "Work/Phive/Cloth/Player_Adult_CAF.phcl"}])
+            self.assertGreaterEqual(btable.get(f), len(bfiles[f]))
+            self.assertEqual(btable.get(f), bmade["body"][f])
+        # --no-cloth: the pack before row 313 (no Physics of its own, nothing in the manifest).
+        m = build.build(self.romfs, os.path.join(mods, "pack2"), log=lambda *_: None, look_copies=0, cloth=False)
+        self.assertFalse(m["cloth"])
+        self.assertNotIn("cloth", m["actors"][0])
+
     def test_build_characters(self):
         # A Character Select mod beside the pack (made-up data): a puppet per character and age it has a
         # model file for, the plain puppet with that model project and the list's heap sizes.
@@ -3080,8 +4306,27 @@ class FullBuildTest(unittest.TestCase):
         self.assertEqual(found["files"], {5: ["Adult"]})
         self.assertEqual(found["numbers"], {5: 7})
         self.assertIsNone(found["colours"])
-        m = build.build(self.romfs, mod, log=lambda *_: None, tunics=["red"], look_slots=0, characters=found)
+        # G4 (g4-charsel-step2): build() hands native_copy the characters' real Players (made there: test_native_copy),
+        # per age the character has a model for, with its puppet's project, clips, cloth and heaps.
+        asked = {}
+        real_add = build.native_copy.add_native_copies
+
+        def add(*a, **k):
+            asked.update(k)
+            return real_add(*a, **k)
+        build.native_copy.add_native_copies = add
+        try:
+            m = build.build(self.romfs, mod, log=lambda *_: None, tunics=["red"], look_copies=0, characters=found)
+        finally:
+            build.native_copy.add_native_copies = real_add
         actors = {a["actor"]: a for a in m["actors"]}
+        self.assertEqual(asked["projects"], {"Adult": "CoopLink_Adult", "Child": "CoopLink_Child"})
+        self.assertEqual(list(asked["characters"]), ["Adult"])   # no Child model file
+        (c,) = asked["characters"]["Adult"]
+        self.assertEqual((c["file"], c["project"]), (5, "Player_Adult_C005"))
+        self.assertEqual(c["heaps"], {"InstanceHeapSize": 0x7000000, "PreActorRenderInfoHeapSize": 0x60000})
+        self.assertIsNone(c["cloth_path"])   # (the mod has no cloth file for it: Link's cloth)
+        self.assertIsInstance(c["params"], dict)
         self.assertEqual(actors["CoopPuppet_Adult_C005"]["character"], 5)
         self.assertEqual(actors["CoopPuppet_Adult_C005"]["model"], "Player_Adult_C005")
         self.assertIsNone(actors["CoopPuppet_Adult_C005"]["tunic"])
@@ -3100,7 +4345,7 @@ class FullBuildTest(unittest.TestCase):
             json.dump(doc, f)
         found = build.find_characters(mod, log=lambda *_: None)
         self.assertEqual(found["colours"], {"offset": 0x2E1A000, "head": "fd7bbfa9" * 4})
-        m = build.build(self.romfs, os.path.join(mods, "pack3"), log=lambda *_: None, look_slots=0, characters=found)
+        m = build.build(self.romfs, os.path.join(mods, "pack3"), log=lambda *_: None, look_copies=0, characters=found)
         self.assertEqual(m["characters"]["colours"], {"offset": 0x2E1A000, "head": "fd7bbfa9" * 4})
         doc["puppet_colours"]["head"] = "xyz"
         with open(os.path.join(cs, build.CHARACTERS_FILE), "w", encoding="utf-8") as f:
@@ -3115,13 +4360,26 @@ class FullBuildTest(unittest.TestCase):
         self.assertEqual(build._num(out_ai["Player_Child"]["PreActorRenderInfoHeapSize"]), 0x60000)
         self.assertEqual(out_ai["Player_Adult"]["FmdbName"], "Player_Adult")   # the rest of the row as the game's
         self.assertEqual(out_ai["Animal"], {"__RowId": "Animal", "CalcRadius": 1.0})
+        # R1 (g4-charsel-native): the mod's hook gives the project Player_<Age> the VIEWER's pick, so the other players'
+        # plain Links name the game's model under a project of their own (a byte copy), the colour puppets keep theirs.
+        for v in build.VARIANTS:
+            self.assertEqual(actors[f"CoopPuppet_{v}"]["model"], f"CoopLink_{v}")
+            self.assertEqual(out_ai[f"CoopPuppet_{v}"]["ModelProjectName"], f"CoopLink_{v}")
+            self.assertNotEqual(out_ai[f"Player_{v}"].get("ModelProjectName"), f"CoopLink_{v}")   # your own Link: the mod's
+            game_model = build.read(os.path.join(self.romfs, "Model", f"Player_{v}.Player_{v}.bfres.zs"))
+            self.assertEqual(build.read(os.path.join(mod, "romfs", "Model", f"CoopLink_{v}.Player_{v}.bfres.zs")),
+                             game_model)
+        self.assertEqual(actors["CoopPuppet_Adult_Red"]["model"], "CoopTunic_Adult_Red")
         # Another mod's list, or another format, is not ours.
         doc["mod"] = "Something Else"
         with open(os.path.join(cs, build.CHARACTERS_FILE), "w", encoding="utf-8") as f:
             json.dump(doc, f)
         self.assertIsNone(build.find_characters(mod, log=lambda *_: None))
-        m = build.build(self.romfs, os.path.join(mods, "pack2"), log=lambda *_: None, look_slots=0)
+        m = build.build(self.romfs, os.path.join(mods, "pack2"), log=lambda *_: None, look_copies=0)
         self.assertIsNone(m["characters"])
+        # Without the mod: the pack as before (the plain puppets name the player's project, no Link copy).
+        self.assertIsNone({a["actor"]: a for a in m["actors"]}["CoopPuppet_Adult"]["model"])
+        self.assertFalse(os.path.exists(os.path.join(mods, "pack2", "romfs", "Model", "CoopLink_Adult.Player_Adult.bfres.zs")))
 
     def test_build_characters_keeps_the_mods_tables(self):
         # Review of #299 (2, 3): the pack's ActorInfo, GameActorInfo and size table replace the mod's own copies, so
@@ -3164,7 +4422,7 @@ class FullBuildTest(unittest.TestCase):
         found = build.find_characters(mod, log=lambda *_: None)
         self.assertEqual(found["numbers"], {5: 7, 9: 20})
         said = []
-        m = build.build(self.romfs, mod, log=said.append, look_slots=0, characters=found)
+        m = build.build(self.romfs, mod, log=said.append, look_copies=0, characters=found)
         self.assertEqual(m["characters"]["numbers"], {"5": 7, "9": 20})
         self.assertIn("CoopPuppet_Child_C009", {a["actor"] for a in m["actors"]})
         out_ai = {r["__RowId"]: r for r in byml.loads(d.decompress(build.read(
@@ -3187,19 +4445,466 @@ class FullBuildTest(unittest.TestCase):
         os.rename(os.path.join(romfs, "System", "Resource", "ResourceSizeTable.Product.999.Test.rsizetable.zs"),
                   os.path.join(romfs, "System", "Resource", "ResourceSizeTable.Product.998.Test.rsizetable.zs"))
         mod2 = os.path.join(mods, "pack2")
-        build.build(self.romfs, mod2, log=lambda *_: None, look_slots=0, characters=build.find_characters(mod2))
+        build.build(self.romfs, mod2, log=lambda *_: None, look_copies=0, characters=build.find_characters(mod2))
         table = rstb.Rstb.loads(d.decompress(build.read(os.path.join(
             mod2, "romfs", "System/Resource/ResourceSizeTable.Product.999.Test.rsizetable.zs"))))
         self.assertEqual(table.get("Model/Player_Adult_C005.Player_Adult.bfres"), 320 + build.PACK_SIZE_MARGIN)
         self.assertIsNone(table.get("Layout/MadeUp.bflyt"))
         # Without the mod (--no-characters, or none installed): the game's Player rows, as before.
         mod3 = os.path.join(self.dir, "plain_pack")
-        build.build(self.romfs, mod3, log=lambda *_: None, look_slots=0)
+        build.build(self.romfs, mod3, log=lambda *_: None, look_copies=0)
         out_ai = {r["__RowId"]: r for r in byml.loads(d.decompress(build.read(
             os.path.join(mod3, "romfs", "RSDB/ActorInfo.Product.999.rstbl.byml.zs"))))}
         self.assertEqual(build._num(out_ai["Player_Adult"]["InstanceHeapSize"]), 10245064)
         self.assertNotIn("PreActorRenderInfoHeapSize", out_ai["Player_Child"])
         self.assertNotIn("Cs_MadeUp", out_ai)
+
+    def test_character_puppets_take_the_mods_retargeted_clips(self):
+        # The cow's legs (2026-11-23): the mod gives the player's AnimationParam IsRetarget in its own Player packs
+        # (a character's legs keep their own lengths only with retargeted clips). A character's puppet is built from
+        # the player's pack, so it takes the mod's AnimationParam; the Link puppets keep the game's.
+        plain = zstandard.ZstdCompressor()
+        mods = os.path.join(self.dir, "mods_cs3")
+        cs = os.path.join(mods, "OoT Character Select")
+        romfs = os.path.join(cs, "romfs")
+        os.makedirs(os.path.join(romfs, "Model"))
+        os.makedirs(os.path.join(romfs, "Pack", "Actor"))
+        with open(os.path.join(romfs, "Model", "Player_Adult_C005.Player_Adult.bfres.zs"), "wb") as f:
+            f.write(plain.compress(b"x" * 300))
+        doc = {"format": 1, "mod": "OoT Character Select",
+               "actor_heaps": {v: {"InstanceHeapSize": 0x100, "PreActorRenderInfoHeapSize": 0x100}
+                               for v in ("Adult", "Child")},
+               "characters": [{"number": 7, "file": 5}]}
+        with open(os.path.join(cs, build.CHARACTERS_FILE), "w", encoding="utf-8") as f:
+            json.dump(doc, f)
+        anim = "Component/AnimationParam/P.engine__component__AnimationParam.bgyml"
+        game = fake_player_pack("Adult")
+        theirs = dict(game)
+        theirs[anim] = byml.dumps({"AnimationResources": [{"ModelProjectName": "Player", "IsRetarget": True}] * 4})
+        theirs["Component/ModelInfo/P.engine__component__ModelInfo.bgyml"] = byml.dumps({"FmdbName": "Mod"})
+        with open(os.path.join(romfs, "Pack", "Actor", "Player_Adult.pack.zs"), "wb") as f:
+            f.write(plain.compress(sarc.write(theirs)))
+        # The game's size table has an entry for the player's AnimationParam: it grows by the mod's growth.
+        d = zs.Dicts.from_romfs(self.romfs)
+        rs = "System/Resource/ResourceSizeTable.Product.999.Test.rsizetable.zs"
+        t = rstb.Rstb.loads(d.decompress(build.read(os.path.join(self.romfs, rs))))
+        t.set(anim, 5344)
+        self.write(rs, plain.compress(t.dumps()))
+        mod = os.path.join(mods, "pack")
+        said = []
+        build.build(self.romfs, mod, log=said.append, look_copies=0, characters=build.find_characters(mod))
+
+        def member(actor, path):
+            raw = build.read(os.path.join(mod, "romfs", "Pack", "Actor", f"{actor}.pack.zs"))
+            return sarc.read(d.decompress(raw)).get(path)
+        self.assertEqual(member("CoopPuppet_Adult_C005", anim), theirs[anim])
+        self.assertEqual(member("CoopPuppet_Adult", anim), game[anim])          # a Link puppet: the game's
+        # Only the AnimationParam is the mod's: its other changes to the pack are not taken.
+        info = "Component/ModelInfo/P.engine__component__ModelInfo.bgyml"
+        self.assertIn(member("CoopPuppet_Adult_C005", info), (None, game[info]))
+        out = rstb.Rstb.loads(d.decompress(build.read(os.path.join(mod, "romfs", rs))))
+        self.assertEqual(out.get(anim), build.character_param_entry(5344, game[anim], theirs[anim]))
+        self.assertGreater(out.get(anim), 5344)
+        self.assertTrue(any("Player_Adult puppets take OoT Character Select's" in line for line in said), said)
+
+        def manifest_anims():   # (row 285's bridge test reads this from the lane's pack)
+            with open(os.path.join(mod, "coop_puppet.json"), encoding="utf-8") as f:
+                return json.load(f)["characters"]["animation_params"]
+        self.assertEqual(manifest_anims(), {"Adult": [anim]})
+        # A mod without its own Player pack: the game's, as before.
+        os.remove(os.path.join(romfs, "Pack", "Actor", "Player_Adult.pack.zs"))
+        mod = os.path.join(mods, "pack2")
+        build.build(self.romfs, mod, log=lambda *_: None, look_copies=0, characters=build.find_characters(mod))
+        self.assertEqual(member("CoopPuppet_Adult_C005", anim), game[anim])
+        self.assertEqual(manifest_anims(), {})
+
+    def test_character_own_sets(self):
+        # A character with clips of its own (the cow, 2026-11-23): the mod's AnimationParam names Player_<age>_<set>C_
+        # Animation, which the mod's code turns into the PLAYER's pick. A puppet names its character's file itself.
+        p = "Component/AnimationParam/A.bgyml"
+        doc = {"AnimationResources": [{"ModelProjectName": n, "IsRetarget": True} for n in
+                                      ("Player_Adult_02_Animation", "Player_Adult_04C_Animation",
+                                       "Player_Adult_01C_Animation")]}
+        data = byml.dumps(doc)
+        has = {build.own_set_file("Adult", "04", 111)}
+        self.assertEqual(build.own_set_file("Adult", "04", 111), "Model/Player_Adult_04_Animation_C111.anim.bfres.zs")
+
+        def names(out):
+            return [r["ModelProjectName"] for r in byml.loads(out[p])["AnimationResources"]]
+        out = build.character_own_sets({p: data}, 111, has.__contains__)
+        self.assertEqual(names(out), ["Player_Adult_02_Animation", "Player_Adult_04_Animation_C111",
+                                      "Player_Adult_01_Animation"])     # 01: no file of its own, the game's set
+        self.assertTrue(all(r["IsRetarget"] for r in byml.loads(out[p])["AnimationResources"]))
+        out = build.character_own_sets({p: data}, 5, has.__contains__)     # a character without own clips
+        self.assertEqual(names(out), ["Player_Adult_02_Animation", "Player_Adult_04_Animation",
+                                      "Player_Adult_01_Animation"])
+        # Nothing to rename (a mod without own clips): the same bytes, as before.
+        plain = byml.dumps({"AnimationResources": [{"ModelProjectName": "Player", "IsRetarget": True}]})
+        self.assertIs(build.character_own_sets({p: plain}, 111, has.__contains__)[p], plain)
+        self.assertEqual(build.character_own_sets({}, 111, has.__contains__), {})
+        # Only the whole name: a longer or other name is left alone.
+        odd = byml.dumps({"AnimationResources": [{"ModelProjectName": "Player_Adult_04C_Animation_X"},
+                                                 {"ModelProjectName": "Player_Kid_04C_Animation"}]})
+        self.assertIs(build.character_own_sets({p: odd}, 111, has.__contains__)[p], odd)
+
+    def test_character_puppets_name_their_own_clip_files(self):
+        # Build: the cow (file 111) has its own set 04, file 5 has none; each puppet names its own file or the game's
+        # set, and the size-table entry covers the longest param of them.
+        plain = zstandard.ZstdCompressor()
+        mods = os.path.join(self.dir, "mods_cs_own")
+        cs = os.path.join(mods, "OoT Character Select")
+        romfs = os.path.join(cs, "romfs")
+        os.makedirs(os.path.join(romfs, "Model"))
+        os.makedirs(os.path.join(romfs, "Pack", "Actor"))
+        for f in (5, 111):
+            with open(os.path.join(romfs, "Model", f"Player_Adult_C{f:03d}.Player_Adult.bfres.zs"), "wb") as out:
+                out.write(plain.compress(b"x" * 300))
+        with open(os.path.join(romfs, build.own_set_file("Adult", "04", 111)), "wb") as out:
+            out.write(plain.compress(b"y" * 300))
+        doc = {"format": 1, "mod": "OoT Character Select",
+               "actor_heaps": {v: {"InstanceHeapSize": 0x100, "PreActorRenderInfoHeapSize": 0x100}
+                               for v in ("Adult", "Child")},
+               "characters": [{"number": 7, "file": 5}, {"number": 113, "file": 111}]}
+        with open(os.path.join(cs, build.CHARACTERS_FILE), "w", encoding="utf-8") as f:
+            json.dump(doc, f)
+        anim = "Component/AnimationParam/P.engine__component__AnimationParam.bgyml"
+        game = fake_player_pack("Adult")
+        theirs = dict(game)
+        theirs[anim] = byml.dumps({"AnimationResources": [{"ModelProjectName": n, "IsRetarget": True} for n in
+                                                          ("Player_Adult_02_Animation", "Player_Adult_04C_Animation",
+                                                           "Player_Adult_01C_Animation")]})
+        with open(os.path.join(romfs, "Pack", "Actor", "Player_Adult.pack.zs"), "wb") as f:
+            f.write(plain.compress(sarc.write(theirs)))
+        d = zs.Dicts.from_romfs(self.romfs)
+        rs = "System/Resource/ResourceSizeTable.Product.999.Test.rsizetable.zs"
+        t = rstb.Rstb.loads(d.decompress(build.read(os.path.join(self.romfs, rs))))
+        t.set(anim, 5344)
+        self.write(rs, plain.compress(t.dumps()))
+        mod = os.path.join(mods, "pack")
+        build.build(self.romfs, mod, log=lambda *_: None, look_copies=0, characters=build.find_characters(mod))
+
+        def member(actor, path):
+            raw = build.read(os.path.join(mod, "romfs", "Pack", "Actor", f"{actor}.pack.zs"))
+            return sarc.read(d.decompress(raw)).get(path)
+
+        def names(data):
+            return [r["ModelProjectName"] for r in byml.loads(data)["AnimationResources"]]
+        cow = member("CoopPuppet_Adult_C111", anim)
+        self.assertEqual(names(cow), ["Player_Adult_02_Animation", "Player_Adult_04_Animation_C111",
+                                      "Player_Adult_01_Animation"])
+        self.assertEqual(names(member("CoopPuppet_Adult_C005", anim)),
+                         ["Player_Adult_02_Animation", "Player_Adult_04_Animation", "Player_Adult_01_Animation"])
+        self.assertEqual(member("CoopPuppet_Adult", anim), game[anim])          # a Link puppet: the game's
+        out = rstb.Rstb.loads(d.decompress(build.read(os.path.join(mod, "romfs", rs))))
+        self.assertEqual(out.get(anim), max(build.character_param_entry(5344, game[anim], theirs[anim]),
+                                            build.character_param_entry(5344, game[anim], cow)))
+
+    def test_character_animation_params(self):
+        a, b = "Component/AnimationParam/A.bgyml", "Component/AnimationParam/B.bgyml"
+        game = {a: b"1", b: b"2", "Component/ModelInfo/M.bgyml": b"3"}
+        mod = {a: b"1", b: b"22", "Component/ModelInfo/M.bgyml": b"33", "Component/AnimationParam/New.bgyml": b"4"}
+        self.assertEqual(build.character_animation_params(game, mod), {b: b"22"})   # changed AnimationParams only
+        self.assertEqual(build.character_animation_params(game, {}), {})
+        self.assertEqual(build.character_param_entry(5344, b"x" * 100, b"x" * 180), 5344 + 96)
+        self.assertEqual(build.character_param_entry(5344, b"x" * 100, b"x" * 100), 5344)
+        self.assertEqual(build.character_param_entry(5344, b"x" * 100, b"x" * 50), 5344)
+    def test_build_character_voices(self):
+        # The Character Select mod's voice hook gives every Player_<Age> request the VIEWER's pick, so each puppet's
+        # row names its own sound list (made-up data): a character with a voice list its Player_<Age>_V<NN>, every
+        # other puppet CoopPuppet_<Age>, a copy of the game's Player_<Age> list the pack's BarslistPack adds to the
+        # mod's. Without the mod, without voice lists or without sound: the pack as before.
+        plain = zstandard.ZstdCompressor()
+        rel_list = "Sound/ResourceListPack/BarslistPack.Product.111.byml.zs"
+        game = {"BarslistTable": {
+            "Player": {"Bars": ["Player.bars"]},
+            "Player_Child": {"Bars": ["Player.bars", "Player_Child.bars"], "ChoiceAsset": ["SE_Child.casset.byml"]},
+            "Player_Adult": {"Bars": ["Player.bars", "Player_Adult.bars"], "ChoiceAsset": ["SE_Adult.casset.byml"]}}}
+        os.makedirs(os.path.dirname(os.path.join(self.romfs, rel_list)), exist_ok=True)
+        with open(os.path.join(self.romfs, rel_list), "wb") as f:
+            f.write(plain.compress(byml.dumps(game)))
+        self.write_link_voices(plain)
+        mods = os.path.join(self.dir, "mods_voices")
+        cs = os.path.join(mods, "OoT Character Select")
+        romfs = os.path.join(cs, "romfs")
+        os.makedirs(os.path.join(romfs, "Model"))
+        os.makedirs(os.path.dirname(os.path.join(romfs, rel_list)))
+        for name in ("Player_Adult_C005.Player_Adult.bfres", "Player_Child_C009.Player_Child.bfres"):
+            with open(os.path.join(romfs, "Model", name + ".zs"), "wb") as f:
+                f.write(plain.compress(b"made up"))
+        doc = {"format": 1, "mod": "OoT Character Select",
+               "actor_heaps": {v: {"InstanceHeapSize": 0x100, "PreActorRenderInfoHeapSize": 0x100}
+                               for v in build.VARIANTS},
+               "characters": [{"number": 7, "file": 5}, {"number": 20, "file": 9}]}
+        with open(os.path.join(cs, build.CHARACTERS_FILE), "w", encoding="utf-8") as f:
+            json.dump(doc, f)
+        theirs = json.loads(json.dumps(game))
+        theirs["BarslistTable"]["Player_Adult_V07"] = {"Bars": ["PlayerVoice_Adult_X.bars", "Player.bars",
+                                                                "Player_Adult.bars"]}
+        theirs["BarslistTable"]["Player_Child_V05"] = {"Bars": ["PlayerVoice_Child_Y.bars", "Player.bars"]}
+        theirs["BarslistTable"]["Enemy_Made_Up"] = {"Bars": ["Enemy.bars"]}
+        mod_file = os.path.join(romfs, rel_list)
+        with open(mod_file, "wb") as f:
+            f.write(plain.compress(byml.dumps(theirs)))
+        d = zs.Dicts.from_romfs(self.romfs)
+
+        def rows(root):
+            return {r["__RowId"]: r for r in byml.loads(d.decompress(build.read(
+                os.path.join(root, "RSDB/ActorInfo.Product.999.rstbl.byml.zs"))))}
+
+        game_rows = rows(self.romfs)
+        mod = os.path.join(mods, "pack")
+        said = []
+        m = build.build(self.romfs, mod, log=said.append, tunics=["red"], look_copies=0,
+                        characters=build.find_characters(mod, log=lambda *_: None))
+        out = byml.loads(d.decompress(build.read(os.path.join(mod, "romfs", rel_list))))["BarslistTable"]
+        for k, v in theirs["BarslistTable"].items():
+            if "_V" not in k:
+                self.assertEqual(out[k], v)                               # the mod's other lists kept
+        # 7 and 5 are no picker rows here, so no voice is made for them: silent, and no list names the mod's
+        # PlayerVoice_* archives (the kit deleted them).
+        self.assert_no_missing_voice(out, mod)
+        self.assertEqual(out["Player_Adult_V07"]["Bars"], ["CoopVoice_Adult_Silent.bars", "Player.bars",
+                                                           "Player_Adult.bars"])
+        self.assertEqual(out["Player_Child_V05"]["Bars"][0], "CoopVoice_Child_Silent.bars")
+        self.assertTrue(any("no voice for #5, #7" in line and "they are silent" in line for line in said), said)
+        self.assertEqual(out["CoopPuppet_Child"], game["BarslistTable"]["Player_Child"])
+        self.assertEqual(out["CoopPuppet_Adult"], game["BarslistTable"]["Player_Adult"])
+        ai = rows(os.path.join(mod, "romfs"))
+        self.assertEqual(ai["CoopPuppet_Adult_C005"]["SLinkUserName"], "Player_Adult_V07")   # its own voice
+        self.assertEqual(ai["CoopPuppet_Child_C009"]["SLinkUserName"], "CoopPuppet_Child")   # 20 = V14: none
+        self.assertEqual(ai["CoopPuppet_Child"]["SLinkUserName"], "CoopPuppet_Child")
+        self.assertEqual(ai["CoopPuppet_Adult_Red"]["SLinkUserName"], "CoopPuppet_Adult")
+        for v in build.VARIANTS:   # the player's own Link keeps its list (the hook gives it the pick's voice)
+            self.assertEqual(ai[f"Player_{v}"].get("SLinkUserName"), game_rows[f"Player_{v}"].get("SLinkUserName"))
+        self.assertEqual(m["sound_lists"]["CoopPuppet_Adult_C005"], "Player_Adult_V07")
+        self.assertEqual(m["sound_lists"]["CoopPuppet_Child_Red"], "CoopPuppet_Child")
+        self.assertEqual(set(m["sound_lists"]), {a["actor"] for a in m["actors"]})
+        with open(mod_file, "rb") as f:
+            sha = hashlib.sha256(f.read()).hexdigest()
+        self.assertEqual(m["characters"]["barslist"], {"file": rel_list, "sha256": sha, "voices": True})
+        table = rstb.Rstb.loads(d.decompress(build.read(os.path.join(
+            mod, "romfs", "System/Resource/ResourceSizeTable.Product.999.Test.rsizetable.zs"))))
+        self.assertGreaterEqual(table.get(rel_list[:-3]), len(byml.dumps({"BarslistTable": out})))
+        self.assertTrue(any("2 voice lists" in line for line in said), said)
+
+        # The --sound-user test switch still names one list for all, and the BarslistPack stays the mod's own.
+        pack = os.path.join(mods, "pack_user")
+        user = next(r["SLinkUserName"] for r in game_rows.values() if r.get("SLinkUserName"))
+        m = build.build(self.romfs, pack, log=lambda *_: None, look_copies=0, sound_user=user,
+                        characters=build.find_characters(pack, log=lambda *_: None))
+        self.assertNotIn("sound_lists", m)
+        self.assertEqual(rows(os.path.join(pack, "romfs"))["CoopPuppet_Adult_C005"]["SLinkUserName"], user)
+        self.assertFalse(os.path.exists(os.path.join(pack, "romfs", rel_list)))
+
+        # Every case below: no BarslistPack in the pack, every puppet with the player's sound list, as before.
+        def as_before(pack, m):
+            self.assertFalse(os.path.exists(os.path.join(pack, "romfs", rel_list)))
+            self.assertNotIn("sound_lists", m)
+            for actor, row in rows(os.path.join(pack, "romfs")).items():
+                for v in build.VARIANTS:
+                    if actor.startswith(f"CoopPuppet_{v}"):
+                        self.assertEqual(row.get("SLinkUserName"), game_rows[f"Player_{v}"].get("SLinkUserName"),
+                                         actor)
+
+        # The mod's lists without a voice: recorded (the kit sees a change of the file), nothing else.
+        del theirs["BarslistTable"]["Player_Adult_V07"], theirs["BarslistTable"]["Player_Child_V05"]
+        with open(mod_file, "wb") as f:
+            f.write(plain.compress(byml.dumps(theirs)))
+        pack = os.path.join(mods, "pack_novoice")
+        m = build.build(self.romfs, pack, log=lambda *_: None, look_copies=0,
+                        characters=build.find_characters(pack, log=lambda *_: None))
+        as_before(pack, m)
+        self.assertFalse(m["characters"]["barslist"]["voices"])
+        # No BarslistPack in the mod.
+        os.remove(mod_file)
+        pack = os.path.join(mods, "pack_nolist")
+        m = build.build(self.romfs, pack, log=lambda *_: None, look_copies=0,
+                        characters=build.find_characters(pack, log=lambda *_: None))
+        as_before(pack, m)
+        self.assertNotIn("barslist", m["characters"])
+        # One that does not read: said, as before.
+        with open(mod_file, "wb") as f:
+            f.write(b"not a list")
+        pack, said = os.path.join(mods, "pack_bad"), []
+        m = build.build(self.romfs, pack, log=said.append, look_copies=0,
+                        characters=build.find_characters(pack, log=lambda *_: None))
+        as_before(pack, m)
+        self.assertTrue(any("could not be read" in line and "sound list" in line for line in said), said)
+        # No mod at all, and a pack without sound.
+        pack = os.path.join(self.dir, "pack_nomod")
+        m = build.build(self.romfs, pack, log=lambda *_: None, look_copies=0)
+        as_before(pack, m)
+        self.assertIsNone(m["characters"])
+        pack = os.path.join(mods, "pack_silent")
+        m = build.build(self.romfs, pack, log=lambda *_: None, look_copies=0, sound=False,
+                        characters=build.find_characters(pack, log=lambda *_: None))
+        self.assertFalse(os.path.exists(os.path.join(pack, "romfs", rel_list)))
+        self.assertNotIn("sound_lists", m)
+
+    def write_link_voices(self, plain):
+        """Link's voice archive per age in the made-up game: two clips, one streamed, all silent (no numpy)."""
+        def amta(name):
+            raw = name.encode("latin1") + b"\0"
+            d = bytearray((0x34 + len(raw) + 3) & ~3)
+            d[0:4] = b"AMTA"
+            struct.pack_into("<I", d, 8, len(d))
+            struct.pack_into("<I", d, 0x24, 0x10)
+            d[0x34:0x34 + len(raw)] = raw
+            return bytes(d)
+
+        def bwav_(prefetch, n):
+            d = bytearray(0x80)
+            struct.pack_into("<4sHH", d, 0, b"BWAV", 0xFEFF, 1)
+            struct.pack_into("<HH", d, 0x0C, prefetch, 1)
+            struct.pack_into("<HHIII", d, 0x10, 1, 0, 48000, n, n)
+            struct.pack_into("<II", d, 0x10 + 0x30, 0x80, 0x80)
+            return bytes(d) + bytes((n + 13) // 14 * 8)
+
+        res = os.path.join(self.romfs, "Sound", "Resource")
+        os.makedirs(os.path.join(res, "Stream"), exist_ok=True)
+        for v in build.VARIANTS:
+            rows = [(f"Vo_Pl{v}_Jump_S_01", 0), (f"Vo_Pl{v}_Wait_01", 1), ("SE_Not_A_Voice", 0)]
+            assets = [(zlib.crc32(n.encode()), amta(n), bwav_(p, 280)) for n, p in rows]
+            with open(os.path.join(res, f"Player_{v}.bars.zs"), "wb") as f:
+                f.write(plain.compress(voices.bwav.bars_build(assets)))
+            with open(os.path.join(res, "Stream", f"Vo_Pl{v}_Wait_01.bwav"), "wb") as f:
+                f.write(bwav_(0, 280))
+
+    def assert_no_missing_voice(self, out, pack):
+        """No list names the mod's PlayerVoice_* archives (the kit deletes them); every CoopVoice_* is in the pack."""
+        for k, row in out.items():
+            for b in row.get("Bars", []):
+                self.assertFalse(b.startswith("PlayerVoice_"), (k, b))
+                if b.startswith("CoopVoice_"):
+                    self.assertTrue(os.path.isfile(os.path.join(pack, "romfs", "Sound", "Resource", b + ".zs")),
+                                    (k, b))
+
+    def test_build_character_voices_not_made(self):
+        # A character whose voice is not made gets the silent archive, never the mod's deleted PlayerVoice_* nor
+        # Link's clips, and the log names it and why: numpy missing, a broken rule, a picker row the table does
+        # not know.
+        plain = zstandard.ZstdCompressor()
+        rel_list = "Sound/ResourceListPack/BarslistPack.Product.111.byml.zs"
+        game = {"BarslistTable": {
+            "Player": {"Bars": ["Player.bars"]},
+            "Player_Child": {"Bars": ["Player.bars", "Player_Child.bars"]},
+            "Player_Adult": {"Bars": ["Player.bars", "Player_Adult.bars"]}}}
+        os.makedirs(os.path.dirname(os.path.join(self.romfs, rel_list)), exist_ok=True)
+        with open(os.path.join(self.romfs, rel_list), "wb") as f:
+            f.write(plain.compress(byml.dumps(game)))
+        self.write_link_voices(plain)
+        d = zs.Dicts.from_romfs(self.romfs)
+
+        def mod_with(name):
+            mods = os.path.join(self.dir, "mods_" + name)
+            cs = os.path.join(mods, "OoT Character Select")
+            romfs = os.path.join(cs, "romfs")
+            os.makedirs(os.path.join(romfs, "Model"))
+            os.makedirs(os.path.dirname(os.path.join(romfs, rel_list)))
+            with open(os.path.join(romfs, "Model", "Player_Adult_C005.Player_Adult.bfres.zs"), "wb") as f:
+                f.write(plain.compress(b"made up"))
+            doc = {"format": 1, "mod": "OoT Character Select",
+                   "actor_heaps": {v: {"InstanceHeapSize": 0x100, "PreActorRenderInfoHeapSize": 0x100}
+                                   for v in build.VARIANTS},
+                   "characters": [{"number": 0, "picker": True, "name": "Link"},
+                                  {"number": 7, "file": 5, "picker": True, "name": name}]}
+            with open(os.path.join(cs, build.CHARACTERS_FILE), "w", encoding="utf-8") as f:
+                json.dump(doc, f)
+            theirs = json.loads(json.dumps(game))
+            theirs["BarslistTable"]["Player_Adult_V07"] = {"Bars": [f"PlayerVoice_Adult_{name}.bars", "Player.bars",
+                                                                    "Player_Adult.bars"]}
+            theirs["BarslistTable"]["Player_Adult_V00"] = {"Bars": ["PlayerVoice_Adult_Link.bars", "Player.bars"]}
+            with open(os.path.join(romfs, rel_list), "wb") as f:
+                f.write(plain.compress(byml.dumps(theirs)))
+            return os.path.join(mods, "pack")
+
+        def run(name, why, tag):
+            pack, said = mod_with(name), []
+            pack = pack + "_" + tag
+            m = build.build(self.romfs, pack, log=said.append, look_copies=0,
+                            characters=build.find_characters(pack, log=lambda *_: None))
+            out = byml.loads(d.decompress(build.read(os.path.join(pack, "romfs", rel_list))))["BarslistTable"]
+            self.assert_no_missing_voice(out, pack)
+            for v in build.VARIANTS:   # a list for both ages, the silent archive before Link's
+                self.assertEqual(out[f"Player_{v}_V07"]["Bars"], [f"CoopVoice_{v}_Silent.bars", "Player.bars",
+                                                                  f"Player_{v}.bars"])
+            # Link: no list of ours; the mod's own for Link becomes the game's Player_<Age> list (Link's clips).
+            self.assertNotIn("Player_Child_V00", out)
+            self.assertEqual(out["Player_Adult_V00"], game["BarslistTable"]["Player_Adult"])
+            self.assertEqual(m["sound_lists"]["CoopPuppet_Adult_C005"], "Player_Adult_V07")
+            line = [x for x in said if "no voice for" in x]
+            self.assertEqual(len(line), 1, said)
+            self.assertIn(f"no voice for {name} (", line[0])
+            self.assertIn(why, line[0])
+            self.assertIn("they are silent", line[0])
+            self.assertTrue(os.path.isfile(os.path.join(pack, "romfs", "Sound", "Resource", "Stream",
+                                                        "V9zPlAdult_Wait_01.bwav")))
+
+        with mock.patch.object(voices, "np", None):
+            run("Saria", "numpy is not installed", "nonumpy")
+        run("Made_Up_New", "Made_Up_New (#7) is not in voice_table.json", "newrow")
+        if voices.np is None:
+            self.skipTest("numpy is not installed")
+        with mock.patch.object(voices.vm, "check", side_effect=ValueError("Saria: keeps Link's voice")):
+            run("Ruto", "keeps Link's voice", "rule")
+
+    def test_build_character_voices_made(self):
+        # The whole pack build with voices made (voices.build stands in with made-up files): every made archive and
+        # stream file is written, each list names its own archive first. Regression: build() once imported the
+        # voices module over its own local "voices" dict, so every pack whose voices were made stopped with a
+        # TypeError while writing them.
+        plain = zstandard.ZstdCompressor()
+        rel_list = "Sound/ResourceListPack/BarslistPack.Product.111.byml.zs"
+        game = {"BarslistTable": {
+            "Player": {"Bars": ["Player.bars"]},
+            "Player_Child": {"Bars": ["Player.bars", "Player_Child.bars"]},
+            "Player_Adult": {"Bars": ["Player.bars", "Player_Adult.bars"]}}}
+        os.makedirs(os.path.dirname(os.path.join(self.romfs, rel_list)), exist_ok=True)
+        with open(os.path.join(self.romfs, rel_list), "wb") as f:
+            f.write(plain.compress(byml.dumps(game)))
+        self.write_link_voices(plain)
+        d = zs.Dicts.from_romfs(self.romfs)
+        mods = os.path.join(self.dir, "mods_made")
+        cs = os.path.join(mods, "OoT Character Select")
+        romfs = os.path.join(cs, "romfs")
+        os.makedirs(os.path.join(romfs, "Model"))
+        os.makedirs(os.path.dirname(os.path.join(romfs, rel_list)))
+        with open(os.path.join(romfs, "Model", "Player_Adult_C005.Player_Adult.bfres.zs"), "wb") as f:
+            f.write(plain.compress(b"made up"))
+        doc = {"format": 1, "mod": "OoT Character Select",
+               "actor_heaps": {v: {"InstanceHeapSize": 0x100, "PreActorRenderInfoHeapSize": 0x100}
+                               for v in build.VARIANTS},
+               "characters": [{"number": 0, "picker": True, "name": "Link"},
+                              {"number": 7, "file": 5, "picker": True, "name": "Saria"}]}
+        with open(os.path.join(cs, build.CHARACTERS_FILE), "w", encoding="utf-8") as f:
+            json.dump(doc, f)
+        theirs = json.loads(json.dumps(game))
+        theirs["BarslistTable"]["Player_Adult_V07"] = {"Bars": ["PlayerVoice_Adult_Saria.bars", "Player.bars",
+                                                                "Player_Adult.bars"]}
+        with open(os.path.join(romfs, rel_list), "wb") as f:
+            f.write(plain.compress(byml.dumps(theirs)))
+        res, stream = voices.RESOURCE, voices.STREAM
+        archive = voices.bwav.bars_build([])
+        made = {"files": {f"{res}/CoopVoice_{v}_Custom_Saria.bars": archive for v in build.VARIANTS},
+                "lists": {v: {7: f"CoopVoice_{v}_Custom_Saria.bars"} for v in build.VARIANTS}}
+        made["files"][f"{stream}/V0aPlAdult_Wait_01.bwav"] = b"made up stream"
+        pack, said = os.path.join(mods, "pack"), []
+        with mock.patch.object(voices, "build", return_value=made):
+            m = build.build(self.romfs, pack, log=said.append, look_copies=0,
+                            characters=build.find_characters(pack, log=lambda *_: None))
+        out = byml.loads(d.decompress(build.read(os.path.join(pack, "romfs", rel_list))))["BarslistTable"]
+        self.assert_no_missing_voice(out, pack)
+        for v in build.VARIANTS:
+            self.assertEqual(out[f"Player_{v}_V07"]["Bars"], [f"CoopVoice_{v}_Custom_Saria.bars", "Player.bars",
+                                                              f"Player_{v}.bars"])
+            got = os.path.join(pack, "romfs", res, f"CoopVoice_{v}_Custom_Saria.bars.zs")
+            self.assertEqual(d.decompress(build.read(got)), archive)
+        with open(os.path.join(pack, "romfs", stream, "V0aPlAdult_Wait_01.bwav"), "rb") as f:
+            self.assertEqual(f.read(), b"made up stream")
+        self.assertFalse([x for x in said if "no voice for" in x], said)   # nobody silent: all made
+        self.assertTrue(any("wrote 3 voice files" in x for x in said), said)
+        self.assertEqual(m["sound_lists"]["CoopPuppet_Adult_C005"], "Player_Adult_V07")
+        self.assertTrue(m["characters"]["barslist"]["voices"])
 
     def test_skin_refusals(self):
         cases = [
@@ -3212,13 +4917,13 @@ class FullBuildTest(unittest.TestCase):
         for i, (sk, words) in enumerate(cases):
             said = []
             m = build.build(self.romfs, os.path.join(self.dir, f"mod_r{i}"), log=said.append,
-                            skins=[sk], look_slots=0)
+                            skins=[sk], look_copies=0)
             self.assertEqual(m["skins"], [])
             self.assertTrue(any(f"skin {sk[0]}: left out" in s and words in s for s in said), said)
         good = self.make_model_mod("twice")
         said = []
         m = build.build(self.romfs, os.path.join(self.dir, "mod_r9"), log=said.append,
-                        skins=[("Mod", good), ("mod", good)], look_slots=0)
+                        skins=[("Mod", good), ("mod", good)], look_copies=0)
         self.assertEqual([e["id"] for e in m["skins"]], ["Mod"])
         self.assertTrue(any("skin mod: left out" in s for s in said), said)
 
@@ -3233,14 +4938,14 @@ class FullBuildTest(unittest.TestCase):
             f.write(b"not a table")
         mod = os.path.join(self.dir, "mod_broken")
         said = []
-        m = build.build(self.romfs, mod, log=said.append, skins=[("Bad", bad), ("Good", good)], look_slots=0)
+        m = build.build(self.romfs, mod, log=said.append, skins=[("Bad", bad), ("Good", good)], look_copies=0)
         self.assertEqual([e["id"] for e in m["skins"]], ["Good"])
         self.assertTrue(any("skin Bad: left out" in s and "size table" in s for s in said), said)
         self.assertFalse(os.path.exists(os.path.join(mod, "romfs", "AS", "CoopSkin_Bad_Adult.root.asb.zs")))
         # --test-skin naming the skin that was left out says so (not "no --skin with that id").
         with self.assertRaisesRegex(build.BuildError, "left out"):
             build.build(self.romfs, os.path.join(self.dir, "mod_broken2"), log=lambda *_: None,
-                        skins=[("Bad", bad), ("Good", good)], test_skin="bad", look_slots=0)
+                        skins=[("Bad", bad), ("Good", good)], test_skin="bad", look_copies=0)
 
     def test_reader_has_is_exact(self):
         # "Does the game have this file": an exact name, never a glob pattern. Through the real readers the
@@ -3309,7 +5014,7 @@ class FullBuildTest(unittest.TestCase):
         a = self.make_model_mod("version_a")
         b = self.make_model_mod("version_b")
         m = build.build(self.romfs, os.path.join(self.dir, "mod_v1"), log=lambda *_: None,
-                        skins=[("A", a), ("B", b)], look_slots=0)
+                        skins=[("A", a), ("B", b)], look_copies=0)
         self.assertEqual([e["id"] for e in m["skins"]], ["A", "B"])
         self.assertIn("Model/Npc_Mod_Adult.Player_Mod_Adult.bfres.zs", m["skins"][1]["files"])
         with open(os.path.join(b, "romfs", "Model", "Npc_Mod_Adult.Player_Mod_Adult.bfres.zs"), "wb") as f:
@@ -3321,7 +5026,7 @@ class FullBuildTest(unittest.TestCase):
                 f.write(zstandard.ZstdCompressor().compress(body))
         said = []
         m = build.build(self.romfs, os.path.join(self.dir, "mod_v2"), log=said.append,
-                        skins=[("A", a), ("B", b)], look_slots=0)
+                        skins=[("A", a), ("B", b)], look_copies=0)
         # Both are built: B's model project gets a name of its own, and every name of it in B's packs follows.
         self.assertEqual([e["id"] for e in m["skins"]], ["A", "B"])
         self.assertEqual(m["skins"][1]["renamed"], {"Npc_Mod_Adult": "Npc_Mod_Adult_B"})
@@ -3424,6 +5129,7 @@ class NupTest(unittest.TestCase):
                 n.read("Pack/Nope.zs")
 
     def test_nup_files_has_the_stand_in_sources(self):
+        from puppet_pack import native_copy, tag_table
         # The pack built from a .nup (before this fix) had "shots": []: only REQUIRED was extracted, so
         # every STAND_INS source was "left out". They are read from the .nup when it has them.
         self.assertEqual({f"Pack/Actor/{src}.pack.zs" for src, _ in build.STAND_INS} |
@@ -3432,8 +5138,18 @@ class NupTest(unittest.TestCase):
                           "Tex/Mt_Vest_Player_Adult_Alb.bntx.zs", "Tex/Mt_Angin_Acs_Player_Adult_Alb.bntx.zs",
                           "Tex/Mt_Cloth_Parts_Player_Child_Alb.bntx.zs", "Tex/Mt_Vest_Player_Child_Alb.bntx.zs",
                           "Tex/Mt_PantsParts_Player_Child_Alb.bntx.zs", "Tex/Mt_Boots_Player_Adult_Alb.bntx.zs",
-                          "Tex/Mt_Leather_Player_Child_Alb.bntx.zs"} |
-                         {f"Model/Player_{v}.Player_{v}.bfres.zs" for v in build.VARIANTS},
+                          "Tex/Mt_Leather_Player_Child_Alb.bntx.zs",
+                          "Tex/Mt_Glove_Player_Adult_Alb.bntx.zs",        # leather-link: look_items.BODY_BOOTS (adult
+                          "Tex/Mt_Leater_Upper_Player_Adult_Alb.bntx.zs",   # gloves, upper leather; dumpcheck.OPTIONAL)
+                          "Tex/Mt_Hairs_Player_Adult_Alb.bntx.zs"} |  # hair-link: look_items.HAIR (BODY_BOOTS)
+                         {f"Model/Player_{v}.Player_{v}.bfres.zs" for v in build.VARIANTS} |
+                         {f"Pack/Actor/{src}.pack.zs" for src in (build.PERCEPTION_SOURCE, build.LIFTABLE_SOURCE,
+                                                                   build.ATTENTION_SOURCE)} |
+                         {f"AS/Player_{asb_carry.CARRY_VARIANTS[0]}.root.asb.zs",    # build.py's carry_src
+                          asb_carry.RUTO_MODEL + ".zs"} |   # (puppet-carry-0121: asb_carry.RUTO_SKELETON's source)
+                         {native_copy.PLAYER_DEATH_TABLE,     # 0.13.0 gate: the native copies' death table,
+                          f"Pack/Actor/{build.FIELD_STAND_INS[0][1]}.pack.zs",   # the Din's Fire dome's source,
+                          tag_table.GLOB},                     # the _Pvp players' tags (NupFilesCoverTest)
                          set(dumpcheck.OPTIONAL))
         seed = "Pack/Actor/Shootable_DekuSeed.pack.zs"
         nup.write_nup(self.path, [(self.TID, 0, nup.KIND_BASE, dict(self.base, **{seed: (b"seed", nup.CODEC_RAW)}))])
@@ -3790,6 +5506,61 @@ class PlaceRoomsTest(unittest.TestCase):
         self.assertEqual(place_rooms.guess(points, (0.0, 2.5, 0.0)), 2)
         self.assertIsNone(place_rooms.guess(points, (30.0, 0.0, 0.0)))  # beyond kFar
 
+
+# Carry seat (P0 probe branch; coord reports/carry-design-b.md MERGED PLAN): the young puppet's RidableRef.
+class CarrySeat(unittest.TestCase):
+    def test_two_seats_at_the_lifter_bind_bone(self):
+        p = byml.loads(byml.dumps(build.carry_seat_param()))
+        self.assertTrue(p["IsCheckSafeGetOff"])
+        self.assertTrue(p["IsWarpWhenNoSafe"])
+        self.assertEqual([int(s["RidableType"].v if hasattr(s["RidableType"], "v") else s["RidableType"]) for s in p["Seats"]],
+                         [4045965626, 1659278454])  # Morpha's tentacle, then the Like Like (Link's RiderParam takes both)
+        for s in p["Seats"]:
+            self.assertEqual(s["SaddleBoneName"], "Weapon_R")
+            self.assertAlmostEqual(s["SaddleOffset"]["Z"], 0.05008, places=4)
+
+    def test_add_carry_seat_refs_its_own_member(self):
+        doc, files = {"Components": {}}, {}
+        path, data = build.add_carry_seat(doc, "CoopPuppet_Child", files)
+        self.assertEqual(doc["Components"]["RidableRef"], "?" + path)
+        self.assertEqual(files[path], data)
+        self.assertTrue(path.startswith("Component/RidableParam/CoopPuppet_Child."))
+
+
+class NupFilesCoverTest(unittest.TestCase):
+    """0.13.0 release gate (testkit-0130 test_native_player): a .nup build extracts only dumpcheck's REQUIRED +
+    OPTIONAL (+ scene, menu and look files), so every file the build reads straight from the romfs by a constant
+    must be named there; else a kit pack (made from the player's .nup) silently lacks what the test lanes' RomFS
+    folder packs have (native copies, Din's Fire dome, the _Pvp players' tags)."""
+
+    def test_every_constant_source_is_extracted_from_a_nup(self):
+        from puppet_pack import native_copy, tag_table
+        named = set(dumpcheck.REQUIRED + dumpcheck.OPTIONAL)
+        want = {native_copy.PLAYER_DEATH_TABLE: "native_copy.PLAYER_DEATH_TABLE",
+                tag_table.GLOB: "tag_table.GLOB"}
+        sources = [s for s, _ in build.STAND_INS] + [s for _, s in build.FIELD_STAND_INS]
+        sources += [s for _, s, _, _ in build.IMPACTS if s]
+        sources += [build.IMPACT_SOURCE, build.LIFTABLE_SOURCE, build.ATTENTION_SOURCE, build.PERCEPTION_SOURCE]
+        for s in sources:
+            want.setdefault(f"Pack/Actor/{s}.pack.zs", s)
+        missing = sorted(f"{path} ({why})" for path, why in want.items() if path not in named)
+        self.assertEqual(missing, [], "read by the build but not extracted from a .nup")
+
+    def test_nup_files_picks_the_new_ones(self):
+        from puppet_pack import native_copy
+
+        class FakeNup:
+            files = [native_copy.PLAYER_DEATH_TABLE, "Pack/Actor/ExpandFireField.pack.zs",
+                     "RSDB/Tag.Product.111.rstbl.byml.zs"]
+
+            def glob(self, pattern):
+                import fnmatch
+                return [f for f in self.files if fnmatch.fnmatchcase(f, pattern)]
+
+        found = dumpcheck.nup_files(FakeNup())
+        self.assertEqual(found[native_copy.PLAYER_DEATH_TABLE], native_copy.PLAYER_DEATH_TABLE)
+        self.assertEqual(found["Pack/Actor/ExpandFireField.pack.zs"], "Pack/Actor/ExpandFireField.pack.zs")
+        self.assertEqual(found["RSDB/Tag.Product.*.rstbl.byml.zs"], "RSDB/Tag.Product.111.rstbl.byml.zs")
 
 if __name__ == "__main__":
     unittest.main()

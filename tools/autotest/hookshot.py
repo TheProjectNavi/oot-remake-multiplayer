@@ -9,7 +9,7 @@ Windows, a Unix socket on Linux, newline-delimited JSON. This module is our clie
   wait, hold, press, stick and rstick as bridge inputs let go by `release` when their time is up; `mark` logged and
   shot; `warp` as the bridge's teleport (retried until the game takes it, as the hook does); `goto` and `toward`
   steered from Link's position read through guest memory (`HOS_CONTROL_MEM=ro`). Steps that need the co-op module
-  inside the game (chat, give, wear, assign, place, kill, hit, stun, drop, hurt, setflag, setenum, menu) are written, as the script has them, to
+  inside the game (chat, give, wear, assign, place, kill, hit, stun, drop, verb, hurt, setflag, setenum, menu) are written, as the script has them, to
   the game's LICHII_COOP_TEST_COMMANDS file: the module (lichii/hook/coop_testinput.cpp) plays them on its next
   check (4 a second) and empties the file, so the player knows they were taken. Without that file they are logged as
   skipped.
@@ -43,10 +43,20 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import placement  # noqa: E402  (where the games' windows go: one monitor, no focus stolen)
+import lanes  # noqa: E402  (brings tools/hookshot/hs.py: run_quiet and popen_quiet start a console child with no window)
+import ocarina_notes  # noqa: E402  (the Ocarina's keys and songs, the ONE table: the runner's `song` step)
 
 WINDOWS = os.name == "nt"
 TICKS = 60.0              # script ticks a second
 PRESS_TICKS = 6           # press KEYS: held this long, then let go as long
+# `loadsave TICKS` (smoke-b-in-load): this game's own save load, as the module says it from the game's own load nodes
+# (patch 0024; lichii/hook/coop_hook.cpp, after CoopSave::TakeGameSaveLoads: 'coop: save: the game starts loading a
+# save (its own load node)', then 'coop: save: the game loaded a save (its own load nodes)'; seen in
+# rc0121-01f02fcc0-smoke game-out-B.txt:2785/2788). Pressing stops at the first: an A in the load or in play is not the
+# title's.
+SAVE_LOAD_LINE = re.compile(r"coop: save: the game (starts loading a save|loaded a save)")
+LOADSAVE_PRESS_S = 2.0    # loadsave: one A every 2 s (as to_play)
+LOADSAVE_PRESS_TICKS = 8  # loadsave: each A held this long
 GOTO_TICKS = 600          # goto gives up after 10 s
 MAX_STEP_TICKS = 60 * 60 * 10  # a played step's TICKS: 1 up to this (coop_testinput.cpp kMaxStepTicks, 10 min)
 MAX_NUMBER = 1e6          # a coordinate, radius or stick value: at most this far from 0 (coop_testinput.cpp Number)
@@ -66,8 +76,12 @@ STICK_KEYS = {  # full stick directions: (stick, x, y)
     "RSTICK_UP": ("R", 0, 1), "RSTICK_DOWN": ("R", 0, -1), "RSTICK_LEFT": ("R", -1, 0), "RSTICK_RIGHT": ("R", 1, 0),
 }
 WEAR_SLOTS = ("weapon", "shield", "head", "armor", "boots", "hand")
-MODULE_ONLY = ("chat", "give", "wear", "dress", "assign", "place", "face", "aim", "kill", "hit", "stun", "drop", "hurt", "setflag", "setenum", "menu",
-               "dump", "event")
+# The `menu` step's words: lichii/hook/coop_testinput.h kMenuWords and kMenuPages, the one lists
+# (tests/test_ingame_menu_pages.py checks these copies against them).
+MENU_WORDS = ("customize", "close", "host", "paste", "leave", "main")
+MENU_PAGES = ("main", "host", "join", "local", "settings", "commands", "customize", "find")
+MODULE_ONLY = ("chat", "give", "wear", "dress", "assign", "place", "face", "aim", "kill", "hit", "stun", "drop", "verb", "hurt", "setflag", "setenum", "menu",
+               "dump", "event", "autosave")
 
 
 class ScriptError(Exception):
@@ -115,6 +129,89 @@ def scene_problem(name, scenes=None):
 INCLUDE_DEPTH = 4
 
 
+def header_switches(path):
+    """The `#! switches NAME=v,NAME=v` header lines of a scenario file (its A script) as [(NAME, v)], as
+    run.ps1 reads them. Here too, so a caller that starts this file without run.ps1 (--script-a) gets them:
+    row 234's run 20261125-114351 came from big-run-01113.ps1 that way, LICHII_COOP_CHEATS=1 never reached
+    the games and every `give` logged 'NOT given (LICHII_COOP_CHEATS is off)'."""
+    out = []
+    if not path:
+        return out
+    with open(path, encoding="utf-8-sig") as f:
+        for line in f.read().split("\n"):
+            m = re.match(r"^#!\s*switches\s+(.+?)\s*$", line)
+            if not m:
+                continue
+            for kv in m.group(1).split(","):
+                kv = kv.strip()
+                if "=" in kv:
+                    k, v = kv.split("=", 1)
+                    out.append((k.strip(), v.strip()))
+    return out
+
+
+# `#! after MARK GAME TICKS REGEX` (smoke-pause-b-0130): when this script has played `mark MARK`, it holds until the
+# other game GAME's log (this run's, from its start) has a line matching REGEX (the rest of the line), at most TICKS;
+# timed out, it says so and goes on. The runner's own (a header: the module's parser never sees it), so one game's
+# open-loop title presses wait for the other game's save load. Cause, rc17s 4ae70a92e smoke (rc0121-4ae70a92e-smoke):
+# B's frame-timed boot ran 10 s behind A's (player-B.txt 'mark title' 20:49:32, player-A.txt 20:49:22), so A loaded,
+# warped and sent its save and the host's flag reset (game-out-B.txt:1648-1657, 1595 flags) while B was still on its
+# title / file select; B's own presses then loaded slot_03 (:1912; rupees 26, seeds 44, nuts 12) where A and every
+# other lane run loaded slot_00 (31 / 43 / 10): smoke-pause-B SSIM 0.778. The guest loads first, as in every passing run.
+AFTER_HEADER = re.compile(r"^#!\s*after\s+(\S+)\s+(\S+)\s+(\S+)\s+(.+?)\s*$")
+
+
+def header_after(path):
+    """The `#! after MARK GAME TICKS REGEX` header lines of a scenario file as {MARK: (GAME, TICKS, REGEX)}.
+    ScriptError on a line that names no game A/B, a bad TICKS or a bad REGEX (nothing is played then)."""
+    out = {}
+    if not path:
+        return out
+    with open(path, encoding="utf-8-sig") as f:
+        for number, line in enumerate(f.read().split("\n"), 1):
+            if not re.match(r"^#!\s*after\b", line):
+                continue
+            where = "%s line %d" % (os.path.basename(path), number)
+            m = AFTER_HEADER.match(line.rstrip("\r"))
+            if not m or m.group(2) not in ("A", "B") or _await_ticks(m.group(3)) is None:
+                raise ScriptError(where + ": want: #! after MARK GAME(A|B) TICKS REGEX")
+            try:
+                re.compile(m.group(4))
+            except re.error as e:
+                raise ScriptError(where + ": #! after: bad REGEX: %s" % e)
+            if m.group(1) in out:
+                raise ScriptError(where + ": #! after %s: a second line for that mark" % m.group(1))
+            out[m.group(1)] = (m.group(2), _await_ticks(m.group(3)), m.group(4))
+    return out
+
+
+# `#! server ARG ...` (the old scenarios' header, run.ps1's; e.g. hs-difficulty-lobby.steps.txt '#! server --difficulty
+# hard'): more coop_server arguments, read from the A script as the switches are, so a live.py boot (--boot NAME of the
+# in-game tests) can make the lobby it needs. The runner's own (--port, --password-env, the delays) cannot be given here.
+SERVER_HEADER_FORBIDDEN = ("--port", "--password", "--password-env", "--bind", "--test-delay-ms", "--test-jitter-ms")
+SERVER_HEADER_WORD = re.compile(r"^[A-Za-z0-9:,._=%+-]{1,80}$")
+
+
+def header_server_args(path):
+    """The `#! server ...` header lines of a scenario file as one argument list (ValueError on a word the runner owns
+    or one with other characters: the arguments go to coop_server's argv, no shell)."""
+    out = []
+    if not path:
+        return out
+    with open(path, encoding="utf-8-sig") as f:
+        for line in f.read().split("\n"):
+            m = re.match(r"^#!\s*server\s+(.+?)\s*$", line)
+            if not m:
+                continue
+            for word in m.group(1).split():
+                if not SERVER_HEADER_WORD.match(word):
+                    raise ValueError("#! server: %r is not a plain argument" % word)
+                if word.split("=", 1)[0] in SERVER_HEADER_FORBIDDEN:
+                    raise ValueError("#! server: %s is the runner's own" % word)
+                out.append(word)
+    return out
+
+
 def read_script(path, _depth=0):
     """A scenario file's text with each `include FILE` line replaced by that file's text (FILE beside it; an
     include may include, at most INCLUDE_DEPTH deep). One copy of a step several scenarios share (the Gohma kill
@@ -150,7 +247,7 @@ class BridgeError(Exception):
 
 class Step:
     def __init__(self, kind, line, ticks=0):
-        self.kind = kind          # timed, mark, goto, toward, warp, await, or one of MODULE_ONLY
+        self.kind = kind          # timed, mark, goto, toward, warp, await, burst, or one of MODULE_ONLY
         self.line = line
         self.ticks = ticks
         self.buttons = []         # the bridge's names
@@ -171,6 +268,9 @@ class Step:
 # numbers, so a line one of them plays is never refused by the other. Whole numbers are plain digits (no sign, no
 # underscore), numbers plain decimals (no hex, no underscore, no inf/nan).
 _WHOLE = re.compile(r"[0-9]+")
+_BURST_NAME = re.compile(r"[A-Za-z0-9_.-]+")   # a burst's shots are files: NAME-NNN
+BURST_MAX = 600           # shots in one burst (each a PNG)
+BURST_BEFORE = 30         # a burst on a line: the shots kept from before it
 _DECIMAL = re.compile(r"[-+]?([0-9]+\.?[0-9]*|\.[0-9]+)([eE][-+]?[0-9]+)?")
 
 
@@ -241,7 +341,11 @@ BOTTLE_ITEMS = ("0x7d48df76", "0x1edd164a", "0xb80c70a8", "0xe4c1b1fc", "0x365e1
 def parse(text):
     """Our test script (coop_testinput.h) as a list of Steps. Raises ScriptError("line N: ...")."""
     steps = []
-    for number, raw in enumerate(text.split("\n"), 1):
+    try:
+        lines = ocarina_notes.expand(text)   # `song NAME [HOLD [GAP]]`: the song's presses from the ONE key table
+    except ocarina_notes.SongError as e:
+        raise ScriptError(str(e))
+    for number, raw in lines:
         line = raw.split("#", 1)[0]
         w = line.split()
         if not w:
@@ -337,7 +441,8 @@ def parse(text):
             s.kind = "face"
             s.x, s.z = (_number(v) for v in w[1:])
         elif cmd == "AIM":
-            # Row 173: Link turned to world X Z, then our next arrow put on its way into X Y Z (CoopObjects::QueueTestAim).
+            # Row 173: our next arrow is watched and nudged the last bit when its flight already points within 4 degrees
+            # and 0.5 m of X Y Z (CoopObjects::QueueTestAim). Link is not turned.
             if len(w) != 4 or any(_number(v) is None for v in w[1:]):
                 fail("want: aim X Y Z")
             s.kind = "aim"
@@ -360,6 +465,11 @@ def parse(text):
             if len(w) != 3 or _whole_in(w[2], 1, 500) is None:
                 fail("want: drop ACTOR METRES (1 to 500)")
             s.kind, s.name, s.start = "drop", w[1], w[2]
+        elif cmd == "VERB":
+            # Row 287: the boss of that name that this game owns runs action verb N through the game's own request.
+            if len(w) != 3 or _whole_in(w[2], 1, 500) is None:
+                fail("want: verb ACTOR N (1 to 500)")
+            s.kind, s.name, s.start = "verb", w[1], w[2]
         elif cmd == "STUN":
             if len(w) != 2:
                 fail("want: stun BOSS")
@@ -393,6 +503,12 @@ def parse(text):
             if len(w) != 2 or not re.fullmatch(r"[A-Za-z0-9_]+", w[1]):
                 fail("want: event NAME (an event setting's name: letters, digits and _)")
             s.kind, s.name = "event", w[1]
+        elif cmd == "AUTOSAVE":
+            # autosave: our game asked for its own autosave (the module's CoopSave::AskOwnAutoSave, rejoin-host-273-2):
+            # a warp never saves, so a script that checks progress on disk asks for one.
+            if len(w) != 1:
+                fail("want: autosave")
+            s.kind = "autosave"
         elif cmd == "SETENUM":
             if len(w) != 3:
                 fail("want: setenum NAME VALUE (an Enum flag, or 0xHASH, and a value's name)")
@@ -410,9 +526,20 @@ def parse(text):
                 fail("want: assign ITEM")
             s.kind, s.name = "assign", w[1]
         elif cmd == "MENU":
-            if len(w) != 2 or w[1].lower() not in ("customize", "close", "host"):
-                fail("want: menu customize|close|host")
-            s.kind, s.name = "menu", w[1].lower()
+            # (gear-link: "menu look KEY=VALUE", the module's coop_testinput.cpp MENU: a look part chosen and worn)
+            if len(w) == 3 and w[1].lower() == "look" and "=" in w[2]:
+                s.kind, s.name = "menu", " ".join(w[1:]).lower()
+            elif len(w) == 3 and w[1].lower() == "open":     # `menu open PAGE` (B #138): any page, nothing pressed
+                if w[2].lower() not in MENU_PAGES:
+                    fail("want: menu open " + "|".join(MENU_PAGES))
+                s.kind, s.name = "menu", "open " + w[2].lower()
+            elif len(w) == 3 and w[1].lower() == "look" and "=" in w[2]:
+                s.kind, s.name = "menu", "look " + w[2].lower()
+            else:
+                if len(w) != 2 or w[1].lower() not in MENU_WORDS:
+                    fail("want: menu " + "|".join(MENU_WORDS) + ", menu open " + "|".join(MENU_PAGES)
+                         + ", or menu look KEY=VALUE")
+                s.kind, s.name = "menu", w[1].lower()
         elif cmd == "AWAIT":
             # Row 325: "await TICKS REGEX": until a NEW line of this game's own log (written after the step began)
             # matches REGEX (the rest of the line, spaces kept), at most TICKS. The runner reads the log itself: no
@@ -426,6 +553,49 @@ def parse(text):
             except re.error as e:
                 fail("await: bad REGEX: %s" % e)
             s.kind, s.ticks, s.name = "await", _await_ticks(w[1]), pattern
+        elif cmd == "LOADSAVE":
+            # smoke-b-in-load (rc17e/rc17f smokes: B's fixed 4 title presses lost one and left B on the Load confirm,
+            # 'mark b-in' said in, and B loaded only later in the tests): A every LOADSAVE_PRESS_S until this game's
+            # own log has a save load (SAVE_LOAD_LINE, any since the game started), at most TICKS; else the script
+            # stops with 'SETUP-FAIL <game> save not loaded' (the run fails: nothing after it is marked).
+            if len(w) != 2 or _ticks(w[1]) is None:
+                fail("want: loadsave TICKS")
+            s.kind, s.ticks = "loadsave", _ticks(w[1])
+        elif cmd == "SKIPTO":
+            # epona-seen: "skipto MARK REGEX": when this game's own log has a line matching REGEX (the rest of the
+            # line) written since the last mark played (the try's start), the script goes on at the later
+            # `mark MARK`, the steps between are not played; else it goes on with the next step. The runner's own step, as await: a try that must
+            # stop once it worked (get on a called horse: one more A press would get off again).
+            pattern = line.strip()[len(w[0]):].strip()
+            pattern = pattern[len(w[1]):].strip() if len(w) >= 2 else ""
+            if len(w) < 3 or not pattern:
+                fail("want: skipto MARK REGEX (the rest of the line, matched in this game's log)")
+            try:
+                re.compile(pattern)
+            except re.error as e:
+                fail("skipto: bad REGEX: %s" % e)
+            s.kind, s.name, s.start = "skipto", w[1], pattern
+        elif cmd == "BURST":
+            # Issue 166: "burst NAME FRAMES [TICKS REGEX]": this game held and a shot of it every frame or two (one
+            # frame run, then the shot), FRAMES shots; with REGEX they start when a NEW line of this game's log
+            # matches, at most TICKS frames on, and the last BURST_BEFORE shots before that line are kept. The
+            # runner's own step (no module step): an effect a mark's quarter-second shot misses is seen frame by frame.
+            pattern = ""
+            if len(w) >= 5:
+                rest = line.strip()
+                for word in w[:4]:
+                    rest = rest[rest.index(word) + len(word):]
+                pattern = rest.strip()
+            if not (len(w) == 3 or len(w) >= 5) or not _BURST_NAME.fullmatch(w[1]) or _await_ticks(w[2]) is None                     or not 1 <= int(w[2]) <= BURST_MAX or (len(w) >= 5 and _await_ticks(w[3]) is None):
+                fail("want: burst NAME FRAMES [TICKS REGEX] (FRAMES 1..%d)" % BURST_MAX)
+            if pattern:
+                try:
+                    re.compile(pattern)
+                except re.error as e:
+                    fail("burst: bad REGEX: %s" % e)
+            s.kind, s.name, s.start = "burst", w[1], pattern
+            s.ticks = int(w[3]) if pattern else 0
+            s.radius = int(w[2])          # (the shots after the line, or all of them)
         elif cmd == "MARK":
             if len(w) != 2:
                 fail("want: mark NAME (one word)")
@@ -435,6 +605,9 @@ def parse(text):
         steps.append(s)
     if not steps:
         raise ScriptError("no steps")
+    for i, s in enumerate(steps):
+        if s.kind == "skipto" and not any(t.kind == "mark" and t.name == s.name for t in steps[i + 1:]):
+            raise ScriptError("line %d: skipto %s: no later 'mark %s'" % (s.line, s.name, s.name))
     return steps
 
 
@@ -601,12 +774,22 @@ class Player:
 
     def __init__(self, bridge, log, shot=None, connect=None, clock=time.monotonic, sleep=time.sleep,
                  main_base=MAIN_BASE, steer_every=0.1, warp_for=90.0, commands=None, take_for=5.0, read_log=None,
-                 await_every=0.25):
+                 await_every=0.25, burst_path=None, late_for=60.0, name="", after=None, other_logs=None):
         self.b = bridge
+        self.after = after or {}      # header_after: {MARK: (GAME, TICKS, REGEX)}: held after that mark
+        self.other_logs = other_logs or {}   # {GAME: () -> that game's log text so far}: the `#! after` reads
+        self.name = name              # the game's tag (A, B): said in a loadsave's SETUP-FAIL
+        self.burst_path = burst_path  # burst_path(name) -> a PNG path for one of this game's burst shots, or None
         self.read_log = read_log      # () -> this game's log text so far ('' if none yet), or None: await skipped
         self.await_every = await_every
         self.commands = commands      # the game's LICHII_COOP_TEST_COMMANDS file, or None: module steps skipped
         self.take_for = take_for      # seconds the module has to take them (it checks 4 times a second)
+        # A mark not taken in take_for is waited for up to late_for more before it counts as NOT taken (gate-mark-0121:
+        # gate-hud-309d7180's A, just after a 460 s shader start-up, took its first mark later than 5 s: its log has
+        # "coop: test mark start" (game-out-A.txt:415) and its start shot, yet the boot FAILED as 'NOT taken'). Each
+        # late one is logged with its time ("taken late after N s") and kept in self.late.
+        self.late_for = late_for
+        self.late = []                # "mark NAME N.N s": marks taken after take_for (logged; not a failure)
         self.sent = 0
         self.send_lock = threading.Lock()   # the commands file: the script's batches and a warp's hand-over
         self.log = log
@@ -619,6 +802,8 @@ class Player:
         self.warp_for = warp_for
         self.mem_ok = None            # guest memory reads answered (None: not tried)
         self.warps = []
+        self.warp_failed = []         # "ASKED -> GOT": warps the bridge sent to another map (the run FAILs on them)
+        self.not_taken = []           # marks / test commands the module never read (the run FAILs on them: B #137)
         self.angle = 0.0              # camera model: world direction = stick direction turned by this
         self.learned = False
 
@@ -668,8 +853,22 @@ class Player:
         # The same mark in the game's own log (the module writes "coop: test mark NAME (Link at x y z)"), so a
         # grading line like "test mark near.*voice: ..." finds it in order with the game's lines: groups.py reads
         # hookshot_log-X.txt, as it reads the emulator's log.
-        if self.commands and not self._send(["mark " + name]):
-            self.log("coop: test mark %s NOT taken (no module reading LICHII_COOP_TEST_COMMANDS?)" % name)
+        if self.commands:
+            t0 = self.clock()
+            taken = self._send(["mark " + name])
+            if not taken and self.late_for > 0:
+                deadline = self.clock() + self.late_for
+                while self._waiting() and self.clock() < deadline:
+                    self.sleep(0.05)
+                taken = not self._waiting()
+                if taken:
+                    took = self.clock() - t0
+                    self.log("coop: test mark %s taken late after %.1f s (the module was slow to read its commands)"
+                             % (name, took))
+                    self.late.append("mark %s %.1f s" % (name, took))
+            if not taken:
+                self.log("coop: test mark %s NOT taken (no module reading LICHII_COOP_TEST_COMMANDS?)" % name)
+                self.not_taken.append("mark " + name)
         if self.shot:
             try:
                 self.shot(name)
@@ -783,6 +982,7 @@ class Player:
 
         def by_module(why):
             if not self.commands:
+                self.warp_failed.append("%s -> never taken (no such map, no module commands file)" % s.name)
                 self.log("coop: test warp %s gave up: the bridge has no such map (%s) and there is no module "
                          "commands file for the module's own warp" % (s.name, why))
                 return
@@ -811,6 +1011,16 @@ class Player:
                         continue
                     if r.get("sent"):
                         to = r.get("map") or s.name
+                        if to.lower() != s.name.lower():
+                            # The bridge's teleport keeps the game's age: `warp HyruleField_Adult` in a child game
+                            # goes to HyruleField_Child ('sent (map HyruleField_Child, not accepted)'), and waiting for
+                            # that map used to say 'warp done' (epona-sync-1db5e721-r2: B child, no Epona, graded as
+                            # if the scenario had played). Another map than the one asked is a failed warp.
+                            self.warp_failed.append("%s -> %s" % (s.name, to))
+                            self.log("coop: test warp %s FAILED: the bridge sends the game to map %s, not the one "
+                                     "asked (it keeps the game's age: set Sequence_IsChildhood after the save is "
+                                     "loaded, then warp)" % (s.name, to))
+                            return
                         if s.start and not said_start[0]:
                             said_start[0] = True
                             self.log("coop: test warp %s: start %s not used on hookshot (the map's own)"
@@ -823,12 +1033,26 @@ class Player:
                         # Not accepted: usually dropped, so ask again soon (the game refuses a teleport within 8 s
                         # of the last one); the map may still come (seen once), so wait for it that long first.
                         if self._arrived(b, to, deadline, 9.0 if r.get("accepted") is False else 30.0):
+                            # In the map is not Link at its age: epona-sync-2195cbd1 landed in HyruleField_Adult
+                            # (Epona there) with the flag set and Link still a child. The age is read back from the
+                            # bridge's status (game.age) for up to 20 s; a Link of the other age FAILs the warp.
+                            got = self._age_after(b, to)
+                            if got:
+                                self.warp_failed.append("%s -> Link is %s" % (s.name, got))
+                                self.log("coop: test warp %s FAILED: in the map, but Link is still a %s (the map's "
+                                         "age is the other one): the age flag did not take" % (s.name, got))
+                                return
                             self.log("coop: test warp done (map %s)" % to)
                             return
                         why = "map %s not reached" % to
                         self.log("coop: test warp %s: %s, asking again" % (s.name, why))
                         continue
                     self.sleep(0.5)
+                # puppet-split-423-2 (rc12c d98cb3364: 36 teleports asked, none taken; Longshot's per-player hook did
+                # not see our Link, so the bridge had no map): a warp that never lands left the game where its save put
+                # it, and the run / the lane's boot went on as if it had. A FAILED warp, as one to another map.
+                self.warp_failed.append("%s -> never taken (%s; the bridge's map %s)" % (
+                    s.name, why, self._map_now(b) or "None: Longshot's per-player hook sees no Link?"))
                 self.log("coop: test warp %s gave up after %.0f s (%s)" % (s.name, self.warp_for, why))
             finally:
                 if b is not self.b:
@@ -837,6 +1061,27 @@ class Player:
         t = threading.Thread(target=ask, daemon=True)
         t.start()
         self.warps.append(t)
+
+    def _age_after(self, b, to, within=20.0):
+        """The age Link has when it is not the one `to`'s name ends with (_Child / _Adult) after `within` s; "" when it
+        is, when the name has no age, or when the bridge's status has no readable game.age (not judged)."""
+        want = "child" if to.endswith("_Child") else "adult" if to.endswith("_Adult") else ""
+        if not want:
+            return ""
+        end, got = self.clock() + within, ""
+        while True:
+            try:
+                age = ((b.request("status") or {}).get("game") or {}).get("age")
+            except (BridgeError, TimeoutError):
+                age = None
+            if not isinstance(age, str) or not age:
+                return ""
+            if age.lower() == want:
+                return ""
+            got = age.lower()
+            if self.clock() >= end:
+                return got
+            self.sleep(0.5)
 
     def _arrived(self, b, to, deadline, arrive_for=30.0):
         """True once the game is in map `to` (the bridge's `wait map`); False if it is not within arrive_for s."""
@@ -856,6 +1101,14 @@ class Player:
         except TimeoutError:
             return False
 
+    @staticmethod
+    def _map_now(b):
+        """The bridge's map now (its status), "" when it has none or does not answer (for a failed warp's line)."""
+        try:
+            return (b.request("status", reply_timeout=5.0) or {}).get("map") or ""
+        except (BridgeError, TimeoutError, OSError):
+            return ""
+
     # the module's test commands: written to its file, taken when it is empty again
     def module(self, batch):
         if not self.commands:
@@ -864,6 +1117,8 @@ class Player:
                          % (s.kind, s.line))
             return
         taken = self._send([s.text for s in batch])
+        if not taken:
+            self.not_taken.extend("%s (line %d)" % (s.kind, s.line) for s in batch)
         for s in batch:
             self.log("coop: test %s %s (line %d: %s)" % (s.kind, "sent" if taken else "NOT taken", s.line,
                                                          "the module's log says what it did" if taken else
@@ -904,6 +1159,33 @@ class Player:
         found = [ln.rstrip("\r") for ln in text.split("\n") if rx.search(ln.rstrip("\r"))]
         return len(found), (found[-1] if found else "")
 
+    def after_other(self, mark, t0):
+        """`#! after MARK GAME TICKS REGEX` (header_after): from t0 until GAME's log (this run's, from its start) has a
+        line matching REGEX, at most TICKS. Logs the line seen, the timeout or the skip; the script goes on either
+        way (a game that never loads fails its own loadsave; the boot proof checks the slots: Pair.boot_ready)."""
+        game, ticks, pattern = self.after[mark]
+        read = self.other_logs.get(game)
+        if read is None:
+            self.log("coop: test after %s skipped (game %s is not in this run)" % (mark, game))
+            return t0
+        self._until(t0)
+        rx = re.compile(pattern)
+        end = t0 + ticks / TICKS
+        while True:
+            try:
+                text = read() or ""
+            except OSError:
+                text = ""
+            hit = next((ln.rstrip("\r") for ln in text.split("\n") if rx.search(ln.rstrip("\r"))), None)
+            now = self.clock()
+            if hit is not None:
+                self.log("coop: test after %s: %s seen after %.1f s: %s" % (mark, game, now - t0, hit.strip()))
+                return now
+            if now >= end:
+                self.log("coop: test after %s: %s timed out after %.1f s (%s)" % (mark, game, now - t0, pattern))
+                return now
+            self._until(min(end, now + self.await_every))
+
     def await_line(self, s, t0):
         """await TICKS REGEX (row 325): from t0 until this game's log has more lines matching REGEX than it had at t0
         (a line written since), at most s.ticks. Logs the line seen or the timeout; the script goes on either way."""
@@ -925,8 +1207,114 @@ class Player:
                 return now
             self._until(min(end, now + self.await_every))
 
+    def load_save(self, s, t0):
+        """loadsave TICKS (smoke-b-in-load): from t0, A pressed every LOADSAVE_PRESS_S until this game's log has a
+        SAVE_LOAD_LINE, at most s.ticks; then no more presses. RuntimeError('SETUP-FAIL <game> save not loaded ...')
+        when none comes, or when this run reads no game log (the load cannot be told)."""
+        who = self.name or "game"
+        if self.read_log is None:
+            raise RuntimeError("SETUP-FAIL %s save not loaded: this run reads no game log (line %d: loadsave)"
+                               % (who, s.line))
+        self._until(t0)
+        end = t0 + s.ticks / TICKS
+        presses = 0
+        next_press = t0 + LOADSAVE_PRESS_S   # (the script's last A may have started the load: its line comes first)
+        while True:
+            n, last = self._log_matches(SAVE_LOAD_LINE)
+            now = self.clock()
+            if n:
+                self.log("coop: test save load seen after %.1f s (%d A pressed): %s" % (now - t0, presses, last.strip()))
+                return now
+            if now >= end:
+                self.log("coop: test save not loaded in %.1f s (%d A pressed, line %d)" % (now - t0, presses, s.line))
+                raise RuntimeError("SETUP-FAIL %s save not loaded: no '%s' line in %.0f s (%d A pressed; line %d: "
+                                   "loadsave)" % (who, SAVE_LOAD_LINE.pattern, now - t0, presses, s.line))
+            if now >= next_press:
+                next_press = now + LOADSAVE_PRESS_S
+                if self._hold(["A"], None, None, LOADSAVE_PRESS_TICKS):
+                    presses += 1
+                    self._until(min(end, now + LOADSAVE_PRESS_TICKS / TICKS))
+                    self._release()
+            self._until(min(end, next_press, self.clock() + self.await_every))
+
+    def burst(self, s, t0):
+        """burst NAME FRAMES [TICKS REGEX] (issue 166): this game held, then one frame run and one shot at a time.
+        No REGEX: FRAMES shots. REGEX: shots from t0 on, the last BURST_BEFORE kept (older ones deleted), until a new
+        line of this game's log matches (at most TICKS frames), then FRAMES more. Let go after, whatever happened."""
+        self._until(t0)
+        if self.burst_path is None:
+            self.log("coop: test burst %s skipped (line %d: this run takes no shots)" % (s.name, s.line))
+            return t0
+        rx = re.compile(s.start) if s.start else None
+        if rx is not None and self.read_log is None:
+            self.log("coop: test burst %s skipped (line %d: this run reads no game log)" % (s.name, s.line))
+            return t0
+        before = self._log_matches(rx)[0] if rx is not None else 0
+        kept, taken, seen_at, after, frame = [], 0, None if rx is not None else 0, 0, None
+        try:
+            self.b.request("pause")
+            while True:
+                if seen_at is None and taken > s.ticks:
+                    self.log("coop: test burst %s: no line after %d frames (line %d: %s)" % (s.name, taken, s.line, s.start))
+                    break
+                if seen_at is not None and after >= s.radius:
+                    break
+                r = self.b.request("step", frames=1)
+                frame = r.get("frame", frame)
+                path = self.burst_path("%s-%03d" % (s.name, taken))
+                self.b.request("shot", reply_timeout=30.0, path=path, timeout=20)
+                taken += 1
+                if seen_at is None:
+                    kept.append(path)
+                    if len(kept) > BURST_BEFORE:
+                        old = kept.pop(0)
+                        try:
+                            os.remove(old)
+                        except OSError:
+                            pass
+                    n, last = self._log_matches(rx)
+                    if n > before:
+                        seen_at = taken
+                        self.log("coop: test burst %s: line seen at shot %d (frame %s): %s" % (s.name, taken - 1, frame,
+                                                                                         last.strip()))
+                else:
+                    after += 1
+        except Exception as e:   # a shot or step that fails ends the burst, not the script
+            self.log("coop: test burst %s failed at shot %d: %s" % (s.name, taken, e))
+        finally:
+            try:
+                self.b.request("resume")
+            except Exception as e:
+                self.log("coop: test burst %s: resume failed: %s" % (s.name, e))
+        self.log("coop: test burst %s: %d shots, last frame %s" % (s.name, taken, frame))
+        return self.clock()
+
+    def skip_to(self, s, steps, i, since):
+        """skipto MARK REGEX: the index of the later `mark MARK` when this game's log has more lines matching REGEX
+        than it had at the last mark played (since[REGEX]), else None. No log: never skips."""
+        if self.read_log is None:
+            self.log("coop: test skipto skipped (line %d: this run reads no game log)" % s.line)
+            return None
+        n, last = self._log_matches(re.compile(s.start))
+        if n <= since.get(s.start, 0):
+            self.log("coop: test skipto %s: not seen, going on (line %d)" % (s.name, s.line))
+            return None
+        to = next(j for j in range(i, len(steps)) if steps[j].kind == "mark" and steps[j].name == s.name)
+        self.log("coop: test skipto %s: seen (%s), %d steps not played" % (s.name, last.strip(), to - i))
+        return to
+
     def play(self, steps):
         self.log("coop: test script %d steps" % len(steps))
+        # skipto counts only lines written since the last mark played: a try starts at a mark (getting on again
+        # logs the same lines as getting on the first time). Before the first mark: since the script began.
+        since = {}
+        rxs = sorted({s.start for s in steps if s.kind == "skipto"}) if self.read_log is not None else []
+
+        def snapshot():
+            for rx in rxs:
+                since[rx] = self._log_matches(re.compile(rx))[0]
+
+        snapshot()
         t = self.clock()
         i = 0
         while i < len(steps):
@@ -947,13 +1335,26 @@ class Player:
             elif s.kind == "mark":
                 self._until(t)
                 self.mark(s.name)
+                snapshot()
                 # The mark waits for the module to take it (usually a quarter second, at most 2 x take_for): the
                 # next step starts after it, or a short press scheduled before it is let go at once (a title press lost).
                 t = max(t, self.clock())
+                if s.name in self.after:
+                    t = max(t, self.after_other(s.name, t))
             elif s.kind in ("goto", "toward"):
                 t = max(t, self.steer(s, max(t, self.clock())))
             elif s.kind == "await":
                 t = max(t, self.await_line(s, max(t, self.clock())))
+            elif s.kind == "loadsave":
+                t = max(t, self.load_save(s, max(t, self.clock())))
+            elif s.kind == "skipto":
+                self._until(t)
+                to = self.skip_to(s, steps, i, since)
+                if to is not None:
+                    i = to
+                t = max(t, self.clock())
+            elif s.kind == "burst":
+                t = max(t, self.burst(s, max(t, self.clock())))
             elif s.kind == "warp":
                 self.warp(s)
         self.log("coop: test script done")
@@ -961,6 +1362,17 @@ class Player:
 
 
 # ---------------------------------------------------------------------------------------------- the two-game run
+
+def wait_warps(players, slack=30.0):
+    """Waits for every warp thread of each Player (`hookshot.py run`, after its scripts ended): a warp asks on until it
+    is done, failed or gave up (warp_for s), and a run that ended first left it unasked (test-bridge-pilot-fa63e90f).
+    RuntimeError for a warp still alive after warp_for + slack s."""
+    for x, p in sorted(players.items()):
+        for t in p.warps:
+            t.join(p.warp_for + slack)
+            if t.is_alive():
+                raise RuntimeError("game %s: a warp still asking after %.0f s" % (x, p.warp_for + slack))
+
 
 def to_play(bridge, log, timeout, clock=time.monotonic, sleep=time.sleep):
     """Title and file select to the world: A pressed every 2 s until the bridge says play with a map known."""
@@ -994,7 +1406,15 @@ def to_play(bridge, log, timeout, clock=time.monotonic, sleep=time.sleep):
 # nothing and reads no controller; with a cold driver cache that is minutes (~170 s seen), so a run waits for it.
 # Longshot rc.4 builds pipelines at their create (RX_VK_LOAD=create) and logs "vk: start-up: the shaders took N s"
 # instead of rc.3's precompile total.
-RENDERER_READY = re.compile(r"vk: precompile: \d+ programs, .* in \d+ ms|vk: start-up: the shaders took \d")
+# The renderer is up once Longshot's rx_start logs "rx: renderer: Vulkan (longshot_vk.dll)": after the back end's start()
+# returned, on every path (window or not; host/rx_backend.c rx_start, v3.0.0-rc.4 to v3.2.0). NOT the precompile's
+# summary line: that one comes BEFORE the start-up ends (the pipeline cache's save, the worker's end, the start screen's
+# fade; gpu/vk/vk_main.cpp prepare_with_screen). party-hud-bridge-85e3b255 (lane 2, B #137 14:57): B logged the summary,
+# then its start-up never ended (no "start-up: the shaders took", prep_running still set at the quit), but it was called
+# ready, its window placed and its boot sent; the module never started and live.py start said ok.
+RENDERER_READY = re.compile(r"rx: renderer: Vulkan \(")
+RENDERER_FAILED = re.compile(r"rx: .*nothing is drawn|rx: the Vulkan back end could not start")
+RENDERER_PRECOMPILED = re.compile(r"vk: precompile: \d+ programs, .* in \d+ ms")
 
 
 def read_text(path):
@@ -1011,7 +1431,8 @@ def read_text(path):
 # game compiles cold at every start (~440 s on Longshot rc.7, ~230 s on rc.4, longer with several compiling at once).
 # A fixed deadline is wrong for some of them, so the wait follows the progress: it fails only when the count stops
 # rising for RENDERER_STALL s, or at RENDERER_LIMIT s in all.
-RENDERER_PROGRESS = re.compile(r"vk: (start-up: pipelines|noted pipelines:) (\d+) of (\d+)")
+# Longshot rc.4 to rc.7 write "start-up: pipelines N of M"; later builds write "start-up: shaders N of M".
+RENDERER_PROGRESS = re.compile(r"vk: (start-up: (?:pipelines|shaders)|noted pipelines:) (\d+) of (\d+)")
 RENDERER_STALL = 180    # s without a new progress count (it comes every ~10 s while the compile moves)
 RENDERER_LIMIT = 3600   # s in all, progress or not (a new game folder's first start: ~18 min)
 
@@ -1038,6 +1459,9 @@ def wait_renderer(read_log, alive, timeout, stall=RENDERER_STALL, limit=RENDERER
         text = read_log()
         if RENDERER_READY.search(text):
             return clock() - t0
+        bad = RENDERER_FAILED.search(text)
+        if bad:
+            raise RuntimeError("the renderer did not start: %s" % bad.group(0))
         if not alive():
             raise RuntimeError("the game closed before its renderer started")
         now = clock()
@@ -1049,6 +1473,10 @@ def wait_renderer(read_log, alive, timeout, stall=RENDERER_STALL, limit=RENDERER
             raise TimeoutError("renderer not started in %d s (still compiling: %s)" % (max(limit, timeout),
                                                                                        line or "no progress line"))
         if now > deadline:
+            if RENDERER_PRECOMPILED.search(text):
+                raise TimeoutError("renderer not started: the precompile ended but Longshot's start-up did not (no "
+                                   "'rx: renderer: Vulkan' line for %d s after the last progress; party-hud-bridge-85e3b255)"
+                                   % stall)
             if rose is None:
                 raise TimeoutError("renderer not started in %d s (no compile progress logged)" % timeout)
             raise TimeoutError("renderer not started: no compile progress for %d s (last: %s, %.0f s in)"
@@ -1109,9 +1537,10 @@ def place_games(pids, display, say, wait=0.0, topmost=False):
         say("window placement: %s" % e)
         return
     by_pid = {pids[x]: x for x in tags}
+    used = placement.check_display(display)["name"]   # (the monitor really used: the primary one after a fallback)
     for pid, rect in placed:
         say("%s: window placed at %d,%d %dx%d on %s" % (by_pid[pid], rect[0], rect[1], rect[2], rect[3],
-                                                         placement.display_name(display)))
+                                                         used))
 
 
 SAVE_USER = "5a3c9e1f0b7d24680000000000000001"   # the user folder a Hookshot game reads its saves from
@@ -1131,6 +1560,15 @@ def restore_save(game):
         shutil.rmtree(dest)
     shutil.copytree(base, dest)
     return True
+
+
+def restore_lane_files(game, out, x):
+    """The game folder's co-op files put back to the known set (lane_files.py: coop-options.ini = the kit's, coop.ini
+    name + client_id, a kept difficulty / pick / bans / NG+ / saves choice moved aside), with the save and under the
+    same switch (--no-restore keeps both: a rejoin's point). What is moved aside goes to <out>/lane-kept-<x>. One line
+    for steps.txt, 'X: lane files: ...' (bt_plugin's boot proof looks for it)."""
+    import lane_files
+    return "%s: %s" % (x, lane_files.restore(game, os.path.join(out, "lane-kept-%s" % x)))
 
 
 def exe_dir(game):
@@ -1175,6 +1613,67 @@ def pack_folders(game):
     return mods, pack, romfs
 
 
+# ------------------------------------------------------------------------------- row 288 / 207: a seed's menus
+# A randomizer seed made in the game is a new mod folder at the top of the co-op Mods list whose
+# romfs/UI/Layout2Archive/Common.Product.*.blarc.zs (the game's own, without Character Select's layouts) then wins
+# (player log mr.bons4i-20261125-202634: 'Common.Product.100...blarc.zs <- mods\randomizer-<pc>-open_fast', list of 4
+# rows). OOT_TEST_SEED_LAYOUT=1 (a test switch, --env A:OOT_TEST_SEED_LAYOUT=1, tools/autotest/ingame/test_charpage.py)
+# makes that state before the game starts: SEED_MOD with the game's own archive, first row of coop-mods.list (the
+# list's first row wins: hos_coop_mods.h hos_coop_mods_rank; an unlisted mod ranks under every listed one). Every start
+# without the switch takes both away again, so a run that died leaves no seed for the next boot of that lane.
+SEED_MOD = "zz-test-seed-layout"
+SEED_ROW = "on " + SEED_MOD
+
+
+def _write_rows(path, rows):
+    """The list written anew (a new file put in its place: a hard link to another lane's list is never changed)."""
+    tmp = path + ".seed-tmp"
+    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+        f.write("".join(r + "\n" for r in rows))
+    os.replace(tmp, path)
+
+
+def seed_layout(game, env, say):
+    """Puts the test seed's layout archive in (switch on) or takes it away (switch off). Returns the lines said."""
+    mods, _, romfs = pack_folders(game)
+    folder, lst = os.path.join(mods, SEED_MOD), os.path.join(mods, "coop-mods.list")
+    if os.path.islink(mods) or getattr(os.path, "isjunction", lambda p: False)(mods):
+        # (a mods folder shared by a link: another game's list and mods would change too)
+        line = "test seed layout: %s is a link, not touched" % mods
+        say(line)
+        return [line]
+    rows = []
+    if os.path.isfile(lst):
+        with open(lst, encoding="utf-8", errors="replace") as f:
+            rows = f.read().splitlines()
+    kept = [r for r in rows if r.strip() != SEED_ROW]
+    lines = []
+    if env.get("OOT_TEST_SEED_LAYOUT", "") != "1":
+        if os.path.isdir(folder):
+            shutil.rmtree(folder, ignore_errors=True)
+            lines.append("test seed layout taken away (%s)" % folder)
+        if len(kept) != len(rows):
+            _write_rows(lst, kept)
+            lines.append("test seed row taken out of %s" % lst)
+    else:
+        src_dir = os.path.join(romfs or os.path.join(game, "romfs"), "UI", "Layout2Archive")
+        own = sorted(n for n in (os.listdir(src_dir) if os.path.isdir(src_dir) else [])
+                     if n.lower().startswith("common.product.") and n.lower().endswith(".blarc.zs"))
+        if not own or not kept or kept[0].strip() != "coop-mods 1":   # (the list's head: hos_coop_mods.h:77)
+            # (the test's set-up says SETUP-FAIL: it looks for the 'test seed layout in' line)
+            lines.append("test seed layout NOT made (game archive %s, list head %r)" % (own or "none in " + src_dir,
+                                                                                       kept[:1]))
+        else:
+            dst = os.path.join(folder, "romfs", "UI", "Layout2Archive")
+            os.makedirs(dst, exist_ok=True)
+            shutil.copyfile(os.path.join(src_dir, own[0]), os.path.join(dst, own[0]))
+            _write_rows(lst, [kept[0], SEED_ROW] + kept[1:])
+            lines.append("test seed layout in: %s (the game's own %s), first row of %s" % (folder, own[0], lst))
+    for line in lines:
+        say(line)
+    return lines
+
+
 def pack_start(game, env, say):
     """The kit's start of the pack for one game (env: the game's switches). Returns the lines said."""
     mods, pack, romfs = pack_folders(game)
@@ -1197,7 +1696,10 @@ def pack_start(game, env, say):
                                        env.get("LICHII_COOP_TUNICS", ""))
         got = self_tunic.put(pack, color)
         lines.append("own tunic files: %s" % (got or "none (the game's green)"))
-        if os.path.isdir(mods):
+        if env.get("OOT_TEST_NO_MERGE", "") == "1":
+            # (row 288's proof: a game started again without the kit's merge, as the Insert menu's Restart now)
+            lines.append("merge NOT run (OOT_TEST_NO_MERGE=1)")
+        elif os.path.isdir(mods):
             merge_tables.main(["--mods", mods] + (["--romfs", romfs] if romfs else []))
     except Exception as e:  # (the kit's start never stops on it either)
         lines.append("pack start failed (%s: %s)" % (type(e).__name__, e))
@@ -1237,7 +1739,13 @@ def kit_start_command(kit):
             "-Mode", "choose", "-Hookshot", "-NoUpdate"]
 
 
-def kit_start(kit, env, out, x, timeout=1200, run_cmd=subprocess.run):
+# A start may build the game without asking (a mod's code patches changed: 5 to 25 minutes, more on a slow PC), so the
+# wait is a real player's. Past it the start's whole process tree is stopped (hs.run_tree): a build left running wrote
+# its old game into the folder after the next build had (u2-fix: U2 from v0.11.10 ended on Longshot v3.0.0).
+KIT_START_TIMEOUT = 3600
+
+
+def kit_start(kit, env, out, x, timeout=KIT_START_TIMEOUT, run_cmd=None):
     """Runs the kit's start for game x with env; the started game's process id. Its window's text: kit-start-<x>.txt."""
     pidfile = os.path.join(out, "kit-pid-%s.txt" % x)
     if os.path.exists(pidfile):
@@ -1245,8 +1753,15 @@ def kit_start(kit, env, out, x, timeout=1200, run_cmd=subprocess.run):
     env = dict(env, OOT_COOP_KIT=kit, OOT_COOP_TEST_KIT=pidfile, OOT_COOP_NO_SHORTCUT="1")
     text_path = os.path.join(out, "kit-start-%s.txt" % x)
     with open(text_path, "wb") as so:
-        r = run_cmd(kit_start_command(kit), cwd=kit, env=env, input=b"n\r\n" * 16, stdout=so,
-                    stderr=subprocess.STDOUT, timeout=timeout)
+        try:
+            r = (run_cmd or lanes.hs.run_tree)(kit_start_command(kit), cwd=kit, env=env, input=b"n\r\n" * 16,
+                                               stdout=so, stderr=subprocess.STDOUT, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            r = None
+    if r is None:
+        last = " | ".join(l.strip() for l in read_text(text_path).splitlines() if l.strip())[-600:]
+        raise RuntimeError("kit start of %s timed out after %d s (it and everything it started stopped): %s"
+                           % (x, timeout, last))
     text = read_text(text_path)
     pid = ""
     if os.path.isfile(pidfile):
@@ -1322,12 +1837,45 @@ def fresh_log(game, since):
         return ""
 
 
+def server_bind_host(sargs):
+    """The address a coop_server's arguments bind (its --bind, else 127.0.0.1: hs.server_bind)."""
+    sargs = list(sargs)
+    return sargs[sargs.index("--bind") + 1] if "--bind" in sargs[:-1] else "127.0.0.1"
+
+
+def server_port_free(port, sargs, holder=None):
+    """SETUP-FAIL when the session's server port is already held (a server left from another session): the new server
+    could not bind and the games would join the old one (exefs-xplay-182cd53b-2, 11-28: lane 1's 27520 held 6 h by an
+    orphan coop_server). Names the holder; never kills it (it may be another live session's)."""
+    who = (holder or lanes.hs.udp_port_holder)(port, server_bind_host(sargs))
+    if who:
+        raise RuntimeError("SETUP-FAIL server: port %d is already held by %s: a server left from another session "
+                           "(not killed here; close it, then run again)" % (port, who))
+
+
+def server_alive(server, out_path, port, sargs, holder=None):
+    """SETUP-FAIL when the session's server has already exited (it could not bind, a bad argument ...): its own output
+    and, when the port is held, the holder. Before this, hookshot.py run slept 1 s and went on with a dead server."""
+    if server is None or server.poll() is None:
+        return
+    try:
+        text = read_text(out_path).strip().splitlines()
+    except OSError:
+        text = []
+    why = text[-1] if text else "no output"
+    who = (holder or lanes.hs.udp_port_holder)(port, server_bind_host(sargs))
+    raise RuntimeError("SETUP-FAIL server: coop_server exited at start (exit %s): %s%s"
+                       % (server.returncode, why, "; port %d is held by %s" % (port, who) if who else ""))
+
+
 def run(a):
     out = os.path.abspath(a.out)
     os.makedirs(out, exist_ok=True)
     say = Log(os.path.join(out, "steps.txt"), echo=print)
-    tags = ["A", "B"]
-    games = {"A": os.path.abspath(a.game_a), "B": os.path.abspath(a.game_b)}
+    # One game (only --game-a or only --game-b) runs alone: its own bridge, play-test port and log, as in a pair.
+    # --only: one game into a live session (live.py relaunch).
+    games = {x: os.path.abspath(g) for x, g in (("A", a.game_a), ("B", a.game_b)) if g}
+    tags = [a.only] if getattr(a, "only", None) else list(games)
     kits = {"A": getattr(a, "kit_a", None), "B": getattr(a, "kit_b", None)}
     for x in tags:
         if kits[x]:
@@ -1341,16 +1889,27 @@ def run(a):
             mon = placement.check_display(a.display)
         except placement.PlacementError as e:
             raise SystemExit("window placement: %s" % e)
+        if mon.get("note"):
+            say("window placement: %s" % mon["note"])
         say("windows go to %s (work area %s)" % (mon["name"], mon["work"]))
     started = {}
     scripts = {"A": a.script_a, "B": a.script_b}
-    parsed = {}
-    for x in tags:
-        if scripts[x]:
-            parsed[x] = parse(read_script(scripts[x]))
-    load = None
-    if a.load:
-        load = parse(read_script(a.load))   # (checked; the load itself is "A until play", see to_play)
+    parsed, afters = {}, {}
+    try:   # (before any game starts: a bad line, a bad `song` among them, is a setup failure, not a 30-min run)
+        for x in tags:
+            if scripts[x]:
+                parsed[x] = parse(read_script(scripts[x]))
+                afters[x] = header_after(scripts[x])
+                for mark, (game, _, _) in afters[x].items():
+                    if game == x or not any(st.kind == "mark" and st.name == mark for st in parsed[x]):
+                        raise ScriptError("%s: #! after %s %s: %s" % (
+                            os.path.basename(scripts[x]), mark, game,
+                            "its own game" if game == x else "no 'mark %s' in the script" % mark))
+        load = None
+        if a.load:
+            load = parse(read_script(a.load))   # (checked; the load itself is "A until play", see to_play)
+    except ScriptError as e:
+        raise SystemExit("SETUP-FAIL script: %s" % e)
     procs, bridges, server, commands = {}, {}, None, {}
     failed = None
 
@@ -1360,8 +1919,17 @@ def run(a):
         if not a.keep_open:
             return
         try:
+            pids = {"games": {x: p.pid for x, p in procs.items()}, "server": server.pid if server else None}
+            if getattr(a, "only", None):   # the session's other game and its server stay as they are
+                try:
+                    with open(os.path.join(out, "pids.json"), encoding="utf-8") as f:
+                        old = json.load(f)
+                except (OSError, ValueError):
+                    old = {}
+                pids = {"games": dict(old.get("games") or {}, **pids["games"]),
+                        "server": pids["server"] or old.get("server")}
             with open(os.path.join(out, "pids.json"), "w", encoding="utf-8") as f:
-                json.dump({"games": {x: p.pid for x, p in procs.items()}, "server": server.pid if server else None}, f)
+                json.dump(pids, f)
         except OSError as e:
             say("pids.json not written: %s" % e)
 
@@ -1374,22 +1942,32 @@ def run(a):
                 delay = test_delay_args(a.test_delay_ms, a.test_jitter_ms)
                 if delay:
                     senv["OOT_COOP_TEST"] = "1"   # coop_server refuses the delay without it
-                server = subprocess.Popen([a.server, "--port", str(a.port), "--password-env", "OOT_COOP_TEST_PASSWORD"]
-                                          + delay + a.server_arg, stdout=so, stderr=subprocess.STDOUT, env=senv)
+                sargs = lanes.hs.server_bind([a.server, "--port", str(a.port), "--password-env",
+                                              "OOT_COOP_TEST_PASSWORD"] + delay + header_server_args(a.script_a) + a.server_arg)
+                server_port_free(a.port, sargs)
+                server = lanes.hs.popen_quiet(sargs, stdout=so, stderr=subprocess.STDOUT, env=senv)
             keep_pids()
             time.sleep(1)
+            server_alive(server, os.path.join(out, "server-out.txt"), a.port, sargs)
         for i, x in enumerate(tags):
             g = games[x]
             if not os.path.isfile(os.path.join(exe_dir(g), "longshot.exe" if WINDOWS else "longshot")):
                 raise FileNotFoundError("no Hookshot game in %s" % g)
             if not a.no_restore:
                 say("%s: save baseline %s" % (x, "restored" if restore_save(g) else "none (autotest-save missing)"))
+                say(restore_lane_files(g, out, x) if not getattr(a, "keep_lane_files", False)
+                    else "%s: lane files: KEPT as they are (--keep-lane-files)" % x)
             sock = "%s-%s" % (a.pipe, x) if WINDOWS else os.path.join(out, "control-%s.sock" % x)
             commands[x] = os.path.join(out, "commands-%s.txt" % x)
             open(commands[x], "w").close()
             env = dict(os.environ, OOT_COOP_KIT_START="1", HOS_CONTROL=sock, HOS_CONTROL_MEM="ro", LICHII_COOP_TEST_COMMANDS=commands[x])
             test_game_defaults(env)   # its own save, no crash ask on the title (TEST_GAME_DEFAULTS): a switch can undo it
-            if a.server or (a.host_in_game and x != "A"):
+            b_pastes = a.host_in_game and x == "B" and getattr(a, "b_joins_in_game", False)
+            if b_pastes:
+                # private-lobby-fix: B also starts with co-op off and joins through its own Multiplayer page (its
+                # script's `menu paste`: the code A's host put on this PC's clipboard), as a friend's paste does.
+                env["LICHII_COOP_NAME"] = x
+            elif a.server or getattr(a, "only", None) or (a.host_in_game and x != "A"):   # (--only: the session's server)
                 env["LICHII_COOP_SERVER"] = "127.0.0.1:%d" % a.port
                 env["LICHII_COOP_NAME"] = x   # "A", "B": the scripts type /teleport A, /teleport B
                 env["LICHII_COOP_PASSWORD"] = a.password
@@ -1399,8 +1977,11 @@ def run(a):
                 env.update(host_in_game_env(a.port, a.password))
             if a.playtest_ports:
                 # the play-test bridge (docs/playtest.md "Bridge protocol"): off unless its port is given
-                env["LICHII_COOP_PLAYTEST_PORT"] = str(a.playtest_ports + i + 1)
+                env["LICHII_COOP_PLAYTEST_PORT"] = str(a.playtest_ports + "AB".index(x) + 1)   # (A p1, B p2, also alone or --only)
+                env["LICHII_COOP_PLAYTEST_VERBS"] = "1"   # act, warp, flag, give: a player's game never gets this
                 env.setdefault("LICHII_COOP_CHEATS", "1")   # the bridge's give goes through the cheats queue
+            for k, v in header_switches(a.script_a):   # both games, as run.ps1; an --env of the same name wins
+                env[k] = v
             for kv in a.env:
                 k, v = kv.split("=", 1)
                 if k[:2] in ("A:", "B:"):
@@ -1410,6 +1991,7 @@ def run(a):
                 env[k] = v
             exe = os.path.join(exe_dir(g), "longshot.exe" if WINDOWS else "longshot")
             started[x] = time.time()
+            seed_layout(g, env, lambda line, x=x: say("%s: %s" % (x, line)))   # (row 288's test seed, or none: kit too)
             if kits[x]:
                 say("%s: the kit's own start (%s)" % (x, kits[x]))
                 procs[x] = PidProcess(kit_start(kits[x], env, out, x))
@@ -1438,6 +2020,14 @@ def run(a):
                                    a.renderer_limit)
             if a.renderer_wait > 0:
                 say("%s: renderer ready (%.0f s waited)" % (x, waited))
+                # (gate-mark-0121: the game's own shader start-up time, so a slow boot (a cold cache, a disk busy with
+                # another job's scan) shows here: gate-hud-309d7180 A 460.4 s, B 106.7 s)
+                try:
+                    took = re.search(r"vk: start-up: the shaders took ([0-9.]+) s", log() or "")
+                except OSError:
+                    took = None
+                if took:
+                    say("%s: shader start-up %s s (the game's own line)" % (x, took.group(1)))
         # (the game can move or resize its window when its renderer comes up: placed again, both)
         place_games({x: procs[x].pid for x in tags}, a.display, say)
 
@@ -1468,7 +2058,7 @@ def run(a):
                         lb.close()
                 except Exception as e:
                     errs[x] = e
-            ts = [threading.Thread(target=loader, args=(x,)) for x in tags]
+            ts = [threading.Thread(target=loader, args=(x,)) for x in tags if x not in a.no_load_games.split(",")]
             for t in ts:
                 t.start()
             for t in ts:
@@ -1477,6 +2067,34 @@ def run(a):
                 raise RuntimeError("load: " + ", ".join("%s %s" % kv for kv in errs.items()))
             both("loaded")
             say("save loaded")
+        # gate-mark-0121: the module starts reading its commands file at its first test frame, which it says once
+        # ("coop: test commands file PATH", lichii/hook/coop_testinput.cpp OnFrame). gate-hud-309d7180 (A) and
+        # gate-title-309d7180 (B) wrote their first mark the second the renderer was ready, before that line: not
+        # taken in 5 s, though the module read it right after (game-out-A.txt:413-415, game-out-B.txt:442-444). So
+        # each game's script waits for that line first (at most --mark-late s; a module that never says it still
+        # FAILs on its marks).
+        for x in tags:
+            if x not in parsed or not commands.get(x):
+                continue
+            t0, rx, log_x = time.monotonic(), re.compile(r"coop: test commands file "), game_log(x)
+            seen = False
+            # (look first, then the deadline: the log is read at least once, and once more AT the deadline. The
+            # deadline-first loop read nothing when the thread lost the CPU past mark_late before its first look:
+            # Build 46126678828 windows 3.12, test_two_games at --mark-late 0.5, A 'no ... line in 0 s' though the
+            # line was in game-out-A.txt and B, read right after, 'waited 0.0 s')
+            while True:
+                try:
+                    if rx.search(log_x() or ""):
+                        seen = True
+                        break
+                except OSError:
+                    pass
+                if time.monotonic() - t0 >= a.mark_late or procs[x].poll() is not None:
+                    break
+                time.sleep(min(0.25, max(0.0, a.mark_late - (time.monotonic() - t0))))
+            say("%s: module reads its commands file (waited %.1f s after the save load)" % (x, time.monotonic() - t0) if seen
+                else "%s: no 'coop: test commands file' line in %.0f s (the module may not read its commands)"
+                % (x, a.mark_late))
         errs, players = {}, {}
 
         def play(x):
@@ -1485,7 +2103,10 @@ def run(a):
                 try:
                     p = Player(pb, Log(os.path.join(out, "player-%s.txt" % x)), shot=shooter(x, a.name),
                                connect=lambda: Bridge.connect(bridges[x][0]), commands=commands[x],
-                               read_log=game_log(x))
+                               read_log=game_log(x),
+                               late_for=a.mark_late, name=x, after=afters.get(x),
+                               other_logs={y: game_log(y) for y in tags if y != x},
+                               burst_path=lambda m, x=x: os.path.join(out, "%s-%s-%s-%s.png" % (a.name, x, m, x)))
                     players[x] = p
                     p.play(parsed[x])
                 finally:
@@ -1506,10 +2127,27 @@ def run(a):
                 both("%s-%03d" % (a.name, n))
                 n += 1
             time.sleep(0.25)
+        # A script's warp asks on in its own thread (Player.warp) and a script may end before the game took it: the
+        # teleport is dropped while the save's arrival event plays, and was asked again only while the process lived.
+        # test-bridge-pilot-fa63e90f (live.py start): B's 'warp KakarikoVillage_Child' was 'sent, not accepted' 1 s
+        # before the script ended, so B stayed in Graveyard_Child in an event. So each warp is waited for (it ends by
+        # itself within warp_for: done, failed or gave up), as `hookshot.py play` already did.
+        wait_warps(players)
         if errs:
             raise RuntimeError("play: " + ", ".join("%s %s" % kv for kv in errs.items()))
         time.sleep(1)
         both("end")
+        wrong = ["%s %s" % (x, ", ".join(p.warp_failed)) for x, p in sorted(players.items()) if p.warp_failed]
+        if wrong:   # (the shots are taken: they show where the game went instead)
+            raise RuntimeError("warp failed (another map than asked, or never taken): " + "; ".join(wrong))
+        # (a boot whose marks or test commands the module never read did not set the game up: party-hud-bridge-85e3b255's B
+        # had no module at all, yet this run said 'scenario played' and exited 0, so live.py start answered ok: B #137)
+        for x, p in sorted(players.items()):   # (gate-mark-0121: a slow start shows here, never as a FAIL of its own)
+            if p.late:
+                say("%s: taken late: %s" % (x, ", ".join(p.late)))
+        lost = ["%s %s" % (x, ", ".join(p.not_taken)) for x, p in sorted(players.items()) if p.not_taken]
+        if lost:
+            raise RuntimeError("NOT taken by the module (not started?): " + "; ".join(lost))
         say("scenario played")
     except Exception as e:
         failed = str(e) or e.__class__.__name__
@@ -1600,23 +2238,34 @@ def main(argv=None):
     r = sub.add_parser("run", help="the two-game test (tools/autotest/run.ps1 -Runtime hookshot)")
     r.add_argument("--lane", type=int, choices=[1, 2],
                    help="test lane (tools/autotest/lanes.py): its pair, port, pipe and run folder unless given; holds its lock")
-    r.add_argument("--game-a", help="(required without --lane)")
-    r.add_argument("--game-b", help="(required without --lane)")
+    r.add_argument("--game-a", help="(without --lane: this one, --game-b, or both)")
+    r.add_argument("--game-b", help="(without --lane: this one, --game-a, or both)")
     r.add_argument("--server", help="coop_server to start (none: the games use their coop.ini)")
     r.add_argument("--host-in-game", action="store_true",
                    help="no coop_server: game A hosts through its own Multiplayer > Host (script step `menu host`) on "
                         "--port with --password, on 127.0.0.1 only; B joins it (row 260)")
+    r.add_argument("--b-joins-in-game", action="store_true",
+                   help="with --host-in-game: B too starts with co-op off and joins through its own Multiplayer page "
+                        "(script step `menu paste`: the code A's host copied; private-lobby-fix)")
     r.add_argument("--port", type=int, help="default 27560 (a lane: its own)")
     r.add_argument("--password", default="autotest-pass",
                    help="the join password of the server it starts, given to both games (every session has one)")
     r.add_argument("--out", help="run folder (required without --lane; a lane: <its shots>/<name>/<time>)")
     r.add_argument("--name", default="scenario")
-    r.add_argument("--script-a", required=True)
+    r.add_argument("--script-a", help="(required without --only)")
+    r.add_argument("--check-args", action="store_true",
+                   help="parse and check the run's arguments and its scripts, then exit 0 without starting anything "
+                        "(live.py start --dry-run; the in-game tests' --lane-check-only)")
     r.add_argument("--script-b")
     r.add_argument("--load", help="load.txt: checked only; the load presses A until the game plays")
     r.add_argument("--no-load", action="store_true")
+    r.add_argument("--no-load-games", default="", help="A or B or A,B: those games skip the load (their script loads the save itself); the other plays --load")
     r.add_argument("--no-restore", action="store_true")
+    r.add_argument("--keep-lane-files", action="store_true", help="keep the games' co-op files as they are (coop-options.ini, coop.ini, a kept difficulty...: lane_files.py); only for an old row whose run script writes them first. Every other run puts them back with the save")
     r.add_argument("--keep-open", action="store_true")
+    r.add_argument("--only", choices=["A", "B"],
+                   help="start only this game, into a live session's folder (--out; live.py relaunch): its pids are "
+                        "added to the folder's pids.json")
     r.add_argument("--display", help="the monitor the game windows go to, by device name (default $%s, else %s): "
                                      "tools/autotest/placement.py" % (placement.ENV, placement.DEFAULT_DISPLAY))
     r.add_argument("--env", action="append", default=[], help="NAME=VALUE (or A:NAME=VALUE) for the games")
@@ -1625,6 +2274,8 @@ def main(argv=None):
     r.add_argument("--every", type=float, default=3.0)
     r.add_argument("--timeout", type=int, default=900, help="seconds for the boot and the load")
     r.add_argument("--scenario-timeout", type=int, default=600)
+    r.add_argument("--mark-late", type=float, default=60.0,
+                   help="seconds more a mark not taken in 5 s is waited for before it counts as NOT taken (gate-mark-0121)")
     add_renderer_options(r)
     r.add_argument("--pipe", help="default coop-auto (a lane: its own)")
     r.add_argument("--playtest-ports", type=int, default=0, metavar="BASE",
@@ -1664,6 +2315,8 @@ def main(argv=None):
     for kv in a.env:
         if "=" not in kv:
             p.error("--env NAME=VALUE")
+    if a.what == "run" and not a.script_a and not a.only:
+        p.error("--script-a (or --only B)")
     if getattr(a, "host_in_game", False):
         if a.server:
             p.error("--host-in-game hosts in game A: no --server")
@@ -1671,9 +2324,26 @@ def main(argv=None):
             p.error("--host-in-game needs --script-b (B joins A)")
         if not re.fullmatch(r"[!-~]{1,64}", a.password):
             p.error("--host-in-game: --password of 1 to 64 printable letters")
+    elif getattr(a, "b_joins_in_game", False):
+        p.error("--b-joins-in-game needs --host-in-game")
+    if a.what == "run" and a.check_args:
+        for path in (a.script_a, a.script_b, getattr(a, "load", None)):
+            if path:
+                try:
+                    parse(read_script(path))
+                except (ScriptError, OSError) as e:
+                    p.error("script %s: %s" % (path, e))
+        try:
+            extra = header_server_args(a.script_a)
+        except (ValueError, OSError) as e:
+            p.error("script %s: %s" % (a.script_a, e))
+        if extra and not a.server:
+            p.error("script %s: '#! server %s' but no --server to give it to" % (a.script_a, " ".join(extra)))
+        print("run arguments OK (--check-args: nothing started)")
+        return 0
     if not a.lane:
-        if not (a.game_a and a.game_b and a.out):
-            p.error("--game-a, --game-b and --out (or --lane N)")
+        if not ((a.game_a or a.game_b) and a.out):
+            p.error("--game-a and/or --game-b, and --out (or --lane N)")
         a.port, a.pipe = a.port or 27560, a.pipe or "coop-auto"
         return run(a)
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # (python -I leaves the script's folder out)

@@ -13,6 +13,7 @@
 // which components it got. A test switch; off, nothing changes.
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -21,6 +22,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace CoopNativePlayer {
 
@@ -32,12 +34,122 @@ using ReadFn = std::function<bool(std::uint64_t address, void* out, std::size_t 
 inline constexpr std::string_view kChild = "Player_Child";
 inline constexpr std::string_view kAdult = "Player_Adult";
 
-inline bool IsPlayerActor(std::string_view actor) {
-    return actor == kChild || actor == kAdult;
+// Row 11 G2 (tools/puppet_pack/native_copy.py): a remote player's copy is the pack's CoopNative_<Age>, the
+// game's Player_<Age> in everything but its sensors, contact collections and non-ground bodies (Phive layer
+// NoHit), its life (not synced to the save) and its perception emitter (silent): no exits, areas, pickups,
+// hits or enemy sight in the viewer's game. Only in a pack that lists them ("native_copies").
+inline constexpr std::string_view kNativeChild = "CoopNative_Child";
+inline constexpr std::string_view kNativeAdult = "CoopNative_Adult";
+
+// rc17 (native-pvp-0130): a native copy's PvP twin, CoopNative_<Age>_Pvp (native_copy.py build_native_copy pvp):
+// the same real Player with the player's Tgt sensor and contact collection, its damage rates and a LockOn/AutoAim
+// sender, so it is hit and locked on to as the puppet's _Pvp copy (CoopPvpNative::PvpActor gives its name).
+inline constexpr std::string_view kNativeChildPvp = "CoopNative_Child_Pvp";
+inline constexpr std::string_view kNativeAdultPvp = "CoopNative_Adult_Pvp";
+
+// G4 (tools/puppet_pack/native_copy.py add_native_copies, characters): a Character Select character's real Player,
+// CoopNative_<Age>_C<nnn>: the native copy with that character's model project (Player_<Age>_C<nnn>, which the mod's
+// hook never redirects), the mod's retargeted clips, its cloth and heaps. Only in a pack made with the mod.
+// g4-charsel-step2-r: its PvP twin CoopNative_<Age>_C<nnn>_Pvp (a --puppet-pvp pack) is one too.
+inline bool IsNativeCharacter(std::string_view actor) {
+    constexpr std::string_view pvp = "_Pvp";  // (CoopPvpNative::kPvpSuffix: that header includes this one)
+    if (actor.size() > pvp.size() && actor.substr(actor.size() - pvp.size()) == pvp) {
+        actor.remove_suffix(pvp.size());
+    }
+    for (const std::string_view head : {kNativeChild, kNativeAdult}) {
+        if (actor.size() == head.size() + 5 && actor.substr(0, head.size()) == head) {
+            const std::string_view rest = actor.substr(head.size());
+            return rest[0] == '_' && rest[1] == 'C' && rest[2] >= '0' && rest[2] <= '9' && rest[3] >= '0' &&
+                   rest[3] <= '9' && rest[4] >= '0' && rest[4] <= '9';
+        }
+    }
+    return false;
 }
 
+// The game's own player actors or the pack's native copies of them (their PvP twins, a character's too): a real
+// Player, run by the game.
+inline bool IsPlayerActor(std::string_view actor) {
+    return actor == kChild || actor == kAdult || actor == kNativeChild || actor == kNativeAdult ||
+           actor == kNativeChildPvp || actor == kNativeAdultPvp || IsNativeCharacter(actor);
+}
+
+// The game's own Player_<Age> (a local co-op player: it is a player of this game).
 inline std::string ActorFor(bool adult) {
     return std::string(adult ? kAdult : kChild);
+}
+
+// A remote player's copy: never the plain Player_<Age> (it would act as this game's Link).
+inline std::string RemoteActorFor(bool adult) {
+    return std::string(adult ? kNativeAdult : kNativeChild);
+}
+
+// G4: the real Player of the character whose model file is `file` (the pack's map, PackCharacterNumbers); "" past 999.
+inline std::string NativeCharacterFor(bool adult, std::uint16_t file) {
+    if (file > 999) {
+        return {};
+    }
+    std::string name(adult ? kNativeAdult : kNativeChild);
+    name += "_C";
+    name += static_cast<char>('0' + file / 100);
+    name += static_cast<char>('0' + file / 10 % 10);
+    name += static_cast<char>('0' + file % 10);
+    return name;
+}
+
+// The text of the pack's "native_copies" list ("[...]"), or "" when it has none.
+inline std::string_view NativeCopiesList(std::string_view manifest) {
+    const auto at = manifest.find("\"native_copies\"");
+    if (at == std::string_view::npos) {
+        return {};
+    }
+    const auto lb = manifest.find('[', at);
+    const auto rb = lb == std::string_view::npos ? lb : manifest.find(']', lb);
+    if (rb == std::string_view::npos) {
+        return {};
+    }
+    return manifest.substr(lb, rb - lb);
+}
+
+// G4: the characters' real Players the pack's "native_copies" lists (IsNativeCharacter), sorted, once each.
+inline std::vector<std::string> PackNativeCharacters(std::string_view manifest) {
+    std::vector<std::string> out;
+    const std::string_view list = NativeCopiesList(manifest);
+    for (std::size_t at = list.find('"'); at != std::string_view::npos;) {
+        const std::size_t end = list.find('"', at + 1);
+        if (end == std::string_view::npos) {
+            break;
+        }
+        if (const std::string_view name = list.substr(at + 1, end - at - 1); IsNativeCharacter(name)) {
+            out.emplace_back(name);
+        }
+        at = list.find('"', end + 1);
+    }
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    return out;
+}
+
+// Whether the manifest's "native_copies" list (["CoopNative_Adult", ...], build.py, json.dumps) names both `child`
+// and `adult` (quoted: the plain name never matches its _Pvp twin's).
+inline bool PackListsNative(std::string_view manifest, std::string_view child, std::string_view adult) {
+    const auto list = NativeCopiesList(manifest);
+    if (list.empty()) {
+        return false;
+    }
+    const auto has = [list](std::string_view name) {
+        return list.find("\"" + std::string(name) + "\"") != std::string_view::npos;
+    };
+    return has(child) && has(adult);
+}
+
+inline bool PackNativeCopies(std::string_view manifest) {
+    return PackListsNative(manifest, kNativeChild, kNativeAdult);
+}
+
+// rc17 (native-pvp-0130): the pack also has CoopNative_<Age>_Pvp for both ages (a pack built with --puppet-pvp and
+// the native copies). Without them a player whose copy is a _Pvp one stays on the puppet's _Pvp copy (as before).
+inline bool PackNativePvpCopies(std::string_view manifest) {
+    return PackNativeCopies(manifest) && PackListsNative(manifest, kNativeChildPvp, kNativeAdultPvp);
 }
 
 namespace addr {
@@ -120,13 +232,26 @@ public:
     static constexpr float kMovedM = 0.05f;
 
     void Reset() { *this = Probe(); }
+    // Row 11: why this real Player must not stay (empty: none). A missing component at the first look; the
+    // game taking it for its player. (One reading our pad strays from its player's place: the Director's
+    // kNativeFarFrames.)
+    const std::string& Failed() const { return failed_; }
 
     // `local`: the local Link's actor now (0: not found). The first call
-    // keeps where both stood and who the local Link was.
+    // keeps where both stood and who the local Link was. `parked`: we put it
+    // out of sight ourselves (the Director's park and put-backs, which follow
+    // their place): its moves are ours, not reported (sweep-fix-a B5: 1217
+    // 'the second one moved' lines in the rc0130 owner log, 8 % of co-op's).
     std::optional<std::string> Step(const ReadFn& read, std::uint64_t main_base,
                                     std::uint64_t second, std::uint64_t local,
-                                    std::uint64_t now_ms) {
+                                    std::uint64_t now_ms, bool parked = false) {
         const Facts f = Look(read, main_base, second, local);
+        if (!started_ && (f.player == 0 || f.life == 0 || f.physics == 0)) {
+            failed_ = "has no Player, Life or Physics component";
+        }
+        if (f.second != 0 && f.local == f.second) {
+            failed_ = "was taken by the game for its own player";
+        }
         if (!started_) {
             started_ = true;
             first_ = f;
@@ -150,7 +275,7 @@ public:
         }
         const float moved = Distance(f.at, last_.at);
         const float local_moved = Distance(f.local_at, last_.local_at);
-        if (moved > kMovedM) {
+        if (moved > kMovedM && !parked) {
             // Both moving the same way: it reads the local pad (controller 0).
             const Vec3 d{f.at[0] - last_.at[0], f.at[1] - last_.at[1], f.at[2] - last_.at[2]};
             const Vec3 l{f.local_at[0] - last_.local_at[0], f.local_at[1] - last_.local_at[1],
@@ -186,6 +311,7 @@ public:
     }
 
 private:
+    std::string failed_;
     bool started_ = false;
     Facts first_;
     Facts last_;

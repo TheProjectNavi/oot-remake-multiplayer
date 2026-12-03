@@ -25,11 +25,15 @@ std::string AssetName(std::uint8_t note) {
 
 std::uint8_t NoteOf(std::uint64_t button) {
     switch (button) {
+    // What the game itself plays for each key (run epona-seen-keys-fec750ad, 2026-11-26: its own emits per key,
+    // coord-multiplayer/offline/epona-seen/hs-ocarina-keys/keys.txt; tools/autotest/ocarina_notes.py holds the same table).
+    // The N64 layout: A = D, C-down = F, C-left = B, C-up = high D, C-right = A. Until 0.11.13 Y, X and A were
+    // inferred from the prompt's order and wrong (A, B, high D).
     case kButtonL: return 4;   // D
     case kButtonR: return 7;   // F
-    case kButtonY: return 11;  // A
-    case kButtonX: return 13;  // B
-    case kButtonA: return 16;  // HighD
+    case kButtonY: return 13;  // B
+    case kButtonX: return 16;  // HighD
+    case kButtonA: return 11;  // A
     default: return 0;
     }
 }
@@ -42,6 +46,7 @@ std::optional<std::uint8_t> NoteSender::Update(bool playing, std::uint64_t butto
     const std::uint64_t held = playing ? (buttons & kNoteButtons) : 0;
     const std::uint64_t pressed = held & ~held_;
     held_ = held;
+    pressed_ = pressed != 0;
     if (pressed != 0) {
         // The newest press wins; of two in the same frame, the higher note.
         std::uint64_t pick = 0;
@@ -80,6 +85,7 @@ std::optional<std::uint8_t> NoteSender::Update(bool playing, std::uint64_t butto
 #include "coop/host/session.hpp"
 #include "coop/net/client.hpp"
 #include "coop/protocol/messages.hpp"
+#include "coop_invasion_game.h"
 #include "core/core.h"
 #ifdef COOP_HOOKSHOT
 #include "coop_runtime.h"
@@ -94,6 +100,7 @@ namespace CoopOcarinaSound {
 namespace {
 
 NoteSender g_sender;  // the present thread only
+bool g_was_playing = false;
 
 std::uint64_t Buttons(Core::System& system) {
 #ifdef COOP_HOOKSHOT
@@ -120,6 +127,11 @@ void Frame(Core::System& system, const std::optional<std::string>& command,
            coop::host::Session* session) {
     const bool playing = command && Playing(*command);
     const auto note = g_sender.Update(playing, playing ? Buttons(system) : 0);
+    // (Navi) The invasion song (INVASION.md): each note pressed, alone too; the Ocarina put away starts it again
+    // (and ends a song being learnt).
+    if (g_was_playing && !playing) CoopInvasionGame::OcarinaAway();
+    g_was_playing = playing;
+    if (note && *note != 0 && g_sender.pressed()) CoopInvasionGame::OcarinaNote(*note);
     if (!note || session == nullptr) {
         return;
     }

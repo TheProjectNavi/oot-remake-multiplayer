@@ -53,6 +53,10 @@ class GameFlags {
   // 0x837070 reads it): not a write of ours still waiting in the call list
   // or the queue. Nothing as get_int.
   std::optional<std::int32_t> get_int_live(std::uint32_t hash);
+  // Where a Bool's live byte is (its table entry +0x16, what the game's getters 0x833920 and the struct getter
+  // 0x179f70 read), or nullopt when the flag is unknown. Not its saved copy (+0x17) nor the queue: a byte written
+  // there is seen by the game's getters at once and never reaches the save (docs/flags.md). Looks G3 (coop_puppet).
+  std::optional<std::uint64_t> bool_live_address(std::uint32_t hash);
   // A UInt flag (type 20; 0x57a4e0 reads it, 0x57af30 sets it). A hash only in
   // the game's fallback UInt table (M + 0x800, not read) is not found.
   std::optional<std::uint32_t> get_uint(std::uint32_t hash);
@@ -73,6 +77,10 @@ class GameFlags {
   // Nothing when the text is not 0-terminated within its buffer or not
   // printable ASCII.
   std::optional<std::string> get_string64(std::uint32_t hash);
+  // Element `index` of a String64Array flag (row 294: OwnedHorseList.ActorName, the save's own
+  // horses). The live array, but a write of ours still in the game's queue first. Nothing past the
+  // array's count, or as get_string64.
+  std::optional<std::string> get_string64_array(std::uint32_t hash, std::uint32_t index);
 
   // Queues a write as the game's setter does. False when the flag is
   // unknown, the queue is full, the game applied the queue while this was
@@ -93,6 +101,14 @@ class GameFlags {
   // into its buffer, 0-terminated, without the game's queue, so the live
   // value changes at once. False when the flag is unknown or the text does
   // not fit (at most 63 bytes, printable ASCII).
+  // Row 294: element `index` of a String64Array (at most 63 bytes of printable ASCII), queued as the game's
+  // setter 0x3759470 queues it (M + 0x690 / 0x698 / 0x6a0, docs/flags.md); the applier then writes the live
+  // element and the saved copy, as for the game's own writes. Always the queue, also on Hookshot (the CAS is the
+  // game's own protocol: CoopRuntime::Cas32). False when the flag is unknown, the index is past the live count,
+  // the text does not fit, or the queue has no room for us.
+  static bool set_string64_array(WritableGameMemory& memory, std::uint32_t hash, std::uint32_t index,
+                                 std::string_view text);
+
   static bool set_string64_now(WritableGameMemory& memory, std::uint32_t hash,
                                std::string_view text);
 

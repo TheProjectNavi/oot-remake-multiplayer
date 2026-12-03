@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
 // Things a player makes (bombs, seeds, nuts, arrows, the boomerang, the
-// hookshot tip) shown in every game (docs/spawns.md). LICHII_COOP_SPAWN=1.
+// hookshot tip) shown in every game (docs/spawns.md). LICHII_COOP_SPAWN: on unless =0 (coop_core_switches.h).
 //
 // - Sync (present thread, no emulator code): each frame it gets the made
 //   actors of one walk of the actor list. A new one that is not a copy is
@@ -15,6 +15,7 @@
 #pragma once
 
 #include <atomic>
+#include <functional>
 #include <cstdint>
 #include <map>
 #include <mutex>
@@ -28,6 +29,7 @@
 #include "coop/protocol/messages.hpp"
 #include "coop_bomb_share.h"
 #include "coop_enemy_shots.h"
+#include "coop_lift_player.h"
 #include "coop_projectiles.h"
 #include "coop_puppet.h"
 
@@ -61,6 +63,16 @@ inline bool IsReturnShot(std::string_view name) {
 bool IsShared(std::string_view name);
 bool Explodes(std::string_view name);
 bool Flies(std::string_view name);  // shot or thrown: the projectile flag
+// Row 332: a bomb flower's fruit (Obj_BombFlower_A_01..04 and the Death Mountain trail's
+// Obj_BombFlower_Fruit_For_Break_*: each pack's own LiftableParam Obj_BombFlower_Fruit, AS
+// Obj_BombFlower_A_01/03 with Lifted, Thrown, Bomb_Blink, Explode, Regrow). The fruit is the placed
+// actor itself (AlwaysRespawn: it regrows on its plant), so it is on the list from the scene's first
+// walk and no spawn rule ever sent it. Our Link's lift makes it ours and it goes out as an Item_Bomb.
+bool IsBombFlower(std::string_view name);
+// The end of our lifted fruit, from its own AS slot 0 command: Explode (it went off) and Regrow /
+// Regrow_Bomb (back on its plant, so it went off between two walks) end it as exploded; anything
+// else (Lifted, Thrown, Bomb_Wait, Bomb_Blink) keeps it ours.
+std::optional<coop::protocol::RemoveReason> FlowerEnd(std::string_view animation);
 
 // One made actor of one walk.
 struct Seen {
@@ -75,6 +87,11 @@ struct Seen {
     // Enemy shots (coop_enemy_shots.h): the actor's vtable, so a delete
     // later is sure it is still the same actor.
     std::uint64_t vtable = 0;
+    // Row 332: a bomb flower's fruit, seen as "Item_Bomb" (name) but placed, not made.
+    bool flower = false;
+    // Row 390: a bomb's own actor id (+0x458, CoopLiftPlayer::held::kActorId), so our Link's Lifter's held id
+    // tells whether our Link holds it (Sync::SetOurHeld). kNoId: not read.
+    std::uint32_t actor_id = CoopLiftPlayer::held::kNoId;
 };
 
 // An enemy shot of a copy enemy here (CoopEnemyShots::Verdict::hide): the
@@ -121,9 +138,25 @@ struct Copy {
     // director emits once on it with the game's own search and emit, where
     // it is.
     std::string effect;
+    // Issue 166: not empty: a key of the actor's own SLink user, played
+    // once on it the same way after `effect` (the landing sound).
+    std::string sound;
     // Always the game's own actor of that name, never the pack's stand-in:
     // the shootable the game makes has the effect user the key belongs to.
     bool real = false;
+    // Row 308 (CoopBombShare::YieldsToLift): while our Link's Lifter holds the copy
+    // (bomb-putaway-0131) or its own slot 0 plays Lifted, the director leaves its
+    // place, setter and animation alone, so the game's lift goes on and the take is sent.
+    bool yields_to_lift = false;
+    // Row 392 (coop_follow.h, as jitter-b's copies): how fast `position` moves, metres a second, as of the
+    // present it was worked out at. Set: the director follows the copy to each game frame with it (the place was
+    // worked out at the present and written on later game frames a different time apart: uneven steps). Unset:
+    // written where it is (an explosion's place, a copy our Link takes, enemies, drops, rides, forms).
+    std::optional<Vec3> velocity;
+    // Row 414 step 2: held (`held`) in this player's hands (CoopLiftPlayer::object_hold::kPlayers: none). The
+    // director makes it as the game's own bomb when that player's real Player can hold it (object_hold::
+    // HeldBombIsGameBomb) and hands it to that Lifter (CoopPuppet::SetBombHolders); no place of ours while held.
+    std::uint8_t holder = std::uint8_t(CoopLiftPlayer::object_hold::kPlayers);
 };
 
 class Sync {
@@ -159,6 +192,13 @@ public:
     bool BombShare() const { return bomb_share_; }
     // Present thread, before Tick: the pouch's "Bomb" count (a stash).
     void SetPouch(std::optional<int> count, std::uint64_t now_us) { pouch_.Read(count, now_us); }
+    // Present thread, before Tick (bomb-putaway-0131): the copies (Copy::key) our Link's Lifter holds now, as the
+    // director read them on the game's thread (Director::LiftedByUs): the game's own word on our lift.
+    void SetLiftedByUs(std::set<std::uint64_t> keys) { lifted_by_us_ = std::move(keys); }
+    // Row 390, present thread, before Tick: what our Link's Lifter holds now (Director::OurHeld, the game's own
+    // word, read on the game's thread). One of our bombs whose own id it holds is held (Hands); nothing: not
+    // known, the box and the animation decide as before.
+    void SetOurHeld(std::optional<CoopLiftPlayer::GameHeld> held) { our_held_ = held; }
     // Our taken bombs whose fuse ran out this Tick: the director sets their
     // life to 0 (the game's own explosion) if the actor still has `vtable`.
     const std::vector<Doomed>& BlowOwn() const { return blow_own_; }
@@ -214,6 +254,13 @@ public:
     // a copy landed, as it reaches the spot. LICHII_COOP_SHOT_IMPACTS=0: none.
     void SetImpacts(bool on) { impacts_on_ = on; }
     std::size_t Impacts() const { return impacts_made_; }
+    // Row 343 (cast fields, CastFieldKey): before each Tick, the cast field actors of our game on the list
+    // (Walk's second list). A new one within kFieldAtLinkM of our Link (SetLink) is our Link's cast (another
+    // player's shows here as its stand-in, another name): its key goes out as our Link's effect start (CoopLinkSound::
+    // NoteOurCastField), and its end when the actor has left the list (or our scene changes).
+    void CastFields(const std::vector<Seen>& fields);
+    // Cast field stand-ins asked for (another player's cast shown here) so far.
+    std::size_t FieldsShown() const { return fields_made_; }
     // Issue 166, the native way: where a copy lands, the shootable's own hit
     // effect is played through the game's own emit (Copy::effect).
     // - copy (the default): on the copy itself, which is the stand-in that
@@ -323,6 +370,7 @@ private:
         bool held = false;
         unsigned out_of_hands = 0;
         bool sent_held = false;
+        std::uint32_t actor_id = CoopLiftPlayer::held::kNoId;  // row 390: Seen::actor_id
         std::optional<coop::protocol::Animation> animation;
         // Phase 2 (bomb share): the epoch we own it at (0 for our own made
         // ones), taken from another player, when it goes off (server clock;
@@ -333,6 +381,7 @@ private:
         std::optional<std::uint64_t> blow_at;
         bool blown = false;
         std::uint64_t vtable = 0;
+        bool flower = false;  // row 332: a lifted bomb flower fruit (placed: never handed on, never deleted)
     };
     struct Remote {
         std::uint64_t key = 0;
@@ -353,6 +402,7 @@ private:
         bool impacted = false;        // its impacts asked for once (issue 166)
         bool effect_asked = false;    // its hit effect was asked for once (issue 166)
         std::string effect;           // ... and, in copy mode, the key its copy plays from then on
+        std::string sound;            // ... and its landing sound's key (HitSound)
         bool live = false;            // the director had it on the list
         // Issue 169: in the owner's hands (shown as the held stand-in, along
         // `held_path` kHeldBehindUs late), and the owner's animation.
@@ -425,6 +475,20 @@ private:
         std::uint64_t address = 0;  // once the director made it (never taken for a shot of ours)
     };
     std::vector<Carrier> carriers_;
+    // Row 343: our cast fields on the list (address -> key), and the other players' shown here (each made where
+    // their puppet stood at the start, its key played once on it, gone at the caster's end or kFieldLifeUs).
+    std::map<std::uint64_t, std::string> our_fields_;
+    struct Field {
+        std::uint64_t key = 0;
+        std::uint8_t player = 0;
+        std::string cast;  // the xlink key (DinFire)
+        std::string actor;  // its stand-in (CoopFx_DinFire)
+        Vec3 position{};
+        std::uint64_t until_us = 0;
+    };
+    std::vector<Field> fields_;
+    std::size_t fields_made_ = 0;
+    void ShowFieldCasts(std::uint64_t now_us);
     bool impacts_on_ = true;
     HitEffectMode hit_effects_ = HitEffectMode::copy;
     std::size_t hit_effects_asked_ = 0;
@@ -462,6 +526,8 @@ private:
     std::vector<coop::protocol::Message> bomb_inbox_;  // under inbox_mutex_
     CoopBombShare::Takes takes_;
     CoopBombShare::PouchWatch pouch_;
+    std::set<std::uint64_t> lifted_by_us_;  // SetLiftedByUs
+    std::optional<CoopLiftPlayer::GameHeld> our_held_;  // SetOurHeld (row 390)
     CoopBombShare::Announce announce_;
     std::vector<Doomed> blow_own_;
     std::vector<std::string> bomb_notes_;
@@ -497,12 +563,43 @@ Vec3 ShotAxis(const coop::protocol::Quat& rotation, int axis);
 // copy. Asked for first when the pack has it; after kStandInTries failures
 // in a row the plain stand-in is used again. Empty for an actor with none.
 std::string_view EffectStandIn(std::string_view actor);
+// Issue 198 (row 8): the EffectStandIn that also plays the shootable's
+// trail (CoopShotTrail_Seed: the seed's `Tail`, an AI root of one
+// OneShotXLinkSearchAndEmit, tools/puppet_pack STAND_IN_EFFECTS). Asked for
+// before the EffectStandIn when the pack has it; after kStandInTries
+// failures in a row the EffectStandIn (no trail) is used for the session,
+// said once. Empty for an actor with none.
+std::string_view TrailStandIn(std::string_view actor);
 
 // The stand-ins a puppet pack has: the CoopShot_* names its coop_puppet.json
 // lists (build.py writes them under "shots"). A pack built before the
 // stand-ins lists none, and a name the pack lacks is never asked for: a create
 // request for an actor ActorInfo does not know has never been run.
 std::set<std::string> StandInsIn(std::string_view manifest);
+
+// Row 343 (owner 11-29: "the Great Fairy magic shows nothing but Link's animation on the other screens"): an actor
+// a Link's spell makes as its own, whose effect is that actor's, not the Link's (Din's Fire: the dome is
+// `ExpandFireField`, whose ELink user `ExpandFireField` holds the key `DinFire`; romfs ELink2 table, docs/puppet.md
+// "Link effects"). The Link's own cast keys (DinTrigger_*, NayruLove, FaroreWind_*) go by row 310's LINK_EFFECT.
+// The field goes to the others as its key, a LINK_EFFECT start/end of the caster's (no new message: an older
+// game finds no such key on the puppet's user and plays nothing). There it is shown as its stand-in: the field's
+// ELink user and nothing else (no AI, physics, attack, sensor or chemical: the real ExpandFireField would burn and
+// hit this game's enemies a second time; the caster's game owns every hit, as for shots). Empty: no cast field.
+std::string_view CastFieldKey(std::string_view actor);
+// The stand-in a received cast key is shown as (DinFire: CoopFx_DinFire), empty for any other key.
+std::string_view CastFieldStandIn(std::string_view key);
+inline constexpr std::uint64_t kFieldLifeUs = 5'000'000;  // a lost end (DinFireParam: 20 + 20 + 30 frames)
+inline constexpr std::size_t kMaxFields = 4;
+inline constexpr float kFieldAtLinkM = 3.0f;  // ours when first seen this near our Link (made at its maker)
+// The puppet director's side (any thread): another player's cast key received for their puppet shown at `at`.
+struct FieldCast {
+    std::uint8_t player = 0;
+    std::string key;
+    bool end = false;
+    Vec3 at{};
+};
+void PushFieldCast(FieldCast cast);
+std::vector<FieldCast> TakeFieldCasts();
 
 // The calc thread's side. Same cave contract as CoopPuppet::Director.
 class Director {
@@ -537,6 +634,14 @@ public:
     // Present thread: (Navi) enemies this game summons (coop_field_boss.h), made where asked and never placed again.
     // Keys have bit 60 set.
     void SetSummons(std::uint64_t main_base, std::vector<Copy> copies);
+    // Present thread (row 342, coop_enemy_forms_game.h): our own enemy form, the game's own actor of the pack's
+    // CoopForm_* (Copy::real), solo too. Keys have bit 59 set (kFormKeyBit).
+    static constexpr std::uint64_t kFormKeyBit = 1ull << 59;
+    void SetForms(std::uint64_t main_base, std::vector<Copy> copies);
+    // Present thread (row 342 P3, coop_form_copies_game.h): the copies of the other players' forms, the pack's
+    // CoopFormCopy_* (Copy::real). Keys have bit 58 set (kFormCopyKeyBit).
+    static constexpr std::uint64_t kFormCopyKeyBit = 1ull << 58;
+    void SetFormCopies(std::uint64_t main_base, std::vector<Copy> copies);
     // Present thread: enemy shots of copy enemies to delete (Sync::Doom).
     // Each is deleted once, with the game's delete request, only if it is
     // still on the actor list with the same vtable and is none of ours.
@@ -553,7 +658,16 @@ public:
     // Row 177: our Link's actor (CoopObjects::OurLinkActor; 0 none), and the keys of the shot copies it sent back
     // since the last take (CoopShotReflect::OurHit on the copy's own hit lists), each once.
     void SetOurLink(std::uint64_t link) { our_link_.store(link, std::memory_order_relaxed); }
+    // Told each copy's key when its actor is made (the calc thread, in the director's own step). Issue 337: our
+    // downed child's Crawl waits for the CrawlAnchor copy to be live (coop_dbno_body.h AnchorLive). Set once at start.
+    void SetOnMade(std::function<void(std::uint64_t key)> on_made) { on_made_ = std::move(on_made); }
     std::vector<std::uint64_t> TakeReflected();
+    // bomb-putaway-0131: the bomb copies (Copy::key) our Link's Lifter holds this frame (its held id is the copy
+    // actor's own id, CoopLiftPlayer::HeldOf): the take's trigger, and the director leaves them to the game's lift.
+    std::set<std::uint64_t> LiftedByUs() const;
+    // Row 390: what our Link's Lifter held at the director's last step (its state and held actor id); nothing
+    // when it could not be read (no Link yet).
+    std::optional<CoopLiftPlayer::GameHeld> OurHeld() const;
     // A stand-in that failed this many times in a row (create failed, timed
     // out or dropped, or no actor taken) is not asked for again this session.
     static constexpr int kStandInTries = 3;
@@ -577,10 +691,13 @@ private:
         // (place and the pending transform), with no setter call.
         bool stand_in = false;
         bool effects = false;   // the EffectStandIn: it has the shootable's ELink user
+        bool trail = false;     // the TrailStandIn (also `effects`)
         bool emitted = false;   // Copy::effect was played (or could not be) once
+        bool sounded = false;   // Copy::sound was played (or could not be) once
         std::string copy_of;  // the shared actor's name (Copy::actor)
         bool reflected = false;  // row 177: our Link sent this shot copy back (said once)
         int hits_noted = 0;      // row 177: its hit lists logged (at most 3 times, when not empty)
+        std::uint64_t let_go_since_ms = 0;  // row 414 step 2: its delete waits for a holder's Lifter to let go
     };
     enum class Pending { none, malloc, create, take, drop, remove, search, emit };
 
@@ -598,14 +715,19 @@ private:
     std::optional<CoopPuppet::Call> EmitCall(CoopPuppet::Guest& guest, std::size_t i);
     std::uint64_t NameCellOf(CoopPuppet::Guest& guest, const std::string& name);
     std::uint64_t ELinkUser(CoopPuppet::Guest& guest, std::uint64_t actor) const;
+    // The SLink user (the sound's: XLink component + 0x78), or 0.
+    std::uint64_t SLinkUser(CoopPuppet::Guest& guest, std::uint64_t actor) const;
+    std::uint64_t XLinkUser(CoopPuppet::Guest& guest, std::uint64_t actor, std::uint64_t at) const;
     std::uint64_t SlotBase(std::size_t i) const { return block_ + i * kSlotSize; }
     const Copy* Wanted(std::uint64_t key) const;
     void Say(const std::string& text) const;
 
     Log log_;
+    std::function<void(std::uint64_t key)> on_made_;  // SetOnMade
     mutable std::mutex mutex_;
     std::uint64_t next_base_ = 0;  // guarded
     std::vector<Copy> next_;       // guarded
+    std::uint64_t next_ms_ = 0;    // guarded: row 392: the steady ms next_'s places are for (SetInput)
     std::uint64_t next_enemy_base_ = 0;  // guarded
     std::vector<Copy> next_enemies_;     // guarded
     std::uint64_t next_drop_base_ = 0;   // guarded
@@ -614,10 +736,19 @@ private:
     std::vector<Copy> next_rides_;       // guarded
     std::uint64_t next_summon_base_ = 0;   // guarded (Navi)
     std::vector<Copy> next_summons_;       // guarded (Navi)
+    std::uint64_t next_form_base_ = 0;   // guarded
+    std::vector<Copy> next_forms_;       // guarded
+    std::uint64_t next_form_copy_base_ = 0;  // guarded
+    std::vector<Copy> next_form_copies_;     // guarded
     std::map<std::uint64_t, std::uint64_t> live_;  // guarded
 
     std::uint64_t base_ = 0;
     std::vector<Copy> copies_;
+    // Row 392: each followed copy (Copy::velocity) drawn in even steps each game frame, by key.
+    std::uint64_t copies_ms_ = 0;  // the steady ms copies_' places are for
+    double frame_ms_ = 0.0;        // this game frame's time made even (cadence_)
+    CoopFollow::Cadence cadence_;
+    std::map<std::uint64_t, CoopFollow::Follower> follow_;
     std::set<std::uint64_t> started_;  // keys created: not twice, unless remade
     // Copies that went by themselves and are made again (Copy::remakes).
     struct Remade {
@@ -637,8 +768,12 @@ private:
     std::vector<std::size_t> plays_;    // slots with an animation this frame
     std::vector<std::size_t> emits_;    // slots with an effect to play this frame
     bool emit_found_ = false;           // the search found the key: emit next
+    bool emit_sound_ = false;           // the search/emit under way is Copy::sound's (SLink user)
+    std::size_t sounds_done_ = 0;
     std::map<std::string, int> effect_fails_;  // EffectStandIn failures in a row, by shared actor
     std::set<std::string> no_effects_;         // ... kStandInTries times: the plain stand-in again
+    std::map<std::string, int> trail_fails_;   // TrailStandIn failures in a row, by shared actor
+    std::set<std::string> no_trails_;          // ... kStandInTries times: the EffectStandIn again
     std::size_t emits_done_ = 0;
     std::size_t emit_notes_ = 0;
     std::map<std::string, std::size_t> name_cells_;  // animation name to its cell
@@ -649,6 +784,11 @@ private:
     std::vector<Doomed> doomed_;                     // guarded
     std::vector<Doomed> blow_own_;                   // guarded
     std::vector<std::uint64_t> reflected_;           // guarded (row 177)
+    std::set<std::uint64_t> lifted_by_us_;           // guarded (bomb-putaway-0131, LiftedByUs)
+    std::optional<CoopLiftPlayer::GameHeld> our_held_;  // guarded (row 390, OurHeld)
+    std::set<std::uint64_t> lifted_said_;            // the director's own: logged once a hold
+    bool OurLifterHolds(CoopPuppet::Guest& guest, const std::optional<CoopLiftPlayer::GameHeld>& held,
+                        const Slot& slot, std::set<std::uint64_t>& lifted) const;
     std::atomic<std::uint64_t> our_link_{0};
     std::map<std::uint64_t, std::uint64_t> done_doomed_;  // address to when deleted (ms)
     std::size_t deleted_ = 0;                        // guarded
@@ -662,7 +802,7 @@ Director& TheDirector();
 void UseDirector();
 
 // The hook: present thread, once per frame after the session's frame.
-// Does nothing unless LICHII_COOP_SPAWN=1 and puppets (the cave) are on.
+// Does nothing when LICHII_COOP_SPAWN=0 or unless puppets (the cave) are on.
 void Frame(Core::System& system, coop::host::Session* session, const std::optional<std::string>& scene,
            std::uint64_t server_now_us);
 // Network thread, from the session's on_event.

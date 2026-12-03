@@ -2,9 +2,11 @@
 // hookshot_coop.dll's exports (hos_coop_api.h) and what is behind them.
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <string_view>
 
 #include "coop_draw.h"
 #include "coop_game_build.h"
@@ -16,6 +18,8 @@
 #else
 #define COOP_HOOKSHOT_EXPORT __attribute__((visibility("default")))
 #endif
+
+#include "coop/host/key_item_tally.hpp"
 
 namespace CoopHookshot {
 
@@ -42,6 +46,12 @@ constexpr WorldLevel HelloLevel(std::uint64_t a, std::uint64_t b) {
 WorldLevel WorldHooks();
 // True when Hookshot's hooks have this wrap (hos_coop_world.h's ids).
 bool HasWrap(std::uint32_t id);
+
+// Row 223: the key items the game holds now, counted by group (coop/host/key_item_tally.hpp). Read only: plain
+// guest-memory reads of the flag tables through GameFlags::get_bool (no game call, no write, no patch), so any thread
+// may ask. The result is kept for half a second under a lock of its own, so a menu frame costs one copy. False
+// before a game is loaded (no flag manager yet): nothing then.
+bool KeyItemTallyNow(coop::host::KeyItemTally& out);
 // A wrapped game function (hos_coop_world.h): phase 0 before it (1: do not run it), 1 after; x = its registers.
 int Wrap(std::uint32_t id, int phase, std::uint64_t* x, void* ctx);
 // hos_coop_stop: CoopHook::Shutdown.
@@ -51,6 +61,14 @@ void Stop();
 // CoopHostMenu::Menu, which also answers the hos_coop_host_* exports. Stop
 // leaves it first, so our own server goes after our own client.
 CoopHostMenu::Menu& HostMenu();
+
+// Row 341 (coop_talk_marks.h): a player's typing / talking / muted marks now (CoopLobby::Now()'s player: its
+// PLAYER_STATUS typing bit and mutes; the voice engine's Speaking, ours Talking), one hold per player for every
+// surface; and the text after their name, a letter where the pack's font list has it, else `talking_word` /
+// `muted_word` (the HUD's " (talking)" / " (muted)" of before; "" none). Any thread.
+std::uint8_t TalkMarks(std::uint8_t number, bool self, std::uint8_t status, std::uint8_t host_mutes,
+                       std::uint8_t own_mutes);
+std::string TalkSuffix(std::uint8_t marks, const std::string& talking_word = {}, const std::string& muted_word = {});
 
 // The table's size in the first version, before pad_buttons: a Hookshot
 // built from an older patch gives this much, and co-op still runs on it.
@@ -108,9 +126,46 @@ inline FrameWork WorkAt(int site, bool present_seen) {
     return w;
 }
 
+// One CoopHook::OnFrame at a time. Until the first present it runs at the every-frame site (sead::MainThread), then
+// at the present site (Presentation Thread): present_seen is read when a call starts, so a frame-site call still in
+// its slow first run (the packs read, every part's first frame) goes on while the presents' calls begin. rc17 smoke 1
+// (crash-age-0130, game B pid 99420): both threads in OnFrame at once (the enemy forms' first frame logged by both),
+// two threads filling one FrameSide's pack set, and Windows' heap corruption stop (0xC0000374) a moment later.
+// OnFrame's parts are written for one thread. The second caller skips that call (never waits: the present thread must
+// not wait on a game frame that may wait on a present); the next present runs it.
+class OnFrameGate {
+public:
+    bool TryEnter() noexcept { return !busy_.exchange(true, std::memory_order_acq_rel); }
+    void Leave() noexcept { busy_.store(false, std::memory_order_release); }
+
+private:
+    std::atomic<bool> busy_{false};
+};
+
 // What hos_coop_draw shows now (chat, name tags; the player list while F6
 // is held, the panel after F7 or with LICHII_COOP_DEBUG_PANEL=1).
 CoopDraw::Scene DrawScene();
+
+// hud-stepped-0121 (the proof of hud-fresh-0121): the last party HUD step and the last name-tag step that ran a second
+// or more after the one before (a game stepped by the play-test bridge, a slow PC, a hitch), and what each showed then:
+// `count` such steps so far (0 none yet), `gap_ms` that step's gap, `shown` the other players' blocks on the game's HUD
+// (0 when the HUD hid them or was not there) or the name tags on the game's balloons. The bridge's state carries them
+// ("slow_steps"); before hud-fresh-0121 such a step showed 0 blocks and 0 tags (testkit-0120 kit-in-play). Any thread.
+struct SlowStep {
+    std::uint64_t count = 0, gap_ms = 0;
+    int shown = 0;
+};
+SlowStep PartySlow();
+SlowStep TagsSlow();
+
+// nametags-300: the name tags as the game holds them after the last step (CoopNativeTags::Balloons::Seen): our tags
+// on its balloons, how many of those parts it holds open, whether the balloon screen's root pane is shown. A tag is
+// seen only when its part is open and the screen root is shown. The bridge's state carries it ("name_tags"). Any thread.
+struct TagsNow {
+    int shown = 0, open = 0;
+    bool screen_root = false;
+};
+TagsNow TagsSeen();
 
 // The players on the map (Multiplayer > Settings: "Show players on map",
 // "Names on map"; LICHII_COOP_MAP, LICHII_COOP_MAP_NAMES at start): count
@@ -132,8 +187,16 @@ bool Mouse(float fx, float fy, int event);
 
 // Typing (hos_coop_key / hos_coop_char / hos_coop_keys_taken): the chat box.
 bool TypeKey(std::uint32_t vk, bool repeat);
+// chat-box-340: the history key (H, LICHII_COOP_HISTORY_KEY) asks for the last chat lines again in the chat window.
+// Never takes the key: it goes on to the game too.
+void HistoryKeyPress(std::uint32_t vk, bool repeat);
 bool TypeChar(std::uint32_t byte);
 bool KeysTaken();
+// The play-test bridge's `key` (docs/playtest.md): hos_coop_key's steps (vk, no repeat), as the window's WM_KEYDOWN
+// gives it (ls32-src/host/display.c), without its SDL-thread mark (the bridge's thread is not the window's). True: co-op took it (F1: its route logged as "coop: F1: ..."); false: the key is Longshot's.
+bool BridgeKey(std::uint32_t vk);
+// The bridge's typed characters (typing-blink-0121): hos_coop_char's steps for each byte; how many co-op took.
+std::size_t BridgeChars(std::string_view text);
 // The chat box or the cheats panel is open (it has the keyboard).
 bool ChatOpen();
 // The key that opens the chat box from now on (the Multiplayer tab's Settings
@@ -185,3 +248,9 @@ inline bool RefuseUnarmed(const std::string& actor, bool armed, const std::strin
 }
 
 }  // namespace CoopHookshot
+
+// Row 229 (coop_voice_hookshot.cpp): Longshot's Insert-menu microphone for the voice's Default (CoopVoice::SetGameMic),
+// read on the game frame with no lock of ours held, at most every 3 s while voice is on.
+namespace CoopVoiceGameMic {
+void Poll();
+}  // namespace CoopVoiceGameMic

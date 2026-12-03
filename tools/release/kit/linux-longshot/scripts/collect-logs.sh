@@ -36,6 +36,15 @@ for d in "${log_dirs[@]}"; do
     for f in "$d"/logs/longshot_log*.txt; do [[ -f $f ]] && pick "$f" "game/logs/${f##*/}" && game_logs=$((game_logs + 1)); done
     ((game_logs)) && break
 done
+# The game's crash records (Longshot's bug-reports/pending: crash-, unclean- and report-<UTC>.txt), our stuck records
+# (bug-reports/coop-stuck) and the shaders the driver crashed on (cache/longshot_driver_faults.txt): the same as the
+# Windows kit's (kit-paths.ps1 Get-KitGameCrashFiles; player report fabosteo 12-01: an earlier crash's record was not in the zip)
+for d in "${log_dirs[@]}"; do
+    for f in "$d"/bug-reports/pending/crash-*.txt "$d"/bug-reports/pending/unclean-*.txt "$d"/bug-reports/pending/report-*.txt \
+             "$d"/bug-reports/coop-stuck/stuck-*.txt "$d"/cache/longshot_driver_faults.txt; do
+        [[ -f $f ]] && pick "$f" "game/${f#"$d"/}"
+    done
+done
 for f in "$LOGS"/longshot_log*.txt; do [[ -f $f ]] && pick "$f" "game/copied/${f##*/}" && game_logs=$((game_logs + 1)); done
 pick "$GAME/coop.ini" game/coop.ini
 for f in "$LOGS"/*.log; do [[ -f $f ]] && pick "$f" "logs/${f##*/}"; done

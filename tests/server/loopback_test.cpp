@@ -17,6 +17,7 @@
 
 #include <enet/enet.h>
 
+#include "coop/net/enet_path.hpp"
 #include "coop/net/enet_waiting.hpp"
 #include "coop/protocol/codec.hpp"
 #include "coop/protocol/join_password.hpp"
@@ -43,6 +44,7 @@ ServerOptions server_options() {
   options.port = 0;  // any free port
   options.bind = 0x7F000001u;  // 127.0.0.1 only: a test listens on no other address
   options.session.join_password = kTestPassword;
+  options.session.seed_gate = false;  // (these raw games send no MOD_LIST; the gate's own tests are in session_test)
   return options;
 }
 
@@ -54,6 +56,7 @@ struct Client {
   ENetPeer* peer = nullptr;
   bool connected = false;
   bool disconnected = false;
+  enet_uint32 disconnect_data = 0;  // the server's disconnect code (coop/net/enet_path.hpp)
   std::vector<Received> inbox;
   std::string password = kTestPassword;
   std::optional<KeyPair> keys;
@@ -103,7 +106,7 @@ struct Client {
     ENetEvent ev;
     while (enet_host_service(host, &ev, 0) > 0) {
       if (ev.type == ENET_EVENT_TYPE_CONNECT) connected = true;
-      if (ev.type == ENET_EVENT_TYPE_DISCONNECT) disconnected = true;
+      if (ev.type == ENET_EVENT_TYPE_DISCONNECT) disconnected = true, disconnect_data = ev.data;
       if (ev.type == ENET_EVENT_TYPE_RECEIVE) {
         Message m;
         std::span<const std::uint8_t> b(ev.packet->data, ev.packet->dataLength);
@@ -821,6 +824,7 @@ HostServiceConfig service_config(std::vector<std::string>* log) {
   config.port = 0;  // any free port
   config.bind = 0x7F000001u;  // 127.0.0.1 only: a test listens on no other address
   config.session.join_password = kTestPassword;
+  config.session.seed_gate = false;  // (as server_options)
   if (log != nullptr) config.log = [log](const std::string& line) { log->push_back(line); };
   return config;
 }
@@ -920,6 +924,63 @@ TEST_CASE("host service: no join password, no session") {
   CHECK(why.find("a join password is needed") != std::string::npos);
   CHECK(service.port() == 0);
   CHECK(service.add_answer("ABCDE") == coop::server::nat::CodeError::kNotACode);
+}
+
+// defaults-0130 (review-c123-32): the host's own stop tells its guests (kDisconnectHostEnded), so they stop and make no
+// rejoin tries. In the real order (Menu::RunHost): the hosting game says goodbye first, the session hands the host to
+// the longest-joined guest, then stop: every guest still in is told, that one too.
+namespace {
+
+void join(HostService& service, Client& c, const char* name, std::vector<Client*> all) {
+  c.connect(service.port());
+  all.push_back(&c);
+  REQUIRE(pump_service(service, all, [&] { return c.connected; }));
+  c.send(hello_from(name), kChannelSession);
+  REQUIRE(pump_service(service, all, [&] { return c.find<Welcome>() != nullptr; }));
+}
+
+void stop_as_the_host_menu_does(HostService& service, Client& host_game, std::vector<Client*> guests) {
+  const std::size_t before = service.status().players;
+  enet_peer_disconnect(host_game.peer, 0);   // (our own game's goodbye: hooks_.disconnect)
+  std::vector<Client*> all = guests;
+  all.push_back(&host_game);
+  REQUIRE(pump_service(service, all, [&] { return service.status().players == before - 1; }));
+  service.stop();
+}
+
+}  // namespace
+
+TEST_CASE("host service: stop after the host's own game left tells every guest the host ended the session") {
+  for (const int guests : {1, 2}) {
+    CAPTURE(guests);
+    EnetLife enet;
+    std::vector<std::string> log;
+    HostService service(service_config(&log));
+    std::string why;
+    REQUIRE(service.start(why));
+    Client host_game, zelda, saria;
+    join(service, host_game, "Link", {});
+    join(service, zelda, "Zelda", {&host_game});
+    if (guests == 2) join(service, saria, "Saria", {&host_game, &zelda});
+    std::vector<Client*> in = {&zelda};
+    if (guests == 2) in.push_back(&saria);
+    REQUIRE(service.status().players == static_cast<std::size_t>(guests + 1));
+
+    stop_as_the_host_menu_does(service, host_game, in);
+    CHECK(said(log, "told " + std::to_string(guests) + " connection(s) the host ended the session"));
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    const auto all_told = [&] {
+      for (Client* c : in) if (!c->disconnected) return false;
+      return true;
+    };
+    while (!all_told() && std::chrono::steady_clock::now() < deadline) {
+      for (Client* c : in) c->pump();
+    }
+    for (Client* c : in) {
+      CHECK(c->disconnected);
+      CHECK(c->disconnect_data == coop::net::kDisconnectHostEnded);
+    }
+  }
 }
 
 TEST_CASE("host service: a wrong password is refused") {

@@ -168,6 +168,10 @@ void Probe::handle(const net::Event& event) {
     case net::EventKind::reconnected:
       ++welcomes_;
       presence_.on_welcome(event.welcome);
+      // Seed gate (docs/seed-gate.md): a probe plays the base game. Its empty MOD_LIST lets a real server (gate on,
+      // e.g. tools/switch_mod/net_host.py's coop_server) check the next joiner against it instead of making it wait
+      // for a list that never comes (world_not_ready).
+      send(proto::ModList{}, proto::kChannelSession);
       break;
     case net::EventKind::refused:
       refused_ = event.refuse_reason;
@@ -197,6 +201,7 @@ void Probe::handle(const net::Event& event) {
     case net::EventKind::host_changed:
     case net::EventKind::player_equip:
     case net::EventKind::waiting_for_host:
+    case net::EventKind::checking_seeds:   // (seed gate: the attempt waits for ClientConfig::seeds, unset here)
       break;  // the `message` event before each one is enough here
   }
 }

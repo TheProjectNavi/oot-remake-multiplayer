@@ -2,8 +2,17 @@
 #include <doctest/doctest.h>
 
 #include <cmath>
+#include <cstring>
+#include <map>
+#include <vector>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <string>
 
+#include "coop_brain_state.h"
 #include "coop_pivot.h"
+#include "coop/protocol/codec.hpp"
 
 using CoopPivot::Follower;
 
@@ -72,4 +81,194 @@ TEST_CASE("pivot: no direction known, a new room, a broken read") {
     CHECK_FALSE(f.Driving());
     CHECK_FALSE(f.Look(3000, 90.0f, 2));  // the room loaded again at the direction
     CHECK_FALSE(f.Look(4000, 90.0f, 2));
+}
+
+namespace {
+
+std::string ObjectsSource() {
+    std::ifstream f(std::filesystem::path(COOP_TEST_SOURCE_DIR) / ".." / "lichii" / "hook" / "coop_objects.cpp",
+                    std::ios::binary);
+    std::stringstream s;
+    s << f.rdbuf();
+    return s.str();
+}
+
+// The text of the function that starts with `head` up to the closing brace at column 0 (or 4 for a member).
+std::string Body(const std::string& text, const std::string& head, const std::string& end) {
+    const auto at = text.find(head);
+    if (at == std::string::npos) return {};
+    const auto stop = text.find(end, at);
+    return text.substr(at, stop == std::string::npos ? std::string::npos : stop - at);
+}
+
+}  // namespace
+
+TEST_CASE("pivot: row 362: the floor follows in normal play, not only with the debug or cheat switch") {
+    // Before: OnFrame ran Frame() (and so Pivot) only with LICHII_COOP_DEBUG_OBJECTS or LICHII_COOP_OBJECTS_CHEAT,
+    // so in a player's game no floor ever followed another player's push (the host's room stayed still).
+    const std::string text = ObjectsSource();
+    REQUIRE_FALSE(text.empty());
+    const std::string on_frame = Body(text, "void OnFrame(Core::System& system) {", "\n}\n");
+    REQUIRE_FALSE(on_frame.empty());
+    CHECK(on_frame.find(".Frame(system)") != std::string::npos);
+    CHECK(on_frame.find("debug_") == std::string::npos);
+    CHECK(on_frame.find("cheat_") == std::string::npos);
+    const std::string frame = Body(text, "    void Frame(Core::System& system) {", "\n    }\n");
+    CHECK(frame.find("Pivot(system);") != std::string::npos);
+    CHECK(frame.find("if (debug_)") != std::string::npos);  // the debug walk keeps its own switch
+    // Solo and co-op idle: the floor is the game's own.
+    const std::string pivot = Body(text, "    void Pivot(Core::System& system) {", "\n    }\n");
+    CHECK(pivot.find("!sharing_") != std::string::npos);
+}
+
+TEST_CASE("pivot: row 362: the grab note's flag is the one coop_dungeon shares") {
+    CHECK(coop::protocol::flag_hash(CoopPivot::kSwitchFlag) == CoopPivot::kSwitchFlagHash);
+    CHECK(coop::protocol::flag_hash(CoopPivot::kFlag) == CoopPivot::kFlagHash);
+}
+
+namespace {
+
+// A guest memory of a few cells: the floor actor's blackboard as the game lays it out (coop_brain_state.h addr).
+struct FakeBoard {
+    std::map<std::uint64_t, std::vector<std::uint8_t>> cells;
+    void Put(std::uint64_t at, const void* v, std::size_t n) {
+        const auto* b = static_cast<const std::uint8_t*>(v);
+        cells[at] = std::vector<std::uint8_t>(b, b + n);
+    }
+    void Put64(std::uint64_t at, std::uint64_t v) { Put(at, &v, 8); }
+    void Put32(std::uint64_t at, std::int32_t v) { Put(at, &v, 4); }
+    void PutText(std::uint64_t at, const std::string& s) { Put(at, s.c_str(), s.size() + 1); }
+    // Reads within one cell only (a read past it or of an unknown address fails, as an unmapped one would).
+    CoopPivot::ReadFn Reader() const {
+        return [this](std::uint64_t a, void* out, std::size_t n) {
+            for (const auto& [at, bytes] : cells) {
+                if (a >= at && a + n <= at + bytes.size()) {
+                    std::memcpy(out, bytes.data() + (a - at), n);
+                    return true;
+                }
+            }
+            return false;
+        };
+    }
+};
+
+// actor 0x1000: components 0x2000 -> holder 0x3000 -> blackboard 0x4000; s32 keys `s32`, bool keys `bools`.
+FakeBoard MakeFloor(const std::vector<std::pair<std::string, std::int32_t>>& s32,
+                    const std::vector<std::pair<std::string, std::uint8_t>>& bools) {
+    namespace a = CoopBrainState::addr;
+    FakeBoard m;
+    m.Put64(0x1000 + a::kActorComponents, 0x2000);
+    m.Put64(0x2000, 0x3000);
+    m.Put64(0x3000 + a::kHolderBlackboard, 0x4000);
+    const auto group = [&m](auto& keys, std::uint64_t count, std::uint64_t names, std::uint64_t vcount,
+                            std::uint64_t values, std::uint64_t base, std::size_t size) {
+        m.Put32(0x4000 + count, static_cast<std::int32_t>(keys.size()));
+        m.Put32(0x4000 + vcount, static_cast<std::int32_t>(keys.size()));
+        m.Put64(0x4000 + names, base);
+        m.Put64(0x4000 + values, base + 0x800);
+        for (std::size_t i = 0; i < keys.size(); ++i) {
+            m.Put64(base + 8 * i, base + 0x400 + 0x40 * i);
+            m.PutText(base + 0x400 + 0x40 * i, keys[i].first);
+            m.Put(base + 0x800 + size * i, &keys[i].second, size);
+        }
+    };
+    group(s32, a::kS32NameCount, a::kS32Names, a::kS32ValueCount, a::kS32Values, 0x10000, 4);
+    group(bools, a::kBoolNameCount, a::kBoolNames, a::kBoolValueCount, a::kBoolValues, 0x20000, 1);
+    return m;
+}
+
+}  // namespace
+
+TEST_CASE("pivot: row 362: a direction is kept as the floor's AI keeps it, 0 to 7") {
+    CHECK(CoopPivot::DirOf(0) == 0);
+    CHECK(CoopPivot::DirOf(7) == 7);
+    CHECK(CoopPivot::DirOf(8) == 0);
+    CHECK(CoopPivot::DirOf(-1) == 7);
+    CHECK(CoopPivot::DirOf(-9) == 7);
+    CHECK(CoopPivot::DirOf(15) == 7);
+}
+
+TEST_CASE("pivot: row 362: the floor's direction keys are found in its blackboard by their whole name") {
+    // "CurrentDirIndexX" first: a key that only starts the same is not taken for it.
+    const FakeBoard m = MakeFloor({{"CurrentRotateState", 0}, {"CurrentDirIndexX", 5}, {"CurrentDirIndex", 3},
+                                   {"MovedDirIndex", 3}},
+                                  {{"IsRotating", 0}, {"CanRidden", 1}});
+    const auto read = m.Reader();
+    const std::uint64_t board = CoopPivot::BlackboardOf(read, 0x1000);
+    REQUIRE(board == 0x4000);
+    const auto dir = CoopPivot::FindKey(read, board, CoopPivot::kDirKeys[0], true);
+    REQUIRE(dir);
+    CHECK(dir->name_slot == 0x10000 + 8 * 2);
+    CHECK(dir->value_at == 0x10800 + 4 * 2);
+    std::int32_t v = -1;
+    REQUIRE(read(dir->value_at, &v, 4));
+    CHECK(v == 3);
+    const auto moved = CoopPivot::FindKey(read, board, CoopPivot::kDirKeys[1], true);
+    REQUIRE(moved);
+    CHECK(moved->value_at == 0x10800 + 4 * 3);
+    const auto ridden = CoopPivot::FindKey(read, board, CoopPivot::kCanRiddenKey, false);
+    REQUIRE(ridden);
+    CHECK(ridden->value_at == 0x20800 + 1);
+    CHECK(CoopPivot::FindKey(read, board, CoopPivot::kRotateStateKey, true)->value_at == 0x10800);
+    // Not there, or the wrong group: none.
+    CHECK_FALSE(CoopPivot::FindKey(read, board, "PushPerLap", true));
+    CHECK_FALSE(CoopPivot::FindKey(read, board, CoopPivot::kCanRiddenKey, true));
+    // No blackboard (an actor gone, a broken read): none, never a guess.
+    CHECK(CoopPivot::BlackboardOf(read, 0x9000) == 0);
+    CHECK(CoopPivot::BlackboardOf(read, 0) == 0);
+    CHECK_FALSE(CoopPivot::FindKey(read, 0, CoopPivot::kDirKeys[0], true));
+}
+
+TEST_CASE("pivot: row 362: a turn we drove tells the floor's AI its direction when it ends") {
+    // Before: the Mover turned the floor's body only, so its AI's CurrentDirIndex stayed at the room load's: our
+    // player's next push snapped the floor to that old direction +-1 and wrote it to every game's shared flag.
+    const std::string text = ObjectsSource();
+    REQUIRE_FALSE(text.empty());
+    CHECK(text.find("floor_dir_ = FloorDir{f.actor, f.dir, 0, {}};") != std::string::npos);
+    const std::string call = Body(text, "    std::optional<CoopPuppet::Call> FloorDirCall(CoopPuppet::Guest& guest) {",
+                                  "\n    }\n");
+    REQUIRE_FALSE(call.empty());
+    CHECK(call.find("CoopPivot::kDirKeys") != std::string::npos);
+    CHECK(call.find("main_ + kSetBoardS32") != std::string::npos);  // the game's own setter
+    CHECK(call.find("kFloorDirCalls") != std::string::npos);          // never a loop on a locked key
+    const std::string pivot = Body(text, "    void Pivot(Core::System& system) {", "\n    }\n");
+    CHECK(pivot.find("TurnFloor(main_, pivot_actor_, *at, *t, dir.value_or(0))") != std::string::npos);
+}
+
+TEST_CASE("pivot: row 362: the attention ActionType names, Crawl 14 (proven by issue 337) and Grab 15") {
+    CHECK(CoopPivot::ActionName(0) == "None");
+    CHECK(CoopPivot::ActionName(1) == "Talk");
+    CHECK(CoopPivot::ActionName(3) == "Lift");
+    CHECK(CoopPivot::ActionName(14) == "Crawl");
+    CHECK(CoopPivot::ActionName(CoopPivot::kActionGrab) == "Grab");
+    CHECK(CoopPivot::ActionName(-1) == "?");
+    CHECK(CoopPivot::ActionName(29) == "?");
+}
+
+TEST_CASE("pivot: row 362: beside the bars, what our Link's A press does is told apart from not being at a bar") {
+    using CoopPivot::GrabPick;
+    // No Grab target in the list: not at a bar (or the bars' attention is off): nothing said.
+    CHECK(GrabPick({}, 0u) == CoopPivot::kNoGrabNear);
+    CHECK(GrabPick({1, 3, -1}, 1u) == CoopPivot::kNoGrabNear);
+    // The bars' Grab is picked: the prompt.
+    CHECK(GrabPick({15}, 15u) == 15);
+    // Another target sorted first took A (a Talk, a Lift copy of another player): the bars' gate was open.
+    CHECK(GrabPick({1, 15}, 1u) == 1);
+    CHECK(GrabPick({3, -1, 15}, 3u) == 3);
+    CHECK(GrabPick({15}, 0u) == 0);
+    // The do action not read.
+    CHECK(GrabPick({15}, std::nullopt) == -1);
+}
+
+TEST_CASE("pivot: row 362: the grab note reads our Link's attention list and do action") {
+    const std::string text = ObjectsSource();
+    REQUIRE_FALSE(text.empty());
+    const std::string note =
+        Body(text, "    void PivotGrabNote(Reader& r, CoopHook::EmulatorMemory& memory, u64 now_ms) {", "\n    }\n");
+    REQUIRE_FALSE(note.empty());
+    CHECK(note.find("CoopDbno::Body::ReadAttention(guest, *link)") != std::string::npos);
+    CHECK(note.find("CoopDbno::Body::ReadDoAction(guest, *link)") != std::string::npos);
+    CHECK(note.find("CoopPivot::GrabPick(") != std::string::npos);
+    CHECK(note.find("our Link beside the bars: A does") != std::string::npos);
+    CHECK(text.find("std::optional<std::array<int, 6>> pivot_grab_said_;") != std::string::npos);
 }

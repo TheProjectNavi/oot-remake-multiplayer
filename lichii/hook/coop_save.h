@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -54,7 +55,18 @@ void PollSlotOpens();
 // that save (save::Planner's round), and Hookshot's game-thread step takes the request once (TakeSaveRequest) and
 // makes the game's call (the EventTriggerRequestAutoSave node's own). Unset (the emulator): the save on disk at once.
 void SetSaveRequests(bool on);
-bool TakeSaveRequest();
+// Which ask the game-thread step takes (once): a guest's (the send waits for that save) or the test commands'
+// `autosave` (AskOwnAutoSave); none when no file is played.
+enum class SaveRequest { none, guests, test };
+SaveRequest TakeSaveRequest();
+// The test commands' `autosave` (rejoin-host-273-2): our game asked for its own autosave with the same call, at the
+// game-thread step. False when it cannot be: no file played, or a runtime with no such call (the emulator).
+bool AskOwnAutoSave();
+// rejoin-host-273-2: the title's slot fixes (rows 239/240/241) written into the folder the game already mounted
+// (Longshot 3.1 plays a work copy made at the mount): RestageDue says the folder is to be mounted again, and the
+// title's step calls RestageSaveFolder when the game is not reading its save list (the list is then re-read).
+bool RestageDue();
+void RestageSaveFolder();
 // The Lobby tab's "Resync from host" (a guest; save::resync_check): taken at the next OnFrame, which asks the host
 // again; the chat says how it goes. CanResync: the row is shown (a connected guest on a switchable folder).
 void RequestResync();
@@ -71,9 +83,21 @@ bool HostSaveComing();
 // The host said it has no save yet (a new game): nothing to wait for.
 bool HostHasNoSave();
 
+// Row 378b: this guest's session chose its own saves because the host's race mode is on (the folder choice itself says
+// so): no host's save is asked or comes, so nothing may wait for one. LICHII_COOP_TEST_OWN_SAVE (a test) is not this.
+bool KeepsOwnSaves();
+
 // Hookshot: a session has chosen its save folder and is still connected (false before that, and once it ended:
 // the host dropped, the link went, Leave). A title waiting for the host's save stops when it goes off.
 bool SessionLive();
+// Emulator thread, each frame with no session (solo, after the menu's Leave; also with a code mod): the session that
+// chose the save folder is over. A guest on the co-op folder (the host's save) goes back to its own saves on the
+// title's menu, never under a file being played (remount-leave; OnFrame does the same for a session that ended with
+// its client still kept: a kick, a refused join, a host migration).
+void SoloFrame();
+// Row 63, Gold Skulltulas Not shared, a guest: the game plays from the co-op folder whose host's save was written with
+// our race (coop_gold_mode.h), so the Skulltulas it shows are ours and the hook keeps the race from them.
+bool PlaysRaceSave();
 
 // Hookshot's title module, each pad poll: whether the title's menu is up. A guest switches to the host's save only
 // then (never while a file loads).
@@ -92,6 +116,9 @@ void NoteGameSaveLoad(bool start);
 // Game Over saved its last state (its Try Again or its Quit Game: SeqExecuteAutoSaveMgrLastGameOverSave). A save load
 // after it with no title menu between (NoteTitle) is Try Again.
 void NoteGameOverSave();
+// How many times Game Over has saved its last state since boot (NoteGameOverSave), never reset: a reader keeps the
+// last count it saw (row 350: the dbno machine's sign that our Link's death was the game's real one).
+std::uint64_t GameOverSaves();
 // Whether this Hookshot has all four wraps (its hello's bits); false on the emulator.
 void SetNativeSaveLoads(bool on);
 bool NativeSaveLoads();
@@ -109,6 +136,11 @@ struct GameSaveLoads {
 inline constexpr long long kGameSaveLoadFreshMs = 30'000;
 inline constexpr long long kGameOverFreshMs = 120'000;
 GameSaveLoads TakeGameSaveLoads();
+// Row 360 (the host, at its game's save load): whether the slot that load read (patch 0025, save::PlayedSlot) is a save
+// of the playthrough in force until now (CoopGoldMode::Playthroughs: the slot's id against Current()). nullopt when
+// either is not known (no slot read in the load, a slot never seen, no playthrough yet). Reads the slot opens first
+// (PollSlotOpens), and runs before PlaythroughLocked moves the id in force to the loaded slot's.
+std::optional<bool> LoadedSlotSamePlay();
 // True once after each save load (the solo map keeper drops its baseline; with or without a session).
 bool TakeKeeperSaveLoad();
 
@@ -144,8 +176,10 @@ void OnEvent(const coop::net::Event& event, coop::net::Client& client);
 
 // Emulator thread, each frame, with the client under the session's lock:
 // `host_reset` is FrameReport::host_reset (on the host: its own save load).
+// `host_kept` (row 360): the host loaded a save behind the group mid-session (FrameReport::save_load_kept): the
+// group's progress went back into its game, so the guests get the host's next save, not the older file on disk.
 // Sends what the host owes, a part a frame.
-void OnFrame(coop::net::Client& client, bool host_reset);
+void OnFrame(coop::net::Client& client, bool host_reset, bool host_kept = false);
 
 // One line for the log and chat when something happened (a save written, a
 // transfer refused), or "".

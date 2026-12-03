@@ -122,6 +122,10 @@ struct ClientConfig {
   // The join password, for the server's JOIN_CHALLENGE (every session has
   // one). Empty: the server refuses with bad_password.
   std::string join_password;
+  // Seed gate (docs/seed-gate.md): the randomizer seeds this game plays, for HELLO's `seeds` (they replace hello's),
+  // asked before each connection; nullopt: not known yet (the game still hashes its mods), and the attempt waits
+  // (checking_seeds) and asks again every 250 ms, without counting as a failed attempt. Unset: hello's own.
+  std::function<std::optional<std::vector<protocol::ModEntry>>()> seeds;
 
   std::uint32_t ping_interval_ms = 250;
   // ENet drops a peer after this long with nothing acknowledged.
@@ -224,6 +228,10 @@ enum class EventKind : std::uint8_t {
   // attempt waits that long (and a little more) for WELCOME or REFUSED. A
   // host gets the others' JOIN_KNOCKs as plain `message` events.
   waiting_for_host,
+  // Seed gate (docs/seed-gate.md): ClientConfig::seeds is not ready yet (the game still hashes its mods), so the
+  // attempt waits to connect; said once per wait. A JOIN_KNOCK with join_knock::world (the server waits for the
+  // host's seed check) comes as waiting_for_host.
+  checking_seeds,
 };
 
 std::string_view to_string(EventKind kind);
@@ -272,6 +280,8 @@ struct Event {
   // typed), so a wrong password means that host asks for its password on its
   // own network too (docs/protocol.md "Same network").
   bool same_network_key = false;
+  // refused wrong_world (seed gate, docs/seed-gate.md): what the host plays (its seeds, its randomizer settings).
+  std::optional<protocol::JoinWorld> world;
   DropReason drop_reason = DropReason::none;  // connect_failed, disconnected
   protocol::Message message;          // message
   std::uint8_t channel = 0;           // message, and the four after it
@@ -461,6 +471,10 @@ class Client {
   // True once the path to the server lost full datagrams (DropReason
   // small_path): every connection from then on uses ENet's smallest, 576.
   bool small_datagrams() const { return small_datagrams_; }
+  // Race mode (coop/protocol/race.hpp): on while the session's host says so (its MOD_SETTINGS, sent or
+  // received). While on, no world message is sent or taken in; race_dropped() counts them.
+  bool race() const { return race_; }
+  std::size_t race_dropped() const { return race_dropped_; }
 
  private:
   void use_small_datagrams();
@@ -481,6 +495,9 @@ class Client {
   // Stops for good: the server did not encrypt (every session must; REFUSED
   // not_encrypted, shown like a server's refusal).
   void refuse_unencrypted();
+  // Stops for good with `reason` as a refusal the game itself makes (not_encrypted; host_ended: the server's
+  // kDisconnectHostEnded). No retry follows.
+  void refuse_for_good(protocol::RefuseReason reason);
   void push(Event event);
   // Checks a room message against players_ and updates it; sets `out` to
   // the event that follows its `message` event, if any. False to refuse.
@@ -507,7 +524,9 @@ class Client {
 
   bool address_known_ = false;
   std::uint32_t address_host_ = 0;  // ENet's form, network byte order
-  bool used_same_network_key_ = false;  // the last JOIN_PROOF was the same-network key's
+  bool used_same_network_key_ = false;
+  std::optional<std::vector<protocol::ModEntry>> hello_seeds_;  // ClientConfig::seeds for this attempt
+  bool seed_wait_said_ = false;  // checking_seeds pushed for this wait  // the last JOIN_PROOF was the same-network key's
 
   std::uint64_t attempt_started_us_ = 0;
   // Held for the host's answer (JOIN_KNOCK): the attempt waits until then; 0: not held.
@@ -540,6 +559,8 @@ class Client {
   std::vector<Player> players_;  // sorted by number
   std::deque<Event> events_;
   std::size_t rejected_ = 0;
+  bool race_ = false;
+  std::size_t race_dropped_ = 0;
 
   std::map<FlagKey, protocol::FlagEntry> flags_;
   std::map<FlagKey, protocol::FlagEntry> pending_;  // our unanswered FLAG_SETs

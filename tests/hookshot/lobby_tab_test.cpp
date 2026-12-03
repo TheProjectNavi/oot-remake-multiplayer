@@ -76,6 +76,7 @@ TEST_CASE("lobby tab: out of a game it says where to host or join, and lists Pub
     CHECK(v.rows[4].name == "Looking for public games...");   // (nothing heard yet)
     CHECK(v.rows[5].name == "Refresh list");
     CHECK(v.selected == 5);
+    CHECK_FALSE(t.BackTaken());  // (Hookshot's menu is answered from it: coop_menu_handoff.h)
     CHECK_FALSE(t.Press(Input::kBack));  // the menu closes
 }
 
@@ -220,6 +221,23 @@ TEST_CASE("lobby tab: the list shows the players, the host, open places, the inv
     CHECK(t.view().gold == "The invite code is on the clipboard.");
 }
 
+TEST_CASE("lobby tab: row 415: a race session says so under the host's game, the usual session does not") {
+    const std::string line = "Race mode: everyone plays their own world; nothing of it is shared.";
+    for (const bool host : {true, false}) {
+        Tab t;
+        t.Show();
+        Lobby l = Game(host);
+        t.Set(l);
+        CHECK_FALSE(Has(t.view(), line));
+        l.race = true;
+        t.Set(l);
+        const View v = t.view();
+        REQUIRE(Has(v, line));
+        CHECK(v.rows[RowOf(v, line)].kind == RowKind::kNote);
+        CHECK(RowOf(v, line) > RowOf(v, "Host's game"));
+    }
+}
+
 TEST_CASE("lobby tab: a guest sees no invite code and no host controls") {
     Tab t;
     t.Show();
@@ -286,8 +304,10 @@ TEST_CASE("lobby tab: our own page has no actions") {
     CHECK_FALSE(Has(v, "Mute their voice (only you)"));
     CHECK_FALSE(Has(v, "Teleport to them"));
     CHECK(v.selected == -1);
+    CHECK(t.BackTaken());
     CHECK(t.Press(Input::kBack));
     CHECK(t.shown_player() == 0);
+    CHECK_FALSE(t.BackTaken());
     CHECK(t.view().rows[t.view().selected].name == "Saria (you)");  // back on that row
 }
 
@@ -521,4 +541,71 @@ TEST_CASE("public games: only a room with a proof that checks is the official ga
     Room older = room("squadala", true);
     older.protocol = proto::kProtocolVersion - 1;
     CHECK_FALSE(CoopRoomList::Proven(older, {Proof{"squadala", good}}, now, kits, kits, key));
+    // The lobby's difficulty is in the listed version too: the proof the host signed with it checks, read back
+    // through FromListing; another difficulty than the one signed does not.
+    proto::DifficultyChoice hard;
+    hard.auto_scale = false;
+    hard.preset = proto::DifficultyPreset::hard;
+    const std::uint16_t listed = proto::with_listed_difficulty(proto::public_listing_version(), hard);
+    const proto::OfficialProof signed_hard = proto::official_sign(seed, kits, "squadala", listed, now - 5);
+    Room heard = CoopRoomList::FromListing("squadala", "Squadala", 3, 16, listed);
+    CHECK(heard.protocol == proto::kProtocolVersion);
+    CHECK(heard.is_public);
+    CHECK(heard.difficulty == static_cast<int>(proto::ListedDifficulty::hard));
+    CHECK(CoopRoomList::Proven(heard, {Proof{"squadala", signed_hard}}, now, kits, kits, key));
+    heard.difficulty = static_cast<int>(proto::ListedDifficulty::easy);
+    CHECK_FALSE(CoopRoomList::Proven(heard, {Proof{"squadala", signed_hard}}, now, kits, kits, key));
+}
+
+// The owner (2026-11-25): the lobby's difficulty, picked as it was made, shows in the game lists (the Lobby, Find a
+// game and co-op's menu all use DetailText) before anyone joins; an older host's listing says none.
+TEST_CASE("room list: a listing's difficulty is read from its version and shown on the room's line") {
+    namespace proto = coop::protocol;
+    proto::DifficultyChoice custom;
+    custom.auto_scale = false;
+    custom.preset = proto::DifficultyPreset::custom;
+    const auto hard_room = CoopRoomList::FromListing(
+        "kokiri", "Saria", 2, 4,
+        proto::with_listed_difficulty(proto::kProtocolVersion, {false, proto::DifficultyPreset::hard, {}}));
+    CHECK_FALSE(hard_room.is_public);
+    CHECK(hard_room.protocol == proto::kProtocolVersion);
+    CHECK(CoopRoomList::DetailText(hard_room, proto::kProtocolVersion) == "Needs the host's password, Players 2/4, Hard");
+    CHECK(CoopRoomList::Joinable(hard_room, proto::kProtocolVersion));
+    const auto auto_room = CoopRoomList::FromListing("zora", "Ruto", 1, 4,
+                                                     proto::with_listed_difficulty(proto::public_listing_version(), {}));
+    CHECK(CoopRoomList::DetailText(auto_room, proto::kProtocolVersion) == "Public game, Players 1/4, Automatic");
+    const auto custom_room =
+        CoopRoomList::FromListing("lake", "Ruto", 1, 4, proto::with_listed_difficulty(proto::kProtocolVersion, custom));
+    CHECK(CoopRoomList::DetailText(custom_room, proto::kProtocolVersion).find(", Custom") != std::string::npos);
+    // A randomizer room (row 281): the difficulty, then the seed; another tag as it came.
+    auto seeded = hard_room;
+    seeded.tag = "Randomizer KOKIRI (keysanity)";
+    CHECK(CoopRoomList::DetailText(seeded, proto::kProtocolVersion) ==
+          "Needs the host's password, Players 2/4, Hard, Randomizer KOKIRI (keysanity)");
+    seeded.tag = "Other world";
+    CHECK(CoopRoomList::DetailText(seeded, proto::kProtocolVersion) ==
+          "Needs the host's password, Players 2/4, Hard, Other world");
+    // An older host (0.11.12: no bits) says none; a code past custom (a later kit's) is none too.
+    const auto older = CoopRoomList::FromListing("goron", "Darunia", 1, 4, proto::kProtocolVersion);
+    CHECK(older.difficulty == 0);
+    CHECK(CoopRoomList::DetailText(older, proto::kProtocolVersion) == "Needs the host's password, Players 1/4");
+    const auto later = CoopRoomList::FromListing("gerudo", "Nabooru", 1, 4, proto::kProtocolVersion | 0x0700);
+    CHECK(later.difficulty == 0);
+    CHECK(later.protocol == proto::kProtocolVersion);
+}
+
+TEST_CASE("public games: each room's tag (row 281, its randomizer seed) by its name in any case, none for the rest") {
+    using CoopRoomList::Room;
+    using CoopRoomList::Tag;
+    std::vector<Room> rooms(3);
+    rooms[0].room = "Forest-Gang";
+    rooms[1].room = "kokiri";
+    rooms[2].room = "zora";
+    rooms[2].tag = "Randomizer OLD";   // (a tag from an earlier ask: replaced or dropped each time)
+    CoopRoomList::ApplyTags(rooms, {Tag{"forest-gang", "Randomizer N2BTEYKM (keysanity)"}, Tag{"nobody", "Randomizer X"}});
+    CHECK(rooms[0].tag == "Randomizer N2BTEYKM (keysanity)");
+    CHECK(rooms[1].tag.empty());
+    CHECK(rooms[2].tag.empty());
+    CoopRoomList::ApplyTags(rooms, {});   // (a relay before 0.12.0: no tags)
+    CHECK(rooms[0].tag.empty());
 }

@@ -165,6 +165,22 @@ std::vector<std::uint64_t> TakeTakenPlacements();
 // below 0 (the frame that writes flags). The flag watcher sends the -1 like
 // any change, so the group's count rose once. Returns the log line.
 std::string GiveBack(coop::host::FlagStore& game, std::string_view count);
+// Row 63: the placements of tokens we made and our player took (WorldSync::Out::token_keys), from the
+// objects' thread to the frame that writes the game's flags. Thread safe.
+// `tries`: the writes done before (a retry).
+struct TokenKeyJob {
+    std::uint64_t placement = 0;
+    int tries = 0;
+};
+void QueueTokenKeys(std::uint64_t placement, int tries = 0);
+std::vector<TokenKeyJob> TakeTokenKeys();
+// A write the game refused (its queue busy, issue 175) is tried again on the next frames, up to this many
+// writes in all (about 5 s): without the key the Skulltula would come back after a reload (review of f36a8852).
+inline constexpr int kTokenKeyTries = 300;
+// Writes 1 to the placement's key and to key + 2 where not 1 yet (the frame that writes flags). A failed
+// write queues the job again (QueueTokenKeys, tries + 1) until kTokenKeyTries. The log line: empty for a
+// retry that failed again (no line each frame).
+std::string WriteTokenKeys(coop::host::FlagStore& game, TokenKeyJob job);
 
 // Research for signs (issue 90; docs/world.md, "Signs: the probe"). A sign's
 // cut is not in its life and its pack keeps no flag for it, and whether the
@@ -556,11 +572,22 @@ public:
     static constexpr std::uint64_t kRestUs = 400'000;        // still this long: at rest
     static constexpr std::uint64_t kRemoteHoldUs = 600'000;  // no move this long: the mover stopped
     static constexpr std::uint64_t kSettleUs = 500'000;      // a rest place is held this long
+    // Row 305: a move stamped later than this before we got the mover's rest place was sent after that place (the
+    // mover sends its place only kRestUs after its last move; kClockSlackUs covers the two games' server clocks):
+    // it took the object again, so that old place is dropped and our copy follows its moves.
+    static constexpr std::uint64_t kClockSlackUs = 100'000;
+    static constexpr std::uint64_t kPlaceStaleUs = kRestUs - kClockSlackUs;
+    // Row 305 part 2 (a late re-claim, a one-way delay over 300 ms): the same in the mover's own clock. Its place
+    // follows its last move by kRestUs when it stood still (stirred, coop_world.cpp Tick), so a move stamped more than
+    // kRestUs - kStampSlackUs after the newest move we had from it when the place came was sent after that place,
+    // whatever the delay. kStampSlackUs: one send period (its server-time estimate may step a little).
+    static constexpr std::uint64_t kStampSlackUs = kMoveEveryUs;
+    static constexpr std::uint64_t kPlaceAfterUs = kRestUs - kStampSlackUs;
     static constexpr std::uint64_t kQuietUs = 1'500'000;     // after following: no claim while it settles
     static constexpr float kAtBlockM = 2.0f;                  // push diagnostics: our Link this near a block
     static constexpr std::uint64_t kAtBlockNoteUs = 10'000'000;
     static constexpr std::uint64_t kBehindUs = 100'000;      // copies show the mover this late
-    static constexpr std::size_t kKeepSamples = 16;
+    static constexpr std::size_t kKeepSamples = 24;  // row 392: > the longest show delay (static_assert in .cpp)
     static constexpr float kSignReachM = 1.5f;  // a swing this near a sign (level) is sent
     static constexpr float kSignHighM = 2.5f;   // and no more than this above or below its foot
     static constexpr std::uint64_t kHitEveryUs = 300'000;  // per sign
@@ -634,6 +661,10 @@ public:
             int tries = 0;  // the glue's: walks its push node was not found or busy
         };
         std::vector<BlockFix> blocks;
+        // Row 63: Gold Skulltula placements whose token we made (OweToken) and our player took: the hook
+        // writes their two keys (the placement and key + 2, as the game's own pickup does) in our game, so the
+        // flag sync shares the take and every save keeps it (QueueTokenKeys).
+        std::vector<std::uint64_t> token_keys;
         std::vector<std::string> notes;  // log lines
     };
 
@@ -670,6 +701,24 @@ public:
     // be taken a second time (41 -> 42). The key is the fact that crosses
     // every game; the token's actor is what it removes.
     void TakenKey(std::uint64_t placement);
+    // Row 63, Gold Skulltulas Shared (coop_gold_mode.h): another game's player killed this placement's
+    // Gold Skulltula, whose copy was here at `at`. Its token is owed to our game: if no token of it shows
+    // in our walk within kTokenOwedUs (our copy's death did not run: far, asleep, or deleted after the
+    // objects sync's grace), MadeTokens asks for one there, made by the game's own create. A token of it
+    // our game makes itself in that time settles it; a second one of the same id is deleted, so the
+    // group sees one. Not when the placement is taken, or in Not shared mode.
+    void OweToken(std::uint64_t placement, const coop::protocol::Vec3& at, std::uint64_t now_us);
+    struct MadeToken {
+        std::uint64_t placement = 0;
+        coop::protocol::Vec3 at{};
+        std::uint64_t actor = 0;  // the director's actor once made (BindMadeToken), else 0
+    };
+    // The tokens to make or that we made in this scene (the objects' frame hands them to the director).
+    std::vector<MadeToken> MadeTokens() const;
+    void BindMadeToken(std::uint64_t placement, std::uint64_t actor);
+    // The owed tokens against our walk (Tick): made, settled by our game's own, or deduplicated.
+    void SettleOwed(std::uint64_t now_us, Out& out);
+    static constexpr std::uint64_t kTokenOwedUs = 4'000'000;  // past the objects sync's 3 s grace
     // Whether this token id / Gold Skulltula placement is one the group has
     // taken (the sets TakenKey fills): its actor is never "back from the dead".
     bool IsTokenTaken(std::uint64_t token_id) const {
@@ -753,6 +802,12 @@ private:
         std::deque<Sample> samples;
         std::optional<Sample> place;  // its rest place (time_us: when we got it)
         std::uint32_t place_serial = 0;  // counts the rest places
+        // Row 305 part 2: the newest move's time we had (its mover's clock, kept when the samples are cleared), and
+        // from the place on, the mover's time after which a move is a new claim (unset: no move of the placer was
+        // had before its place, e.g. the server's replay on entering; then only kPlaceStaleUs counts).
+        std::uint64_t newest_move_us = 0;
+        std::uint8_t newest_mover = 0;
+        std::optional<std::uint64_t> place_after_us;
     };
     struct Object {
         std::uint64_t address = 0;
@@ -848,7 +903,9 @@ private:
     void LentGone(Break& b, std::uint64_t hash, std::uint64_t now_us);
     void Move(Object& o, std::uint8_t self, std::uint64_t now_us,
               const std::optional<coop::protocol::Vec3>& player, Out& out);
-    std::optional<Sample> PoseAt(const Remote& r, std::uint64_t now_us) const;
+    // `velocity` (if given): how fast the shown place moves, metres a second (0 when held at a sample or place).
+    std::optional<Sample> PoseAt(const Remote& r, std::uint64_t now_us,
+                                 coop::protocol::Vec3* velocity = nullptr) const;
 
     std::string scene_;
     std::uint64_t scene_since_ = 0;
@@ -879,6 +936,14 @@ private:
     std::map<std::uint64_t, coop::protocol::Vec3> skulltulas_;
     std::map<std::uint64_t, std::uint64_t> skulltulas_seen_us_;  // and when, in the last walk it was in
     std::set<std::uint64_t> skulltulas_dead_;  // last seen with life 0 (or none readable)
+    // OweToken, by placement: this scene only.
+    struct Owed {
+        coop::protocol::Vec3 at{};
+        std::uint64_t due_us = 0;
+        bool made = false;          // asked of the director
+        std::uint64_t actor = 0;    // BindMadeToken
+    };
+    std::map<std::uint64_t, Owed> owed_;
     // Tokens by scene, then id: where they were. Kept across scene changes,
     // so a token the game makes again on a reload is known.
     std::map<std::string, std::map<std::uint64_t, coop::protocol::Vec3>> token_spots_;

@@ -53,6 +53,11 @@ std::string PutSelfSkin(const std::string& id);
 // The skin we wear for the other players ("coop" / "skin" over the mod-data channel, coop_mod_data.h), with
 // this pack's hash of it; "" or an id the pack lacks: Link. Returns the id as the pack spells it.
 std::string ShareOwnSkin(const std::string& id);
+// Every coop_puppet.json's text (HasPack's files; read from disk on each call).
+std::vector<std::string> PackManifestTexts();
+// Row 316: the pack's item copies as the puppets have them (PlannerSettings::look_items; none with
+// LICHII_COOP_LOOK_ITEMS=0 or off), for the fairies' Dm_Npc_Navi copies (coop_fairy.cpp).
+CoopPuppet::LookItems LookItems();
 std::map<std::uint16_t, std::uint16_t> CharacterFiles();
 // Rows 239/240/241: CharacterFiles() with a pack; without one, an empty map when Character Select has no NPC model
 // file at all (its UI-only part), nothing when it has some (unknown: picks are kept). coop_puppet_config.cpp.

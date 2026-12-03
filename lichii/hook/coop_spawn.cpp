@@ -9,6 +9,8 @@
 #include "coop_caller_orders.h"
 
 #include "coop_every.h"
+#include "coop_frame_clock.h"  // row 392: the time the copies' places are for
+#include "coop_link_sound.h"  // row 343: NoteOurCastField
 #include "coop_objects_sync.h"  // QuatOf
 #include "coop_shot_reflect.h"
 
@@ -18,6 +20,27 @@
 #include <cstring>
 #include <utility>
 #include <variant>
+
+#include "coop/presence/show_delay.hpp"
+
+namespace {
+// Row 392: a copy's velocity is the slope of the path it is shown on, over this much of it.
+constexpr std::uint64_t kSlopeUs = 10'000;
+coop::protocol::Vec3 Slope(const coop::protocol::Vec3& now, const coop::protocol::Vec3& before) {
+    coop::protocol::Vec3 v{};
+    for (std::size_t i = 0; i < 3; ++i) {
+        v[i] = (now[i] - before[i]) / (static_cast<float>(kSlopeUs) / 1e6f);
+    }
+    return v;
+}
+}  // namespace
+
+// Row 392 (review): shots and held bombs are sampled up to every 33 ms (spawn Sync::kSampleEveryUs) and shown up to
+// ShowDelay::kMaxUs late; the points kept must reach back past that, or the copy sits on its oldest point.
+static_assert((CoopProjectiles::Track::kKeep - 1) * CoopSpawn::Sync::kSampleEveryUs >=
+                  coop::presence::ShowDelay::kMaxUs + 4 * CoopSpawn::Sync::kSampleEveryUs,
+              "Track::kKeep must cover the longest show delay");
+static_assert(CoopProjectiles::HeldPath::kKeep == CoopProjectiles::Track::kKeep);
 
 namespace CoopSpawn {
 
@@ -80,10 +103,55 @@ bool Gone(std::uint32_t state) {
     return state >= 7 && state <= 11;  // as the puppet director
 }
 
+// downed-move-0130-2: the engine's matrix setter main+0xc6fd60 hands a new place to the actor's physics body
+// ([[actor+0x270]+0x50]) and, for an actor with none (no component table, or no physics there), stores it as the
+// pending transform (+0x358 / +0x364) that the actor's calc applies over +0x31c / +0x328. So a copy with no body
+// keeps a place only when that pending transform is written with it (as the puppets are, cc82743f0). Read the way
+// the setter tests it; not read: not taken for bodyless (the bare place, as before).
+bool Bodyless(CoopPuppet::Guest& guest, std::uint64_t actor) {
+    std::uint64_t parts = 0;
+    if (!ReadValue(guest, actor + CoopPuppet::addr::kActorParts, parts)) {
+        return false;
+    }
+    std::uint64_t physics = 0;
+    return parts == 0 || (ReadValue(guest, parts + CoopPuppet::addr::kPartsPhysics, physics) && physics == 0);
+}
+
 std::string Hex(std::uint64_t v) {
     char buf[24];
     std::snprintf(buf, sizeof(buf), "%#llx", static_cast<unsigned long long>(v));
     return buf;
+}
+
+// The name in an actor's AS slot 0, read as Director::NextPlay reads it
+// (docs/puppet.md "Animation"); empty when it has none or it cannot be read.
+std::string PlayingName(CoopPuppet::Guest& guest, std::uint64_t actor) {
+    namespace addr = CoopPuppet::addr;
+    std::uint64_t at = actor;
+    for (const std::uint64_t step : addr::kControllerPath) {
+        if (!ReadValue(guest, at + step, at) || at == 0) {
+            return {};
+        }
+    }
+    std::int32_t count = 0;
+    std::uint64_t array = 0, slot0 = 0, name_at = 0;
+    if (!ReadValue(guest, at + addr::kSlotCount, count) || count < 1 || !ReadValue(guest, at + addr::kSlots, array) ||
+        array == 0 || !ReadValue(guest, array, slot0) || slot0 == 0 ||
+        !ReadValue(guest, slot0 + addr::kSlotName, name_at) || name_at == 0) {
+        return {};
+    }
+    std::array<char, 64> text{};
+    if (!guest.Read(name_at, text.data(), text.size() - 1)) {
+        return {};
+    }
+    return std::string(text.data(), strnlen(text.data(), text.size()));
+}
+
+// Row 390: goes off by a timer (CoopProjectiles::Info::fused: the bomb, not the bombchu, which runs until it
+// hits), so only its samples carry our bombs' fuse and only its copy is blown on the owner's fuse.
+bool Fused(std::string_view name) {
+    const auto* info = CoopProjectiles::Find(name);
+    return info != nullptr && info->fused;
 }
 
 } // namespace
@@ -103,6 +171,15 @@ bool Animated(std::string_view name) {
 bool Flies(std::string_view name) {
     const Kind* k = Find(name);
     return (k != nullptr && k->flies) || CoopEnemyShots::IsEnemyShot(name);
+}
+bool IsBombFlower(std::string_view name) {
+    return name.starts_with("Obj_BombFlower_A_0") || name.starts_with("Obj_BombFlower_Fruit");
+}
+std::optional<proto::RemoveReason> FlowerEnd(std::string_view animation) {
+    if (animation == "Explode" || animation == "Regrow" || animation == "Regrow_Bomb") {
+        return proto::RemoveReason::exploded;
+    }
+    return std::nullopt;
 }
 
 // ---------------------------------------------------------------- Sync
@@ -155,6 +232,11 @@ void Sync::Reset() {
     local_.clear();
     impacts_.clear();  // issue 166: the old scene's sparks
     carriers_.clear();
+    for (auto& [address, key] : our_fields_) {  // row 343: our casts went with the scene
+        CoopLinkSound::NoteOurCastField(key, true);
+    }
+    our_fields_.clear();
+    fields_.clear();
     takes_.Clear();
     releasing_.clear();
     blow_own_.clear();
@@ -196,7 +278,9 @@ void Sync::Apply(std::uint64_t now_us) {
             r.track.Add({s->state.time.server_time_us, *s->state.position,
                          s->state.velocity.value_or(Vec3{})});
             r.rotation = s->state.rotation;
-            r.blow_at = CoopProjectiles::BlowAt(s->state.time.server_time_us, s->state.fuse);
+            if (Fused(s->actor)) {  // row 390: a bombchu has no fuse (a bomb fuse sent with it is not its own)
+                r.blow_at = CoopProjectiles::BlowAt(s->state.time.server_time_us, s->state.fuse);
+            }
             r.got_us = now_us;
             r.player = s->id.maker;
             // Issue 169: pulled out of the bag, so held from its first sample.
@@ -221,7 +305,8 @@ void Sync::Apply(std::uint64_t now_us) {
             if (p->state.rotation) {
                 r.rotation = p->state.rotation;
             }
-            if (const auto at = CoopProjectiles::BlowAt(p->state.time.server_time_us, p->state.fuse)) {
+            if (const auto at = Fused(r.actor) ? CoopProjectiles::BlowAt(p->state.time.server_time_us, p->state.fuse)
+                                               : std::nullopt) {
                 r.blow_at = at;  // the owner's latest word on its fuse
             }
             r.got_us = now_us;
@@ -319,20 +404,45 @@ void Sync::Tick(const std::string& scene, std::uint8_t self, std::uint64_t now_u
     }
 
     for (const Seen& s : seen) {
-        if (bomb_share_ && s.animation && CoopBombShare::IsBomb(s.name) &&
-            copy_addresses_.count(s.address) != 0) {
-            // Phase 2: our Link lifted the copy of another player's bomb (the
-            // copy's own animation says Lifted while its owner's does not).
+        if (s.flower) {
+            // Row 332: a bomb flower's fruit is placed (on the list since the first walk). It is ours from
+            // our Link's lift (its own animation says Lifted, beside our Link) until it goes off or grows
+            // back on its plant; the others see it as an Item_Bomb in our puppet's hands, thrown, exploding.
+            const auto it = mine_.find(s.address);
+            const bool ours = it != mine_.end() && it->second.flower;
+            const std::string_view anim = s.animation ? std::string_view(s.animation->name) : std::string_view{};
+            if (!ours) {
+                if (self == 0 || !Finite(s.position) || CoopProjectiles::HeldByAnimation(anim) != true ||
+                    !CoopBombShare::NearOurLink(link_, s.position)) {
+                    continue;
+                }
+                old_.erase(s.address);  // made ours below, as a new one
+                bomb_notes_.push_back("lifted a bomb flower: shared as a bomb");
+            } else if (const auto end = FlowerEnd(anim)) {
+                proto::ObjectRemove out;
+                out.id = it->second.id;
+                out.reason = *end;
+                out.epoch = it->second.epoch;
+                // Explode: where it is now; grown back: where it last was before (its plant is elsewhere).
+                out.position = anim == "Explode" && Finite(s.position) ? s.position : it->second.position;
+                send.emplace_back(out);
+                mine_.erase(it);
+                old_.insert(s.address);  // back on its plant: nobody's until the next lift
+                continue;
+            }
+        }
+        if (bomb_share_ && CoopBombShare::IsBomb(s.name) && copy_addresses_.count(s.address) != 0) {
+            // Phase 2: our Link lifted the copy of another player's bomb: our Link's Lifter holds it
+            // (bomb-putaway-0131, the game's own word: Director::LiftedByUs), or the copy's own animation says
+            // Lifted while its owner's does not, beside our own Link, its place known.
             for (auto& [id, r] : copies_) {
                 if (r.address != s.address) {
                     continue;
                 }
-                // ... and only beside our own Link, its place known (a Lifted
-                // copy away from our Link, or with our Link not read, is not
-                // our lift).
-                const bool lifted =
-                    CoopBombShare::LiftedHere(CoopProjectiles::HeldByAnimation(s.animation->name), r.held) &&
-                    CoopBombShare::NearOurLink(link_, s.position);
+                const bool lifted = CoopBombShare::TakenByOurLift(
+                    lifted_by_us_.count(r.key) != 0,
+                    s.animation ? CoopProjectiles::HeldByAnimation(s.animation->name) : std::nullopt, r.held,
+                    CoopBombShare::NearOurLink(link_, s.position));
                 if (!lifted) {
                     r.refused = false;
                 } else if (!r.removed && !r.taking && !r.refused && !r.adopt) {
@@ -340,13 +450,15 @@ void Sync::Tick(const std::string& scene, std::uint8_t self, std::uint64_t now_u
                         send.emplace_back(*take);
                         r.taking = true;
                         bomb_notes_.push_back("lifted the copy #" + Hex(id.value) + ": BOMB_TAKE epoch " +
-                                              std::to_string(r.epoch));
+                                              std::to_string(r.epoch) +
+                                              (lifted_by_us_.count(r.key) != 0 ? " (our Lifter holds it)"
+                                                                               : " (its animation)"));
                     }
                 }
                 break;
             }
         }
-        if (old_.count(s.address) != 0 || copy_addresses_.count(s.address) != 0 ||
+        if ((old_.count(s.address) != 0 && !s.flower) || copy_addresses_.count(s.address) != 0 ||
             !Finite(s.position)) {
             continue;
         }
@@ -399,6 +511,9 @@ void Sync::Tick(const std::string& scene, std::uint8_t self, std::uint64_t now_u
             m.seen_at = now_us;
             m.missed = 0;
             m.animation = s.animation;
+            if (s.actor_id != CoopLiftPlayer::held::kNoId) {
+                m.actor_id = s.actor_id;  // row 390: our Lifter's word on its hold (Hands)
+            }
             if (s.vtable != 0) {
                 m.vtable = s.vtable;  // phase 2: for a blow or a delete
             }
@@ -427,7 +542,9 @@ void Sync::Tick(const std::string& scene, std::uint8_t self, std::uint64_t now_u
                 out.state.velocity = velocity;
                 out.state.rotation = m.rotation;
                 if (Explodes(m.name)) {
-                    out.state.fuse = FuseOf(m, now_us);
+                    if (Fused(m.name)) {  // row 390: never our bombs' fuse on a bombchu
+                        out.state.fuse = FuseOf(m, now_us);
+                    }
                     out.state.state = m.held ? proto::object_state::held : std::uint8_t{0};
                 }
                 if (Animated(m.name)) {
@@ -472,8 +589,8 @@ void Sync::Tick(const std::string& scene, std::uint8_t self, std::uint64_t now_u
         // unclaimed copy of that name.
         bool claimed = false;
         for (auto& [id, r] : copies_) {
-            if (enemy_shot) {
-                break;
+            if (enemy_shot || s.flower) {
+                break;  // (row 332: a lifted bomb flower is ours, never another player's copy)
             }
             if (r.address == 0 && r.actor == s.name && Distance(r.Position(), s.position) < kClaimDistance) {
                 r.address = s.address;
@@ -483,7 +600,7 @@ void Sync::Tick(const std::string& scene, std::uint8_t self, std::uint64_t now_u
             }
         }
         for (Carrier& c : carriers_) {  // issue 166: made, not reported yet
-            if (!claimed && !enemy_shot && c.address == 0 && c.actor == s.name &&
+            if (!claimed && !enemy_shot && !s.flower && c.address == 0 && c.actor == s.name &&
                 Distance(c.position, s.position) < kClaimDistance) {
                 c.address = s.address;
                 copy_addresses_.insert(s.address);
@@ -508,7 +625,9 @@ void Sync::Tick(const std::string& scene, std::uint8_t self, std::uint64_t now_u
         }
         m.animation = s.animation;
         m.vtable = s.vtable;
-        if (bomb_share_ && CoopBombShare::IsBomb(s.name)) {
+        m.flower = s.flower;
+        m.actor_id = s.actor_id;  // row 390
+        if (bomb_share_ && CoopBombShare::IsBomb(s.name) && !s.flower) {
             CoopBombShare::TheOwnBombs().Note(m.id, true);  // its HANDOVER_ASK is ours to answer
         }
         Hands(m, true);
@@ -521,7 +640,9 @@ void Sync::Tick(const std::string& scene, std::uint8_t self, std::uint64_t now_u
         out.state.velocity = Vec3{};
         out.state.rotation = m.rotation;
         if (Explodes(s.name)) {
-            out.state.fuse = fuse_.Left(0);  // known once one of ours went off
+            if (Fused(s.name)) {  // row 390: never our bombs' fuse on a bombchu
+                out.state.fuse = fuse_.Left(0);  // known once one of ours went off
+            }
             out.state.state = m.held ? proto::object_state::held : std::uint8_t{0};
         }
         if (Animated(s.name)) {
@@ -534,10 +655,17 @@ void Sync::Tick(const std::string& scene, std::uint8_t self, std::uint64_t now_u
 
     // Issue 133 (whose hit): an enemy's hit record naming one of these is our hit, also just after it went.
     const std::uint64_t steady_us = CoopEvery::NowUs();
-    for (const auto& entry : mine_) {
-        const std::uint64_t address = entry.first;
+    // PvP gap 8: with its made object id, so a hit of it on a player's _Pvp copy is sent as a strike that names it.
+    for (const auto& [address, m] : mine_) {
         if (on_list.count(address) != 0) {
-            CoopProjectiles::TheOwnShots().Note(address, steady_us);
+            CoopProjectiles::OwnShots::Shot what;
+            what.made = m.id;
+            const auto* info = CoopProjectiles::Find(m.name);
+            what.blast = info != nullptr && info->blasts;
+            if (info != nullptr) {
+                what.cause = static_cast<std::uint8_t>(CoopProjectiles::CauseOf(info->kind));  // as CoopPvp::OwnShot
+            }
+            CoopProjectiles::TheOwnShots().Note(address, steady_us, what);
         }
     }
     for (auto& [address, m] : mine_) {
@@ -574,14 +702,23 @@ void Sync::Tick(const std::string& scene, std::uint8_t self, std::uint64_t now_u
             out.reason = proto::RemoveReason::gone;
         }
         if (m.taken) {
-            // Phase 2: lit, it went off (on the fuse handed to us, or a hit);
-            // unlit with the pouch's count up by one, it was stashed.
+            // Phase 2: gone with the pouch's count up by one before its fuse
+            // ran out here, it was stashed (the game's own put-away, row 308);
+            // otherwise lit, it went off (on the fuse handed to us, or a hit).
             const bool lit = m.blow_at.has_value();
             const auto otherwise = m.blown || lit ? proto::RemoveReason::exploded : out.reason;
-            out.reason = CoopBombShare::GoneReason(true, lit, pouch_.RoseNear(now_us), otherwise);
+            out.reason = CoopBombShare::GoneReason(true, m.blown, pouch_.RoseNear(now_us), otherwise);
             bomb_notes_.push_back("our taken bomb #" + Hex(m.id.value) + " gone, reason " +
                                   std::to_string(static_cast<int>(out.reason)));
-        } else if (out.reason == proto::RemoveReason::exploded && CoopProjectiles::Find(m.name)->fused) {
+        } else if (CoopBombShare::Stashed(m.name, m.flower, pouch_.RoseNear(now_us))) {
+            // Row 390: our own bomb put back in the bag (the game's put-away: the pouch's count rose by one as it
+            // went). Picked up, so every copy is deleted, never blown; and no life for the fuse clock (rc4 A: the
+            // put-aways' 1.88-3.40 s taught it a 1.99 s fuse while thrown bombs lived ~5.1 s: copies went early).
+            out.reason = proto::RemoveReason::picked_up;
+            bomb_notes_.push_back("our bomb #" + Hex(m.id.value) + " put away after " +
+                                  std::to_string(lived / 1000) + " ms: picked up (no explosion)");
+        } else if (out.reason == proto::RemoveReason::exploded && CoopProjectiles::Find(m.name)->fused &&
+                   !m.flower) {
             fuse_.Lived(lived);  // the game's fuse, for our next bombs' copies
         }
         if (bomb_share_) {
@@ -632,6 +769,8 @@ void Sync::Tick(const std::string& scene, std::uint8_t self, std::uint64_t now_u
             // Issue 169: in the puppet's hands, shown as late as the puppet
             // (and blown up there when it went off in them).
             c.position = r.held_path.At(now_us - std::min(now_us, held_behind));
+            // Row 392: and how fast that place moves (the path's own slope), so the director follows it each frame.
+            c.velocity = Slope(c.position, r.held_path.At(now_us - std::min(now_us, held_behind + kSlopeUs)));
         } else if (explode) {
             // Goes off where the owner's did, at the owner's moment.
             c.position = r.track.At(now_us, info != nullptr && info->ballistic);
@@ -639,12 +778,21 @@ void Sync::Tick(const std::string& scene, std::uint8_t self, std::uint64_t now_u
             // Smooth shots: the owner's path as late as the puppet, between
             // its samples, so the copy flies in even steps.
             c.position = r.track.Shown(now_us, info != nullptr && info->ballistic, behind);
+            if (now_us > kSlopeUs) {
+                c.velocity = Slope(c.position,
+                                   r.track.Shown(now_us - kSlopeUs, info != nullptr && info->ballistic, behind));
+            }
         }
         if (r.rotation) {
             c.rotation = CoopPuppet::QuatToMatrix(*r.rotation);
         }
         c.setter = setter_;
         c.held = r.held;
+        if (r.held) {
+            c.holder = r.player;  // row 414 step 2
+        }
+        c.yields_to_lift =
+            CoopBombShare::YieldsToLift(bomb_share_, r.actor, r.held, r.taking, r.refused, r.removed.has_value());
         if (r.animation) {
             proto::Animation a = *r.animation;
             const std::int64_t age = std::int64_t(now_us) - std::int64_t(r.animation_at) -
@@ -658,6 +806,7 @@ void Sync::Tick(const std::string& scene, std::uint8_t self, std::uint64_t now_u
             c.place = false;
             c.setter = false;
             c.animation.reset();
+            c.velocity.reset();
         }
         const auto live_it = copies_live.find(r.key);
         const bool made = live_it != copies_live.end() && live_it->second != 0;
@@ -672,6 +821,8 @@ void Sync::Tick(const std::string& scene, std::uint8_t self, std::uint64_t now_u
         if (hit && landing && !r.landed) {
             r.landed = true;
             ++landed_;
+            // ai-stuns: it is shown reaching the spot kBehindUs late; a stun there is the thrower's.
+            CoopProjectiles::TheShotHits().Add(r.Position(), r.got_us + behind);
         }
         if (hit && landing && r.effect.empty() && hit_effects_ == HitEffectMode::copy &&
             now_us >= r.got_us + behind && !CoopProjectiles::HitEffect(info->kind).empty()) {
@@ -679,10 +830,13 @@ void Sync::Tick(const std::string& scene, std::uint8_t self, std::uint64_t now_u
             // late): it plays the shootable's own hit effect there, through
             // the game's own emit (the director; once for a copy).
             r.effect = std::string(CoopProjectiles::HitEffect(info->kind));
+            // ... and its landing sound on its own sound user, after it.
+            r.sound = std::string(CoopProjectiles::HitSound(info->kind));
             r.effect_asked = true;
             ++hit_effects_asked_;
         }
         c.effect = r.effect;
+        c.sound = r.sound;
         if (hit && landing && !r.effect_asked && hit_effects_ == HitEffectMode::real &&
             !CoopProjectiles::HitEffect(info->kind).empty()) {
             // The test route: the game's own shootable is made at the spot
@@ -767,6 +921,67 @@ void Sync::Tick(const std::string& scene, std::uint8_t self, std::uint64_t now_u
         c.place = false;
         copies.push_back(std::move(c));
     }
+    // Row 343: the other players' casts, made where they are (no place written), the key played once on each.
+    ShowFieldCasts(now_us);
+    for (const Field& f : fields_) {
+        Copy c;
+        c.key = f.key;
+        c.actor = f.actor;
+        c.position = f.position;
+        c.place = false;
+        c.effect = f.cast;
+        copies.push_back(std::move(c));
+    }
+}
+
+void Sync::CastFields(const std::vector<Seen>& fields) {
+    std::map<std::uint64_t, std::string> now;
+    for (const Seen& s : fields) {
+        const std::string_view key = CastFieldKey(s.name);
+        if (key.empty()) {
+            continue;
+        }
+        if (our_fields_.count(s.address) == 0) {
+            // New: our Link's cast only when it is made at our Link (its AI keeps it on its maker); one made by
+            // anything else in our game is not ours to show at our puppet.
+            if (!link_ || !Finite(s.position) || Distance(*link_, s.position) > kFieldAtLinkM) {
+                continue;
+            }
+            CoopLinkSound::NoteOurCastField(std::string(key), false);
+        }
+        now.emplace(s.address, std::string(key));
+        // PvP gap 8: a hit of our cast on a player's _Pvp copy names this actor (sent as a cast strike).
+        CoopProjectiles::OwnShots::Shot what;
+        what.cast = true;
+        CoopProjectiles::TheOwnShots().Note(s.address, CoopEvery::NowUs(), what);
+    }
+    for (const auto& [address, key] : our_fields_) {
+        if (now.count(address) == 0) {
+            CoopLinkSound::NoteOurCastField(key, true);
+        }
+    }
+    our_fields_ = std::move(now);
+}
+
+void Sync::ShowFieldCasts(std::uint64_t now_us) {
+    for (FieldCast& cast : TakeFieldCasts()) {
+        const std::string_view actor = CastFieldStandIn(cast.key);
+        if (actor.empty() || cast.player == 0) {
+            continue;
+        }
+        // One shown per player and key: a new start (a cast again) or the end takes the old one away.
+        std::erase_if(fields_, [&cast](const Field& f) { return f.player == cast.player && f.cast == cast.key; });
+        if (cast.end || !Finite(cast.at)) {
+            continue;
+        }
+        fields_.push_back({next_key_++, cast.player, std::move(cast.key), std::string(actor), cast.at,
+                           now_us + kFieldLifeUs});
+        ++fields_made_;
+        if (fields_.size() > kMaxFields) {
+            fields_.erase(fields_.begin());  // the oldest goes (the director deletes it)
+        }
+    }
+    std::erase_if(fields_, [now_us](const Field& f) { return now_us >= f.until_us; });
 }
 
 std::optional<float> Sync::FuseOf(const Own& m, std::uint64_t now_us) const {
@@ -811,7 +1026,9 @@ void Sync::Bombs(std::uint8_t self, std::uint64_t now_us, std::vector<proto::Mes
             }
             const std::string who = "asked for our bomb #" + Hex(ask->id.value) + " by P" +
                                     std::to_string(ask->to_player);
-            if (auto answer = CoopBombShare::Answer(*ask, own->second.held, StateOf(own->second, now_us))) {
+            // Row 332: a bomb flower's fruit is a placed actor of our game: never handed on (never deleted).
+            if (auto answer = CoopBombShare::Answer(*ask, own->second.held || own->second.flower,
+                                                    StateOf(own->second, now_us))) {
                 send.emplace_back(std::move(*answer));
                 bomb_notes_.push_back(who + ": handed over");
             } else {
@@ -840,7 +1057,7 @@ void Sync::Bombs(std::uint8_t self, std::uint64_t now_us, std::vector<proto::Mes
                 continue;
             }
             const auto own = own_of(owner->id);
-            if (own == mine_.end() || !CoopBombShare::IsBomb(own->second.name)) {
+            if (own == mine_.end() || !CoopBombShare::IsBomb(own->second.name) || own->second.flower) {
                 continue;
             }
             // Another player has our bomb now: our actor goes without an
@@ -961,6 +1178,27 @@ void Sync::Hands(Own& m, bool first) {
         m.out_of_hands = 0;
         return;
     }
+    switch (CoopBombShare::LifterSays(our_held_, m.actor_id)) {
+    case CoopBombShare::Lift::holds:
+        // Row 390: our Link's Lifter holds this bomb's own actor (the game's own word): held, however its
+        // place jumps between two reads (rc4 A: 'bombs held' 1/0/1 within one carry, top speed 20 m/s on a
+        // put-away; each flip made every other game swap the held stand-in and the bomb copy).
+        m.held = true;
+        m.out_of_hands = 0;
+        return;
+    case CoopBombShare::Lift::not_it:
+        // The Lifter is read and holds something else or nothing: let go after kLeaveHandsWalks in a row
+        // (the game's lift may show it a step after the bomb is made), never by the box.
+        if (first) {
+            m.held = said == true || CoopProjectiles::InHands(m.position, *link_, speed_apart);
+        } else if (m.held && ++m.out_of_hands >= kLeaveHandsWalks) {
+            m.held = false;
+            m.out_of_hands = 0;
+        }
+        return;
+    case CoopBombShare::Lift::unknown:
+        break;  // not read: the box and the animation, as before
+    }
     if (said == true || CoopProjectiles::InHands(m.position, *link_, speed_apart)) {
         m.held = true;
         m.out_of_hands = 0;
@@ -1039,6 +1277,9 @@ void Director::SetInput(std::uint64_t main_base, std::vector<Copy> copies) {
     std::lock_guard lock(mutex_);
     next_base_ = main_base;
     next_ = std::move(copies);
+    // Row 392: the time these places are for (the present's readings' game frame), as the objects' Mover's wishes.
+    next_ms_ = CoopFrameClock::PresentAgeUs() != 0 ? CoopFrameClock::PresentAtMs()
+                                                   : CoopFrameClock::SteadyUs() / 1000;
 }
 
 void Director::SetEnemies(std::uint64_t main_base, std::vector<Copy> copies) {
@@ -1063,6 +1304,18 @@ void Director::SetSummons(std::uint64_t main_base, std::vector<Copy> copies) {
     std::lock_guard lock(mutex_);
     next_summon_base_ = main_base;
     next_summons_ = std::move(copies);
+}
+
+void Director::SetForms(std::uint64_t main_base, std::vector<Copy> copies) {
+    std::lock_guard lock(mutex_);
+    next_form_base_ = main_base;
+    next_forms_ = std::move(copies);
+}
+
+void Director::SetFormCopies(std::uint64_t main_base, std::vector<Copy> copies) {
+    std::lock_guard lock(mutex_);
+    next_form_copy_base_ = main_base;
+    next_form_copies_ = std::move(copies);
 }
 
 void Director::SetDoomed(std::vector<Doomed> doomed) {
@@ -1159,6 +1412,16 @@ std::vector<std::uint64_t> Director::TakeReflected() {
     return std::exchange(reflected_, {});
 }
 
+std::set<std::uint64_t> Director::LiftedByUs() const {
+    std::lock_guard lock(mutex_);
+    return lifted_by_us_;
+}
+
+std::optional<CoopLiftPlayer::GameHeld> Director::OurHeld() const {
+    std::lock_guard lock(mutex_);
+    return our_held_;
+}
+
 void Sync::SendReflected(const std::vector<std::uint64_t>& keys, std::vector<proto::Message>& send) {
     for (const std::uint64_t key : keys) {
         for (const auto& [id, r] : copies_) {
@@ -1233,10 +1496,16 @@ std::optional<CoopPuppet::Call> Director::Step(CoopPuppet::Guest& guest, bool af
                 if (slot.effects) {
                     effect_fails_[slot.copy_of] = 0;
                 }
+                if (slot.trail) {
+                    trail_fails_[slot.copy_of] = 0;
+                }
                 if (slot.stand_in || CoopProjectiles::IsImpact(slot.copy_of)) {
                     stand_in_fails_[slot.copy_of] = 0;
                 }
                 Say(slot.actor + ": copy " + std::to_string(slot.key) + " is actor " + Hex(result));
+                if (on_made_) {
+                    on_made_(slot.key);  // (issue 337: the CrawlAnchor live; SetOnMade)
+                }
             }
             slot.request = 0;
             break;
@@ -1250,13 +1519,18 @@ std::optional<CoopPuppet::Call> Director::Step(CoopPuppet::Guest& guest, bool af
             emit_found_ = (result & 1) != 0;
             if (!emit_found_ && emit_notes_ < 8) {
                 ++emit_notes_;
-                Say(slot.actor + ": its effect user has no such key; no hit effect for copy " +
+                Say(slot.actor + (emit_sound_ ? ": its sound user has no such key; no landing sound for copy "
+                                              : ": its effect user has no such key; no hit effect for copy ") +
                     std::to_string(slot.key));
             }
             break;
         case Pending::emit:
-            ++emits_done_;
-            if (emits_done_ <= 8) {
+            if (emit_sound_) {
+                if (++sounds_done_ <= 8) {
+                    Say(slot.actor + ": copy " + std::to_string(slot.key) +
+                        " played its landing sound through the game's own emit");
+                }
+            } else if (++emits_done_ <= 8) {
                 Say(slot.actor + ": copy " + std::to_string(slot.key) +
                     " played its hit effect through the game's own emit");
             }
@@ -1312,6 +1586,10 @@ std::string_view StandIn(std::string_view actor) {
     return {};
 }
 
+std::string_view TrailStandIn(std::string_view actor) {
+    return actor == "Shootable_DekuSeed" ? std::string_view("CoopShotTrail_Seed") : std::string_view{};
+}
+
 std::string_view EffectStandIn(std::string_view actor) {
     if (actor == "Shootable_DekuSeed") {
         return "CoopShotFx_Seed";
@@ -1332,6 +1610,39 @@ std::string_view HeldStandIn(std::string_view actor) {
     return actor == "Item_Bomb" ? std::string_view("CoopShot_Bomb") : std::string_view{};
 }
 
+std::string_view CastFieldKey(std::string_view actor) {
+    return actor == "ExpandFireField" ? std::string_view("DinFire") : std::string_view{};
+}
+
+std::string_view CastFieldStandIn(std::string_view key) {
+    return key == "DinFire" ? std::string_view("CoopFx_DinFire") : std::string_view{};
+}
+
+namespace {
+std::mutex& FieldCastMutex() {
+    static std::mutex m;
+    return m;
+}
+std::vector<FieldCast>& FieldCastInbox() {  // under FieldCastMutex
+    static std::vector<FieldCast> v;
+    return v;
+}
+} // namespace
+
+void PushFieldCast(FieldCast cast) {
+    std::lock_guard lock(FieldCastMutex());
+    auto& inbox = FieldCastInbox();
+    if (inbox.size() >= 4 * kMaxFields) {
+        inbox.erase(inbox.begin());  // (not taken for a while: the oldest go)
+    }
+    inbox.push_back(std::move(cast));
+}
+
+std::vector<FieldCast> TakeFieldCasts() {
+    std::lock_guard lock(FieldCastMutex());
+    return std::exchange(FieldCastInbox(), {});
+}
+
 std::set<std::string> StandInsIn(std::string_view manifest) {
     std::set<std::string> out;
     for (const std::string_view shared :
@@ -1348,6 +1659,17 @@ std::set<std::string> StandInsIn(std::string_view manifest) {
     }
     for (const std::string_view shared : {"Shootable_DekuSeed", "NormalArrow"}) {  // issue 166
         const std::string name(EffectStandIn(shared));
+        if (manifest.find("\"" + name + "\"") != std::string_view::npos) {
+            out.insert(name);
+        }
+        const std::string trail(TrailStandIn(shared));  // issue 198 (row 8)
+        if (!trail.empty() && manifest.find("\"" + trail + "\"") != std::string_view::npos) {
+            out.insert(trail);
+        }
+    }
+    // Row 343: the cast field stand-ins (its "shots").
+    for (const std::string_view key : {"DinFire"}) {
+        const std::string name(CastFieldStandIn(key));
         if (manifest.find("\"" + name + "\"") != std::string_view::npos) {
             out.insert(name);
         }
@@ -1513,6 +1835,7 @@ std::uint64_t Director::NameCellOf(CoopPuppet::Guest& guest, const std::string& 
 namespace {
 constexpr std::uint64_t kComponentXLink = 0x68;
 constexpr std::uint64_t kXLinkELinkUser = 0x70;
+constexpr std::uint64_t kXLinkSLinkUser = 0x78;  // (CoopPuppetSound: the same search and emit play it)
 constexpr std::uint64_t kUserResource = 0x58;
 constexpr std::uint64_t kResourceAccessor = 0x18;
 constexpr std::uint64_t kXLinkSearch = 0x43db00;
@@ -1522,14 +1845,22 @@ constexpr std::uint64_t kSlotEmitHandle = 0x168;
 static_assert(kSlotEmitHandle + 0x10 <= Director::kSlotSize);
 } // namespace
 
-std::uint64_t Director::ELinkUser(CoopPuppet::Guest& guest, std::uint64_t actor) const {
+std::uint64_t Director::XLinkUser(CoopPuppet::Guest& guest, std::uint64_t actor, std::uint64_t at) const {
     std::uint64_t table = 0, xlink = 0, user = 0;
     if (actor == 0 || !ReadValue(guest, actor + kActorComponents, table) || table == 0 ||
         !ReadValue(guest, table + kComponentXLink, xlink) || xlink == 0 ||
-        !ReadValue(guest, xlink + kXLinkELinkUser, user)) {
+        !ReadValue(guest, xlink + at, user)) {
         return 0;
     }
     return user;
+}
+
+std::uint64_t Director::ELinkUser(CoopPuppet::Guest& guest, std::uint64_t actor) const {
+    return XLinkUser(guest, actor, kXLinkELinkUser);
+}
+
+std::uint64_t Director::SLinkUser(CoopPuppet::Guest& guest, std::uint64_t actor) const {
+    return XLinkUser(guest, actor, kXLinkSLinkUser);
 }
 
 std::optional<CoopPuppet::Call> Director::NextEmit(CoopPuppet::Guest& guest) {
@@ -1538,15 +1869,24 @@ std::optional<CoopPuppet::Call> Director::NextEmit(CoopPuppet::Guest& guest) {
         emits_.pop_back();
         Slot& slot = slots_[i];
         const Copy* c = Wanted(slot.key);
-        if (slot.phase != Phase::live || slot.emitted || c == nullptr || c->effect.empty()) {
+        if (slot.phase != Phase::live || c == nullptr) {
             continue;
         }
-        slot.emitted = true;  // once, whatever comes of it
+        // The hit effect (ELink user) first, then the landing sound (SLink
+        // user): each once, whatever comes of it.
+        const bool effect = !slot.emitted && !c->effect.empty();
+        const bool sound = !effect && !slot.sounded && !c->sound.empty();
+        if (!effect && !sound) {
+            continue;
+        }
+        (effect ? slot.emitted : slot.sounded) = true;
+        if (effect && !slot.sounded && !c->sound.empty()) {
+            emits_.push_back(i);  // the sound is asked for when the effect's calls are done
+        }
         std::uint64_t vtable = 0, resource = 0, accessor = 0;
-        const std::uint64_t user = ReadValue(guest, slot.taken, vtable) && vtable == slot.vtable
-                                       ? ELinkUser(guest, slot.taken)
-                                       : 0;
-        const std::uint64_t key = NameCellOf(guest, c->effect);
+        const bool same = ReadValue(guest, slot.taken, vtable) && vtable == slot.vtable;
+        const std::uint64_t user = !same ? 0 : effect ? ELinkUser(guest, slot.taken) : SLinkUser(guest, slot.taken);
+        const std::uint64_t key = NameCellOf(guest, effect ? c->effect : c->sound);
         const std::uint64_t b = SlotBase(i);
         const std::array<std::uint8_t, 0x18> zero{};
         if (user == 0 || key == 0 || !ReadValue(guest, user + kUserResource, resource) || resource == 0 ||
@@ -1555,7 +1895,9 @@ std::optional<CoopPuppet::Call> Director::NextEmit(CoopPuppet::Guest& guest) {
             if (emit_notes_ < 8) {
                 ++emit_notes_;
                 Say(slot.actor + ": copy " + std::to_string(slot.key) +
-                    (user == 0 ? " has no effect user; no hit effect" : " could not ask for its hit effect"));
+                    (effect ? (user == 0 ? " has no effect user; no hit effect" : " could not ask for its hit effect")
+                            : (user == 0 ? " has no sound user; no landing sound"
+                                         : " could not ask for its landing sound")));
             }
             continue;
         }
@@ -1566,6 +1908,7 @@ std::optional<CoopPuppet::Call> Director::NextEmit(CoopPuppet::Guest& guest) {
         call.x[2] = key;
         pending_ = Pending::search;
         pending_slot_ = i;
+        emit_sound_ = sound;
         return call;
     }
     return std::nullopt;
@@ -1579,13 +1922,13 @@ std::optional<CoopPuppet::Call> Director::EmitCall(CoopPuppet::Guest& guest, std
         vtable != slot.vtable) {
         return std::nullopt;  // (gone between the two calls)
     }
-    const std::uint64_t user = ELinkUser(guest, slot.taken);
+    const std::uint64_t user = emit_sound_ ? SLinkUser(guest, slot.taken) : ELinkUser(guest, slot.taken);
     const std::uint64_t b = SlotBase(i);
     if (user == 0 || !ReadValue(guest, b + kSlotLocator, locator) || locator == 0) {
         if (emit_notes_ < 8) {
             ++emit_notes_;
-            Say(slot.actor + ": the game's search found the key but named nothing; no hit effect for copy " +
-                std::to_string(slot.key));
+            Say(slot.actor + ": the game's search found the key but named nothing; no " +
+                (emit_sound_ ? "landing sound" : "hit effect") + " for copy " + std::to_string(slot.key));
         }
         return std::nullopt;
     }
@@ -1607,6 +1950,7 @@ void Director::NewFrame(CoopPuppet::Guest& guest, std::uint64_t now_ms) {
     plays_.clear();
     emits_.clear();
     emit_found_ = false;
+    emit_sound_ = false;
     {
         // Phase 2 (bomb share): our taken bombs whose handed fuse ran out
         // go off as a copy does (a bomb's life is 1; at 0 the game runs its
@@ -1639,13 +1983,21 @@ void Director::NewFrame(CoopPuppet::Guest& guest, std::uint64_t now_ms) {
     std::uint64_t base = 0;
     {
         std::lock_guard lock(mutex_);
-        base = next_base_ != 0 ? next_base_ : next_enemy_base_ != 0 ? next_enemy_base_ : next_drop_base_ != 0 ? next_drop_base_
-               : next_ride_base_ != 0 ? next_ride_base_ : next_summon_base_;
+        base = next_base_ != 0         ? next_base_
+               : next_enemy_base_ != 0 ? next_enemy_base_
+               : next_drop_base_ != 0  ? next_drop_base_
+               : next_ride_base_ != 0  ? next_ride_base_
+               : next_form_base_ != 0  ? next_form_base_
+               : next_form_copy_base_ != 0 ? next_form_copy_base_
+                                       : next_summon_base_;   // (Navi)
         copies_ = next_;
+        copies_ms_ = next_ms_;
         copies_.insert(copies_.end(), next_enemies_.begin(), next_enemies_.end());
         copies_.insert(copies_.end(), next_drops_.begin(), next_drops_.end());
         copies_.insert(copies_.end(), next_rides_.begin(), next_rides_.end());
         copies_.insert(copies_.end(), next_summons_.begin(), next_summons_.end());
+        copies_.insert(copies_.end(), next_forms_.begin(), next_forms_.end());
+        copies_.insert(copies_.end(), next_form_copies_.begin(), next_form_copies_.end());
     }
     if (base != base_) {
         // A new game (or none): nothing we had is ours any more.
@@ -1658,9 +2010,34 @@ void Director::NewFrame(CoopPuppet::Guest& guest, std::uint64_t now_ms) {
         name_cells_.clear();
         effect_fails_.clear();
         no_effects_.clear();
+        trail_fails_.clear();
+        no_trails_.clear();
     }
     std::erase_if(remade_, [this](const auto& e) { return Wanted(e.first) == nullptr; });
+    // Row 392: followed copies (Copy::velocity) no longer wanted or followed: they start again when they are.
+    std::erase_if(follow_, [this](const auto& f) {
+        const Copy* c = Wanted(f.first);
+        return c == nullptr || !c->velocity;
+    });
+    frame_ms_ = cadence_.At(now_ms);  // jitter-2: the game frames' time made even
     std::map<std::uint64_t, std::uint64_t> live;
+    // bomb-putaway-0131: what our Link's Lifter holds this frame (its state and the held actor's id, as row 312
+    // reads it: CoopLiftPlayer namespace held), read once; a bomb copy whose own id it is, is our lift.
+    std::optional<CoopLiftPlayer::GameHeld> our_held;
+    if (const std::uint64_t link = our_link_.load(std::memory_order_relaxed); link != 0) {
+        std::uint64_t table = 0, lifter = 0;
+        CoopLiftPlayer::GameHeld g;
+        if (ReadValue(guest, link + kActorComponents, table) && table != 0 &&
+            ReadValue(guest, table + CoopLiftPlayer::held::kComponentLifter, lifter) && lifter != 0 &&
+            ReadValue(guest, lifter + CoopLiftPlayer::held::kLifterState, g.state) &&
+            ReadValue(guest, lifter + CoopLiftPlayer::held::kLifterHeldId, g.id)) {
+            our_held = g;
+        }
+    }
+    std::set<std::uint64_t> lifted_by_us;
+    // Row 414 step 2: the copies a holder's real Player's Lifter holds (as last read): no place of ours on them.
+    const auto natively = CoopPuppet::NativelyHeldObjects();
+    std::array<std::uint64_t, CoopLiftPlayer::object_hold::kPlayers> bomb_holders{};
     for (std::size_t i = 0; i < slots_.size(); ++i) {
         Slot& slot = slots_[i];
         if (slot.key == 0) {
@@ -1708,20 +2085,40 @@ void Director::NewFrame(CoopPuppet::Guest& guest, std::uint64_t now_ms) {
                             " times already)");
                     }
                 }
-            } else if (const Copy* c = Wanted(slot.key); c != nullptr && c->act != Act::remove && c->place) {
+            } else if (const Copy* c = Wanted(slot.key);
+                       c != nullptr && c->act != Act::remove && c->place &&
+                       !CoopLiftPlayer::object_hold::Skip(slot.taken, natively) &&
+                       !(c->yields_to_lift && c->act == Act::show &&
+                         (OurLifterHolds(guest, our_held, slot, lifted_by_us) ||
+                          CoopProjectiles::HeldByAnimation(PlayingName(guest, slot.taken)).value_or(false)))) {
+                // Row 308: a bomb copy our Link is lifting (our Link's Lifter holds it, bomb-putaway-0131; or its
+                // slot 0 plays Lifted) is not put back at the owner's place nor given the owner's animation: the
+                // game's lift goes on and the walk sends the take.
+                // Row 392: a followed copy (a shot or bomb in flight, a held bomb) is drawn in even steps each game
+                // frame, as jitter-b's copies (coop_follow.h); a gap past kJumpM (made, a bounce) is taken at once.
+                Vec3 at = c->position;
+                if (c->velocity) {
+                    const CoopFollow::Vec3 drawn = follow_[slot.key].Step(
+                        {at[0], at[1], at[2]}, {(*c->velocity)[0], (*c->velocity)[1], (*c->velocity)[2]},
+                        copies_ms_, frame_ms_);
+                    at = {drawn[0], drawn[1], drawn[2]};
+                }
                 if (c->rotation) {
                     // Place and turn are one block at +0x31c, as the Mover writes them.
                     std::array<float, 12> transform{};
-                    std::memcpy(transform.data(), c->position.data(), 12);
+                    std::memcpy(transform.data(), at.data(), 12);
                     std::memcpy(transform.data() + 3, c->rotation->data(), 36);
                     guest.Write(slot.taken + addr::kActorPosition, transform.data(), 48);
                 } else {
-                    WriteValue(guest, slot.taken + addr::kActorPosition, c->position);
+                    WriteValue(guest, slot.taken + addr::kActorPosition, at);
                 }
-                if (slot.stand_in) {
+                if (slot.stand_in || Bodyless(guest, slot.taken)) {
                     // No physics to hand the place to: the engine's pending
                     // transform too, as the puppet is placed (CoopPuppet::Director::Pose).
-                    WriteValue(guest, slot.taken + addr::kActorPositionRequest, c->position);
+                    // downed-move-0130-2: also the game's own actor with no body (the downed child's
+                    // CrawlAnchor): with the place alone its calc put it back where it was made each frame,
+                    // and the attention's fan (r 1.5 m, from 0 to 1.5 m above it) lost our Link as he slid.
+                    WriteValue(guest, slot.taken + addr::kActorPositionRequest, at);
                     if (c->rotation) {
                         WriteValue(guest, slot.taken + addr::kActorRotationRequest, *c->rotation);
                     }
@@ -1774,14 +2171,28 @@ void Director::NewFrame(CoopPuppet::Guest& guest, std::uint64_t now_ms) {
                 }
             }
         }
-        if (slot.phase == Phase::live && !slot.emitted) {
-            // Issue 166: the hit effect, once (also for an actor that is not placed: Copy::real).
-            if (const Copy* c = Wanted(slot.key); c != nullptr && c->act == Act::show && !c->effect.empty()) {
+        if (slot.phase == Phase::live && !(slot.emitted && slot.sounded)) {
+            // Issue 166: the hit effect and the landing sound, once each (also for an actor that is
+            // not placed: Copy::real).
+            if (const Copy* c = Wanted(slot.key);
+                c != nullptr && c->act == Act::show &&
+                ((!slot.emitted && !c->effect.empty()) || (!slot.sounded && !c->sound.empty()))) {
                 emits_.push_back(i);
             }
         }
         if (slot.phase == Phase::done) {
-            if (slot.effects && slot.taken == 0) {
+            if (slot.trail && slot.taken == 0) {
+                // Issue 198 (row 8): the seed copy with its trail never became
+                // an actor: made again, and after kStandInTries in a row as the
+                // EffectStandIn (the copy as before row 8: no trail).
+                started_.erase(slot.key);
+                if (++trail_fails_[slot.copy_of] >= kStandInTries &&
+                    no_trails_.insert(slot.copy_of).second) {
+                    Say(slot.copy_of + ": " + slot.actor + " could not be made " +
+                        std::to_string(kStandInTries) +
+                        " times in a row; the copy without a trail is used (no seed trail this session)");
+                }
+            } else if (slot.effects && slot.taken == 0) {
                 // Issue 166: the stand-in with the shootable's effect users
                 // never became an actor: made again, and after kStandInTries
                 // in a row as the plain stand-in (seen, with no hit effect).
@@ -1821,10 +2232,47 @@ void Director::NewFrame(CoopPuppet::Guest& guest, std::uint64_t now_ms) {
         }
         if (slot.phase == Phase::live) {
             live[slot.key] = slot.taken;
+            if (const Copy* c = Wanted(slot.key); c != nullptr && CoopBombShare::IsBomb(c->actor)) {
+                // Also once taken (place off): the walk keeps seeing the lift until the hand-over.
+                OurLifterHolds(guest, our_held, slot, lifted_by_us);
+                // Row 414 step 2: the game's own bomb in another player's hands: that player's real Player's
+                // Lifter holds it (ObjectHoldCall), as the cucco or a pot; not while our Link takes it.
+                if (c->act == Act::show && !c->yields_to_lift && slot.copy_of == "Item_Bomb" &&
+                    c->holder < bomb_holders.size() &&
+                    CoopLiftPlayer::object_hold::BombCandidate(c->held, slot.taken != 0, slot.stand_in)) {
+                    bomb_holders[c->holder] = slot.taken;
+                }
+            }
         }
     }
+    CoopPuppet::SetBombHolders(bomb_holders);
+    for (const std::uint64_t key : lifted_by_us) {
+        if (lifted_said_.count(key) == 0) {
+            Say("bomb copy " + std::to_string(key) + ": our Link's Lifter holds it (the game's lift: the take)");
+        }
+    }
+    lifted_said_ = lifted_by_us;
     std::lock_guard lock(mutex_);
     live_ = std::move(live);
+    lifted_by_us_ = std::move(lifted_by_us);
+    our_held_ = our_held;  // row 390
+}
+
+// bomb-putaway-0131: our Link's Lifter (`held`, read this frame) holds this bomb copy's own actor: its id
+// (+0x458, CoopLiftPlayer::held::kActorId) is the Lifter's held id (CoopLiftPlayer::HeldOf this_copy). Noted in
+// `lifted` (the walk's take); not a stand-in (the held stand-in is the owner's hold).
+bool Director::OurLifterHolds(CoopPuppet::Guest& guest, const std::optional<CoopLiftPlayer::GameHeld>& held,
+                              const Slot& slot, std::set<std::uint64_t>& lifted) const {
+    if (!held || slot.stand_in || slot.taken == 0 || slot.phase != Phase::live) {
+        return false;
+    }
+    std::uint32_t id = CoopLiftPlayer::held::kNoId;
+    if (!ReadValue(guest, slot.taken + CoopLiftPlayer::held::kActorId, id) ||
+        CoopLiftPlayer::HeldOf(*held, id) != CoopLiftPlayer::HeldBy::this_copy) {
+        return false;
+    }
+    lifted.insert(slot.key);
+    return true;
 }
 
 std::optional<CoopPuppet::Call> Director::Next(CoopPuppet::Guest& guest, std::uint64_t now_ms) {
@@ -1880,6 +2328,16 @@ std::optional<CoopPuppet::Call> Director::Next(CoopPuppet::Guest& guest, std::ui
                 continue;
             }
             if (want == nullptr || want->act == Act::remove) {
+                // Row 414 step 2: a holder's Lifter still holds it: that Lifter lets go first (the game's own drop,
+                // ObjectHoldCall, now that it is no longer a candidate), then it is deleted.
+                if (slot.let_go_since_ms == 0) {
+                    slot.let_go_since_ms = now_ms;
+                }
+                if (CoopLiftPlayer::object_hold::DeleteWaits(
+                        CoopLiftPlayer::object_hold::Skip(slot.taken, CoopPuppet::NativelyHeldObjects()),
+                        now_ms - slot.let_go_since_ms)) {
+                    continue;
+                }
                 CoopPuppet::Call c;
                 c.function = base_ + addr::kRequestDelete;
                 c.x[0] = slot.taken;
@@ -1905,8 +2363,9 @@ std::optional<CoopPuppet::Call> Director::Next(CoopPuppet::Guest& guest, std::ui
         if (!Due(copy, now_ms)) {
             continue;
         }
-        if (CoopProjectiles::IsImpact(copy.actor)) {
-            // Issue 166: ours only; a pack without them never gets the create.
+        if (CoopProjectiles::IsImpact(copy.actor) || copy.actor == CastFieldStandIn("DinFire")) {
+            // Issue 166: ours only; a pack without them never gets the create (row 343: nor the cast fields',
+            // never the game's own ExpandFireField, which would burn and hit here).
             std::lock_guard lock(mutex_);
             // Not after kStandInTries drops in a row either (issue 198: the game
             // dropped every create of the impact actors so far).
@@ -1949,7 +2408,13 @@ std::optional<CoopPuppet::Call> Director::Next(CoopPuppet::Guest& guest, std::ui
         std::memcpy(arg.data() + 0x40, &create_default, 8);
         arg[0x98] = 1;
         // (issue 166: Copy::real is the game's own actor whatever the pack has)
-        std::string_view stand_in = copy.real || no_stand_in_.count(copy.actor) != 0 ? std::string_view{}
+        // Row 414 step 2: a held bomb is the game's own Item_Bomb when its holder's real Player's Lifter can hold it
+        // (the held stand-in is not liftable: CoopLiftPlayer::object_hold::HeldBombIsGameBomb).
+        const bool held_game_bomb =
+            copy.held && CoopLiftPlayer::object_hold::HeldBombIsGameBomb(
+                             !HeldStandIn(copy.actor).empty(), CoopPuppet::ObjectHoldReady(copy.holder));
+        std::string_view stand_in = copy.real || held_game_bomb || no_stand_in_.count(copy.actor) != 0
+                                        ? std::string_view{}
                                     : copy.held ? HeldStandIn(copy.actor)
                                                 : StandIn(copy.actor);
         if (!stand_in.empty()) {
@@ -1969,6 +2434,16 @@ std::optional<CoopPuppet::Call> Director::Next(CoopPuppet::Guest& guest, std::ui
                 effects = true;
             }
         }
+        // Issue 198 (row 8): before it, the one that also plays the trail.
+        bool trail = false;
+        if (effects && no_trails_.count(copy.actor) == 0) {
+            const std::string_view with_trail = TrailStandIn(copy.actor);
+            std::lock_guard lock(mutex_);
+            if (!with_trail.empty() && stand_ins_.count(std::string(with_trail)) != 0) {
+                stand_in = with_trail;
+                trail = true;
+            }
+        }
         const std::string name = stand_in.empty() ? copy.actor : std::string(stand_in);
         std::array<char, 0x40> text{};
         std::memcpy(text.data(), name.data(), std::min<std::size_t>(name.size(), 0x3f));
@@ -1986,6 +2461,7 @@ std::optional<CoopPuppet::Call> Director::Next(CoopPuppet::Guest& guest, std::ui
         free->copy_of = copy.actor;
         free->stand_in = !stand_in.empty();
         free->effects = effects;
+        free->trail = trail;
         free->phase = Phase::creating;
         free->since_ms = now_ms;
         CoopPuppet::Call c;
@@ -2033,10 +2509,12 @@ Director& TheDirector() {
 #include "coop/net/client.hpp"
 #include "coop/host/game_flags.hpp"
 #include "coop/host/player_reader.hpp"
+#include "coop_dbno_body.h"
 #include "coop_boss_native.h"  // NoteOwnShotEnd (issue 150)
 #include "coop_objects.h"  // OurLinkActor (row 177)
 #include "coop_flags.h"  // EmulatorMemory
 #include "coop_pvp_game.h"
+#include "coop_core_switches.h"
 #include "coop_svc.h"
 
 namespace CoopSpawn {
@@ -2055,21 +2533,7 @@ constexpr u64 kAsSlotRate = 0xd4;  // AS slot rate f32 (docs/puppet.md "Animatio
 constexpr std::size_t kMaxWalk = 8192;
 
 bool On() {
-    static const bool on = [] {
-#ifdef _WIN32
-        char* value = nullptr;
-        std::size_t size = 0;
-        if (_dupenv_s(&value, &size, "LICHII_COOP_SPAWN") != 0 || value == nullptr) {
-            return false;
-        }
-        const bool set = value[0] != '\0' && std::string_view(value) != "0";
-        std::free(value);
-        return set;
-#else
-        const char* v = std::getenv("LICHII_COOP_SPAWN");
-        return v != nullptr && v[0] != '\0' && std::string_view(v) != "0";
-#endif
-    }();
+    static const bool on = CoopCoreSwitches::Spawn();   // on unless =0 (coop_core_switches.h, defaults-sweep-0121)
     return on;
 }
 
@@ -2089,7 +2553,8 @@ public:
         }
         auto& memory = system.ApplicationMemory();
         std::vector<Seen> seen;
-        if (!Walk(memory, seen)) {
+        std::vector<Seen> fields;  // row 343
+        if (!Walk(memory, seen, fields)) {
             return;  // the list changed under us
         }
         const u8 self =
@@ -2117,6 +2582,9 @@ public:
         // Enemy shots: who owns the enemies (coop_objects' last walk).
         sync_.SetShooters(CoopEnemyShots::Shooters(now_us));
         sync_.SetHide(CoopEnemyShots::HideOn());
+        sync_.CastFields(fields);  // row 343: our Link's casts, before Tick (a scene change ends them there)
+        sync_.SetLiftedByUs(TheDirector().LiftedByUs());  // bomb-putaway-0131: our Lifter's hold, the take
+        sync_.SetOurHeld(TheDirector().OurHeld());  // row 390: our own bombs' hold, the game's word
         sync_.Tick(*scene, self, now_us, seen, TheDirector().Live(), send, copies);
         // Row 177 (coop_shot_reflect.h): shots sent back. Ours in another game: the game's own call here (the
         // caller below); another player's sent back by our Link here: told to its owner.
@@ -2162,6 +2630,17 @@ public:
                      f.velocity[1], f.velocity[2]);
         }
         CoopProjectiles::TheLures().Set(sync_.OwnLures());  // issue 151, for the objects sync
+        if (const auto anchor = CoopDbno::Body::Anchor()) {
+            // Issue 337: the game's own CrawlAnchor at our downed child (coop_dbno_body.h), ours only.
+            Copy a;
+            a.key = CoopDbno::Body::kAnchorKey + anchor->down;
+            a.remakes = CoopDbno::Body::kAnchorRemakes;
+            a.actor = std::string(CoopDbno::Body::kAnchorActor);
+            a.position = anchor->position;
+            a.rotation = anchor->rotation;
+            a.real = true;
+            copies.push_back(std::move(a));
+        }
         TheDirector().SetInput(main_, std::move(copies));
         if (const auto fuse = sync_.Fuse().Fuse(); fuse && fuse != logged_fuse_) {
             LOG_INFO(Core, "coop: shots: our bombs' fuse is {:.2f} s", double(*fuse) / 1e6);
@@ -2270,8 +2749,9 @@ private:
         for (const auto& [kind, actor] : {std::pair{Kind::seed, "Shootable_DekuSeed"},
                                           std::pair{Kind::arrow, "NormalArrow"}}) {
             const auto count = flags.get_int(CoopProjectiles::AmmoFlag(kind));
-            if (kind == Kind::seed && sync_.BombShare()) {
-                // Phase 2: a stash. PouchData.Item_Bomb.StockNum (coop/host game_items.cpp).
+            if (kind == Kind::seed) {
+                // A stash: phase 2's taken bombs and (row 390) our own, so always read (the put-away is the
+                // game's own, share on or off). PouchData.Item_Bomb.StockNum (coop/host game_items.cpp).
                 sync_.SetPouch(flags.get_int(0xdb1bcd4f), now_us);
             }
             if (ammo_.Dropped(kind, count)) {
@@ -2332,10 +2812,14 @@ private:
             sync_.Reset();
             sync_.SetSetter(SetterOn());
             sync_.SetShots(ShotSettingsFromEnv());
-            // Native puppets phase 2: a bomb changes hands (off by default).
-            sync_.SetBombShare(Env("LICHII_COOP_BOMB_SHARE").value_or("0") == "1");
+            // Native puppets phase 2: a bomb changes hands. On by default (row
+            // 308, owner want: take another player's bomb, put it away = +1);
+            // LICHII_COOP_BOMB_SHARE=0 turns it off.
+            sync_.SetBombShare(Env("LICHII_COOP_BOMB_SHARE").value_or("1") != "0");
             if (sync_.BombShare()) {
                 LOG_INFO(Core, "coop: bombs: LICHII_COOP_BOMB_SHARE=1: a lifted bomb changes hands");
+            } else {
+                LOG_INFO(Core, "coop: bombs: LICHII_COOP_BOMB_SHARE=0: other players' bombs stay theirs");
             }
             // Issue 166: the hit effect is the copy's own, through the game's
             // emit; the impact actors (never made by the game) only on request.
@@ -2429,7 +2913,7 @@ private:
     }
 
     // The shared made actors on the list. False when the list changed under us.
-    bool Walk(Core::Memory::Memory& memory, std::vector<Seen>& out) {
+    bool Walk(Core::Memory::Memory& memory, std::vector<Seen>& out, std::vector<Seen>& fields) {
         const auto manager = Get<u64>(memory, main_ + CoopPuppet::addr::kActorManagerPtr);
         const auto lists =
             manager && *manager != 0 ? Get<u64>(memory, *manager + kManagerLists) : std::nullopt;
@@ -2451,10 +2935,21 @@ private:
                 const u64 a = *owner;
                 auto it = names_.find(a);
                 std::string name = it != names_.end() ? it->second : Name(memory, a);
-                if (IsShared(name)) {
+                const bool flower = IsBombFlower(name);
+                if (!CastFieldKey(name).empty()) {  // row 343: our Link's cast (Sync::CastFields)
+                    Seen f;
+                    f.address = a;
+                    f.name = name;
+                    for (std::size_t i = 0; i < 3; ++i) {
+                        f.position[i] =
+                            Get<float>(memory, a + CoopPuppet::addr::kActorPosition + 4 * i).value_or(0.0f);
+                    }
+                    fields.push_back(std::move(f));
+                } else if (IsShared(name) || flower) {
                     Seen s;
                     s.address = a;
-                    s.name = name;
+                    s.name = flower ? std::string("Item_Bomb") : name;  // row 332: shared as a bomb
+                    s.flower = flower;
                     for (std::size_t i = 0; i < 3; ++i) {
                         s.position[i] =
                             Get<float>(memory, a + CoopPuppet::addr::kActorPosition + 4 * i)
@@ -2472,6 +2967,11 @@ private:
                     }
                     if (CoopEnemyShots::IsEnemyShot(s.name)) {
                         s.vtable = Get<u64>(memory, a).value_or(0);  // checked again at a delete
+                    }
+                    if (Explodes(s.name)) {
+                        // Row 390: its own id, for our Lifter's held id (Sync::Hands).
+                        s.actor_id = Get<u32>(memory, a + CoopLiftPlayer::held::kActorId)
+                                         .value_or(CoopLiftPlayer::held::kNoId);
                     }
                     out.push_back(std::move(s));
                 }
@@ -2529,6 +3029,16 @@ Glue& TheGlue() {
 Director& TheDirector() {
     static Director director(
         [](const std::string& text) { LOG_INFO(Core, "coop: {}", text); });
+    static const bool wired = [] {
+        director.SetOnMade([](std::uint64_t key) {
+            if ((key & ~std::uint64_t{0xffffffff}) == CoopDbno::Body::kAnchorKey) {
+                // Issue 337: our downed child's Crawl is asked only once this down's anchor is live.
+                CoopDbno::Body::AnchorLive(static_cast<std::uint32_t>(key - CoopDbno::Body::kAnchorKey));
+            }
+        });
+        return true;
+    }();
+    (void)wired;
     return director;
 }
 
@@ -2538,7 +3048,9 @@ std::set<std::string> PackStandIns() {
     std::set<std::string> names;
     std::error_code ec;
     const auto title = Common::FS::GetEdenPath(Common::FS::EdenPath::LoadDir) / "0400486024DEC000";
-    for (const auto& mod : std::filesystem::directory_iterator(title, ec)) {
+    // ++ with an error_code: a folder gone or denied mid-scan ends the scan instead of throwing.
+    for (std::filesystem::directory_iterator it(title, ec), end; !ec && it != end; it.increment(ec)) {
+        const auto& mod = *it;
         std::ifstream in(mod.path() / "coop_puppet.json", std::ios::binary);
         if (!in) {
             continue;

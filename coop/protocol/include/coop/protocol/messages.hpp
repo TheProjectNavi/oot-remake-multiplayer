@@ -32,7 +32,18 @@ namespace coop::protocol {
 // 16: OBJECT_SAMPLE component 23, a battle manager's orders (BossOrders, row 222 Twinrova, 0.11.11): a protocol 15
 // server keeps only the components it knows in an object's last state (HANDOVER_STATE), and a 0.11.9 game's copies
 // would follow their own manager again, so mixed versions are refused at HELLO.
-inline constexpr std::uint16_t kProtocolVersion = 16;
+// 18 (0.12.0; 17 was never released): PLAYER_RIDE flag bit 1 (kRideFree) with a world place, a player's own Epona
+// while nobody rides her (epona-sync; a protocol 16 reader refuses the bit as bad_value), and
+// OBJECT_SAMPLE components 25-28, an object's kept keyed values (KeyedValues, sync plan S1, 0.12.0): one bump
+// for the whole sync plan. A protocol 17 server drops them from an object's last state, so a new owner or a late
+// player would get none of them; mixed versions are refused at HELLO. Nobody else bumps the version in 0.12.0: new
+// keyed data goes in 25-28 under new keys (docs/protocol.md "Keyed values").
+// 19 (0.12.1): PARTY_WAIT_MODE (560); and the seed gate (docs/seed-gate.md): HELLO names the randomizer seeds the game
+// plays (`seeds`, after the nickname), REFUSED 11 wrong_world carries what the host plays and 12 world_not_ready is
+// new, JOIN_KNOCK's flag bit 1 is the wait for the host's seed check, and MOD_SETTINGS values go up to 400 characters
+// (256 before: an OOTRR settings string is up to 400). A protocol 18 reader cannot read such a HELLO, so mixed versions
+// are refused at HELLO.
+inline constexpr std::uint16_t kProtocolVersion = 19;
 // A public game (anyone joins without typing a password) lists itself on the relay's room list with this bit
 // on top of kProtocolVersion; the relay repeats the version as given. A listing without it is a private game
 // (or an older kit's): the joiner asks for the host's password and never tries the public one on it.
@@ -184,7 +195,7 @@ enum class MessageType : std::uint16_t {
   voice_frame = 420,  // 420 to 424: proximity voice chat (docs/protocol.md, "Voice")
   mod_list = 490,  // 490 to 499: mods (docs/protocol.md, "Mods")
   mod_settings = 491,
-  mod_data = 492,
+  mod_data = 492,  // protocol 18 (issue 250): the mods' own small values per player
   lobby_action = 510,  // 510 to 519: the Lobby's host moderation (docs/protocol.md, "Lobby")
   lobby_mutes = 511,
   lobby_result = 512,
@@ -195,6 +206,7 @@ enum class MessageType : std::uint16_t {
   local_message = 464,
   player_look = 430,  // 430 to 434: a look of several parts (docs/protocol.md, "Looks")
   link_sound = 500,  // 500 to 509: the other Links' sounds (docs/protocol.md, "Link sounds")
+  link_effect = 501,  // the other Links' effects (row 310; docs/protocol.md, "Link effects")
   boss_scene = 520,  // 520 to 524: boss intro and death cutscenes (docs/protocol.md, "Boss cutscenes")
   boss_heart = 521,
   boss_alive = 522,
@@ -210,6 +222,13 @@ enum class MessageType : std::uint16_t {
   pvp_strike = 540,  // 540 to 544: PvP on real bodies (docs/protocol.md, "PvP on real bodies")
   pvp_result = 541,
   pvp_native = 542,
+  navi_sample = 545,  // 545 to 549: the players' fairies (docs/protocol.md, "Navi")
+  player_input = 550,  // 550 to 554: a real second Player's input (docs/protocol.md, "Native player input")
+  party_wait_mode = 560,  // 560 to 564: wait for the party (docs/party-wait.md, protocol 19)
+  player_form = 570,  // 570 to 574: enemy forms in co-op (docs/enemy-forms.md, row 342 P3; 573 and 574 kept)
+  form_moves = 571,
+  kill_credit = 572,
+  emote = 615,  // 615 to 619: emotes and pings (docs/protocol.md, "Emotes")
 };
 
 // PLAYER_SAMPLE component ids.
@@ -221,6 +240,9 @@ enum class SampleComponent : std::uint16_t {
   scene = 5,
   age = 6,
   animation = 7,
+  as_vars = 8,  // row 307: AsVars (older builds skip it as unknown)
+  as_ints = 9,  // row 324: AsVars::ints, s32 each (older builds skip it as unknown)
+  as_move = 10,  // row 380: AsVars::move, u8 count + f32 each + u32 bits (older builds skip it as unknown)
 };
 
 // PLAYER_EQUIP component ids. 1 to 8 are the game's equipped actor names
@@ -261,6 +283,31 @@ inline constexpr std::size_t kMaxEquipNameChars = 64;
 // relays the message to the others.
 inline constexpr std::uint8_t kPlayerSelf = 0;
 
+// Mods' ids, hashes and settings (protocol 11; see "Mods" below), here for HELLO and REFUSED (seed gate).
+inline constexpr std::size_t kMaxModEntries = 32;
+inline constexpr std::size_t kMaxModIdChars = 48;
+inline constexpr std::size_t kMaxModVersionChars = 32;
+inline constexpr std::size_t kMaxModSettingEntries = 32;
+inline constexpr std::size_t kMaxModSettingKeyChars = 32;
+// 400 since protocol 19 (256 before): an OOTRR settings string is up to 400 characters (hookshot/src/coop_rando.h
+// kSettingsMax), and a longer value was left out of MOD_SETTINGS, so a guest built another world.
+inline constexpr std::size_t kMaxModSettingValueChars = 400;
+using ModHash = std::array<std::uint8_t, 16>;
+
+struct ModEntry {
+  std::string id;       // 1 to kMaxModIdChars, [a-z0-9._-]
+  std::string version;  // 0 to kMaxModVersionChars
+  ModHash hash{};       // the mod's game files and code (all zero: not known yet)
+  bool operator==(const ModEntry&) const = default;
+};
+
+struct ModSetting {
+  std::string mod_id;  // as ModEntry::id
+  std::string key;     // 1 to kMaxModSettingKeyChars, [a-z0-9_]
+  std::string value;   // 0 to kMaxModSettingValueChars
+  bool operator==(const ModSetting&) const = default;
+};
+
 // HELLO, client to server. The protocol version is always the first two bytes
 // of the body, in every protocol version, so a server can refuse a client
 // whose HELLO it cannot otherwise read (see hello_protocol_version).
@@ -280,6 +327,11 @@ struct Hello {
   // does not swap the players' numbers (and with them their colours and
   // every object's owner). Nothing on a game's first join.
   std::optional<std::uint8_t> previous_number{};
+  // Seed gate: the randomizer seeds this game plays, as its MOD_LIST names them (mod id
+  // randomizer-..., and the hash of its game files, never all zero), at most kMaxHelloSeeds; empty: none (the base
+  // game). Written after the nickname, before the key share. The server lets the game in only when these are the
+  // host's (coop/protocol/mod_world.hpp join_check). ModEntry::version is not sent (always empty).
+  std::vector<ModEntry> seeds{};
   bool operator==(const Hello&) const = default;
 };
 
@@ -319,14 +371,45 @@ enum class RefuseReason : std::uint8_t {
   // The game runs another co-op release than the host's (coop_release of the HELLO's build_id against the session's
   // first player's; a build that names none is let in). Older games show it as an unknown reason.
   wrong_coop_version = 10,
+  // Seed gate: the game's randomizer seed is not the host's (it plays none, another, or the same seed
+  // word built unlike the host's), or it plays one while the host plays the base game. REFUSED's `world` says what
+  // the host plays, so the game can offer to build it.
+  wrong_world = 11,
+  // Seed gate: the host's own seed is not checked yet (its game is still hashing its files, or its MOD_LIST has not
+  // come), and it did not come within the server's wait (SessionConfig::world_wait_us). Try again in a moment.
+  world_not_ready = 12,
   // Never sent: the game's own refusal of a server that did not encrypt
   // although the game has a join password (docs/protocol.md "Encrypted
   // traffic"), so nobody on the path can stand in for a no-password server.
   not_encrypted = 200,
+  // Never sent either: the server closed this connection with net::kDisconnectHostEnded (enet_path.hpp), the host
+  // ending the session on purpose (its Leave, the dedicated server's stop). The game stops, says so, and does not
+  // join again by itself (defaults-0130); a host that crashes or loses its line sends nothing: a drop, tried again.
+  host_ended = 201,
+};
+
+// Seed gate: what the host plays, sent with REFUSED wrong_world.
+inline constexpr std::size_t kMaxHelloSeeds = 4;
+enum class WorldMismatch : std::uint8_t {
+  missing = 1,      // the host plays a seed the game lacks (it plays the base game, or another seed)
+  other_files = 2,  // the game has the host's seed folder, with other files (another OOTRR, or another copy)
+  extra = 3,        // the game plays a seed the host does not (the host plays the base game, or another seed)
+};
+struct JoinWorld {
+  WorldMismatch mismatch = WorldMismatch::missing;
+  std::string host_name;                // the host's nickname, 1 to kMaxNicknameChars
+  std::string host_release;             // the host's co-op release (coop_release of its build_id); may be empty
+  std::vector<ModEntry> host_seeds;     // the host's seed entries (id + hash), 0 to kMaxHelloSeeds; empty: base game
+  // The host's MOD_SETTINGS values of the randomizer (mod id "oot-remake-randomizer": on, seed, preset, settings,
+  // hand_seed, ...), as it sent them; empty when it sent none. At most kMaxModSettingEntries.
+  std::vector<ModSetting> rando;
+  bool operator==(const JoinWorld&) const = default;
 };
 
 struct Refused {
   RefuseReason reason = RefuseReason::wrong_protocol_version;
+  // Seed gate: only with wrong_world (and then always). Written after the reason.
+  std::optional<JoinWorld> world{};
   bool operator==(const Refused&) const = default;
 };
 
@@ -404,6 +487,10 @@ inline constexpr std::uint8_t loading = 1u << 1;
 inline constexpr std::uint8_t in_cutscene = 1u << 2;
 inline constexpr std::uint8_t in_menu = 1u << 3;
 inline constexpr std::uint8_t dead = 1u << 4;
+// Row 341 (0.13.0): the player has the chat box open with text in it. Shown to the others as a typing mark (name
+// tag, party HUD, Players page); never part of `away`. A 0.12.0 game or server keeps and relays the bit unread
+// (every reader masks the bits it names), so it just shows nothing there.
+inline constexpr std::uint8_t typing = 1u << 5;
 // Not really here: a player who cannot fight or be fought now (PvP never hits them, and with the
 // puppets perceived no enemy picks their puppet: coop_pvp.cpp Guarded, coop_dbno_body.h UnseenWhy).
 inline constexpr std::uint8_t away = paused | loading | in_cutscene | in_menu | dead;
@@ -468,21 +555,138 @@ struct Animation {
 // at the puppet's place plus `offset` (the horse's place minus the rider's,
 // metres), turned `rotation`, playing `animation` (the horse's AS slot 0).
 // Same player field rules as PLAYER_STATUS. Floats must be finite.
+// Protocol 18 (epona-sync): kRideFree, the player's own Epona while nobody
+// rides her (called with her song, waiting where the rider got off): the copy
+// is at `place` (the world, metres) turned `rotation` (the world), `offset`
+// zero. Never with kRideRiding. `place` is zero without kRideFree.
 inline constexpr std::uint8_t kRideRiding = 0x01;
+inline constexpr std::uint8_t kRideFree = 0x02;
 inline constexpr float kMaxRideOffset = 10.0f;  // each axis
+inline constexpr float kMaxRidePlace = 100000.0f;  // each axis
 inline constexpr std::size_t kMaxRideHorseChars = 64;
 struct PlayerRide {
   std::uint8_t player_number = kPlayerSelf;  // 0 from a client, 1 to 16 relayed
-  std::uint8_t flags = 0;                     // kRideRiding; other bits refused
+  std::uint8_t flags = 0;                     // kRideRiding or kRideFree; other bits refused
   std::string horse;                          // the horse's actor name; empty when off
   Vec3 offset{};
   Quat rotation{0.0f, 0.0f, 0.0f, 1.0f};
   std::optional<Animation> animation;
+  Vec3 place{};                               // kRideFree only: the horse's place in the world
   bool operator==(const PlayerRide&) const = default;
+};
+
+// NAVI_SAMPLE (row 316, 0.13.0): where a player's own fairy (its game's Npc_Navi) is, sent with its samples
+// (channel 3, unreliable) about 30 times a second while she moves, about 7 while she sits still. The others put
+// their copy of that player's fairy at the player's puppet plus `offset` (her place minus her Link's, metres,
+// turned back by her Link's turn: her Link's own frame), turned `rotation` (her turn relative to her Link's).
+// With kNaviShown off the player has no fairy out (a cutscene, the C-up view, child Link before Navi, adult
+// Navi hidden): the others hide theirs; offset and rotation are then zero and identity. Same player field rules
+// as PLAYER_STATUS. Floats must be finite. Relayed like PLAYER_RIDE; an older reader skips the type.
+inline constexpr std::uint8_t kNaviShown = 0x01;
+inline constexpr float kMaxNaviOffset = 50.0f;  // each axis: she flies to what her Link Z-targets
+struct NaviSample {
+  std::uint8_t player_number = kPlayerSelf;  // 0 from a client, 1 to 16 relayed
+  std::uint8_t flags = 0;                     // kNaviShown; other bits refused
+  Vec3 offset{};
+  Quat rotation{0.0f, 0.0f, 0.0f, 1.0f};
+  bool operator==(const NaviSample&) const = default;
+};
+
+// PLAYER_INPUT (row 11, 0.13.0; docs/native-player.md): the buttons and sticks the sender's own Link read, game
+// frame by game frame, for the others' real Player_<Age> of that player (LICHII_COOP_NATIVE_PLAYER). Samples
+// channel (unreliable): each message repeats the frames of the one before, and `sequence` (the sender's game-frame
+// count of the first frame) lets the reader drop the ones it already gave. `frames` is the batch of
+// lichii/hook/coop_player_input.h (EncodeBatch): [u8 runs, 1 to kMaxPlayerInputRuns] then runs x ([u8 repeat, 1 to
+// 255][21 bytes of one frame]). `view` is the sender's camera on the ground (right x, z; forward x, z; all zero:
+// no camera), so the move stick is put back into the reader's camera. Same player field rules as PLAYER_STATUS.
+// Relayed like NAVI_SAMPLE, never kept; an older reader skips the type.
+inline constexpr std::size_t kMaxPlayerInputRuns = 32;
+inline constexpr std::size_t kPlayerInputFrameBytes = 21;
+struct PlayerInput {
+  std::uint8_t player_number = kPlayerSelf;  // 0 from a client, 1 to 16 relayed
+  std::uint32_t sequence = 0;
+  std::array<float, 4> view{};
+  std::vector<std::uint8_t> frames;
+  bool operator==(const PlayerInput&) const = default;
 };
 
 // PLAYER_SAMPLE. The time component is always sent; the others only when the
 // sender has them. Floats must be finite.
+// Row 307 (a character's puppet runs like a fast walk): the sender's own AS variables that the player's
+// code writes each frame and the 'Move' command's walk/run blend reads; nothing writes them on a puppet, so
+// the receiver writes these into the puppet's AS (coop_as_vars.h). Floats must be finite; `bits` is kept raw
+// (a newer build's bit still arrives, an unknown one is ignored).
+inline constexpr std::uint8_t kAsVarLeftStickInput = 0x01;  // IsLeftStickInput
+inline constexpr std::uint8_t kAsVarDash = 0x02;            // IsDash
+// Row 324 (a character's idle animations not shown to others): the idle ('Wait') blend's state bools, which only the
+// player's own code sets. Older builds send these bits 0 and ignore them (the byte is kept raw).
+inline constexpr std::uint8_t kAsVarServiceWait = 0x04;     // ServiceWait (the idle fidget)
+inline constexpr std::uint8_t kAsVarBattleMode = 0x08;      // BattleMode
+inline constexpr std::uint8_t kAsVarCaution = 0x10;         // IsCaution
+inline constexpr std::uint8_t kAsVarCautionLife = 0x20;     // IsCautionLife (low life)
+inline constexpr std::uint8_t kAsVarInHotPlace = 0x40;      // IsInHotPlace
+inline constexpr std::uint8_t kAsVarInRain = 0x80;          // IsInRain
+// The ONE table of AsVars' names (the game's own AS variable names: main's name tables, f32 0x3ee5990 + offsets at
+// +0x6a0, bool 0x3ee5400 + offsets at +0x474, reports/puppet-run-307-4.md and -5.md). The sender reads them
+// (coop/host/as_vars.hpp), the receiver writes them (lichii/hook/coop_as_vars.h Writer): both use this table.
+inline constexpr std::array<std::string_view, 3> kAsVarFloatNames{"LeftStickLength", "LinearVelXZ", "XZSpeed"};
+struct AsVarBool {
+  std::string_view name;
+  std::uint8_t bit;
+};
+inline constexpr std::array<AsVarBool, 8> kAsVarBools{{{"IsLeftStickInput", kAsVarLeftStickInput},
+                                                       {"IsDash", kAsVarDash},
+                                                       {"ServiceWait", kAsVarServiceWait},
+                                                       {"BattleMode", kAsVarBattleMode},
+                                                       {"IsCaution", kAsVarCaution},
+                                                       {"IsCautionLife", kAsVarCautionLife},
+                                                       {"IsInHotPlace", kAsVarInHotPlace},
+                                                       {"IsInRain", kAsVarInRain}}};
+// Row 324: the s32 AS variables, in this order (main's s32 name table: AS/Player_Child.root.asb variable 16).
+// WaitServiceType picks which idle fidget the 'Wait' blend plays (Wait_Service_LookAround, _Stretch, _TapFloor,
+// _Rain, _Hot, _Cold, _SwordSpin, _RetightBelt clips in the player's AS); only the player's own code sets it, so a
+// puppet without it stands in the plain wait. Sent as component as_ints: one s32 per name; a receiver reads the
+// names it knows and skips any more (a newer build's), and a sample without it leaves the puppet's values alone.
+// carry-walk-fable-4 (owner rc0130 cd044db67: "gliding while carrying persists"): what the game's own carry reads.
+// LiftableType is the kind of thing held (the held actor's Liftable parameter, main+0x2d0c610: 0 Rock, 1 RockM,
+// 3 Pod, 4 Bomb, 5 Cucco, 6 Plant, 7 Ruto, 12 BombChu, 14 Box; 8 = nothing held): the 'CommonUpper' command's tree
+// (root node 12097 > UsingItem and WeaponType at their defaults > 13394 > 13396) picks Pose_<Type>, blended with
+// Pose_<Type>_Run by LinearVelXZ, and 'Wait' and 'Move' pick their carry legs by it (nodes 808, 1370, 2637).
+// UsingItem and WeaponType are the two switches above it in that tree: UsingItem is written with it on a real Player
+// that holds (as sampled, never a value of ours), WeaponType is only logged. An older sender sends WaitServiceType only: the others then arrive as kAsVarIntUnsent and
+// are not written.
+inline constexpr std::array<std::string_view, 4> kAsVarIntNames{"WaitServiceType", "LiftableType", "UsingItem",
+                                                                "WeaponType"};
+inline constexpr std::int32_t kAsVarIntUnsent = INT32_MIN;
+// Row 380 (a character's puppet stands still in its full-stick run while its half-stick jog animates): the rest of
+// what the game's 'Move' command reads (AS/Player_Child.root.asb, the same in Player_Adult's: the command's tree, its
+// value references and blackboard indices, reports/jog-anim-380.md). The full-stick run's frame controller plays
+// Move_Run at a rate from LeftStickLengthClampMin, which only the player's code writes: on a puppet it stayed 0. The
+// others pick Move's clip the same way: the turn (RadDiffDirAndLeftStick: the _Curve_ clips), slopes (PerimeterGrade,
+// PerimeterGradeSide: _U30/_D30/_LU30/_RU30), ground (sand, ice, grass, water, lava, a narrow ledge, poison water).
+// Sent as component as_move: a count, one f32 per name, then a u32 with bit i for kAsVarMoveBools[i]. A receiver reads
+// the names it knows and skips any more (a newer build's); a sample without it leaves the puppet's values alone.
+inline constexpr std::array<std::string_view, 11> kAsVarMoveFloatNames{
+    "LeftStickLengthClampMin", "RadDiffDirAndLeftStick", "PerimeterGrade", "PerimeterGradeSide",
+    "Strain", "RadDiffDirAndForwardDir", "DriftingSandRate", "MoveOnIceRate",
+    "WaterSurfaceVel", "RadDiffDirAndWaterSurfaceVel", "TouchGrassHeight"};
+inline constexpr std::array<std::string_view, 7> kAsVarMoveBools{
+    "InAir", "InWater", "IsMoveOnLava", "IsEnableGuardAnim", "IsOnNarrowGround", "IsTouchPoisonBogWater", "IsIce"};
+struct AsMove {
+  std::array<float, kAsVarMoveFloatNames.size()> f{};
+  std::uint32_t bits = 0;  // bit i: kAsVarMoveBools[i]; kept raw (a newer build's bit still arrives)
+  bool operator==(const AsMove&) const = default;
+};
+struct AsVars {
+  float left_stick_length = 0.0f;  // LeftStickLength
+  float linear_vel_xz = 0.0f;      // LinearVelXZ
+  float xz_speed = 0.0f;           // XZSpeed
+  std::uint8_t bits = 0;
+  std::optional<std::array<std::int32_t, kAsVarIntNames.size()>> ints;  // row 324; nothing: an older sender
+  std::optional<AsMove> move;  // row 380; nothing: an older sender (or a read that failed)
+  bool operator==(const AsVars&) const = default;
+};
+
 struct PlayerSample {
   std::uint8_t player_number = kPlayerSelf;  // 0 from a client, 1 to 16 relayed
   SampleTime time;
@@ -492,6 +696,7 @@ struct PlayerSample {
   std::optional<std::string> scene;
   std::optional<Age> age;
   std::optional<Animation> animation;
+  std::optional<AsVars> as_vars;
   bool operator==(const PlayerSample&) const = default;
 };
 
@@ -860,6 +1065,16 @@ enum class ObjectComponent : std::uint16_t {
   hit = 21,    // protocol 14: the hit the owner's game took (ObjectHit below)
   strike = 22,  // row 230: a Redead's or Gibdo's scream that froze the owner's Link (ObjectStrike below)
   orders = 23,  // protocol 16, row 222: the battle manager's orders this enemy took (BossOrders below)
+  variants = 24,  // row 222 part 2: the variation (plug name) of the owner's boss actions (BossVariants below)
+  // 25-28: protocol 18, sync plan S1, keyed values (KeyedValues below) the server keeps and merges for every object
+  // without knowing what they mean.
+  brain = 25,   // an actor's AI blackboard keys, by the hash of the game's key name (sync plan S2: row 149 and on)
+  plugs = 26,   // a room's plugs: switches, torches, block seats, held floor switches (sync plan S4)
+  clocks = 27,  // a room's platform clocks: mover words on the server clock (sync plan S4)
+  events = 28,  // a room's running gimmick events, with their start time (sync plan S4/S6)
+  shots = 29,   // Twinrova hand-over: the owner's boss's bullets awake now (BossShots below)
+  shooter = 30,  // rows 222, 286: the calls a boss part's Shooter took on its owner's game (BossShooterCalls below)
+  look = 31,     // row 344: how the owner's game draws its model now (ObjectLook below)
 };
 
 struct ObjectLife {
@@ -991,6 +1206,151 @@ struct BossOrders {
   bool operator==(const BossOrders&) const = default;
 };
 
+// Component 24 (row 222 part 2, protocol 17: an older reader skips it by its length, but a protocol 16 server keeps
+// only the components it knows in an object's last state, and a 0.11.12 copy runs its own variation): the variation of the owner's boss actions. The game asks a move with an optional plug name and runs
+// the command '<verb's name>:<plug name>' (no plug: the verb's plain command), main+0xbe070: Twinrova's ranged
+// attack is plain for Fire and 'Ice', '1FeintFire', ... for the others. The bsa component (20) carries no name, so a
+// copy named its own last plug and could run another variation. One entry per action change in bsa's recent (its
+// seq), the plug name or empty for a plain ask; recent holds the newest kMaxBossVariants, oldest first; names are
+// 1 to kMaxBossVariantChars printable ASCII characters or empty.
+inline constexpr std::size_t kMaxBossVariants = 8;
+inline constexpr std::size_t kMaxBossVariantChars = 32;
+struct BossVariant {
+  std::uint32_t seq = 0;  // the action change's seq (bsa's recent)
+  std::string name;       // its plug name; empty: asked with no plug
+  // A named ask's places (row 222, diag run 20261123-160338: Twinrova's 'Ice' aims at the Link these name): bsa's
+  // action leaves them out for an ask by plug, as older copies expect. Finite; none for a plain ask (bsa has them).
+  std::array<std::optional<Vec3>, 3> places{};
+  // The ask's place kind (its request's word at 0x34; the game's default 0x10), plain or named. Row 222 (run
+  // 20261124-011531): the game keeps it with the move's places and each asking node sets its own (Twinrova's 121
+  // node 0, another of her nodes 0x10); the owner's places put in under another kind gave the copy no shot.
+  std::uint32_t kind = 0x10;
+  bool operator==(const BossVariant&) const = default;
+};
+struct BossVariants {
+  std::vector<BossVariant> recent;
+  bool operator==(const BossVariants&) const = default;
+};
+// Whether a plug name may go on the wire (empty, or 1 to kMaxBossVariantChars printable ASCII characters).
+bool ValidVariantName(std::string_view name);
+
+// Component 30 (rows 222 and 286, protocol 18; 0.12.0 is the first release with it, so no bump): the calls a boss
+// part's Shooter took on its owner's game, the game's own three verbs (prepare wakes a kept bullet, shoot fires it,
+// sleep puts it back; hos_coop_boss_shooter.h). A copy runs the same calls through the same verbs
+// (lichii/hook/coop_boss_shooter.h), so the owner's game decides every shot. `asked`: the record the caller asked
+// (-1: the first free one); `index`: the record prepare took (else as asked). `tail` holds the params' plain words:
+// kBossShooterPrepareTail for prepare, kBossShooterShootTail for shoot (the rest 0), none for sleep; on the wire
+// only those bytes. seq is the owner's count for this part, from 1; recent holds the newest kMaxBossShooterCalls,
+// oldest first, seqs rising, nonzero, at most `seq`. An empty list with any seq (also 0) is valid: it tells a copy
+// its owner shares shots.
+inline constexpr std::size_t kBossShooterTail = 0x48;
+inline constexpr std::size_t kBossShooterPrepareTail = 0x48;
+inline constexpr std::size_t kBossShooterShootTail = 0x20;
+inline constexpr std::size_t kMaxBossShooterCalls = 8;
+enum class BossShooterKind : std::uint8_t { prepare = 1, shoot = 2, sleep = 3 };
+struct BossShooterCall {
+  std::uint32_t seq = 0;
+  BossShooterKind kind = BossShooterKind::prepare;
+  std::uint32_t key = 0;
+  std::int32_t asked = -1;
+  std::int32_t index = -1;
+  std::array<std::uint8_t, kBossShooterTail> tail{};
+  bool operator==(const BossShooterCall&) const = default;
+};
+struct BossShooterCalls {
+  std::uint32_t seq = 0;  // the newest call's seq (0: none yet)
+  std::vector<BossShooterCall> recent;
+  bool operator==(const BossShooterCalls&) const = default;
+};
+// The bytes of a call's tail that go on the wire.
+constexpr std::size_t BossShooterTailOnWire(BossShooterKind kind) {
+  return kind == BossShooterKind::prepare ? kBossShooterPrepareTail
+       : kind == BossShooterKind::shoot   ? kBossShooterShootTail
+                                          : 0;
+}
+
+// Components 25-28 (protocol 18, sync plan S1): keyed values of an object (25 its AI blackboard; 26-28 a room's) (docs/protocol.md "Keyed
+// values"). A key is an owner (u64: a placement hash, or 0 for the object itself) and a name (u32: Murmur3 of the
+// game's own name for it: a blackboard key, a plug, a word, an event). The server keeps one merged list per component in the object's
+// last state, so HANDOVER_STATE, a late player's OBJECT_SPAWN and a new owner all get every value: a full list
+// replaces it, a delta changes only the keys it names (remove takes a key away). Keys rise (owner, then name), each
+// once; a full list holds no remove; floats finite; at most kMaxKeyedValues, kept or sent.
+inline constexpr std::size_t kMaxKeyedValues = 256;
+struct KeyedRemove {
+  bool operator==(const KeyedRemove&) const = default;
+};
+// Wire type: 0 remove, 1 s32 (a bool as 0 or 1), 2 f32, 3 vec3, 4 u64 time (server clock, microseconds).
+using KeyedData = std::variant<KeyedRemove, std::int32_t, float, Vec3, std::uint64_t>;
+struct KeyedValue {
+  std::uint64_t owner = 0;
+  std::uint32_t name = 0;
+  KeyedData value = std::int32_t{0};
+  bool operator==(const KeyedValue&) const = default;
+};
+struct KeyedValues {
+  bool full = false;  // the whole list (replaces what is kept); false: a delta
+  std::vector<KeyedValue> values;
+  bool operator==(const KeyedValues&) const = default;
+};
+// kept (if any) changed by in, as a full list without removes. Keys a delta adds past kMaxKeyedValues are left out
+// and counted in dropped.
+KeyedValues MergeKeyed(const KeyedValues* kept, const KeyedValues& in, std::size_t& dropped);
+
+// Row 344: how the owner's game draws the actor's model now, so the copies are drawn the same. Sent only while
+// one value is not 0 (no component: all 0). On the wire: a u8 mask, then one f32 for each bit set, lowest bit
+// first; a reader keeps the bits it knows and skips the others' f32s, so a later build can add values.
+// - bit 0, stun: the model's stun look (the blue of a Deku Nut, boomerang or hookshot stun), the ratio the game's
+//   own setter main+0x2e1e970 stores at model + 0x94 (the AI node ExecuteModelStunRatio sets it, fading it out
+//   over the enemy's EnemyParam StunColorFadeTime by its StunColorIntensityCurve; its colour is SpecialFxParam's
+//   StunFxColorHigh/Middle/Low).
+// - bit 1, stun_shown: the value that setter stores at model + 0x9c (the ratio itself, or its curve's value
+//   when the model's + 0x12a bit 6 is set).
+// - bits 2-5, hurt (row 349): the model's hit flash colour, r g b and strength, the four floats at model + 0x20
+//   (the AI node ExecuteSetAndCountModelDamageColor sets them through main+0x2e1d200: (1, 0, 0, 1) the red flash,
+//   0 to end it; dirty bit 0x4). Sent (all four) while one is not 0.
+// - bits 6-7, damage and damage_shown (row 349): the stun look's sibling, the damage look's ratio at model + 0x90
+//   and the value drawn at + 0x98 (setter main+0x6323d0, dirty bit 0x4000). Sent (both) while one is not 0.
+// The stun pair is always sent with the component. All eight bits are used: a further value needs a new component.
+namespace object_look {
+inline constexpr std::uint8_t stun = 1u << 0;
+inline constexpr std::uint8_t stun_shown = 1u << 1;
+inline constexpr std::uint8_t hurt = 0x3cu;  // bits 2-5: hurt[0..3]
+inline constexpr std::uint8_t damage = 1u << 6;
+inline constexpr std::uint8_t damage_shown = 1u << 7;
+inline constexpr std::uint8_t known = 0xffu;
+}  // namespace object_look
+struct ObjectLook {
+  float stun = 0.0f;
+  float stun_shown = 0.0f;
+  std::array<float, 4> hurt{};  // row 349: the hit flash (r, g, b, strength)
+  float damage = 0.0f;          // row 349
+  float damage_shown = 0.0f;    // row 349
+  bool operator==(const ObjectLook&) const = default;
+};
+// Component 29 (Twinrova hand-over, no protocol bump: older builds skip it by its length): the owner's boss's
+// bullets in flight. Twinrova's bullets are made once at room load and kept (state 3); her AI fires one by waking it
+// (state 4, NEXT66), with no create. A copy's own AI wakes its bullets on its own time and after hand-overs in other
+// windows than the owner's (NEXT49: 4 of 11): a copy knows the owner's shots by these (coop_boss_shots.h). Each: seq
+// (the owner's game's own count of wakes, from 1, never back over hand-overs and rejoins), the bullet's name (1 to
+// kMaxBossShotChars printable ASCII) and its place now.
+// recent holds the bullets awake now, at most kMaxBossShots, oldest first; an empty list (sent for a while after the
+// last one ends) says none is.
+inline constexpr std::size_t kMaxBossShots = 8;
+inline constexpr std::size_t kMaxBossShotChars = 64;
+struct BossShot {
+  std::uint32_t seq = 0;
+  std::string name;
+  Vec3 position{};
+  bool operator==(const BossShot&) const = default;
+};
+struct BossShots {
+  std::uint32_t seq = 0;  // the newest shot's seq
+  std::vector<BossShot> recent;
+  bool operator==(const BossShots&) const = default;
+};
+// Whether a bullet name may go on the wire (1 to kMaxBossShotChars printable ASCII characters).
+bool ValidShotName(std::string_view name);
+
 // The components of OBJECT_SAMPLE, OBJECT_SPAWN and HANDOVER_STATE. time is
 // always sent; the others when the sender has them. Floats must be finite.
 struct ObjectState {
@@ -1007,8 +1367,19 @@ struct ObjectState {
   std::optional<ObjectHit> hit;                     // protocol 14: the owner's newest hit taken
   std::optional<ObjectStrike> strike;               // row 230: the owner's Link frozen by its scream
   std::optional<BossOrders> orders;                 // protocol 16: its battle manager's orders (row 222)
+  std::optional<BossVariants> variants;             // row 222 part 2: its owner's action variations (protocol 17)
+  std::optional<KeyedValues> brain;                 // protocol 18 (sync plan S1): keyed values, components 25-28
+  std::optional<KeyedValues> plugs;
+  std::optional<KeyedValues> clocks;
+  std::optional<KeyedValues> events;
+  std::optional<BossShots> shots;                   // Twinrova hand-over: its owner's shots (component 29, no bump)
+  std::optional<BossShooterCalls> shooter;          // rows 222, 286: its Shooter's calls (component 30)
+  std::optional<ObjectLook> look;                   // row 344: its model's stun look (component 31)
   bool operator==(const ObjectState&) const = default;
 };
+// The server's keep rule for components 25-28: each of s's keyed lists merged onto kept's (MergeKeyed); a list s
+// lacks stays as kept. Returns the keys left out (over kMaxKeyedValues).
+std::size_t KeepKeyed(const ObjectState* kept, ObjectState& s);
 
 namespace object_presence {
 inline constexpr std::uint8_t awake = 1u << 0;
@@ -1021,6 +1392,7 @@ inline constexpr std::uint8_t unready = 1u << 3;
 // Boss turns (boss-turns-older-0119): this game reads its bosses' attacks (object_state::attack_read in its
 // samples when it owns one) and takes turns. An older build never sets it: the server gives it no turn, as a
 // boss it owned would never send an attack end and keep its one owner for the rest of the fight.
+// A game also sets it on the plain enemy kinds it lists for turns (ai-turns, CoopObjects::TurnsAsEnemy): no layout change.
 inline constexpr std::uint8_t takes_turns = 1u << 4;
 // Row 212 (gerudo-212): this game's own level logic made this encounter (not a copy of another game's) and answers
 // its death with its own defeat event: Gerudo Fortress's cell guards (GerudoFortress_Common_Level_CarpenterSet_0N:
@@ -1038,6 +1410,9 @@ inline constexpr std::uint8_t battle_manager = 1u << 6;
 // own game (OneShotDeadHandHandSendMessage MessageAppear: he rises by the held Link), so a player grabbed in a game
 // that does not own him was held with nothing rising. The server hands the boss to that game once its owner's attack
 // has ended (Session::grab_owner), unless its owner is held too. An older server ignores the bit.
+// Row 306: on a non-boss object the same bit says "this game's own Link holds it" (the hook's carry claim: a Cucco's
+// `Lifted`, child Ruto's `Act_LiftRest`, not its owner's own carry). The server hands it to that game at once, fight
+// lock or cooldown (Session::carry_owner), unless its owner holds it too. An older server ignores it there as well.
 inline constexpr std::uint8_t grabbed_here = 1u << 7;
 }  // namespace object_presence
 
@@ -1253,6 +1628,28 @@ struct LinkSound {
   std::uint8_t player_number = kPlayerSelf;  // 0 from a client, 1 to 16 relayed
   std::string name;                          // the asset's name
   bool operator==(const LinkSound&) const = default;
+};
+// LINK_EFFECT (501, row 310): an effect the game itself started on the
+// sender's own Link (its ELink user: the spin charge, the sword trail, Din's
+// Fire, Nayru's Love), by its key, relayed to everyone else, who start the same
+// key on that player's puppet with the game's own call. kLinkEffectEnd: the
+// sender's game no longer plays it (a held loop let go): the others stop it.
+// The key follows the LINK_SOUND name rule. `piece`: whose ELink user it is on,
+// 0 the Link's own, 1 to kLinkEffectPieces a held piece's (its equipment slot + 1:
+// the sword trail `Blur_Default` is the sword's own user's key, not the Link's),
+// kLinkEffectNavi (row 316) the sender's own Navi's (her lock-on, attention and
+// talk effects), played on that player's fairy. A build before it refuses piece
+// kLinkEffectNavi as bad_value: it drops that one message, nothing else.
+inline constexpr std::uint8_t kLinkEffectEnd = 0x01;
+inline constexpr std::uint8_t kLinkEffectFlags = kLinkEffectEnd;  // every flag this build knows
+inline constexpr std::uint8_t kLinkEffectPieces = 8;              // the EquipmentUser's held slots
+inline constexpr std::uint8_t kLinkEffectNavi = kLinkEffectPieces + 1;  // her own Navi's ELink user
+struct LinkEffect {
+  std::uint8_t player_number = kPlayerSelf;  // 0 from a client, 1 to 16 relayed
+  std::uint8_t flags = 0;                    // kLinkEffectEnd
+  std::string name;                          // the effect's key
+  std::uint8_t piece = 0;                    // 0 the Link; 1 to kLinkEffectPieces a held slot + 1; kLinkEffectNavi
+  bool operator==(const LinkEffect&) const = default;
 };
 inline bool valid_link_sound_name(std::string_view name) {
   if (name.empty() || name.size() > kMaxLinkSoundChars) return false;
@@ -1532,6 +1929,16 @@ struct PvpMode {
   bool operator==(const PvpMode&) const = default;
 };
 
+// PARTY_WAIT_MODE (protocol 19; docs/party-wait.md): whether a player is told to wait for the party before a boss
+// door, a locked combat room or a big chest. Off unless the host turns it on. The same rules as PVP_MODE: from the
+// server to each player when it joins (only while on) and to everyone on a change, `set_by` 0 when the server's start
+// decided it, else the host who changed it; from a player, the host asks for a change (others are ignored).
+struct PartyWaitMode {
+  std::uint8_t set_by = 0;  // 0 the server, else a player
+  bool on = false;
+  bool operator==(const PartyWaitMode&) const = default;
+};
+
 // DIFFICULTY (protocol 11): how hard the enemies are in this session
 // (difficulty.hpp). From the server to each player when it joins and to
 // everyone whenever the values in force change: `values` are in force, and
@@ -1804,6 +2211,18 @@ struct BossAlive {
   bool operator==(const BossAlive&) const = default;
 };
 
+// EMOTE (protocol 17, branch ai-emotes, 615): one emote or ping of the sender's Link (/wave, /yes, /no, /look, /here), by its
+// number in the emote table (lichii/hook/coop_emote.h). A one-shot event, never kept: the others' games play the
+// emote's animation on the sender's puppet for a moment and start its sound there. The id is any 1 to
+// kMaxEmoteId; a game that does not know the id ignores it, so the table can grow with no version bump.
+inline constexpr std::uint8_t kMaxEmoteId = 32;
+
+struct Emote {
+  std::uint8_t player_number = kPlayerSelf;  // 0 from a client, 1 to 16 relayed
+  std::uint8_t id = 0;                       // 1 to kMaxEmoteId
+  bool operator==(const Emote&) const = default;
+};
+
 // VOICE_FRAME (protocol 11, branch proximity-voip): 20 ms of the sender's
 // microphone as one Opus packet (48 kHz mono), or an empty packet with
 // voice::end that closes a talk spurt (the gate closed). Channel 5,
@@ -1828,24 +2247,9 @@ struct VoiceFrame {
 // tells the others which mods it runs, so a player with other mods than the
 // host's is warned; the host's "shared" mod settings (a randomizer's seed)
 // are everyone's.
-inline constexpr std::size_t kMaxModEntries = 32;
-inline constexpr std::size_t kMaxModIdChars = 48;
-inline constexpr std::size_t kMaxModVersionChars = 32;
-inline constexpr std::size_t kMaxModSettingEntries = 32;
-inline constexpr std::size_t kMaxModSettingKeyChars = 32;
-inline constexpr std::size_t kMaxModSettingValueChars = 256;
-using ModHash = std::array<std::uint8_t, 16>;
-
-struct ModEntry {
-  std::string id;       // 1 to kMaxModIdChars, [a-z0-9._-]
-  std::string version;  // 0 to kMaxModVersionChars
-  ModHash hash{};       // the mod's game files and code (all zero: not known yet)
-  bool operator==(const ModEntry&) const = default;
-};
-
 // MOD_LIST: the mods a game runs that every player needs alike (mod.json
-// "coop" not "own"), in its load order. Sent once per connection, when the
-// game has hashed its mods; the server writes the sender's number, keeps the
+// "coop" not "own"), in its load order. Sent on each connection, its hashes
+// zero until the game has hashed its mods, then again with them; the server writes the sender's number, keeps the
 // last one of each player and gives a joiner everyone else's.
 struct ModList {
   std::uint8_t player_number = kPlayerSelf;  // 0 from the sender, 1 to 16 relayed
@@ -1853,12 +2257,6 @@ struct ModList {
   bool operator==(const ModList&) const = default;
 };
 
-struct ModSetting {
-  std::string mod_id;  // as ModEntry::id
-  std::string key;     // 1 to kMaxModSettingKeyChars, [a-z0-9_]
-  std::string value;   // 0 to kMaxModSettingValueChars
-  bool operator==(const ModSetting&) const = default;
-};
 
 // MOD_SETTINGS: the host's values of its mods' "shared" settings, all of them
 // each time. Taken from the host only (anyone else's is dropped); the server
@@ -1870,21 +2268,20 @@ struct ModSettings {
   bool operator==(const ModSettings&) const = default;
 };
 
-// MOD_DATA (492, issue 250 (1)): a small value a mod gives the other players' copies of the same mod,
-// under a key of its own (co-op itself uses the mod id "coop": key "skin", the custom model a player
-// wears). The sender's own value only: the server writes the sender's number, keeps the newest value per
-// player, mod and key, relays it, gives a joiner everyone's, and drops a player's values when it leaves.
-// An empty value clears the key. The server never reads the bytes. Limits: kMaxModDataValueBytes a
-// value, kMaxModDataKeys keys per mod and kMaxModDataMods mods per player (more are dropped).
-inline constexpr std::size_t kMaxModDataKeyChars = 32;     // 1 to 32, [a-z0-9_]
-inline constexpr std::size_t kMaxModDataValueBytes = 64;
-inline constexpr std::size_t kMaxModDataKeys = 8;
-inline constexpr std::size_t kMaxModDataMods = 16;
+// MOD_DATA (protocol 18, issue 250; docs/protocol.md "Mods"): one small value a mod gives for its own player, by key.
+// The server writes the sender's number, keeps the latest value per player, mod and key, relays it to the others,
+// gives a joiner every value it keeps and forgets a player's values when the player leaves. It never reads the bytes.
+// An empty value clears the key. A game hands a value only to the mod of the same id (co-op's own keys: mod id "coop").
+inline constexpr std::size_t kMaxModDataBytes = 64;
+inline constexpr std::size_t kMaxModDataKeysPerMod = 8;   // per player and mod; the server refuses a 9th key
+inline constexpr std::size_t kMaxModDataMods = 16;        // per player; the server refuses a 17th mod id
+inline constexpr unsigned kModDataSendsPerSecond = 4;     // the server's limit per player (a burst of 4, then 4 a second)
+inline constexpr unsigned kModDataSendGapMs = 250;        // a game sends a changed key at most this often
 struct ModData {
   std::uint8_t player_number = kPlayerSelf;  // 0 from the sender, 1 to 16 relayed
   std::string mod_id;                        // as ModEntry::id
-  std::string key;
-  std::vector<std::uint8_t> value;           // 0 to kMaxModDataValueBytes; empty: cleared
+  std::string key;                           // as ModSetting::key: 1 to kMaxModSettingKeyChars, [a-z0-9_]
+  std::vector<std::uint8_t> value;           // 0 to kMaxModDataBytes; empty clears the key
   bool operator==(const ModData&) const = default;
 };
 
@@ -1950,6 +2347,9 @@ inline constexpr std::uint16_t kMaxKnockWaitSeconds = 600;
 namespace join_knock {
 // The host let this player key in before in this session.
 inline constexpr std::uint8_t known = 1u << 0;
+// Seed gate, to the joiner only: it waits for the host's randomizer seed check, not for the host's
+// answer (SessionConfig::world_wait_us).
+inline constexpr std::uint8_t world = 1u << 1;
 }  // namespace join_knock
 
 // JOIN_KNOCK, server only. To the host: `nickname` asks to join; answer with
@@ -2019,9 +2419,17 @@ struct BombAnswer {
 //
 // LIFT_ASK: our Link lifted `lifted`'s copy (the game's own lift). To the
 // lifted player only; it answers with LIFT_ANSWER.
+//
+// `lift` (lift-hot-model, all three messages): the lift's number, as Heroes of
+// Time numbers each claim on a carried thing. The lifter's game counts its asks
+// from 1 (0 is never sent); the lifted game echoes it in every LIFT_ANSWER and
+// takes only the LIFT_PLACEs of the lift it took; the lifter takes only the
+// answers of its last ask. A late `freed` or `landed` of an older lift (they go
+// on two channels) never ends the next one. 0: not numbered (matches any).
 struct LiftAsk {
   std::uint8_t player_number = kPlayerSelf;  // the lifter
   std::uint8_t lifted = 0;                   // 1 to 4, not the lifter
+  std::uint16_t lift = 0;                    // the lift's number (above)
   bool operator==(const LiftAsk&) const = default;
 };
 
@@ -2048,6 +2456,7 @@ struct LiftAnswer {
   std::uint8_t player_number = kPlayerSelf;  // the lifted
   std::uint8_t lifter = 0;                   // 1 to 4, not the lifted
   LiftRefusal refusal = LiftRefusal::none;
+  std::uint16_t lift = 0;                    // the asked lift's number (LiftAsk::lift)
   bool operator==(const LiftAnswer&) const = default;
 };
 
@@ -2059,6 +2468,16 @@ enum class LiftPhase : std::uint8_t {
 };
 inline constexpr std::uint8_t kLiftPhaseMax = 3;
 
+// lift-view-0131 (row 382): where the lifter's game has the lifted copy in the
+// lifter's own frame: `offset` from the lifter's Link along its right, up and
+// forward (metres), and the copy's facing in that frame (flat: right, 0,
+// forward; unit). Both read on the lifter's frame of the place.
+struct LiftHold {
+  Vec3 offset{};
+  Vec3 facing{0.0f, 0.0f, 1.0f};
+  bool operator==(const LiftHold&) const = default;
+};
+
 // LIFT_PLACE: the lifted player's place as the lifter's game shows it, each
 // frame of a taken lift; to the lifted player only.
 struct LiftPlace {
@@ -2066,6 +2485,18 @@ struct LiftPlace {
   std::uint8_t lifted = 0;                   // 1 to 4, not the lifter
   LiftPhase phase = LiftPhase::held;
   Vec3 position{};
+  std::uint16_t lift = 0;                    // the taken lift's number (LiftAsk::lift)
+  // lift-throw-0131-2 / row 419: a throw's first flying place carries this
+  // field as the throw's MARK (sent as zero; its value is never used): the
+  // lifted game's Link is thrown by the game's own throw (the carrier's real
+  // Player copy's Lifter there) and flies by its own fall until it lands; no
+  // more places follow. Nothing: a plain place. Sent only after `lift`.
+  std::optional<Vec3> velocity;
+  // lift-view-0131 (row 382): a held place in the lifter's own frame, so the
+  // lifted game puts its Link in the hands of the lifter's copy as IT draws
+  // that copy (its shown pose lags the lifter's own game by the show delay).
+  // Only on a held place; nothing: put at `position` (as every game before).
+  std::optional<LiftHold> hold;
   bool operator==(const LiftPlace&) const = default;
 };
 
@@ -2082,7 +2513,10 @@ struct LiftShare {
 //
 // The words of a hit's kind as the game keeps them in its incoming hit record
 // (Life +0x250 up to +0x27c, CoopHitReplay::kRecKind..kRecKindEnd): plain
-// values, never pointers.
+// values, never pointers. In PVP_STRIKE and PVP_RESULT the last word (the
+// record's +0x278, 0 in the game's own records) carries the record's strength
+// word (+0x2d0: the attack's intensity and knock-back; CoopPvpNative::
+// kKindStrength), 0 when the sender had none.
 inline constexpr std::size_t kPvpKindWords = 11;
 using PvpKind = std::array<std::uint32_t, kPvpKindWords>;
 static_assert(kStrikeKindWords == kPvpKindWords);  // the same words of a hit (row 230's ObjectStrike)
@@ -2149,6 +2583,53 @@ struct PvpNative {
   bool operator==(const PvpNative&) const = default;
 };
 
+// PLAYER_FORM (row 342 P3, docs/enemy-forms.md "Co-op"): the sender's player is in an enemy form (its game's own
+// CoopForm_* actor, its Link hidden on the form's place) or back to Link. `epoch` is the sender's form count, from
+// 1, rising at each form start, so a late or repeated message never brings back an old form. On: `kind` is the
+// game's enemy name (e.g. Enemy_Stalchild) and `scene` the scene the form is in, both 1 to 64 characters. Off: kind
+// empty (scene may be empty). Sent on each change, every kPlayerFormRepeatMs while on, and after a player joins
+// (channel 0, reliable). Same player field rules as PLAYER_STATUS. An older reader skips the type and keeps showing
+// that player's Link copy at the form's place.
+inline constexpr std::uint64_t kPlayerFormRepeatMs = 5000;
+struct PlayerForm {
+  std::uint8_t player_number = kPlayerSelf;
+  std::uint32_t epoch = 0;  // 0 refused
+  bool on = false;
+  std::string kind;
+  std::string scene;
+  bool operator==(const PlayerForm&) const = default;
+};
+
+// FORM_MOVES (row 342 P3): the moves the sender's driver asked its form (the game's request action verb, as
+// OBJECT_SAMPLE component 20's actions), so every other game asks them again on its copy of the form. `seq` counts
+// the moves of this epoch, from 1 (0: none yet); `recent` holds the newest kMaxBossChanges, oldest first, seqs
+// rising, none 0 and none above seq, every float finite. Sent at each new move and about five times a second while
+// the form is on (channel 3, unreliable: a lost message loses no move). Same player field rules.
+struct FormMove {
+  std::uint32_t seq = 0;
+  BossAction action;
+  bool operator==(const FormMove&) const = default;
+};
+struct FormMoves {
+  std::uint8_t player_number = kPlayerSelf;
+  std::uint32_t epoch = 0;  // the PLAYER_FORM epoch these belong to; 0 refused
+  std::uint32_t seq = 0;
+  std::vector<FormMove> recent;
+  bool operator==(const FormMoves&) const = default;
+};
+
+// KILL_CREDIT (row 342 P3, the kill gate's co-op half): the sender's game owns an enemy that another player's hit
+// (their DAMAGE) took from life above 0 to 0, so the death ran in the sender's game and only its own kill record
+// went up. `killer` (1 to kMaxPlayers, not the sender) gets the kill: their game raises its own record for `enemy`
+// (the dead enemy's actor name, 1 to 64 characters; that game folds a variant to the kind it counts). Channel 0;
+// relayed to everyone, read only by the killer's game. Same player field rules. An older reader skips the type.
+struct KillCredit {
+  std::uint8_t player_number = kPlayerSelf;
+  std::uint8_t killer = 0;
+  std::string enemy;
+  bool operator==(const KillCredit&) const = default;
+};
+
 // Split screen (docs/protocol.md, "Local players"): the extra players of one
 // game, seats 1 to kMaxLocalSeats (seat 0 is the connection's own player).
 inline constexpr std::uint8_t kMaxLocalSeats = 3;
@@ -2205,11 +2686,12 @@ using Message = std::variant<Hello, Welcome, Refused, PlayerJoined, PlayerLeft,
                              PvpMode, PvpHit, PvpHurt, FishLure, RejoinToken, RejoinClaim, DungeonEvent, PlayerRide,
                              OcarinaNote, PlatformClock, PlatformCounter,
                              DbnoMode, DbnoStatus, DbnoRevive, DbnoThreat, Difficulty, VoiceFrame,
-                             ModList, ModSettings, LobbyAction, LobbyMutes, LobbyResult,
-                             LocalJoin, LocalJoined, LocalLeave, LocalSample, LocalMessage, LinkSound,
+                             ModList, ModSettings, ModData, LobbyAction, LobbyMutes, LobbyResult,
+                             LocalJoin, LocalJoined, LocalLeave, LocalSample, LocalMessage, LinkSound, LinkEffect,
                              BossScene, BossHeart, PlayerLook, SwitchState, JoinKnock, JoinAllow,
                              BombTake, BombAnswer, BombShare, LiftAsk, LiftAnswer, LiftPlace,
-                             LiftShare, PvpStrike, PvpResult, PvpNative, BossAlive, ModData>;
+                             LiftShare, PvpStrike, PvpResult, PvpNative, BossAlive, Emote, PartyWaitMode, NaviSample,
+                             PlayerInput, PlayerForm, FormMoves, KillCredit>;
 
 MessageType type_of(const Message& message);
 

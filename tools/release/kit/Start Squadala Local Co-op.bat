@@ -1,0 +1,9 @@
+@echo off
+rem "Start Squadala Local Co-op.bat": local co-op on this PC (2 to 4 players: split screen in one game, a controller each;
+rem a window each when the game cannot split) without
+rem pressing a digit while "Start Squadala.bat" starts. It asks once how many players (2 if no key in 10 s), sets
+rem OOT_COOP_LOCAL_PLAYERS (scripts\local-coop.ps1 Read-KitLocalPlayers takes it as the answer) and runs
+rem "Start Squadala.bat", so the update, the game build and every check stay the same. "Start Squadala Local Co-op.bat 3"
+rem skips the question (2, 3 or 4; any further arguments go on to the start). Its own zip check first: a double-click
+rem inside the zip has no "Start Squadala.bat" beside it. All on one line: an update may replace this file while it runs.
+if not exist "%~dp0scripts\start.ps1" (echo This kit is still inside its zip file, or its unzip did not finish. Right-click the zip, choose "Extract All...", then start "Start Squadala Local Co-op.bat" in the folder it made.& pause & exit /b 1) else if "%~1"=="2" (set "OOT_COOP_LOCAL_PLAYERS=2" & call "%~dp0Start Squadala.bat" %2 %3 %4 %5 %6 %7 %8 %9 & (if errorlevel 1 (exit /b 1) else exit /b 0)) else if "%~1"=="3" (set "OOT_COOP_LOCAL_PLAYERS=3" & call "%~dp0Start Squadala.bat" %2 %3 %4 %5 %6 %7 %8 %9 & (if errorlevel 1 (exit /b 1) else exit /b 0)) else if "%~1"=="4" (set "OOT_COOP_LOCAL_PLAYERS=4" & call "%~dp0Start Squadala.bat" %2 %3 %4 %5 %6 %7 %8 %9 & (if errorlevel 1 (exit /b 1) else exit /b 0)) else (choice /c 234 /t 10 /d 2 /m "How many players on this PC? 2, 3 or 4 (2 if no key in 10 s)" & (if errorlevel 4 (set "OOT_COOP_LOCAL_PLAYERS=2") else if errorlevel 3 (set "OOT_COOP_LOCAL_PLAYERS=4") else if errorlevel 2 (set "OOT_COOP_LOCAL_PLAYERS=3") else (set "OOT_COOP_LOCAL_PLAYERS=2")) & call "%~dp0Start Squadala.bat" %* & (if errorlevel 1 (exit /b 1) else exit /b 0))

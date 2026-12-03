@@ -50,19 +50,29 @@ struct Game {
     std::function<bool()> reload_save_list;
     std::function<bool(void* ctx, std::uint64_t screen, const std::string& name)> play_sound;
     std::function<std::uint64_t()> now_ms;  // a steady clock (the input hold's end)
-    // (API v4, Navi) Who is in the session, and the mods' shared values (co-op's MOD_DATA, lichii/hook/coop_mod_data.h).
-    struct Players {
-        bool in_session = false;
-        std::uint8_t me = 0;
-        std::uint8_t host = 0;
-        std::vector<std::pair<std::uint8_t, std::string>> players;   // number and nickname, lowest number first
-    };
-    std::function<Players()> players;
-    // Our value for mod and key ({} clears it); false when not taken (the store's limits).
-    std::function<bool(const std::string& mod_id, const std::string& key, std::vector<std::uint8_t> value)> share;
-    // A player's value for mod and key (our own when `player` is our number); nothing when there is none.
+    // (API v4) The data channel (lichii/hook/coop_mod_data.h): sets this game's value (empty: clear; "" when kept,
+    // else why not in plain English), reads a value (player 0: ours), who is in the session, our number, and the
+    // others' changes since the last call. Unset: the calls answer as alone (data_set keeps nothing: refused).
+    std::function<std::string(const std::string& mod_id, const std::string& key, const std::vector<std::uint8_t>&)>
+        data_set;
     std::function<std::optional<std::vector<std::uint8_t>>(std::uint8_t player, const std::string& mod_id,
-                                                           const std::string& key)> shared;
+                                                           const std::string& key)>
+        data_get;
+    struct PlayerInfo {
+        std::uint8_t number = 0;
+        bool self = false;
+        std::string name;
+    };
+    std::function<std::vector<PlayerInfo>()> players;
+    std::function<std::uint8_t()> my_number;
+    std::function<std::uint8_t()> host_number;   // (API v5, Navi) the host's number, 0 when none
+    struct DataChange {
+        std::uint8_t player = 0;
+        std::string mod_id;
+        std::string key;
+        std::vector<std::uint8_t> value;
+    };
+    std::function<std::vector<DataChange>()> take_data;
 };
 
 // (API v2) One menu screen's update, as the runtime read it.

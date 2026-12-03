@@ -114,12 +114,13 @@ TEST_CASE("the ocarina's notes are the game's table") {
     CHECK(AssetName(19) == "Ocarina_HighF");
     CHECK(AssetName(0).empty());
     CHECK(AssetName(20).empty());
-    // L R Y X A, low to high, as the game's prompt lists them.
+    // What the game plays for each key (run epona-seen-keys-fec750ad: the game's own emits; tools/autotest/ocarina_notes.py,
+    // whose test checks this table against it). Not the prompt's order (L R Y X A is not low to high).
     CHECK(AssetName(NoteOf(kButtonL)) == "Ocarina_D");
     CHECK(AssetName(NoteOf(kButtonR)) == "Ocarina_F");
-    CHECK(AssetName(NoteOf(kButtonY)) == "Ocarina_A");
-    CHECK(AssetName(NoteOf(kButtonX)) == "Ocarina_B");
-    CHECK(AssetName(NoteOf(kButtonA)) == "Ocarina_HighD");
+    CHECK(AssetName(NoteOf(kButtonY)) == "Ocarina_B");
+    CHECK(AssetName(NoteOf(kButtonX)) == "Ocarina_HighD");
+    CHECK(AssetName(NoteOf(kButtonA)) == "Ocarina_A");
     CHECK(NoteOf(1u << 1) == 0);  // B puts the Ocarina away
 }
 
@@ -141,9 +142,9 @@ TEST_CASE("a note is sent when pressed and 0 when let go") {
 
 TEST_CASE("a newer press wins and letting it go goes back to the one held") {
     NoteSender s;
-    CHECK(s.Update(true, kButtonY) == std::optional<std::uint8_t>(11));
-    CHECK(s.Update(true, kButtonY | kButtonX) == std::optional<std::uint8_t>(13));
-    CHECK(s.Update(true, kButtonY) == std::optional<std::uint8_t>(11));  // X let go, Y still down
+    CHECK(s.Update(true, kButtonY) == std::optional<std::uint8_t>(13));
+    CHECK(s.Update(true, kButtonY | kButtonX) == std::optional<std::uint8_t>(16));
+    CHECK(s.Update(true, kButtonY) == std::optional<std::uint8_t>(13));  // X let go, Y still down
     CHECK_FALSE(s.Update(true, kButtonY | (1u << 1)).has_value());     // B is no note
     CHECK(s.Update(true, 0) == std::optional<std::uint8_t>(0));
 }
@@ -151,10 +152,10 @@ TEST_CASE("a newer press wins and letting it go goes back to the one held") {
 TEST_CASE("no notes unless the Ocarina is played, and stopping lets the note go") {
     NoteSender s;
     CHECK_FALSE(s.Update(false, kButtonA).has_value());
-    CHECK(s.Update(true, kButtonA) == std::optional<std::uint8_t>(16));
+    CHECK(s.Update(true, kButtonA) == std::optional<std::uint8_t>(11));
     CHECK(s.Update(false, kButtonA) == std::optional<std::uint8_t>(0));
     // Pressed again only once playing again, and as a new press.
-    CHECK(s.Update(true, kButtonA) == std::optional<std::uint8_t>(16));
+    CHECK(s.Update(true, kButtonA) == std::optional<std::uint8_t>(11));
 }
 
 TEST_CASE("a note on a puppet: search the asset, then emit it on the sound user") {
@@ -284,13 +285,23 @@ TEST_CASE("what a sound user plays is read from its event list") {
     Run run;
     snd::State st;
     snd::LogPlaying(st, g, kActor, 1000, "P1", run.say());
-    REQUIRE(run.said.size() == 1);
-    CHECK(run.said[0] == "P1 sounds: Ocarina_D, Player_FootStep");
+    // Row 319: first the name the puppet's sound user was made with (its voice list), once per user.
+    REQUIRE(run.said.size() == 2);
+    CHECK(run.said[0] == "P1 sound user 0x400030000 is 'Player_Child'");  // kUser
+    CHECK(run.said[1] == "P1 sounds: Ocarina_D, Player_FootStep");
     snd::LogPlaying(st, g, kActor, 1100, "P1", run.say());  // too soon, and the same
-    CHECK(run.said.size() == 1);
+    CHECK(run.said.size() == 2);
     g.Put<std::uint64_t>(kUser + snd::addr::kUserFirstLink, kUser + snd::addr::kUserEvents);
     snd::LogPlaying(st, g, kActor, 1300, "P1", run.say());
     CHECK(run.said.back() == "P1 sounds: none");
+    // Made again at the same addresses (heap reuse): the user is named again (row 319 review).
+    const auto before = run.said.size();
+    snd::LogPlaying(st, g, kActor, 1600, "P1", run.say());
+    CHECK(run.said.size() == before);  // same user, nothing new
+    snd::MadeAgain(st);
+    snd::LogPlaying(st, g, kActor, 1900, "P1", run.say());
+    REQUIRE(run.said.size() == before + 1);
+    CHECK(run.said.back() == "P1 sound user 0x400030000 is 'Player_Child'");
 }
 
 TEST_CASE("the notes are searched and played on the game's Ocarina user when a list reaches it") {

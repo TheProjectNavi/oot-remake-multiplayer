@@ -75,7 +75,7 @@ std::optional<std::uint32_t> ParseOpenKey(std::string_view text) {
 
 bool Box::Key(std::uint32_t vk, bool repeat) {
     if (!open_) {
-        if (open_key_ != 0 && vk == open_key_ && !repeat) {
+        if (open_key_ != 0 && vk == open_key_ && !repeat && !hidden_) {
             open_ = true;
             failed_ = false;
             skip_open_char_ = vk < 0x70;  // a letter or a digit types itself too; F keys type nothing
@@ -151,6 +151,13 @@ bool Box::KeysTaken(bool return_or_escape_down) {
         wait_release_ = false;
     }
     return wait_release_;
+}
+
+bool Box::SetHidden(bool hidden) {
+    hidden_ = hidden;
+    if (!hidden || !open_) return false;
+    Close();
+    return true;
 }
 
 void Box::Close() {

@@ -1,0 +1,333 @@
+// Tests for enemy forms in co-op, the pure part (lichii/hook/coop_form_copies.cpp, row 342 P3).
+#include <doctest/doctest.h>
+
+#include <optional>
+#include <ostream>
+#include <set>
+#include <string>
+#include <vector>
+
+#include "coop/protocol/codec.hpp"
+#include "coop_form_copies.h"
+
+using namespace CoopFormCopies;
+namespace proto = coop::protocol;
+
+namespace {
+
+proto::BossAction Act(std::int32_t verb, float x = 0.0f) {
+    proto::BossAction a;
+    a.verb = verb;
+    a.places[0] = proto::Vec3{x, 0.0f, 0.0f};
+    return a;
+}
+
+proto::PlayerForm On(std::uint8_t player, std::uint32_t epoch, std::string scene = "HyruleField",
+                     std::string kind = "Enemy_Stalchild") {
+    return proto::PlayerForm{player, epoch, true, std::move(kind), std::move(scene)};
+}
+
+proto::PlayerForm Off(std::uint8_t player, std::uint32_t epoch) { return proto::PlayerForm{player, epoch, false, "", ""}; }
+
+const std::set<std::string> kPack{"CoopForm_Stalchild", "CoopFormCopy_Stalchild"};
+const std::optional<std::string> kField{"HyruleField"};
+
+// The sender's moves as relayed to player `n`.
+proto::FormMoves Relayed(proto::FormMoves m, std::uint8_t n) {
+    m.player_number = n;
+    return m;
+}
+
+}  // namespace
+
+TEST_CASE("form copies: the copy actor is the pack's name of the kind") {
+    CHECK(CopyActorFor("Enemy_Stalchild") == std::optional<std::string>{"CoopFormCopy_Stalchild"});
+    CHECK_FALSE(CopyActorFor("Enemy_"));
+    CHECK_FALSE(CopyActorFor("CoopForm_Stalchild"));
+    CHECK_FALSE(CopyActorFor(""));
+    CHECK(WorldVerb(32));
+    CHECK(WorldVerb(33));
+    CHECK(WorldVerb(134));
+    CHECK(WorldVerb(141));
+    CHECK_FALSE(WorldVerb(1));    // Walk: the sender's
+    CHECK_FALSE(WorldVerb(112));  // BasicAttack: the sender's
+}
+
+TEST_CASE("form copies: the sender says its form on change, every 5 s, after a join, and off once") {
+    Sender s;
+    Sender::Ours none;
+    CHECK_FALSE(s.Tick(none, false, 0).form);  // never in a form: nothing (solo, forms off, an old peer's view)
+    CHECK_FALSE(s.Tick(none, true, 10).form);
+
+    Sender::Ours ours{true, 1, "Enemy_Stalchild", "HyruleField"};
+    auto out = s.Tick(ours, false, 100);
+    REQUIRE(out.form);
+    CHECK(*out.form == proto::PlayerForm{proto::kPlayerSelf, 1, true, "Enemy_Stalchild", "HyruleField"});
+    CHECK_FALSE(out.moves);  // no move taken yet
+    CHECK_FALSE(s.Tick(ours, false, 200).form);
+    CHECK(s.Tick(ours, true, 300).form);  // a player joined
+    CHECK_FALSE(s.Tick(ours, false, 400).form);
+    CHECK(s.Tick(ours, false, 300 + proto::kPlayerFormRepeatMs).form);  // the repeat
+    ours.scene = "LonLonRanch";
+    out = s.Tick(ours, false, 6000);
+    REQUIRE(out.form);
+    CHECK(out.form->scene == "LonLonRanch");
+
+    ours.on = false;
+    out = s.Tick(ours, false, 7000);
+    REQUIRE(out.form);
+    CHECK(*out.form == Off(proto::kPlayerSelf, 1));
+    CHECK_FALSE(s.Tick(ours, false, 8000).form);  // said once
+    CHECK_FALSE(s.Tick(ours, true, 9000).form);   // a joiner needs no off
+    // Every message the sender makes is a good one.
+    CHECK(proto::encode(proto::Message{*out.form}).has_value());
+
+    Sender::Ours bad{true, 0, "Enemy_Stalchild", "HyruleField"};  // (no epoch: never sent as on)
+    Sender fresh;
+    CHECK_FALSE(fresh.Tick(bad, false, 0).form);
+    bad = {true, 2, "Enemy_Stalchild", ""};  // (no scene read)
+    CHECK_FALSE(fresh.Tick(bad, false, 0).form);
+}
+
+TEST_CASE("form copies: the sender's moves, the newest eight of the epoch, at each new one and 5 a second") {
+    Sender s;
+    Sender::Ours ours{true, 3, "Enemy_Stalchild", "HyruleField"};
+    s.Taken(3, Act(1));
+    auto out = s.Tick(ours, false, 0);
+    REQUIRE(out.moves);
+    CHECK(out.moves->epoch == 3);
+    CHECK(out.moves->seq == 1);
+    REQUIRE(out.moves->recent.size() == 1);
+    CHECK(out.moves->recent[0].action == Act(1));
+    CHECK_FALSE(s.Tick(ours, false, 50).moves);
+    CHECK(s.Tick(ours, false, Sender::kMovesRepeatMs).moves);  // the repeat (a lost one loses no move)
+    for (int i = 0; i < 10; ++i) {
+        s.Taken(3, Act(112, static_cast<float>(i)));
+    }
+    out = s.Tick(ours, false, 250);
+    REQUIRE(out.moves);
+    CHECK(out.moves->seq == 11);
+    REQUIRE(out.moves->recent.size() == proto::kMaxBossChanges);
+    CHECK(out.moves->recent.front().seq == 4);
+    CHECK(out.moves->recent.back().seq == 11);
+    CHECK(proto::encode(proto::Message{*out.moves}).has_value());
+
+    // A new form: its own count from 1; the old epoch's moves are never sent with it.
+    ours.epoch = 4;
+    out = s.Tick(ours, false, 300);
+    CHECK(out.form);
+    CHECK_FALSE(out.moves);
+    s.Taken(4, Act(1));
+    out = s.Tick(ours, false, 310);
+    REQUIRE(out.moves);
+    CHECK(out.moves->epoch == 4);
+    CHECK(out.moves->seq == 1);
+    // Off: no moves.
+    ours.on = false;
+    s.Taken(4, Act(1));
+    CHECK_FALSE(s.Tick(ours, false, 400).moves);
+}
+
+TEST_CASE("form copies: an older game's view: no PLAYER_FORM ever, so no copy and the Link copy stays") {
+    // What a game sees from a player whose game is older (it sends neither type), or from a player never in a form:
+    // nothing makes a copy and nobody's Link copy is hidden.
+    Copies c;
+    CHECK(c.Plan(kField, kPack, 0).empty());
+    CHECK(c.HideLinkOf().empty());
+    // Moves alone (no PLAYER_FORM) make nothing either.
+    Sender s;
+    s.Taken(1, Act(1));
+    const auto out = s.Tick({true, 1, "Enemy_Stalchild", "HyruleField"}, false, 0);
+    REQUIRE(out.moves);
+    c.Moves(Relayed(*out.moves, 2));
+    CHECK(c.Plan(kField, kPack, 10).empty());
+    CHECK(c.HideLinkOf().empty());
+}
+
+TEST_CASE("form copies: a copy is wanted in our scene with our pack, Link hidden only while it is live") {
+    Copies c;
+    c.Form(On(2, 1), 0);
+    auto wants = c.Plan(kField, kPack, 0);
+    REQUIRE(wants.size() == 1);
+    CHECK(wants[0] == Copies::Want{2, 1, "CoopFormCopy_Stalchild"});
+    CHECK(c.HideLinkOf().empty());  // not made yet: their Link copy stays shown
+    c.Live(2, 1, true);
+    CHECK(c.HideLinkOf() == std::set<std::uint8_t>{2});
+    c.Live(2, 1, false);  // the copy went (the game deleted it)
+    CHECK(c.HideLinkOf().empty());
+    c.Live(2, 1, true);
+
+    // Another scene, no scene, an old pack (no copy actor): no copy, Link shown.
+    CHECK(c.Plan(std::optional<std::string>{"LonLonRanch"}, kPack, 10).empty());
+    CHECK(c.HideLinkOf().empty());
+    CHECK(c.Plan(std::nullopt, kPack, 20).empty());
+    CHECK(c.Plan(kField, std::set<std::string>{"CoopForm_Stalchild"}, 30).empty());
+    CHECK(c.HideLinkOf().empty());
+    // Back in the scene: wanted again (live again only once the game says so).
+    CHECK(c.Plan(kField, kPack, 40).size() == 1);
+    CHECK(c.HideLinkOf().empty());
+    // A kind with no copy (not an enemy name): none.
+    Copies k;
+    k.Form(On(3, 1, "HyruleField", "Npc_Talon"), 0);
+    CHECK(k.Plan(kField, kPack, 0).empty());
+}
+
+TEST_CASE("form copies: back to Link, a new epoch, a player leaving, silence: the copy goes and Link shows") {
+    Copies c;
+    c.Form(On(2, 1), 0);
+    REQUIRE(c.Plan(kField, kPack, 0).size() == 1);
+    c.Live(2, 1, true);
+    c.Form(Off(2, 1), 100);
+    CHECK(c.Plan(kField, kPack, 100).empty());
+    CHECK(c.HideLinkOf().empty());
+    c.Live(2, 1, true);  // (a late report of the old copy: ignored)
+    CHECK(c.HideLinkOf().empty());
+
+    c.Form(On(2, 2), 200);
+    auto wants = c.Plan(kField, kPack, 200);
+    REQUIRE(wants.size() == 1);
+    CHECK(wants[0].epoch == 2);
+    c.Live(2, 1, true);  // the old epoch's copy: not this one
+    CHECK(c.HideLinkOf().empty());
+    c.Live(2, 2, true);
+    CHECK(c.HideLinkOf() == std::set<std::uint8_t>{2});
+
+    // Silence (their game stopped sending: crashed, cable out): off after kStaleMs.
+    CHECK(c.Plan(kField, kPack, 200 + Copies::kStaleMs - 1).size() == 1);
+    CHECK(c.Plan(kField, kPack, 200 + Copies::kStaleMs).empty());
+    CHECK(c.HideLinkOf().empty());
+
+    // PLAYER_LEFT.
+    c.Form(On(3, 1), 20000);
+    REQUIRE(c.Plan(kField, kPack, 20000).size() == 1);
+    c.Live(3, 1, true);
+    c.Forget(3);
+    CHECK(c.Plan(kField, kPack, 20001).empty());
+    CHECK(c.HideLinkOf().empty());
+}
+
+TEST_CASE("form copies: a copy not made in time is given up for its epoch, tried again in a new scene or epoch") {
+    Copies c;
+    c.Form(On(2, 1), 0);
+    REQUIRE(c.Plan(kField, kPack, 0).size() == 1);
+    std::vector<Copies::Want> gave_up;
+    CHECK(c.Plan(kField, kPack, Copies::kMakeMs - 1, &gave_up).size() == 1);
+    CHECK(gave_up.empty());
+    CHECK(c.Plan(kField, kPack, Copies::kMakeMs, &gave_up).empty());
+    REQUIRE(gave_up.size() == 1);
+    CHECK(gave_up[0].player == 2);
+    CHECK(c.Plan(kField, kPack, Copies::kMakeMs + 100).empty());  // not asked again: their Link copy stays
+    CHECK(c.HideLinkOf().empty());
+    c.Form(On(2, 1), 5000);  // the 5 s repeat of the same form: still given up
+    CHECK(c.Plan(kField, kPack, 5000).empty());
+    c.Form(On(2, 1, "KokiriForest"), 6000);  // they went on: tried again there
+    CHECK(c.Plan(std::optional<std::string>{"KokiriForest"}, kPack, 6000).size() == 1);
+    c.Form(On(2, 2, "KokiriForest"), 7000);
+    CHECK(c.Plan(std::optional<std::string>{"KokiriForest"}, kPack, 7000).size() == 1);
+    // A live copy is never given up.
+    c.Live(2, 2, true);
+    CHECK(c.Plan(std::optional<std::string>{"KokiriForest"}, kPack, 7000 + Copies::kMakeMs * 2).size() == 1);  // (within kStaleMs)
+}
+
+TEST_CASE("form copies: the copy asks each move once, in order, fresh or behind it starts from the newest") {
+    Sender s;
+    Copies c;
+    const Sender::Ours ours{true, 1, "Enemy_Stalchild", "HyruleField"};
+    c.Form(On(2, 1), 0);
+    for (int i = 1; i <= 3; ++i) {
+        s.Taken(1, Act(1, static_cast<float>(i)));
+    }
+    c.Moves(Relayed(*s.Tick(ours, false, 0).moves, 2));
+
+    // A fresh copy (or a late joiner): the newest move only, the state now.
+    auto next = c.After(2, 1, 0);
+    CHECK(next.restart);
+    REQUIRE(next.moves.size() == 1);
+    CHECK(next.moves[0].seq == 3);
+    CHECK(next.moves[0].action == Act(1, 3.0f));
+    CHECK(c.After(2, 1, 3).moves.empty());  // nothing new
+
+    s.Taken(1, Act(112));
+    s.Taken(1, Act(1, 9.0f));
+    c.Moves(Relayed(*s.Tick(ours, false, 10).moves, 2));
+    next = c.After(2, 1, 3);
+    CHECK_FALSE(next.restart);
+    REQUIRE(next.moves.size() == 2);
+    CHECK(next.moves[0].seq == 4);
+    CHECK(next.moves[0].action.verb == 112);
+    CHECK(next.moves[1].seq == 5);
+    // Asked one of them (the slot was busy for the other): the rest next time, once.
+    next = c.After(2, 1, 4);
+    REQUIRE(next.moves.size() == 1);
+    CHECK(next.moves[0].seq == 5);
+
+    // Missed more than the message holds: from the newest.
+    for (int i = 0; i < 12; ++i) {
+        s.Taken(1, Act(1, static_cast<float>(i)));
+    }
+    c.Moves(Relayed(*s.Tick(ours, false, 20).moves, 2));
+    next = c.After(2, 1, 5);
+    CHECK(next.restart);
+    REQUIRE(next.moves.size() == 1);
+    CHECK(next.moves[0].seq == 17);
+
+    // A late, older FORM_MOVES (unreliable) changes nothing; another epoch's moves are not this copy's.
+    proto::FormMoves old{2, 1, 2, {proto::FormMove{2, Act(1)}}};
+    c.Moves(old);
+    CHECK(c.After(2, 1, 17).moves.empty());
+    CHECK(c.After(2, 2, 0).moves.empty());
+    // Moves of a new epoch that came before its PLAYER_FORM are kept for it.
+    proto::FormMoves early{2, 2, 1, {proto::FormMove{1, Act(4)}}};
+    c.Moves(early);
+    CHECK(c.After(2, 2, 0).moves.size() == 1);
+    CHECK(c.After(2, 1, 17).moves.empty());
+}
+
+TEST_CASE("form copies: three players: each copy is its own player's, one leaving changes nobody else's") {
+    Copies c;
+    c.Form(On(2, 1), 0);
+    c.Form(On(3, 5, "HyruleField"), 0);
+    c.Form(On(4, 1, "KokiriForest"), 0);
+    auto wants = c.Plan(kField, kPack, 0);
+    REQUIRE(wants.size() == 2);
+    CHECK(wants[0].player == 2);
+    CHECK(wants[1].player == 3);
+    CHECK(wants[1].epoch == 5);
+    c.Live(2, 1, true);
+    c.Live(3, 5, true);
+    CHECK(c.HideLinkOf() == std::set<std::uint8_t>{2, 3});
+    c.Forget(2);
+    CHECK(c.Plan(kField, kPack, 10).size() == 1);
+    CHECK(c.HideLinkOf() == std::set<std::uint8_t>{3});
+    c.Clear();
+    CHECK(c.Plan(kField, kPack, 20).empty());
+    CHECK(c.HideLinkOf().empty());
+}
+
+TEST_CASE("form copies: the pack's copies from its manifest, only kinds the hook knows") {
+    CHECK(PackCopiesIn("").empty());
+    CHECK(PackCopiesIn(R"({"puppets": ["CoopFormCopy_Stalchild"]})").empty());  // not in the forms list
+    CHECK(PackCopiesIn(R"({"forms": [{"actor": "CoopForm_Stalchild"}]})").empty());  // a P1 pack: no copy
+    CHECK(PackCopiesIn(R"({"forms": [{"actor": "CoopForm_Stalchild"}, {"actor": "CoopFormCopy_Stalchild",
+                         "copy_of": "CoopForm_Stalchild"}]})") == std::set<std::string>{"CoopFormCopy_Stalchild"});
+    CHECK(PackCopiesIn(R"({"forms": [{"actor": "CoopFormCopy_Octorok"}]})").empty());  // a kind the hook does not know
+}
+
+TEST_CASE("form copies: the copy's bodies all go to layer mask 0, settled ones only, each once") {
+    CHECK(BodiesToClear({}).empty());
+    const std::vector<Body> now{{0x10, 0x5, true}, {0x20, 0, true}, {0x30, 0x9, false}, {0x10, 0x5, true}, {0, 1, true}};
+    CHECK(BodiesToClear(now) == std::vector<std::uint64_t>{0x10});  // 0x20 already off, 0x30 pending, 0x10 once
+    CHECK(BodiesToClear({{0x30, 0x9, true}}) == std::vector<std::uint64_t>{0x30});  // settled a frame later
+}
+
+TEST_CASE("form copies: a kill credit is ours only when we are the killer, then counted through our own table") {
+    const auto table = [](std::string_view enemy) -> std::optional<std::uint32_t> {
+        if (enemy == "Enemy_Stalchild" || enemy == "Enemy_Stalchild_Big") return 0xabcd;  // a variant folds
+        return std::nullopt;
+    };
+    CHECK(CreditFor({3, 2, "Enemy_Stalchild_Big"}, 2, table) == std::optional<std::uint32_t>{0xabcd});
+    CHECK_FALSE(CreditFor({3, 4, "Enemy_Stalchild"}, 2, table));  // another player's kill
+    CHECK_FALSE(CreditFor({3, 2, "Enemy_Stalchild"}, 0, table));  // our number not known yet
+    CHECK_FALSE(CreditFor({3, 2, "Npc_Talon"}, 2, table));        // no counter for it
+    CHECK_FALSE(CreditFor({3, 2, "Enemy_Stalchild"}, 2, nullptr));
+}

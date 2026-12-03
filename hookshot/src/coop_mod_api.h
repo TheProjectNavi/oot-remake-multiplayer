@@ -26,10 +26,11 @@
    - Version 3: inside on_screen, start one of the game's own menu sounds (play_sound); and the screen says whether its
      focused button takes a choice now (CoopModScreen's focused_ready). A mod that uses either says "api": 3, so an
      older co-op refuses it cleanly instead of it reading past that co-op's table.
-   - Version 4 (Navi): who is in the co-op game (players, player_name) and small values a mod shares with the other
-     players' copies of itself (share, shared), on co-op's MOD_DATA message: no new message, the same protocol.
+   - Version 4: the data channel (docs/mods.md "Talking to the other players"): small values of the mod's own, by key,
+     that every player's game in the session gets (data_set, data_get, on_data and the text helpers), and who is in the
+     session (players, my_number). A mod that uses them says "api": 4.
    - Version 5 (Navi): a mod's own tab in co-op's menus (on_menu): its page of rows, drawn as co-op's own tabs are,
-     and the presses on it. */
+     and the presses on it; and who hosts (host_number). */
 #ifndef COOP_MOD_API_H
 #define COOP_MOD_API_H
 #include <stddef.h>
@@ -98,21 +99,20 @@ typedef struct CoopModScreen {
    only inside this call. */
 typedef void (*coop_mod_screen_fn)(void *user, const CoopModScreen *screen);
 
-/* (version 4) Who is in the co-op game now, as this game's connection knows it. */
-#define COOP_MOD_MAX_PLAYERS 16
-typedef struct CoopModPlayers {
-    uint32_t size;          /* the mod sets it: sizeof this struct as the mod knows it (the runtime fills no more) */
-    int in_session;         /* 1 while this game is in a co-op game (welcomed by its server); 0 alone or reconnecting */
-    uint8_t me;             /* this game's player number, 1 to 16; 0 when not in a session */
-    uint8_t host;           /* the host's number (it can change during a game); 0 when not known */
-    uint8_t count;          /* how many numbers `numbers` holds, this game's own included */
-    uint8_t numbers[COOP_MOD_MAX_PLAYERS];   /* the players' numbers, lowest first */
-} CoopModPlayers;
-/* (version 4) share()'s limits: the MOD_DATA message's (and its server's) */
-#define COOP_MOD_SHARE_KEY_MAX 32      /* a key: 1 to 32 of a-z 0-9 _ */
-#define COOP_MOD_SHARE_VALUE_MAX 64    /* a value: 1 to 64 bytes (0 clears the key) */
-#define COOP_MOD_SHARE_KEYS 8          /* keys one mod may hold at a time */
-
+/* (version 4) The data channel's limits: a value is 0 to 64 bytes (0 clears the key), a key 1 to 32 of a-z 0-9 _, at
+   most 8 keys per mod per player. A game sends a changed value at most every quarter second (the newest one wins). */
+#define COOP_MOD_DATA_MAX_BYTES 64u
+#define COOP_MOD_DATA_MAX_KEYS 8u
+/* (version 4) Another player's value of this mod changed: that player's number (1 to 16), the key, the value and its
+   length (0: cleared, also when the player left the session or this game did). Only values of this mod's own id come.
+   The game's calc thread, once per frame, before the frame callbacks. */
+typedef void (*coop_mod_data_fn)(void *user, uint8_t player, const char *key, const void *value, size_t len);
+/* (version 4) One player in the session, as players() hands them over. */
+typedef struct CoopModPlayer {
+    uint8_t number;   /* 1 to 16 */
+    uint8_t self;     /* 1 for this game's own player */
+    char name[64];    /* the player's name, UTF-8, 0 at the end */
+} CoopModPlayer;
 /* (version 5) A mod's tab in co-op's menus (on_menu): Hookshot's menu (beside Multiplayer, Lobby and Mods) and the
    game's pause menu. The kinds and events are the menu's own (gpu/vk/hos_coop_menu.h). */
 enum {
@@ -233,37 +233,38 @@ typedef struct CoopModApi {
        on_screen, as the version 2 calls; 1 when the game found the sound and started it. */
     int (*play_sound)(const struct CoopModApi *self, const char *name);
 
-    /* ---- Version 4 (Navi): read `version` >= 4 (or `size`) before using these. ---- */
+    /* ---- Version 4: read `version` >= 4 (or `size`) before using these. Any thread unless said. ---- */
 
-    /* Who is in the co-op game now: fills `out` (set out->size first). 1 when filled; 0 when out is NULL or too small
-       (out->size under the fields up to `numbers`). Alone, in_session is 0 and the rest 0. Any thread. */
-    int (*players)(const struct CoopModApi *self, CoopModPlayers *out);
+    /* Sets this player's value of `key` for this mod (len 0 clears it); every other player's game gets it, also one
+       who joins later, until it is changed or this player leaves. Kept alone too (sent when a session starts). 1 when
+       kept, 0 when refused (a bad key, more than 64 bytes, a 9th key: one line in the log says why). Values are for
+       state (who wears what, a mode, a score), not a stream: only the newest value of each key is sent. */
+    int (*data_set)(const struct CoopModApi *self, const char *key, const void *value, size_t len);
+    /* A player's value of `key` for this mod (player 0: this game's own): its length, -1 when it has none. Copies at
+       most `cap` bytes into `out` (out may be NULL to ask the length). */
+    int (*data_get)(const struct CoopModApi *self, uint8_t player, const char *key, void *out, size_t cap);
+    /* Registers a coop_mod_data_fn (only inside coop_mod_start). */
+    int (*on_data)(const struct CoopModApi *self, coop_mod_data_fn fn, void *user);
+    /* The players in the session now, this game's own too, by number: how many there are (0 when not in a session);
+       fills at most `cap` of `out`. */
+    int (*players)(const struct CoopModApi *self, CoopModPlayer *out, int cap);
+    /* This game's player number (1 to 16), 0 when not in a session. */
+    int (*my_number)(const struct CoopModApi *self);
+    /* Text helpers: data_set with a string (without its 0; at most 64 bytes, else refused), and data_get into a
+       string (0 at the end, cut to cap - 1): its full length, -1 when none. */
+    int (*data_set_text)(const struct CoopModApi *self, const char *key, const char *text);
+    int (*data_get_text)(const struct CoopModApi *self, uint8_t player, const char *key, char *out, size_t cap);
 
-    /* A player's nickname, as their HELLO said it (yours too): its length, and as much as fits into out with a 0
-       (cap > 0); -1 when no such player is in the session. Any thread. */
-    int (*player_name)(const struct CoopModApi *self, uint8_t player, char *out, size_t cap);
-
-    /* This mod's own value under `key`, for the other players' copies of this same mod (its mod.json "id"): the newest
-       one is kept per player, mod and key, by their games and by the server, which gives a player who joins everyone's
-       and forgets a player's values when it leaves. Not a stream of messages: only the newest value is ever seen, and
-       one set twice in a quarter second may never be seen at all (the other side sees the second). Values go out a few
-       a second, all mods together (the server takes at most 4 a second from a game), and all of them again every 10
-       seconds; a value set alone (no session) goes out when the game joins one. size 0 clears the key. 1 when taken;
-       0 when the key is not 1 to 32 of a-z 0-9 _, the value is over 64 bytes, it would be the mod's 9th key, or the mod's
-       id is co-op's own ("coop"). Any thread. */
-    int (*share)(const struct CoopModApi *self, const char *key, const void *value, size_t size);
-
-    /* A player's newest value under `key` from their copy of this mod (player = players()'s `me`, or 0, alone too:
-       this game's own, as share left it): its length, and as much as fits into out (cap may be 0 to ask the length). -1
-       when that player has no such value (not in the session, cleared, never set, or not arrived yet). Any thread. */
-    int (*shared)(const struct CoopModApi *self, uint8_t player, const char *key, void *out, size_t cap);
-
-    /* ---- Version 5 (Navi): read `version` >= 5 (or `size`) before using it. ---- */
+    /* ---- Version 5 (Navi): read `version` >= 5 (or `size`) before using these. ---- */
 
     /* A tab of this mod's own in co-op's menus, named `tab_name` (1 to 24 characters), after co-op's tabs; at most one
        a mod. Registration, only inside coop_mod_start. 1 when taken. */
     int (*on_menu)(const struct CoopModApi *self, const char *tab_name, coop_mod_menu_page_fn page,
                    coop_mod_menu_input_fn input, void *user);
+
+    /* The host's player number (1 to 16; it can change during a game), 0 when not in a session or not known yet.
+       Any thread. */
+    int (*host_number)(const struct CoopModApi *self);
 } CoopModApi;
 
 /* The mod's exports. coop_mod_start: once, when the co-op module starts, before any callback; return 1 to stay on,

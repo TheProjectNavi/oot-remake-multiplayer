@@ -32,27 +32,37 @@ TEST_CASE("snail customize: his six options show co-op's parts, ZL / ZR step the
     d.Open(start, 0);
     REQUIRE(d.Active());
     auto t = d.Shown();
-    CHECK(t.title == "Link (page 1 of 4)  Y: page  A: exact hue");
+    CHECK(t.title == "Link (page 1 of 6)  Y: page  A: Fine-tune");
     CHECK(t.labels[0] == "Eye Colour");
     CHECK(t.labels[1] == "Kokiri Tunic");
-    CHECK(t.labels[3] == "Goron Tunic");   // (his right column)
-    CHECK(t.labels[4] == "Zora Tunic");
-    CHECK(t.labels[5].empty());
-    CHECK(t.values[4] == "Red");   // (capitalised as his own values: the UI gate, review-ui-tabs-0119-4)
-    CHECK(t.values[1] == "Game's own");
-    // The d-pad is his (his marker moves); co-op follows: right to Goron Tunic, down to Zora Tunic.
+    CHECK(t.labels[2] == "Cap Trim");
+    CHECK(t.labels[3] == "Cap Trim on Hoods");   // (his right column; C4-4: off, as 0.11.12)
+    CHECK(t.values[3] == "Off");
+    CHECK(t.labels[4] == "Goron Tunic");
+    CHECK(t.labels[5] == "Zora Tunic");
+    CHECK(t.values[5] == "Red");   // (capitalised as his own values: the UI gate, review-ui-tabs-0119-4)
+    CHECK(t.values[1] == "Default");
+    // The d-pad is his (his marker moves); co-op follows: right to Cap Trim on Hoods, down twice to Zora Tunic.
     CHECK(d.Pad(kRight) == kRight);
     CHECK(d.Pad(kDown) == kDown);
-    CHECK(d.Focus() == 4);
+    CHECK(d.Pad(kDown) == kDown);
+    CHECK(d.Focus() == 5);
     // ZR: Zora Tunic to the next preset; never his (his option Int stays 0).
     CHECK(d.Pad(kZR) == 0);
     const auto change = d.TakeChange();
     REQUIRE(change);
     CHECK((*change)[Part::zora_tunic] != CoopColors::Parse("red"));
-    // Y: the Shields page, the same six places.
+    // Y: Link's page of Character Select's options (look-link-cs), then the Shields page, the same six places.
     CHECK(d.Pad(kY) == 0);
     t = d.Shown();
-    CHECK(t.title == "Shields (page 2 of 4)  Y: page  A: exact hue");
+    CHECK(t.title == "Hair and clothes (page 2 of 6)  Y: page  A: Fine-tune");
+    CHECK(t.labels[0] == "Hair Colour");
+    CHECK(t.labels[1] == "Vest Colour");
+    CHECK(t.labels[2] == "Leather and Boots Colour");
+    CHECK(t.labels[3] == "Equipment");
+    CHECK(d.Pad(kY) == 0);
+    t = d.Shown();
+    CHECK(t.title == "Shields (page 3 of 6)  Y: page  A: Fine-tune");
     CHECK(t.labels[0] == "Hylian Shield Frame");
     CHECK(t.labels[5] == "Deku Shield");
     // B and -: his (back to his picker).
@@ -70,7 +80,7 @@ TEST_CASE("snail customize: A opens co-op's any-colour mixer in his six places, 
     CHECK(t.labels[1] == "Saturation");
     CHECK(t.labels[2] == "Brightness");
     CHECK(t.labels[3] == "Preset");
-    CHECK(t.labels[4] == "Game's own colour");
+    CHECK(t.labels[4] == "Default colour");
     CHECK(t.values[4] == "A");
     CHECK(t.labels[5] == "Done");
     CHECK(t.title.find("Y:") == std::string::npos);   // (no page turn in the mixer)
@@ -86,6 +96,46 @@ TEST_CASE("snail customize: A opens co-op's any-colour mixer in his six places, 
     CHECK_FALSE(d.Editing());
 }
 
+TEST_CASE("snail customize: B out of the mixer never reaches his screen, at its press or while held") {
+    // (lane run chartab-fix-53d40ab3-2: B out of the mixer also closed his Customize screen)
+    Driver d;
+    d.Open(Look{}, 0);
+    std::uint64_t kept = 0;
+    std::uint64_t his = d.Pad(kA);
+    REQUIRE(d.Editing());
+    CHECK(GameKeys(kA, kA, his, d.Editing(), &kept) == 0);
+    CHECK(GameKeys(0, 0, 0, d.Editing(), &kept) == 0);
+    his = d.Pad(kB);   // (pressed: the mixer closes at this very read)
+    CHECK(his == 0);
+    CHECK_FALSE(d.Editing());
+    CHECK(GameKeys(kB, kB, his, d.Editing(), &kept) == 0);
+    CHECK(GameKeys(kB, 0, 0, d.Editing(), &kept) == 0);   // (still held: still co-op's)
+    CHECK(GameKeys(kB | kDown, kDown, kDown, d.Editing(), &kept) == kDown);
+    CHECK(GameKeys(0, 0, 0, d.Editing(), &kept) == 0);   // (let go)
+    CHECK(kept == 0);
+    his = d.Pad(kB);   // (a new B on the parts: his, back to his picker, and held as held)
+    CHECK(his == kB);
+    CHECK(GameKeys(kB, kB, his, d.Editing(), &kept) == kB);
+    CHECK(GameKeys(kB, 0, 0, d.Editing(), &kept) == kB);
+    CHECK(GameKeys(kPlus | kA | kY, 0, 0, d.Editing(), &kept) == kPlus);   // (A, Y: co-op's; +: his)
+}
+
+TEST_CASE("snail customize: - in the mixer is held back from his screen until let go") {
+    Driver d;
+    d.Open(Look{}, 0);
+    std::uint64_t kept = 0;
+    d.Pad(kA);
+    REQUIRE(d.Editing());
+    std::uint64_t his = d.Pad(kMinus);
+    CHECK(GameKeys(kMinus, kMinus, his, d.Editing(), &kept) == 0);
+    d.Pad(kB);
+    REQUIRE_FALSE(d.Editing());
+    CHECK(GameKeys(kMinus | kB, kB, 0, d.Editing(), &kept) == 0);   // (- still held from the mixer, B taken)
+    CHECK(GameKeys(0, 0, 0, d.Editing(), &kept) == 0);
+    his = d.Pad(kMinus);
+    CHECK(GameKeys(kMinus, kMinus, his, d.Editing(), &kept) == kMinus);
+}
+
 TEST_CASE("snail customize (npc-customize): a character's screen shows its model's own rows, and they change its parts") {
     Driver d;
     d.Open(Look{}, 9);
@@ -95,7 +145,7 @@ TEST_CASE("snail customize (npc-customize): a character's screen shows its model
     CHECK(t.values[0] == "Shown");
     CHECK(t.labels[1].empty());   // (the rest empty: the screen's write gives them a space, PaneText)
     CHECK(PaneText(t.labels[1]) == " ");
-    CHECK(t.title.find("Y:") == std::string::npos);   // (one page)
+    CHECK(t.title.find("Y:") != std::string::npos);   // (row 316: two pages, its own and Navi's)
     d.Pad(kZR);
     const auto change = d.TakeChange();
     REQUIRE(change);
@@ -130,7 +180,7 @@ TEST_CASE("snail customize: a place with nothing is given a space, never an empt
 TEST_CASE("snail customize: his option past a page's parts does nothing") {
     Driver d;
     d.Open(Look{}, 0);
-    d.Pad(kY), d.Pad(kY), d.Pad(kY);             // (the Boots and gauntlets page: two parts)
+    d.Pad(kY), d.Pad(kY), d.Pad(kY), d.Pad(kY);   // (the Boots and gauntlets page, 5th since look-link-cs: two parts)
     REQUIRE(d.Shown().labels[1] == "Gauntlets");
     d.Pad(kDown), d.Pad(kDown);                  // (his third option: past the page's two)
     REQUIRE(d.Focus() == 2);
@@ -158,19 +208,20 @@ TEST_CASE("snail customize: his screen's texts in the game's language, as co-op'
     CHECK(t.labels[0] == CoopI18n::Tr(hans, "Eye Colour"));
     CHECK(t.labels[0] != "Eye Colour");
     CHECK(t.labels[1] == CoopI18n::Tr(hans, "Kokiri Tunic"));
-    CHECK(t.values[4] == CoopI18n::Tr(hans, "red"));
-    CHECK(t.values[4] != "red");
-    CHECK(t.values[4] != CoopI18n::Tr(hans, "Red"));   // (capitalised after the table: the colour, not a colour's red part)
-    CHECK(t.values[1] == CoopI18n::Tr(hans, "Game's own"));
-    CHECK(t.values[3] == d.Shown(nullptr).values[3]);   // (#123456 stays)
+    CHECK(t.values[5] == CoopI18n::Tr(hans, "red"));
+    CHECK(t.values[5] != "red");
+    CHECK(t.values[5] != CoopI18n::Tr(hans, "Red"));   // (capitalised after the table: the colour, not a colour's red part)
+    CHECK(t.values[1] == CoopI18n::Tr(hans, "Default"));
+    CHECK(t.values[3] == CoopI18n::Tr(hans, "Off"));   // (C4-4's switch: its value in the table)
+    CHECK(t.values[4] == d.Shown(nullptr).values[4]);   // (#123456 stays)
     // English (no table): the same texts as before.
-    CHECK(d.Shown(nullptr).title == "Link (page 1 of 4)  Y: page  A: exact hue");
-    CHECK(d.Shown(nullptr).values[4] == "Red");
+    CHECK(d.Shown(nullptr).title == "Link (page 1 of 6)  Y: page  A: Fine-tune");
+    CHECK(d.Shown(nullptr).values[5] == "Red");
 }
 
-TEST_CASE("snail customize: values capitalised as his own (Red next to Game's own), the rest unchanged") {
+TEST_CASE("snail customize: values capitalised as his own (Red next to Default), the rest unchanged") {
     CHECK(Capitalised("red") == "Red");
-    CHECK(Capitalised("Game's own") == "Game's own");
+    CHECK(Capitalised("Default") == "Default");
     CHECK(Capitalised("#123456") == "#123456");
     CHECK(Capitalised("") == "");
     CHECK(Capitalised("çº¢è²") == "çº¢è²");   // (Chinese: unchanged)
@@ -181,16 +232,70 @@ TEST_CASE("snail customize: the title fits its pane (61 bytes) on every page in 
     for (int i = 0; i < CoopI18n::kLangCount; ++i) {
         Driver d;
         d.Open(Look{}, 0);
-        for (int page = 0; page < 4; ++page) {
+        for (int page = 0; page < 5; ++page) {   // (look-link-cs: Link's five pages)
             const auto t = d.Shown(&CoopI18n::kLangs[i]);
             INFO(CoopI18n::kLangs[i].code << " page " << page + 1 << ": " << t.title);
             CHECK(t.title.size() <= 61);
-            const auto name = CoopI18n::Tr(&CoopI18n::kLangs[i], std::vector<std::string>{"Link", "Shields", "Swords", "Boots and gauntlets"}[static_cast<std::size_t>(page)]);
+            const auto name = CoopI18n::Tr(&CoopI18n::kLangs[i], std::vector<std::string>{"Link", "Hair and clothes", "Shields", "Swords", "Boots and gauntlets"}[static_cast<std::size_t>(page)]);
             CHECK(t.title.compare(0, name.size(), name) == 0);   // (the group's name first)
-            const auto y = CoopI18n::Tr(&CoopI18n::kLangs[i], "Y: page"), a = CoopI18n::Tr(&CoopI18n::kLangs[i], "A: exact hue");
+            const auto y = CoopI18n::Tr(&CoopI18n::kLangs[i], "Y: page"), a = CoopI18n::Tr(&CoopI18n::kLangs[i], "A: Fine-tune");
             if (t.title.find(y) == std::string::npos || t.title.find(a) == std::string::npos) ++lost;
             d.Pad(kY);
         }
     }
     CHECK(lost == 0);   // (no title loses a hint: the hints are short enough for all of them)
+}
+
+TEST_CASE("snail customize: Y and A as the game's guide keys (menu-customize-01113), the title then the page's name only") {
+    Driver d;
+    CHECK(d.KeysNow() == Driver::Keys{});   // (closed: no key)
+    d.Open(Look{}, 0);
+    // Link: five pages, each with parts: both keys.
+    CHECK(d.KeysNow() == Driver::Keys{true, true});
+    // Without the key parts in his layout (a kit not merged again) the title keeps the hints in words.
+    CHECK(d.Shown().title.find("Y:") != std::string::npos);
+    d.SetKeysShown(true);
+    auto t = d.Shown();
+    CHECK(t.title.find("Y:") == std::string::npos);
+    CHECK(t.title.find("A:") == std::string::npos);
+    CHECK(t.title.rfind("Link", 0) == 0);
+    // The mixer: neither key (A is on its own rows' values, B the footer's Back).
+    CHECK(d.Pad(kA) == 0);
+    REQUIRE(d.Editing());
+    CHECK(d.KeysNow() == Driver::Keys{});
+    CHECK(d.Pad(kB) == 0);
+    CHECK(d.KeysNow() == Driver::Keys{true, true});
+    // A character (the equipment only): its page and Navi's (row 316), so the page key, and the mix key.
+    Driver c;
+    c.Open(Look{}, 9);
+    c.SetRows(32 | 0x80);
+    CHECK(c.KeysNow() == Driver::Keys{true, true});
+    c.Close();
+    CHECK(c.KeysNow() == Driver::Keys{});
+}
+
+TEST_CASE("snail customize (chartab-0121): the keys count as shown only with both parts AND their texts set, else the title keeps its hints") {
+    // Owner, v0.12.0: "no more indicator to pick the exact hue or change page". The kit's key parts were in his layout,
+    // so the title dropped its hints, but the game had not given their panes any text: nothing showed at all.
+    CHECK(KeysShownFrom(true, true, true));
+    CHECK_FALSE(KeysShownFrom(true, true, false));   // (the parts are there, their texts are not: the 0.12.0 case)
+    CHECK_FALSE(KeysShownFrom(true, false, true));
+    CHECK_FALSE(KeysShownFrom(false, true, true));
+    CHECK_FALSE(KeysShownFrom(false, false, false));
+    // The module sets these panes: the kit's parts (Y, then A) and PaGuideKey_00's two text panes.
+    CHECK(std::string(kKeyParts[0]) == "Pa_CoopKeyY_00");
+    CHECK(std::string(kKeyParts[1]) == "Pa_CoopKeyA_00");
+    CHECK(std::string(kKeyPanes[0]) == "T_Icon_00");
+    CHECK(std::string(kKeyPanes[1]) == "T_Guide_00");
+    // Not shown (texts not set): every page with more than one page and parts says both in words, as 0.11.12 did.
+    Driver d;
+    d.Open(Look{}, 0);
+    d.SetKeysShown(KeysShownFrom(true, true, false));
+    CHECK_FALSE(d.KeysShown());
+    const auto t = d.Shown();
+    CHECK(t.title.find("Y:") != std::string::npos);
+    CHECK(t.title.find("A:") != std::string::npos);
+    d.SetKeysShown(KeysShownFrom(true, true, true));
+    CHECK(d.KeysShown());
+    CHECK(d.Shown().title.find("Y:") == std::string::npos);
 }

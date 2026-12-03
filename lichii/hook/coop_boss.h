@@ -101,6 +101,21 @@ struct Room {
 // its eggs, minions, hands, tentacles or shots.
 std::span<const std::string_view> Bodies(const Room& room);
 
+// Row 361 (Barinade missing for player 3): the boss bodies the room's own appear event makes. Their placements
+// are IsIntendedForEventAppear (romfs Banc/<dungeon>_Static), so a game has them only once its own game ran the
+// boss's appear setting: the boss door's event (Jabu-Jabu's shutter asks Get_StoneOfWater_BossAppear both ways),
+// King Dodongo's Get_StoneOfFire_AppearBoss (EventWaitForActorPresence, a create request), Phantom Ganon's
+// ForestTemple_SageOfForest_PhantomGanonAppearance, SageOfFire_BossAppear, Demo_SageOfWater_BossAppears,
+// ShadowTemple_BossAppear, SageOfSpirit_BossStart (Koume and Kotake; the merged Twinrova is placed). The intro
+// movie alone (Dm_*_BossIn, a timeline with its own event models) did not make King Dodongo (kd-roll run 074938,
+// tools/autotest/scenarios/kd-roll.A.txt), nor did a place into his room (runs 070704-080820). Empty for Gohma: placed.
+std::span<const std::string_view> AppearBodies(const Room& room);
+// Whether our Link may be moved into the room (a pull or the area rules' move): never past the door of a boss
+// our game has not made yet (AppearBodies, `made`: CoopObjects::LastBossAlive of them; nothing when unread). Such
+// a move skips the door's appear event, the only thing that makes the boss: an empty room for that player
+// (row 361: the third player's Barinade). That player walks in through the door, as the game has it.
+bool MayMoveIn(const Room& room, std::optional<bool> made);
+
 // The game's own flag that says Link is shut in that boss room (the door has
 // shut behind Link), or "" when none is known. Issue 148: only a player whose
 // game says this moves the others in. Only the Deku Tree's is known
@@ -177,6 +192,9 @@ struct Local {
     // walk (CoopObjects::OurLinkLife), nothing when unread. A Game Over is a long
     // event in the boss room with the boss alive; it is never the boss's death.
     std::optional<bool> link_dead;
+    // Row 361: whether our game has made the room's boss (CoopObjects::LastBossAlive of AppearBodies: true while
+    // one is there with life left; nothing when unread). A pull goes only where MayMoveIn says so.
+    std::optional<bool> boss_made;
 };
 
 class Sync {
@@ -299,6 +317,7 @@ private:
     unsigned pulls_ = 0;
     std::uint64_t pulled_at_ = 0;
     bool gave_up_ = false;
+    bool unmade_said_ = false;  // row 361: the no-pull line, once per fight
 
     std::map<std::uint8_t, Remote> remotes_;  // by player number
 

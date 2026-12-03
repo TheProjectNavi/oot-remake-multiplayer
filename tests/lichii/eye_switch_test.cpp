@@ -168,7 +168,9 @@ TEST_CASE("eye switch: the table, its places and FirstOn's key") {
     CHECK(CoopEyeSwitch::FindAll("DodongoCavern_Gimmick_EyeSwitch", "DodongoCavern").size() == 1);  // one eye, not three
     CHECK(CoopEyeSwitch::PlugKey("FirstOn") == CoopEyeSwitch::kFirstOn);
     CHECK(CoopEyeSwitch::OnFromEnv("1"));
-    CHECK_FALSE(CoopEyeSwitch::OnFromEnv(""));
+    CHECK(CoopEyeSwitch::OnFromEnv(""));   // unset: on (defaults-sweep-0121)
+    CHECK_FALSE(CoopEyeSwitch::OnFromEnv("off"));
+    CHECK_FALSE(CoopEyeSwitch::OnFromEnv("OFF"));
     CHECK_FALSE(CoopEyeSwitch::OnFromEnv("0"));
 }
 

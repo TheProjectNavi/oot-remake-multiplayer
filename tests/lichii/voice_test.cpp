@@ -28,7 +28,7 @@ TEST_CASE("voice settings: defaults, then LICHII_COOP_VOICE*") {
     std::vector<std::string> errors;
     const Settings d = From({}, errors);
     CHECK(errors.empty());
-    CHECK(d.mode == coop::voice::Mode::off);  // voice chat is off until the player turns it on
+    CHECK(d.mode == coop::voice::Mode::off);  // off by default (row 401, owner 2026-12-02): no line, no microphone
     CHECK(d.test == Test::none);
     CHECK(d.key == 0x56u);
     CHECK(d.range_m == doctest::Approx(30.0f));
@@ -87,14 +87,20 @@ TEST_CASE("voice settings: the engine's, and where a voice comes from") {
 }
 
 TEST_CASE("voice off: no microphone and nobody heard, and the settings row turns it on and off") {
-    const Settings off;  // the default
+    CHECK(Settings{}.mode == coop::voice::Mode::off);   // the default since row 401: off
+    CHECK_FALSE(MicWanted(Settings{}, true, true, true));   // a fresh player in a session: no microphone (row 401)
+    CHECK(EngineSettings(Settings{}, true).deafened);       // and nobody heard
+    CHECK(WithEnabled(Settings{}, true).mode == coop::voice::Mode::open_mic);   // the row's On: open mic, as chosen
+    const Settings off = WithEnabled(WithEnabled(Settings{}, true), false);    // the settings row's Off
     CHECK_FALSE(MicWanted(off, true, true, true));
+    CHECK_FALSE(MicWanted(WithEnabled(Settings{}, true), false, false, false));   // on, but no session: no microphone
     CHECK(EngineSettings(off, true).deafened);
     CHECK(EngineSettings(off, true).gate.mode == coop::voice::Mode::off);
     const Settings on = WithEnabled(off, true);
     CHECK(on.mode == coop::voice::Mode::open_mic);   // turned on: open mic
     CHECK_FALSE(EngineSettings(on, true).deafened);
     CHECK(WithEnabled(on, false) == off);
+    CHECK(WithEnabled(off, true) == WithEnabled(Settings{}, true));   // only the mode changed
     Settings ptt = on;
     ptt.mode = coop::voice::Mode::push_to_talk;
     ptt.volume = 0.5f;
@@ -199,6 +205,7 @@ TEST_CASE("voice microphone: push to talk opens it only while the key is held or
 
 TEST_CASE("voice: the tip when voice chat is turned on names the mode and where to change it") {
     Settings s;
+    s.mode = coop::voice::Mode::off;
     CHECK(TurnedOnTip(s).empty());   // off: no tip
     s.mode = coop::voice::Mode::open_mic;
     CHECK(TurnedOnTip(s) == "Voice chat on: open mic (change to push-to-talk in Settings)");
@@ -242,4 +249,62 @@ TEST_CASE("voice microphone: chosen by its name, kept on one line, a missing one
     Settings a, b;
     b.mic = "Webcam";
     CHECK_FALSE(a == b);   // a change of microphone is a change of settings
+}
+
+TEST_CASE("voice: row 229: the microphone's state, the first that holds") {
+    MicFacts f;
+    CHECK(MicStatusFrom(f) == MicStatus::unknown);   // not opened yet
+    f.heard = true;
+    CHECK(MicStatusFrom(f) == MicStatus::ok);
+    f.heard = false, f.silent = true;
+    CHECK(MicStatusFrom(f) == MicStatus::silent);
+    f.start_failed = true;
+    CHECK(MicStatusFrom(f) == MicStatus::not_started);
+    f.game_mic = 0;   // Default and the Insert menu's Microphone Off: that is why
+    CHECK(MicStatusFrom(f) == MicStatus::game_off);
+    f.default_mic = false;   // a microphone of its own: the Insert menu does not count
+    CHECK(MicStatusFrom(f) == MicStatus::not_started);
+    f.chosen_missing = true;
+    CHECK(MicStatusFrom(f) == MicStatus::not_connected);
+    f.backend = false;
+    CHECK(MicStatusFrom(f) == MicStatus::no_voice);
+    MicFacts on;
+    on.game_mic = 1, on.heard = true;
+    CHECK(MicStatusFrom(on) == MicStatus::ok);
+    // Every state that reaches nobody says so in both places; ok and unknown say nothing.
+    for (MicStatus s : {MicStatus::no_voice, MicStatus::not_connected, MicStatus::game_off, MicStatus::not_started,
+                        MicStatus::silent}) {
+        CHECK_FALSE(MicStatusNote(s).empty());
+        CHECK_FALSE(MicStatusWords(s).empty());
+        CHECK(MicStatusWords(s).size() <= 22);
+    }
+    CHECK(MicStatusWords(MicStatus::ok).empty());
+    CHECK(MicStatusNote(MicStatus::unknown).empty());
+    CHECK(MicStatusNote(MicStatus::game_off).find("Audio: Microphone") != std::string::npos);
+}
+
+TEST_CASE("voice: row 229: silence on an open microphone") {
+    SilenceWatch w;
+    const std::int16_t zeros[960] = {};
+    w.feed(zeros, 960, 10'000'000);
+    CHECK_FALSE(w.silent);   // closed: nothing counts
+    w.open(1'000'000);
+    w.feed(zeros, 960, 3'000'000);
+    CHECK_FALSE(w.silent);   // not its time yet
+    w.feed(nullptr, 0, 5'000'000);   // no samples at all for 4 s: silence too
+    CHECK(w.silent);
+    std::int16_t hiss[960] = {};
+    hiss[500] = -40;   // a real microphone's own noise
+    w.feed(hiss, 960, 5'100'000);
+    CHECK(w.heard);
+    CHECK_FALSE(w.silent);
+    w.feed(zeros, 960, 20'000'000);   // a noise-cancelling headset's zeros between words: still heard
+    CHECK(w.heard);
+    CHECK_FALSE(w.silent);
+    w.close();
+    w.open(30'000'000);   // muted since: each opening asks again
+    CHECK_FALSE(w.heard);
+    const std::int16_t quiet[4] = {3, -3, 2, 0};   // at most kQuiet: nothing
+    w.feed(quiet, 4, 34'000'000);
+    CHECK(w.silent);
 }

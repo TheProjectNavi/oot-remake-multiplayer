@@ -11,8 +11,8 @@
 //   stands on the attacker's screen, and sends PVP_HIT to that player.
 // - The victim's game decides (a laggy attacker cannot kill someone who got
 //   away on their own screen): nothing in a cutscene, a menu, while loading
-//   or paused, from an attacker who is in one, or from another scene; one hit
-//   at most every kMercyUs, as Link blinks after a hit. It takes the life and
+//   or paused, or while our Link is down or dead; nothing else (row 388: no
+//   invincible frames in PvP, the attacker's word). It takes the life and
 //   sends PVP_HURT, which every game shows as a chat notice.
 #pragma once
 
@@ -100,6 +100,14 @@ private:
 
 inline constexpr std::uint64_t kMercyUs = 800'000;  // after a PvP hurt, no other this long
 
+// Row 309 (review-c123-25): ONE mercy for both PvP paths (today's PVP_HIT and the native PVP_STRIKE), on the
+// server clock both glues get each frame: a hurt by either path keeps the other off for kMercyUs, so the first
+// slash of a native attacker (whose 242 still hurts until its first strike is seen) or a 242 shot and a native
+// slash in one moment never hurt twice. `last`: the server time of the last PvP hurt by either path (0: none).
+inline bool InSharedMercy(std::uint64_t last, std::uint64_t now) {
+    return last != 0 && now >= last && now < last + kMercyUs;
+}
+
 // Our game this frame.
 struct Local {
     std::uint8_t self = 0;            // our player number
@@ -107,6 +115,49 @@ struct Local {
     std::uint8_t status = 0;          // our PLAYER_STATUS flags
     bool event = false;               // an event (cutscene, talk) has control
     std::optional<std::int32_t> life; // our Link's life, quarter hearts; nothing: not read
+    // Our Link is down or dead, or got up again under kUpGraceUs ago (UpWatch): no PvP hit at all, on either path.
+    bool rising = false;
+};
+
+// --- Up again (gap 10 of reports/hot-pvp-study.md) ---
+
+// After our Link gets up (a revive, the bottle fairy, a respawn after the game's death), no PvP hit for this long.
+// Row 388 (OWNER: NO invincibility frames in PvP): 0. It was 3 s (Heroes of Time's 180 frames); a hit the attacker
+// saw land on a player just up was lost. Rising is now "down or dead" only.
+inline constexpr std::uint64_t kUpGraceUs = 0;
+
+// Whether our Link is out of the fight: downed or spectating (coop_dbno), or dead (life 0, or the dead status bit
+// our game sends). A life not read is not out (a load is kept off by its own status bit).
+inline bool OurLinkOut(bool dbno_out, const std::optional<std::int32_t>& life, std::uint8_t status) {
+    return dbno_out || (life && *life <= 0) || (status & coop::protocol::status::dead) != 0;
+}
+
+// Our Link down or dead, and since when he is up again, on the server clock (both PvP paths read one watch,
+// coop_pvp_game.cpp SeeOurLink / Rising). See is called every frame; a time 0 (no server clock yet) is not seen.
+class UpWatch {
+public:
+    void See(bool out, std::uint64_t now_us) {
+        if (now_us == 0) return;
+        if (out) {
+            out_ = true;
+            up_us_ = 0;
+        } else if (out_) {
+            out_ = false;
+            up_us_ = now_us;
+        }
+    }
+    // Out now, or up again under kUpGraceUs ago. A clock that went back before the getting up ends the grace.
+    bool Rising(std::uint64_t now_us) const {
+        return out_ || (up_us_ != 0 && now_us >= up_us_ && now_us - up_us_ < kUpGraceUs);
+    }
+    void Reset() {
+        out_ = false;
+        up_us_ = 0;
+    }
+
+private:
+    bool out_ = false;
+    std::uint64_t up_us_ = 0;
 };
 
 // The attacker as presence knows it.
@@ -126,12 +177,12 @@ public:
     // A PVP_HIT that reached us. Nothing when it is no hit for us at all (PvP
     // off here, another victim, our own); a decision with take 0 and the
     // guarded flag when the rules keep it off.
+    // Row 388: no mercy and no check of the attacker's own state (the attacker's game saw it land): kept off only
+    // where our Link can take no hit (no life, down or dead, an event, a menu, a load, paused, no scene) or the
+    // attacker is not in the room.
     std::optional<Decision> Hit(const coop::protocol::PvpHit& hit, bool pvp_on, const Local& local,
-                                const Hitter& attacker, std::uint64_t now_us);
-    void Reset() { last_hurt_us_.reset(); }
-
-private:
-    std::optional<std::uint64_t> last_hurt_us_;
+                                const Hitter& attacker);
+    void Reset() {}
 };
 
 // --- What the chat box shows ---
@@ -155,6 +206,13 @@ struct PendingGive {
     std::uint64_t asked_ms = 0;
     bool replayed = false;
     bool write = true;  // false (phase 4 path B): never the life write, only the game's own hit
+    // Row 371: the replay was written into our Link's Life since this hurt was asked (the replayer's write count
+    // moved from `writes_at_ask`). Our Link's Life keeps its last hit id at 0xffffffff through a replay it takes,
+    // so its id never moves to ours: the replay's fall comes with no id, and was held, booked as harm, and the
+    // written fallback dealt the hit again (a 2-quarter slash cost 4). A fall with no id after the replay was
+    // written is its landing first (Follow).
+    std::uint32_t writes_at_ask = 0;
+    bool written = false;
 };
 
 // Our Link's life between two reads, against the PvP hurts waiting on it. `expect` is a life, so every change that
@@ -171,6 +229,10 @@ struct PendingGive {
 // - a fall with no id moved (id read): its id may come next read, so it is held one read (`Follow` returns true:
 //   nothing is booked or written that read); next read it is the landing if our replayed id came, else harm.
 // Id not read (`id_read` false): a fall is the landing, as before.
+// Row 371: a fall with no id moved while the replay of a waiting hurt has been written (`written`) is that replay's
+// landing first, up to their takes (our Link's Life does not move its id for our replay); only the rest is held.
+// A monster's hit (id moved, not ours) is still harm. At worst a harm of the same size landing in the wait while
+// our replay is refused is booked as the landing: one hit lost, never one dealt twice.
 // When our replayed id comes with a fall held last read, the held fall and this read's are booked as one change
 // (our replay's part first, the rest harm), never held again. A held fall is applied only to the gives waiting when
 // it was held: the caller takes no new PvP asks on a hold read (review-a38-4: a give pushed then, its expect taken

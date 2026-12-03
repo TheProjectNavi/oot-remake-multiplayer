@@ -1,0 +1,135 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: coop-fetch <coop-fetch@localhost>
+Date: Tue, 1 Dec 2026 20:00:00 +0000
+Subject: [PATCH] Co-op copy guide: another player's real Player never shows or
+ clears the control guide
+
+oot-remake-multiplayer's row 312 (the bottom 'Throw / Set Down' text
+flashed while a player carried another player): a native copy has the
+Player component, so the game's actor update runs the control guide's
+choice main+0x4aaa80 for it too, and with no guide of its own it cleared
+(main+0x4b4bd0) the viewer's guide every frame; the viewer's Link asked
+for it again (main+0x4b4590). nx2/coop_copy_guide.py puts Lifter.unless
+(patch 0023) on two loads of main e0f3ccfa (words and build id checked):
+main+0x4ad928 gives a copy (hos_coop_native_copy, patch 0053) the
+choice's own 'no guide' branch, and main+0x4b4d40 gives its removals a
+type the screen never has. The viewer's Link runs as shipped.
+---
+ nx2/coop_copy_guide.py | 96 ++++++++++++++++++++++++++++++++++++++++
+ nx2/coop_hooks.py      |   2 +
+ 2 files changed, 98 insertions(+)
+ create mode 100644 nx2/coop_copy_guide.py
+
+diff --git a/nx2/coop_copy_guide.py b/nx2/coop_copy_guide.py
+new file mode 100644
+index 000000000..000000001
+--- /dev/null
++++ b/nx2/coop_copy_guide.py
+@@ -0,0 +1,96 @@
++"""Co-op: another player's real Player never shows or clears the viewer's control guide (oot-remake-multiplayer's
++patch 0063, row 312: the bottom 'Throw / Set Down' text flashed while a player carried another player).
++
++The control guide (the button texts at the bottom: UICtrlGuideScreen, vtable main+0x4be5318) is asked for by the Player
++component alone: main+0x4aaa80, which the game's actor update (main+0x2c1d740, the bl at main+0x2c1e40c) runs for every
++actor with a Player component ([actor+0x270]+0x358), after the Player step main+0x2e73160. It picks a guide type
++(43 Throw + Set Down for a carry, 21 Throw when the Player has an action, ...) and
++  - asks for it: main+0x4b4590 (the only bl is main+0x4ae97c), a bit in the ONE screen's mask of shown types (+0x2c8);
++  - with no type, or before another type, clears all of them: main+0x4b4bd0 (bl at main+0x4ad94c and main+0x4ae904),
++    38 times main+0x4b4d20(type), which takes the bit off and closes the screen when it was the last.
++Nothing in it asks whether this Player is the viewer's. So a native copy (another player's Link as a real
++Player_<Age>, docs/native-player.md), which has no guide of its own, cleared the viewer's guide every frame and the
++viewer's Link asked for it again: the text closed and opened all the time. The action prompt had the same cause
++(patch 0060).
++
++Two loads (a64_lift.py Lifter.unless, patch 0023), both with the Player component in x19; a copy is a Player whose
++actor's component table the module lists (host/coop_native_guard.c, hos_coop_native_copy, patch 0053):
++  - main+0x4ad928, [[main+0x4c7e090]+0x68], the first test of the choice (every way to the three calls passes it;
++    not null -> main+0x4ad94c, no guide): 1 for a copy, so it takes the game's own 'no guide' branch and never asks;
++  - main+0x4b4d40, in main+0x4b4d20 before it uses x19 (main+0x4b4bd0 leaves x19 alone and is only called from
++    main+0x4aaa80): for a copy the type in w0 is 63, a bit the screen never has, so the function's own test ends it.
++No branch of ours: the game's own code runs, so the calls' register write-backs stay as they are. The viewer's Link,
++puppets and every other actor run as shipped; without the module or its list nothing changes.
++
++The words and the build id are checked; another game version, or a site another patch guards, leaves both out.
++"""
++
++MAIN = 0x80020000
++BUILD_ID = "e0f3ccfaf50065ae4ea01eb5aeb13b1a45da3348"
++NULL_BELOW = 0x100000    # (as nx2/coop_null_guards.py: the guest's first MB is unmapped)
++CHOICE = 0x4ad928        # ldr x8, [x8, #0x68]
++REMOVE = 0x4b4d40        # ldr x8, [x8, #0x98]
++NO_TYPE = 63             # a bit of the mask no guide type has (46 types)
++WORDS = ((0x4aaac4, 0xaa0003f3),   # mov x19, x0: the Player component
++         (0x4ad924, 0xf9400368),   # ldr x8, [x27]
++         (0x4ad928, 0xf9403508),   # ldr x8, [x8, #0x68]: CHOICE
++         (0x4ad92c, 0xb5000108),   # cbnz x8, main+0x4ad94c
++         (0x4ad94c, 0x94001ca1),   # bl main+0x4b4bd0: the clear
++         (0x4ae904, 0x940018b3),   # bl main+0x4b4bd0: the clear before another type
++         (0x4ae97c, 0x94001705),   # bl main+0x4b4590: the ask
++         (0x4b4bdc, 0x528001a0),   # mov w0, #0xd: the first type
++         (0x4b4be0, 0x94000050),   # bl main+0x4b4d20
++         (0x4b4d10, 0x14000004),   # b main+0x4b4d20: the last type
++         (0x4b4d30, 0xa9034ff4),   # stp x20, x19, [sp, #0x30]
++         (0x4b4d40, 0xf9404d08),   # ldr x8, [x8, #0x98]: REMOVE
++         (0x4b4d44, 0xf9400113),   # ldr x19, [x8]
++         (0x4b4e04, 0xf9416669),   # ldr x9, [x19, #0x2c8]: the mask
++         (0x4b4e08, 0x52800028),   # mov w8, #1
++         (0x4b4e0c, 0x9ac02108),   # lsl x8, x8, x0
++         (0x4b4e10, 0xea08013f),   # tst x9, x8
++         (0x4b4e14, 0x540000c1))   # b.ne main+0x4b4e2c: its bit was set
++COPY = ("extern int hos_coop_native_copy(uint64_t table); "
++        "const uint64_t coop_a = *(uint64_t *)A64_PTR(c->x[19] + 0x18); "
++        "const uint64_t coop_t = coop_a >= 0x%xULL ? *(uint64_t *)A64_PTR(coop_a + 0x270) : 0; "
++        "const int coop_copy = coop_t >= 0x%xULL && hos_coop_native_copy(coop_t); " % (NULL_BELOW, NULL_BELOW))
++
++
++def texts():
++    """{site: (condition, C instead)} for Lifter.unless"""
++    cond = "c->x[19] >= 0x%xULL" % NULL_BELOW
++    return {
++        CHOICE: (cond,
++                 "{ " + COPY +
++                 "if (coop_copy) { extern void hos_log(const char *fmt, ...); static volatile long said; "
++                 "if (said++ < 4) hos_log(\"coop: copy guide: another player's real Player \"\n"
++                 "\"%#llx leaves the control guide to our Link (nx2/coop_copy_guide.py)\", (unsigned long long)coop_a); "
++                 "c->x[8] = 1; } "
++                 "else c->x[8] = *(uint64_t *)A64_PTR(c->x[8] + 0x68); }"),
++        REMOVE: (cond,
++                 "{ " + COPY + "if (coop_copy) c->x[0] = %du; "
++                 "c->x[8] = *(uint64_t *)A64_PTR(c->x[8] + 0x98); }" % NO_TYPE)}
++
++
++def install(lifter, img, build_id):
++    """Both guards into lifter.unless; none when the build or a word differs. Returns how many went in."""
++    if build_id != BUILD_ID:
++        print("co-op copy guide: build %s is not %s: left out" % (build_id or "?", BUILD_ID))
++        return 0
++    for off, want in WORDS:
++        try:
++            have = img.word(MAIN + off)
++        except Exception:
++            have = None
++        if have != want:
++            print("co-op copy guide: main+%#x is not the code it was made for: left out" % off)
++            return 0
++    guards = texts()
++    for off in guards:
++        if MAIN + off in lifter.unless:
++            print("co-op copy guide: main+%#x has a guard already: left out" % off)
++            return 0
++    for off, text in guards.items():
++        lifter.unless[MAIN + off] = text
++    print("co-op copy guide: another player's real Player leaves the control guide to our Link (main+%#x, main+%#x)"
++          % (CHOICE, REMOVE))
++    return len(guards)
+diff --git a/nx2/coop_hooks.py b/nx2/coop_hooks.py
+index 5895f90ca..5895f90cb 100644
+--- a/nx2/coop_hooks.py
++++ b/nx2/coop_hooks.py
+@@ -83,4 +83,6 @@ def install(lifter, img, build_id):
+     coop_native_guard.install(lifter, img, build_id)
+     import coop_copy_prompt   # (patch 0060: another player's real Player leaves the action prompt to our Link)
+     coop_copy_prompt.install(lifter, img, build_id)
++    import coop_copy_guide   # (patch 0063: another player's real Player leaves the control guide to our Link)
++    coop_copy_guide.install(lifter, img, build_id)
+     return len(FRAME_SITES) + 1

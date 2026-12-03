@@ -10,6 +10,8 @@
 #                           start file from v0.11.4 on: its old name "Start OoT Co-op.bat" (up to v0.11.3) is gone, and
 #                           the kit's updater points the player's shortcuts and Steam entries at this one
 #                           (update.ps1 Update-KitStartLinks)
+#   Start Squadala Local Co-op.bat   local co-op on this PC with no key at the start: asks 2, 3 or 4 once (an argument
+#                           2/3/4 skips it), sets OOT_COOP_LOCAL_PLAYERS, then Start Squadala.bat runs (one line)
 #   README.txt              ten lines: what to do
 #   Update.bat              the updater in one file (also attached to the release for older kits)
 #   Revert.bat              back to the version before the last update (Update.bat -Revert)
@@ -18,6 +20,10 @@
 #                           folder for the module (hookshot/src/coop_title.cpp, FindKit)
 #   make-puppet-pack.cmd    the puppet pack made again on its own (hookshot-build.ps1 -PackOnly; the start makes it too)
 #   NVIDIA DLSS.bat         the game built again with NVIDIA DLSS, after NVIDIA's license (hookshot-build.ps1 -Dlss)
+#   AMD FSR 4.bat           the game built again with AMD FSR 4 and its native AA, after AMD's license (hookshot-build.ps1 -Fsr4)
+#   Intel XeSS.bat          Intel's XeSS library put beside the game, after Intel's license (hookshot-build.ps1 -Xess; no build)
+#   Uninstall Character Select.bat, Reinstall Character Select.bat   Snail's mod out of the game, or made again (asks about
+#                           the NPC characters): scripts\character-select.ps1 sets the answer, then Start Squadala.bat runs
 #   server\                 coop_server.exe and the Visual C++ runtime
 #   hookshot\               hookshot_coop.dll (the co-op module), the runtime, PIN, TOOLS.txt, patches\
 #   scripts\                everything else the launcher runs; collect-logs.cmd for bug reports
@@ -61,10 +67,11 @@ function Test-BinaryHas([string]$Path, [string]$Text) {
 function Get-Sha([string]$Path) { (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant() }
 
 # What goes in. Files listed here and nowhere else, so a review sees the whole kit in one place.
-$KitTop = @('Start Squadala.bat', 'README.txt', 'Revert.bat', 'start-server.cmd', 'make-puppet-pack.cmd', 'coop-options.ini', 'NVIDIA DLSS.bat')
+$KitTop = @('Start Squadala.bat', 'README.txt', 'Revert.bat', 'start-server.cmd', 'make-puppet-pack.cmd', 'coop-options.ini', 'NVIDIA DLSS.bat', 'AMD FSR 4.bat', 'Intel XeSS.bat',
+    'Uninstall Character Select.bat', 'Reinstall Character Select.bat', 'Start Squadala Local Co-op.bat')
 $KitScripts = @('start.ps1', 'start-checks.ps1', 'play.ps1', 'coop-ini.ps1', 'kit-paths.ps1', 'hosting.ps1', 'relay-join.ps1',
-    'invite.ps1', 'hookshot-build.ps1', 'apply_patch.py', 'discord_status.py', 'update.ps1', 'start-server.ps1', 'collect-logs.ps1', 'collect-logs.cmd', 'problem-report.ps1', 'problem-report.cmd', 'problem-send.ps1', 'problem-send-url.txt',
-    'log-mask.ps1', 'windows-checks.ps1', 'console-mode.ps1')
+    'invite.ps1', 'hookshot-build.ps1', 'apply_patch.py', 'discord_status.py', 'update.ps1', 'start-server.ps1', 'collect-logs.ps1', 'collect-logs.cmd', 'problem-report.ps1', 'problem-report.cmd', 'problem-send.ps1', 'problem-send-url.txt', 'game-core-files.txt',
+    'log-mask.ps1', 'windows-checks.ps1', 'console-mode.ps1', 'local-coop.ps1', 'local-coop-start.ps1', 'character-select.ps1')
 $KitDocs = @(@('setup.md', 'SETUP.md'), @('known-issues.md', 'KNOWN-ISSUES.md'))
 # Never in this kit (emulator kits only); make_kit_hookshot refuses a kit that has one.
 $EmulatorOnly = '(?i)(^|\\)(emulator\\|lichii|fritchii|.*\.nx2recipe$|Host\.bat$|Join\.bat$|Host-Hookshot\.bat$|Join-Hookshot\.bat$|Play-OoT-Coop\.bat$|Build-Hookshot-Coop\.bat$|play\.cmd$|start-join\.cmd$|start-relay\.cmd$|check-hosting\.cmd$|puppet-pack\.ps1$|qt6|Qt6|SDL2\.dll$)'

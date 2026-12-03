@@ -70,7 +70,9 @@ std::optional<std::filesystem::path> FindFolder(std::string& why) {
     if (HasLook(title / "coop-puppet" / "coop_hud")) {
         return title / "coop-puppet" / "coop_hud";
     }
-    for (const auto& mod : std::filesystem::directory_iterator(title, ec)) {
+    // ++ with an error_code: a folder gone or denied mid-scan ends the scan instead of throwing.
+    for (std::filesystem::directory_iterator it(title, ec), end; !ec && it != end; it.increment(ec)) {
+        const auto& mod = *it;
         if (HasLook(mod.path() / "coop_hud")) {
             return mod.path() / "coop_hud";
         }

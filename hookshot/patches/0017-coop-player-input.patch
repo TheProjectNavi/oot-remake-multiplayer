@@ -1,14 +1,16 @@
-From 99c8d62ad468464d8e41ac45f8cdcf09226f8ee5 Mon Sep 17 00:00:00 2001
+From f6cb28e117f88d3fdf92f0d0a054518fdeed2b1d Mon Sep 17 00:00:00 2001
 From: daurosk <354202035+daurosk@users.noreply.github.com>
 Date: Thu, 12 Nov 2026 15:11:06 -0900
 Subject: [PATCH] Co-op player input: the Player's pad reads are wrapped for
  the co-op module
 
 The other player's Link is to be the game's own Player actor. Four wrapped functions (patch 0005's wraps): the Player's button and stick reads, its input-off check and the controller getter. The module gives another player's Link that player's input there; without it the game's functions run as they are.
+
+Rows 368/369: those four never run in this game. The Player's real pad read is main+0x574ab0, the Player component's input step, with getController and the input-off check inlined. Four sites in it (Lifter.after, ids 20-23) hand the registers to the module: the buttons' and the sticks' final values, and the input-off set before each read.
 ---
  nx2/coop_hooks.py        |  2 ++
- nx2/coop_player_wraps.py | 33 +++++++++++++++++++++++++++++++++
- 2 files changed, 35 insertions(+)
+ nx2/coop_player_wraps.py | 104 ++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 106 insertions(+)
  create mode 100644 nx2/coop_player_wraps.py
 
 diff --git a/nx2/coop_hooks.py b/nx2/coop_hooks.py
@@ -29,18 +31,26 @@ new file mode 100644
 index 00000000..57c75b78
 --- /dev/null
 +++ b/nx2/coop_player_wraps.py
-@@ -0,0 +1,33 @@
+@@ -0,0 +1,104 @@
 +"""Co-op's wrapped game functions for the other players' Link (oot-remake-multiplayer's patch 0017, its
 +docs/native-player.md).
 +
 +The other player's Link is to be the game's own Player actor, run by the game's own player code from the other
-+player's buttons and sticks. The Player reads its pad in two small functions, each with one caller (an AI node's
-+update, the node in x19: its actor is [[[x19+8]+8]+0x1f0]). Wrapped with patch 0005's wraps (nx2/coop_world_wraps.py,
-+host/coop_world.c): the co-op module copies what the game read for the local Link, and fills the same bytes in for
-+another player's Link in place of the controller read. Without the module, or for the local Link, the game's own
-+function runs as it is.
++player's buttons and sticks. WRAPS (ids 16-19) are the first reading of where the Player reads its pad: two small
++functions called from AI node updates, the input-off check and the controller getter. In this game they never run
++in play (oot-remake-multiplayer rows 368/369: a counter at every wrap saw 0 calls of all four while Link walked).
++
++PAD_SITES (ids 20-23) are where the Player really reads it: main+0x574ab0, the Player component's input step (its
++one caller main+0x4b71c0, from the actor's update; x19 = the component for the whole function, its actor at
++[x19+0x18]). The controller manager's getController("Player") and the input-off check are inlined there, so no
++wrap can see them. C after four of its instructions (Lifter.after, as nx2/coop_platform_lift.py) hands the registers
++to the co-op module (host/coop_world.c -> hos_coop_wrap, phase 2): it keeps what the game read for the local Link,
++and puts another player's input (or nothing) in for another player's Link, every path of the function included (the
++normal read, the blocked asker's still controller, a controller that is not connected). Without the module, or for
++the local Link, the registers stay as the game read them.
 +
 +WRAPS: (id as in the module's hos_coop_player.h, main offset, its first words), as coop_world_wraps.WRAPS.
++PAD_SITES: (id, main offset the C goes after, ((main offset, word), ...) checked first).
 +"""
 +import coop_world_wraps
 +
@@ -59,7 +69,70 @@ index 00000000..57c75b78
 +    (19, 0x3b25e00, (0xd503237f, 0xa9be7bfd, 0xf9000bf3, 0x910003fd, 0x9104400a, 0x5100042b, 0x9102c009, 0xaa0003e8)),
 +)
 +
++PAD_SITES = (
++    # HOS_COOP_PAD_BUTTONS: after `csel w8, w11, wzr, ne`, the last of the three: w10 the pressed, w9 the held and w8
++    # the released word of the controller (its +0x8, +0x114, +0xc; 0 when not connected). Every way to them joins at
++    # main+0x574b78 before (the normal read, the blocked asker's +0xd0/+0xd8, the asker set)
++    (20, 0x574b9c, ((0x574ab0, 0xd503237f),    # pacibsp
++                    (0x574af4, 0xaa0003f3),    # mov x19, x0
++                    (0x574b88, 0x29412e8a),    # ldp w10, w11, [x20, #8]
++                    (0x574b8c, 0xb9411688),    # ldr w8, [x20, #0x114]
++                    (0x574b94, 0x1a9f114a),    # csel w10, w10, wzr, ne
++                    (0x574b98, 0x1a9f1109),    # csel w9, w8, wzr, ne
++                    (0x574b9c, 0x1a9f1168))),  # csel w8, w11, wzr, ne
++    # HOS_COOP_PAD_STICKS: after `ldr s2, [x19, #0xe84]`, where the connected read (s12/s11 <- +0x128/+0x12c, s0/s1
++    # <- +0x120/+0x124: the move stick) and the not connected one (main+0x5760cc: all 0, `b` back here) join
++    (21, 0x574f78, ((0x574f68, 0xbd412a8c),    # ldr s12, [x20, #0x128]
++                    (0x574f6c, 0xbd412e8b),    # ldr s11, [x20, #0x12c]
++                    (0x574f70, 0xbd412280),    # ldr s0, [x20, #0x120]
++                    (0x574f74, 0xbd412681),    # ldr s1, [x20, #0x124]
++                    (0x574f78, 0xbd4e8662),    # ldr s2, [x19, #0xe84]
++                    (0x5760dc, 0x17fffba7))),  # b main+0x574f78 (the not connected path's way back)
++    # HOS_COOP_PAD_OFF_BUTTONS, HOS_COOP_PAD_OFF_STICKS: after `ldr x9, [x16]`, the local game's input-off set (a
++    # menu or an event of this game; 0 = none, `cbz x9` then reads the pad), before the buttons' and the sticks' read
++    (22, 0x574afc, ((0x574afc, 0xf9400209),    # ldr x9, [x16]
++                    (0x574b0c, 0xb4000149))),  # cbz x9, main+0x574b34
++    (23, 0x574ee0, ((0x574ee0, 0xf9400209),    # ldr x9, [x16]
++                    (0x574ee8, 0xb4000149))),  # cbz x9, main+0x574f10
++)
++
++
++def pad_text(wid):
++    """The C after a pad site: the module gets the registers (phase 2 = a site, not a call)"""
++    return ("{ extern int hos_coop_wrap(uint32_t id, int phase, Ctx *A64_NOESC c); hos_coop_wrap(%du, 2, c); }   "
++            "/* (nx2/coop_player_wraps.py: the Player's pad read, co-op's site %d) */" % (wid, wid))
++
++
++def _word(img, pc):
++    try:
++        return img.word(pc)
++    except Exception:
++        return None
++
++
++def install_pad(lifter, img, build_id):
++    """The pad sites into lifter.after; another build, or a word that differs, leaves them all out (the module then
++    never sees a site, and gives no other player a real Player). Returns how many went in."""
++    if build_id != coop_world_wraps.BUILD_ID:
++        print("co-op player pad: build %s is not %s: left out" % (build_id or "?", coop_world_wraps.BUILD_ID))
++        return 0
++    main = coop_world_wraps.MAIN
++    for wid, site, words in PAD_SITES:
++        for off, want in words:
++            have = _word(img, main + off)
++            if have != want:
++                print("co-op player pad: main+%#x holds %s, not %08x: all %d sites left out" % (
++                    off, "?" if have is None else "%08x" % have, want, len(PAD_SITES)))
++                return 0
++    for wid, site, words in PAD_SITES:
++        pc = main + site
++        lifter.after[pc] = (lifter.after[pc] + "\n" if pc in lifter.after else "") + pad_text(wid)
++    print("co-op player pad: %d sites in the Player's pad read main+0x574ab0 (ids %s)" % (
++        len(PAD_SITES), ", ".join(str(w) for w, _, _ in PAD_SITES)))
++    return len(PAD_SITES)
++
 +
 +def install(lifter, img, build_id):
-+    """The wraps into lifter.wraps, with patch 0005's checks; returns how many went in."""
-+    return coop_world_wraps.install(lifter, img, build_id, WRAPS)
++    """The wraps into lifter.wraps, with patch 0005's checks, and the pad sites into lifter.after; returns how many
++    went in."""
++    return coop_world_wraps.install(lifter, img, build_id, WRAPS) + install_pad(lifter, img, build_id)

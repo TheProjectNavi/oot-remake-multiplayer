@@ -122,10 +122,10 @@ void Frame(std::optional<std::int32_t> life, std::optional<std::int32_t> max, st
     in.now_ms = now_us / 1000;
     in.life = life;
     in.max = max;
-    if (const auto w = CoopModData::Ours("navi-rpg", "wear")) {
+    if (const auto w = CoopModData::Get(0, "navi-rpg", "wear")) {
         if (const auto d = DecodeWear(*w)) in.worn = *d;
     }
-    if (const auto u = CoopModData::Ours("navi-rpg", "use")) in.use = DecodeUse(*u);
+    if (const auto u = CoopModData::Get(0, "navi-rpg", "use")) in.use = DecodeUse(*u);
     const auto out = effects.Step(in);
     for (const auto& line : out.lines) LOG_INFO(Core, "coop: {}", line);
     if (out.drop_ask) CoopDbno::Body::TheRaising().Drop();

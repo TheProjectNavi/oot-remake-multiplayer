@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // (Navi) What Navi RPG's items do to our Link (Navi's rpg/DESIGN.md, phase 5). Navi RPG (navi_rpg.dll, mod API 4)
 // shares, under its mod id "navi-rpg", the charms we wear ("wear") and the last item we used ("use"); this reads our
-// own two values (CoopModData::Ours) and heals our Link through the game's own Life step, as down but not out's revive
+// own two values (CoopModData::Get) and heals our Link through the game's own Life step, as down but not out's revive
 // does (CoopDbno::Body::Raising: the game's heal, a write if the step does not take it in time). Every effect only
 // ever raises life, never above the most, never on a Link at 0 (down, dead: down but not out's own rules then).
 //

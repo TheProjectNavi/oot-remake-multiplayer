@@ -75,6 +75,30 @@ std::size_t RunFrame(CoopPuppet::Guest& guest, std::uint64_t now_ms, std::size_t
     return made;
 }
 
+HoldOne::HoldOne(CoopPuppet::Guest& guest, const CoopPuppet::Call& call) : guest_(guest), at_(call.hold_one) {
+    if (at_ == 0) return;
+    if (!guest_.Read(at_, &was_, 1)) {
+        ok_ = false;
+        return;
+    }
+    if (was_ != 1) {
+        const std::uint8_t one = 1;
+        written_ = guest_.Write(at_, &one, 1);
+        ok_ = written_;
+    }
+}
+
+HoldOne::~HoldOne() {
+    if (written_) guest_.Write(at_, &was_, 1);
+}
+
+std::optional<std::uint64_t> Invoke(CoopPuppet::Guest& guest, const CoopPuppet::Call& call,
+                                    const std::function<std::optional<std::uint64_t>(const CoopPuppet::Call&)>& raw) {
+    const HoldOne hold(guest, call);
+    if (!hold.held()) return std::nullopt;
+    return raw(call);
+}
+
 void ResetForTest(Caller first) {
     Callers& c = The();
     std::lock_guard lock(c.mutex);

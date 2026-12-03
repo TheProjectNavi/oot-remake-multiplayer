@@ -641,6 +641,64 @@ TEST_CASE("boss scenes: one heart container for all, never two") {
     }
 }
 
+TEST_CASE("boss scenes: row 361: nobody is moved past the door of a boss their game has not made (Barinade)") {
+    // meeshmouse, 3 players: the host and player 2 fought Barinade, player 3's room was empty. Her placement is
+    // IsIntendedForEventAppear: in each game only the door's own Get_StoneOfWater_BossAppear makes her, and the
+    // area's move put player 3 past it.
+    constexpr std::uint8_t kBarinade = 2;
+    const std::string jabu = "InsideJabuJabuBelly";
+    // Barinade's room: centre (42.3, -110.3), radius 21, heights 97 to 118.
+    const Vec in_room{42.3f, 100.0f, -110.3f};
+    const Vec before_door{42.3f + 28.0f, 100.0f, -110.3f};  // outside the circle, inside the antechamber
+    const auto at = [&](const Vec& p, std::uint8_t self, bool event = false) { return At(p, self, event, jabu); };
+    const auto moved_log = [](const Actions& out) {
+        return std::count_if(out.log.begin(), out.log.end(), [](const std::string& l) {
+            return l.find("not moving in") != std::string::npos;
+        });
+    };
+    Director a;
+    proto::BossScene start = a.Tick(at(in_room, 1, true), Took("Dm_InsideJabu_Jabu_BossIn"), 1'000'000).send.at(0);
+    start.player_number = 1;
+
+    SUBCASE("during the intro: a joiner before the door sees the intro, and walks in itself") {
+        Director c;
+        c.Receive(start);
+        Actions out = c.Tick(at(before_door, 3), {}, 1'100'000);
+        CHECK(out.play == std::optional<std::string>("Dm_InsideJabu_Jabu_BossIn"));
+        CHECK_FALSE(out.move_to);
+        CHECK(moved_log(out) == 1);
+        CHECK_FALSE(c.Tick(at(before_door, 3), {}, 5'000'000).move_to);
+        CHECK(moved_log(c.Tick(at(before_door, 3), {}, 9'000'000)) == 0);  // said once
+    }
+    SUBCASE("in the fight: a late arrival before the door is not moved, through the door its intro is skipped") {
+        Director c;
+        c.Receive(start);
+        c.Tick(Local{}, {}, 1'100'000);  // loading elsewhere
+        proto::BossScene end = Scene(1, kBarinade, proto::BossSceneKind::intro_end, in_room, jabu);
+        c.Receive(end);
+        c.Tick(Local{}, {}, 20'000'000);
+        CHECK(c.phase(kBarinade) == Phase::fight);
+        for (std::uint64_t t = 30'000'000; t <= 45'000'000; t += 3'100'000) {
+            CHECK_FALSE(c.Tick(at(before_door, 3), {}, t).move_to);
+        }
+        // Its own door: the game makes Barinade and asks her intro, skipped as a late one.
+        Actions out = c.Tick(at(in_room, 3, true), Took("Dm_InsideJabu_Jabu_BossIn"), 50'000'000);
+        CHECK(out.skip);
+        CHECK(out.send.empty());
+    }
+    SUBCASE("a game that has her (out of the room, then back before the door) is moved in as before") {
+        Director c;
+        c.Receive(start);
+        c.Receive(Scene(1, kBarinade, proto::BossSceneKind::intro_end, in_room, jabu));
+        c.Tick(Local{}, {}, 20'000'000);
+        Local made = at(before_door, 3);
+        made.boss_made = true;
+        CHECK(c.Tick(made, {}, 30'000'000).move_to);
+        made.boss_made = false;  // read, and not there (gone or dead): no move
+        CHECK_FALSE(c.Tick(made, {}, 40'000'000).move_to);
+    }
+}
+
 TEST_CASE("boss scenes: during the intro every joiner is put at its spot, the starter never") {
     const auto* room = CoopBoss::RoomByIndex(0);
     REQUIRE(room != nullptr);

@@ -25,6 +25,10 @@
 #include "coop/protocol/messages.hpp"
 #include "world.hpp"
 
+namespace coop::protocol {
+struct JoinCheck;  // coop/protocol/mod_world.hpp (kept out of this header: its World is not the server's)
+}
+
 namespace coop::server {
 
 // The transport's own number for a connection, never reused while it lives.
@@ -33,6 +37,11 @@ using ConnectionId = std::uint32_t;
 // players of the session without a transport connection of their own; the
 // session numbers them from here (a transport id this high is refused).
 inline constexpr ConnectionId kLocalPlayerIds = 0xF000'0000u;
+
+// MOD_DATA values by mod id and key, and the most keys of one player that can wait for its send budget: every key it
+// keeps now plus every key the others still have of it (Session::on_mod_data).
+using ModDataValues = std::map<std::string, std::map<std::string, std::vector<std::uint8_t>>>;
+inline constexpr std::size_t kMaxModDataHeld = 2 * protocol::kMaxModDataMods * protocol::kMaxModDataKeysPerMod;
 
 // An IPv4 address or a range of them ("25.1.2.3", "25.0.0.0/8"), as numbers
 // with the first dotted part highest. For --allow.
@@ -63,6 +72,12 @@ bool is_same_network_ipv6(const std::array<std::uint8_t, 16>& address);
 
 // Players a server takes unless told otherwise (coop_server --max-players).
 inline constexpr std::uint8_t kDefaultMaxPlayers = 16;
+
+// (Navi) Invasion: a message from the world's invader that the server drops, because it would change the world's
+// progress or settings (flags, saves, dungeon events, switches, boss rooms, the host's settings) or could carry such a
+// message (a split-screen seat's envelope). Everything else of theirs (samples, PvP, chat, looks) is relayed as any
+// player's.
+bool invader_drops(const protocol::Message& message);
 
 struct SessionConfig {
   // The game build every player must run. Empty: the first player to join
@@ -97,10 +112,17 @@ struct SessionConfig {
   // PvP (coop_server --pvp): players hurt each other. The host may change it
   // in the session (PVP_MODE); every player gets the server's value.
   bool pvp = false;
+  // Wait for the party (docs/party-wait.md): the host's setting at its start; the host may change it in the session
+  // (PARTY_WAIT_MODE). Off by default.
+  bool party_wait = false;
   // Down but not out (coop_server --dbno; docs/protocol.md "Down but not
   // out"): a player at no hearts is downed and can be revived. On unless the
   // server or the host turns it off; every player gets the value at join.
   protocol::DbnoMode dbno{};
+  // Difficulty (coop_server --difficulty; the host's choice when it made the lobby, HosCoopHostOptions): in force
+  // from the first player on, and again whenever the session empties. The host may change it in the session
+  // (DIFFICULTY). Default: automatic, by the number of players.
+  protocol::DifficultyChoice difficulty{};
   // Guessing the join password: an address that sends max_wrong_passwords
   // wrong proofs within wrong_password_window_us is closed at connect for
   // wrong_password_block_us (counted in password_blocked). 0: no limit.
@@ -130,8 +152,21 @@ struct SessionConfig {
   // (protocol::kSameNetworkPassword) is taken from a private address only
   // (is_same_network). Off: everyone needs the join password, as before.
   bool same_network_open = false;
+  // (Navi) Invasion (Navi's INVASION.md): not empty, one player at a time may join with this second password
+  // (protocol::invader_join_password of the relay room) as the world's invader. The server drops every message of
+  // theirs that would change the world's progress (invader_drops), never makes them the host while another player is
+  // in, and never keeps the password for their rejoin. Empty: no invaders, as before.
+  std::string invader_password;
   std::uint64_t approve_wait_us = 60'000'000;
   std::size_t max_held_joins = 8;
+  // Seed gate (docs/seed-gate.md): a joiner is let in only when the randomizer seeds its HELLO names
+  // are the host's exactly (coop/protocol/mod_world.hpp join_check); any other is refused with wrong_world and what
+  // the host plays. Checked after the password, before host approval; never for the first player in (it hosts).
+  // While the host's own seed is not checked yet (its MOD_LIST has not come, or its hashes are still zero) the
+  // joiner waits, not a player, up to world_wait_us; then it is refused with world_not_ready. Off: everyone with
+  // the password joins whatever it plays (the tests that are not about mods).
+  bool seed_gate = true;
+  std::uint64_t world_wait_us = 30'000'000;
   std::uint64_t silence_timeout_us = 10'000'000;  // nothing heard from a player
   std::uint64_t ping_interval_us = 250'000;
   // A refused connection the transport has not closed this long after the
@@ -150,7 +185,18 @@ struct SessionConfig {
   std::size_t reliable_queue_max = 4096;
   // And at most this many bytes of them (a message may be up to 64 KiB): past it, dropped and counted the same way.
   std::size_t reliable_queue_bytes_max = 1u << 20;
-  std::uint32_t unreliable_per_second = 240;
+  // Row 405 (owner rc7: "the game gets desynced for a little bit then syncs back"; the server dropped 600 messages
+  // over this rate): channels 3 and 4 had ONE budget of 240 a second, under the protocol's own need. A player's
+  // stream (channel 3) alone sends up to ~430 a second: PLAYER_SAMPLE up to 71 (SamplerSettings::min_gap_us 14 ms),
+  // PLAYER_POSE 30 sends x (the body, each held piece, our Navi: up to 8 messages a send, coop_pose.cpp
+  // TakeOutgoing), PLAYER_INPUT ~60, NAVI_SAMPLE 30, rides and lifts. The objects a game owns (channel 4) send 20
+  // a second each while they change (Sync/WorldSync kSampleEveryUs/kMoveEveryUs 50 ms) and 1 a second when still:
+  // a fight or a crowded village is several hundred. Over the shared budget the server dropped whichever came next,
+  // the puppet's samples and poses included: a gap, then a catch-up jump. Now each channel has its own budget with
+  // room over that need, so objects never take the player stream's and neither is cut at the protocol's rate. The
+  // byte rate (bytes_per_second, below) stays the flood guard: a flood of messages is held there.
+  std::uint32_t unreliable_per_second = 600;          // channel 3 (player samples, poses, input)
+  std::uint32_t object_samples_per_second = 1200;     // channel 4 (object samples, world moves, platforms)
   // Report 138 (4): after the host's save load (FLAG_RESET) a guest's FLAG_SET still in flight, sent before that
   // guest's game had the reset, put its old values back (a guest's MaxLife 16 over the save's 12, a boss beaten
   // again). For this long after a reset, a guest's change to a flag the reset set is refused, unless it is the
@@ -208,6 +254,11 @@ struct SessionConfig {
   float handover_chase_m = 20.0f;
   std::uint64_t handover_hold_us = 3'000'000;
   std::uint64_t handover_cooldown_us = 5'000'000;
+  // ai-stuns: a stun on a copy (DAMAGE of 0 for a plain enemy) waits only this long after the last change, not
+  // handover_cooldown_us: the stun is the stunner's own act and is sent once, so one refused right after a turn or a
+  // chase change left the stunner's copy stunned while the owner's enemy kept attacking (geno-polish-ai). A stun
+  // cannot shuttle: a copy that shows its owner's stun never asks, so a new ask needs a new stun.
+  std::uint64_t stun_handover_cooldown_us = 1'000'000;
   // Issue 101: a game that is not the owner says its copy chases its own
   // Link (OBJECT_PRESENT flag targeting). Its game is the only one whose
   // enemy moves right, so out of a fight the object goes to that player once
@@ -283,12 +334,18 @@ struct SessionConfig {
   std::uint64_t boss_turn_us = 4'000'000;
   std::uint64_t boss_turn_quiet_us = 3'000'000;
   float boss_turn_m = 40.0f;
-  // Every enemy takes turns too (#308): the same rule, among the players near it (enemy_turn_m). OFF by default
-  // (review-geno-0119-4, owner): a plain enemy's AI chases only its owner's Link, so a turn at each attack's end
-  // walks it to the other player and back (report 138's shuttle; the turn skips the sticky/hand-back rules), where
-  // solo it keeps the Link it fights. The chase, near and sticky rules already give it to the player it fights.
-  bool enemy_turns = false;
+  // A plain enemy takes turns too (#308), among the players near it (enemy_turn_m): the same rule as a boss's, only
+  // for the kinds the hook lists with object_presence::takes_turns (the big melee kinds: Moblin, Lizalfos, Dinolfos,
+  // Stalfos, Like Like, Iron Knuckle; coop_objects_sync.h TurnsAsEnemy), so any other plain enemy keeps the player it
+  // fights. Report 138's shuttle (a turn at each attack's end walked it to the other player and back) is held by
+  // caps: at most one move per enemy per enemy_turn_gap_us (counted from its last change of owner or its fight's
+  // start), never mid-attack, only when its owner and the next player are both up and within enemy_turn_m of it
+  // (2 fit players near; solo and a lone player in range never turn), and a turn goes to the near player who owns
+  // the fewest fighting enemies, only if that player owns fewer than the owner does (balance: a pack spreads, two
+  // players with one Moblin each keep theirs). false: no plain enemy turns.
+  bool enemy_turns = true;
   float enemy_turn_m = 12.0f;
+  std::uint64_t enemy_turn_gap_us = 15'000'000;
   // ...and only right at the end of the boss's own attack (boss-turns-0119): its owner's samples say an attack
   // ran (object_state::attacking, the hook's addr::InAttackSequence: after a reaction it stays on until the
   // boss's own next attack ends) and the latest one says it ended, within boss_turn_edge_us. An owner whose
@@ -301,6 +358,14 @@ struct SessionConfig {
   // player it holds until it lets go. Capped at this long from the attack's start, so an enemy that keeps
   // saying "attacking" is not held for good. 0: off.
   std::uint64_t attack_hold_max_us = 8'000'000;
+  // Row 361 (King Dodongo rolling forever in the lava pit, 3 players): a boss whose owner's samples show a roll
+  // (anim::IsRoll) stays with an owner whose game still runs it (downed or dead; not loading, not paused, not held
+  // in a cutscene of its own, not gone) until the roll ends, for at most this long from the roll's start. Handed over
+  // mid-roll, the new owner's AI chose again from where he was (row 325's re-choice) and rolled toward its own Link,
+  // across the pit; his roll downs Links, so an owner going down mid-roll was the common way in, and with more
+  // players more often. An owner that cannot keep it (loading, paused, cutscene, gone) hands it over at once: the
+  // new owner's roll goes on to the carried target place (hook: CoopBrainState, MadeOurs::roll_on). 0: off.
+  std::uint64_t boss_roll_hold_max_us = 15'000'000;
   // Row 149 (King Dodongo rolling forever): a boss (a group's root) whose
   // owner's samples keep one animation, one action verb and one life this
   // long is stuck in that move. Its owner's game re-chooses after about 25 s
@@ -404,6 +469,8 @@ struct Stats {
   std::uint64_t repeated_hello = 0;  // HELLO from a player already in
   std::uint64_t after_refused = 0;   // packets from a connection being closed
   std::uint64_t rate_limited = 0;    // over a player's message rate, dropped
+  // Row 405: the same, by player number and message type (HostService says the biggest ones with each 100th).
+  std::map<std::pair<std::uint8_t, std::uint16_t>, std::uint64_t> rate_limited_by;
   std::uint64_t rate_deferred = 0;   // reliable ones over a player's rate, kept and handled later (in order)
   std::uint64_t relayed = 0;         // messages passed on (once per message)
   std::uint64_t reset_fenced = 0;    // a guest's flag change refused just after a host's save load (reset_fence_us)
@@ -420,6 +487,7 @@ struct Stats {
   // PvP (docs/protocol.md, "PvP"). Relayed ones count in relayed too.
   std::uint64_t pvp_hits_relayed = 0;   // PVP_HIT passed on to its victim
   std::uint64_t pvp_hits_dropped = 0;   // PVP_HIT while PvP is off, or to nobody
+  std::uint64_t party_wait_mode_refused = 0;   // PARTY_WAIT_MODE from a player who does not host
   std::uint64_t pvp_mode_refused = 0;   // PVP_MODE from a player who does not host
   // Down but not out (docs/protocol.md, "Down but not out").
   std::uint64_t dbno_mode_refused = 0;  // DBNO_MODE from a player who does not host
@@ -427,7 +495,15 @@ struct Stats {
   std::uint64_t dbno_revives_dropped = 0;  // mode off, to nobody, or to themselves
   std::uint64_t difficulty_refused = 0;  // DIFFICULTY from a player who does not host
   std::uint64_t mod_settings_refused = 0;  // MOD_SETTINGS from a player who does not host
-  std::uint64_t mod_data_refused = 0;      // MOD_DATA over a limit (too many keys, mods or sends a second)
+  std::uint64_t mod_data_relayed = 0;      // MOD_DATA kept and passed on (a change)
+  std::uint64_t mod_data_refused = 0;      // MOD_DATA over its limits: a 9th key or a 17th mod (never answered: the game keeps the same limits)
+  std::uint64_t mod_data_held = 0;         // MOD_DATA changes kept but relayed later (over the send budget)
+  std::uint64_t mod_data_held_most = 0;    // the most keys one player ever had waiting (at most kMaxModDataHeld)
+  std::uint64_t race_dropped = 0;          // race mode: world messages neither relayed nor sent
+  // Seed gate (SessionConfig::seed_gate).
+  std::uint64_t world_refused = 0;     // joiners refused: their randomizer seed is not the host's (wrong_world)
+  std::uint64_t world_waited = 0;      // joiners who waited for the host's seed check
+  std::uint64_t world_not_ready = 0;   // ... and were refused: it did not come in world_wait_us (world_not_ready)
   // The Lobby (docs/protocol.md "Lobby"): the host's kicks, bans and mutes.
   std::uint64_t lobby_done = 0;      // LOBBY_ACTIONs carried out
   std::uint64_t lobby_refused = 0;   // LOBBY_ACTION from a player who does not host
@@ -473,6 +549,11 @@ struct Stats {
   // ... that matched the same-network key from a private address instead
   // (SessionConfig::same_network_open): let in without the password.
   std::uint64_t same_network_joins = 0;
+  // (Navi) Invasion: invaders let in, invaders turned away (one was already in), and the invaders' messages dropped
+  // because they would change the world's progress (invader_drops).
+  std::uint64_t invader_joins = 0;
+  std::uint64_t invader_refused = 0;
+  std::uint64_t invader_dropped = 0;
   // JOIN_PROOFs nobody asked for: no challenge open on that connection.
   std::uint64_t stray_proof = 0;
   // A HELLO without a key share to a server with a join password (refused
@@ -513,16 +594,21 @@ struct Stats {
   std::uint64_t owner_changes = 0;      // owner set or moved (not first owner)
   std::uint64_t damage_relayed = 0;     // DAMAGE passed on to an owner
   std::uint64_t boss_to_hitter = 0;     // a boss asked over to the player who hurt it (issue 150)
+  std::uint64_t stun_to_stunner = 0;    // a plain enemy asked over to the player who stunned it (ai-stuns)
   std::uint64_t boss_to_near = 0;       // a boss asked over to the player near it (issue 150)
   std::uint64_t boss_to_grabbed = 0;    // row 232: a boss asked over to a game whose Link its summoned piece holds
+  std::uint64_t carried_to_holder = 0;  // row 306: a non-boss asked over to the game whose Link holds it
   std::uint64_t boss_turns = 0;          // a boss asked over to the next player's turn (boss_turn_us)
+  std::uint64_t keyed_dropped = 0;       // protocol 18: keyed values (components 25-28) not kept, list full
   std::uint64_t enemy_turns = 0;         // a plain enemy asked over to the next player's turn (enemy_turns)
   std::uint64_t boss_from_cutscene = 0;  // a boss asked away from an owner in a cutscene of its own
+  std::uint64_t boss_kept_mid_roll = 0;  // row 361: ticks a rolling boss stayed with an unfit owner whose game runs it
   std::uint64_t boss_kept_from_unready = 0;  // row 189: ticks a ready, unfit owner's boss was not asked to an unready game
   std::uint64_t boss_finish_kept = 0;  // row 215: hand-overs of a boss in its finish not made (asked or answered)
   std::uint64_t kept_by_logic = 0;      // row 212: a hand-over to a game whose logic did not make it, refused
   std::uint64_t back_to_logic = 0;      // row 212: asked back to a game whose logic made it
   std::uint64_t boss_to_ready = 0;       // a boss asked from a game that has not played its intro to one that has
+  std::uint64_t boss_to_finder = 0;      // row 303: a boss in its pre-battle wait asked to the player whose copy claims it
   std::uint64_t boss_stalled = 0;       // row 149: a boss held one move boss_stall_us: its fight lock freed
   std::uint64_t parts_to_root = 0;      // row 149: a fresh group member given its root's owner at the link
   std::uint64_t damage_dropped = 0;     // DAMAGE with no owner, or from it
@@ -548,6 +634,7 @@ struct Stats {
   std::uint64_t bomb_handed_on = 0;       // a bomb whose owner left went on
   std::uint64_t lifts_relayed = 0;        // LIFT_ASK / LIFT_ANSWER / LIFT_PLACE passed to the player named
   std::uint64_t lifts_dropped = 0;        // to nobody, to the sender, or from a game not sharing
+  std::uint64_t lifts_watched = 0;        // LIFT_PLACE / LIFT_ANSWER copies to a third sharing game in the scene
   std::uint64_t lifts_not_sharing = 0;    // LIFT_ASK answered not_sharing by the server
   std::uint64_t lifts_unplaced = 0;       // LIFT_ASK answered too_far: the lifter's place not known there
   std::uint64_t lifts_not_young = 0;      // LIFT_ASK answered not_young / LIFT_PLACE dropped: not a child Link
@@ -583,8 +670,9 @@ struct Stats {
   std::uint64_t dropped() const;
 };
 
-// MOD_DATA a player may send each second; more are dropped (issue 250 (1)).
-inline constexpr std::uint32_t kModDataPerSecond = 4;
+// Row 405: what rate_limited_by holds, biggest first, at most `most` of them: "player 1 PLAYER_POSE 400, player 2
+// OBJECT_SAMPLE 200" (a type with no name here by its number). Empty when nothing was dropped.
+std::string rate_limited_text(const Stats& stats, std::size_t most = 4);
 
 class Session {
  public:
@@ -619,6 +707,9 @@ class Session {
   // Addresses with recent wrong join passwords (max_wrong_passwords).
   std::size_t wrong_guess_addresses() const { return wrong_guesses_.size(); }
   std::size_t player_count() const;
+  // Row 281: the room list's tag for the host's world (coop/protocol/mod_world.hpp world_tag): its randomizer seed
+  // and settings name; empty while the host plays none or its MOD_LIST is not in yet.
+  std::string world_tag() const;
   // How much the session holds now (row 260: the host's memory line, every 30 s): each a count of entries, the
   // deferred one also in bytes. Each is bounded (its own cap); a number that only grows is the one to look at.
   struct Sizes {
@@ -647,10 +738,14 @@ class Session {
   std::string admin(std::string_view line, std::uint64_t now_us);
   // Whether players hurt each other now (config.pvp, then the host's PVP_MODE).
   bool pvp() const { return pvp_; }
+  // Whether players are told to wait for the party now (config.party_wait, then the host's PARTY_WAIT_MODE).
+  bool party_wait() const { return party_wait_; }
   // Down but not out now (config.dbno, then the host's DBNO_MODE).
   const protocol::DbnoMode& dbno() const { return dbno_; }
   // The difficulty in force now, as every player has been told (DIFFICULTY).
   protocol::Difficulty difficulty() const;
+  // The session's choice now (the room list's listing shows it: protocol/difficulty.hpp with_listed_difficulty).
+  const protocol::DifficultyChoice& difficulty_choice() const { return difficulty_; }
   // (Navi) New Game+: the hosting game's level (protocol/difficulty.hpp
   // ngplus_difficulty), on top of the difficulty in force; a change is told
   // to everyone at once. 0: none. Only the in-game host's server sets it.
@@ -666,6 +761,8 @@ class Session {
   // How many players' old passwords are kept for their rejoin (tests).
   std::size_t old_password_count() const { return old_passwords_.size(); }
   const std::string& join_password() const { return config_.join_password; }
+  // (Navi) The invader's player number now; 0: none (or still waiting for the host's approval).
+  std::uint8_t invader_number() const;
   // Flags in the server's table.
   std::size_t flag_count() const { return flags_.size(); }
   // Connections from `address` still waiting for HELLO.
@@ -686,7 +783,9 @@ class Session {
   // awaiting_proof: HELLO came, JOIN_CHALLENGE sent, JOIN_PROOF not yet.
   // held: the proof was right and the host has not let it in yet
   // (SessionConfig::approve_joins); not a player, nothing is relayed to it.
-  enum class State : std::uint8_t { awaiting_hello, awaiting_proof, held, joined, closing };
+  // world_wait: the proof was right, and the seed gate waits for the host's seed check (SessionConfig::seed_gate);
+  // not a player, nothing is relayed to it.
+  enum class State : std::uint8_t { awaiting_hello, awaiting_proof, held, joined, closing, world_wait };
 
   struct Connection {
     State state = State::awaiting_hello;
@@ -707,6 +806,7 @@ class Session {
     std::deque<Deferred> deferred;
     std::size_t deferred_bytes = 0;  // the raw_bytes of deferred, all told
     double unreliable_budget = 0;
+    double object_budget = 0;  // row 405: channel 4's own (object_samples_per_second)
     double voice_budget = 0;
     // Proximity voice: the speakers this player hears now, by number, and
     // when each one's last frame was passed on (voice_max_speakers).
@@ -719,6 +819,10 @@ class Session {
     // While held: its knock (JOIN_KNOCK) and since when it waits.
     std::uint32_t knock = 0;
     std::uint64_t held_at = 0;
+    // While world_wait (the HELLO in pending_hello, the key in player_key): since when it waits, and whether the host
+    // let it in already (admit's `approved`).
+    std::uint64_t world_wait_at = 0;
+    bool world_approved = false;
     protocol::JoinNonce nonce{};
     // While awaiting_proof: the HELLO and JOIN_CHALLENGE packets as on the
     // wire and our key pair, for the traffic keys.
@@ -732,6 +836,8 @@ class Session {
     // Once joined: the join password its game proved (the session's, or an old
     // one on a rejoin): what that game tries again when it drops.
     std::string proved_password;
+    // (Navi) It joined with the invader password (SessionConfig::invader_password).
+    bool invader = false;
     std::uint8_t number = 0;  // 1 to max_players once joined
     // When it joined, in order (Session::joins_): the host passes to the
     // earliest joiner still in (a number can be a newer player's, freed).
@@ -739,11 +845,17 @@ class Session {
     std::string nickname;
     // Its last MOD_LIST, with its number (docs/protocol.md, "Mods").
     std::optional<protocol::ModList> mods;
-    // Its MOD_DATA values, the newest per mod and key, with its number (docs/protocol.md, "Mod data").
-    std::vector<protocol::ModData> mod_data;
-    // MOD_DATA taken in the current second (at most kModDataPerSecond).
-    std::uint64_t mod_data_window_us = 0;
-    std::uint32_t mod_data_in_window = 0;
+    // Its MOD_DATA values (protocol 18, issue 250), by mod id and key; forgotten with the connection. And its send
+    // budget: the theoretical arrival time of its next MOD_DATA (a burst of kModDataSendsPerSecond, then one each
+    // 1/kModDataSendsPerSecond of a second). A change over the budget is kept all the same and its key waits in
+    // mod_data_held (mod id, key; first come, first served) until the budget lets it go: the others then get the value
+    // it has by then, so a bunch of sends after a stall is never lost (the game marks a sent value as the server's and
+    // does not resend it). mod_data_shown is what the others have; mod_data_held is exactly the keys whose kept value
+    // is not the shown one, so it is never more than the keys of both (kMaxModDataHeld).
+    ModDataValues mod_data;
+    ModDataValues mod_data_shown;
+    std::uint64_t mod_data_due_us = 0;
+    std::deque<std::pair<std::string, std::string>> mod_data_held;
     // The scene the player is in, from its latest OBJECT_PRESENT or
     // PLAYER_SAMPLE scene; empty while not known.
     std::string scene;
@@ -888,6 +1000,10 @@ class Session {
     std::string hold_key;
     std::uint64_t hold_since = 0;
     bool stalled = false;
+    // Row 361 (boss_roll_hold_max_us): since when its owner's samples show a roll (anim::IsRoll); 0: none. And
+    // whether this roll's hold was logged.
+    std::uint64_t roll_since = 0;
+    bool roll_hold_said = false;
     // Boss turns (boss_turn_us): when its current fight began; 0: not in one.
     std::uint64_t fight_began = 0;
     // Boss turns, the attack edge (boss_turn_edge_us): as of its owner's latest sample of this epoch.
@@ -958,13 +1074,25 @@ class Session {
                          protocol::Message& message, std::uint64_t now_us);
   void on_damage(ConnectionId id, Connection& c, protocol::Damage& d, std::uint64_t now_us);
   void on_pvp_mode(ConnectionId id, Connection& c, const protocol::PvpMode& m);
+  void on_party_wait_mode(ConnectionId id, Connection& c, const protocol::PartyWaitMode& m);
   void on_difficulty(ConnectionId id, Connection& c, const protocol::Difficulty& m);
   // After a join or a leave: the automatic scaler's new values, to everyone
   // but `except` (the joiner, told already; the leaver). Nothing when the
   // values in force are the ones told before, as with the host's own choice.
   void tell_difficulty_change(ConnectionId except);
-  void on_mods(ConnectionId id, Connection& c, protocol::Message& message);
-  void on_mod_data(ConnectionId id, Connection& c, protocol::Message& message);
+  // SessionConfig::difficulty with its custom values kept within the sliders' ends.
+  protocol::DifficultyChoice lobby_difficulty() const;
+  void on_mods(ConnectionId id, Connection& c, protocol::Message& message, std::uint64_t now_us);
+  // Seed gate (SessionConfig::seed_gate): the gate for a joiner against the host now; what REFUSED wrong_world says of
+  // the host; the joiners who wait for the host's seed check, admitted or refused again (after the host's MOD_LIST,
+  // a host change or a tick).
+  protocol::JoinCheck world_check(const protocol::Hello& hello) const;
+  protocol::JoinWorld host_world(protocol::WorldMismatch mismatch) const;
+  void recheck_world_waits(std::uint64_t now_us);
+  void on_mod_data(ConnectionId id, Connection& c, protocol::ModData& data, std::uint64_t now_us);
+  bool take_mod_data_slot(Connection& c, std::uint64_t now_us);
+  void relay_mod_data(ConnectionId id, Connection& c, const std::string& mod_id, const std::string& key);
+  void run_held_mod_data(std::uint64_t now_us);
   // The Lobby: the host's kick, ban and mutes (docs/protocol.md "Lobby").
   void on_lobby(ConnectionId id, const protocol::LobbyAction& a, std::uint64_t now_us);
   // A kick, ban or mute on player a.target, by the host (`actor`: its connection, which may not be its own target)
@@ -1050,6 +1178,9 @@ class Session {
                     std::uint64_t now_us, std::string why);
   // Row 215: a boss root whose owner's last state says it is at life 0 or plays its death (anim::IsDeath).
   static bool boss_finishing(const Object& o);
+  // Row 303: a boss whose owner's last state plays its wait before the fight (anim::IsPreBattle: Gohma's
+  // 'Pre_Battle_*' on the ceiling, her 'Sleep'), at a life above 0.
+  static bool pre_battle(const Object& o);
   // Row 215: no boss changes owner in its finish (at life 0 or in its death): the game that runs the finish keeps
   // it to the end, whatever rule asks (hitter, turns, near, chase, unfit owner, unready). True: `o` (a boss or a
   // boss's part) stays. A part may still go to its boss's own owner (the group together). Only an owner that
@@ -1113,6 +1244,10 @@ class Session {
   bool place_known_near(const Connection& c, const std::string& scene,
                         std::uint64_t now_us) const;
   bool unfit_owner(const Connection& c, std::uint64_t now_us) const;
+  // Row 361: a rolling boss (anim::IsRoll in its owner's samples) stays with an unfit owner whose game still runs
+  // the roll (not loading, not paused, not in a cutscene of its own: owner_cut), up to boss_roll_hold_max_us from the
+  // roll's start; logs the hold once a roll.
+  bool keeps_roll(Object& o, const Connection& owner, bool owner_cut, std::uint64_t now_us);
   // The same for the owner of a boss or of an enemy in its fight, sooner (fight_owner_dead_us, fight_owner_paused_us).
   // Row 222 (option C): a boss group's root that a game says is a battle manager (object_presence::battle_manager:
   // Twinrova's KotakeKoumeBattleManager), with no root of its own. It changes owner only when its owner is
@@ -1121,6 +1256,9 @@ class Session {
   // Row 232: a game whose own Link a summoned piece of this boss holds (object_presence::grabbed_here) while its
   // owner's game is not held: the boss's AI answers that grab only there. None while its owner is held too.
   std::optional<ConnectionId> grab_owner(const Object& o, ConnectionId owner, std::uint64_t now_us) const;
+  // Row 306: a game whose own Link holds this non-boss object (object_presence::grabbed_here on it: a carried Cucco
+  // or child Ruto) while its owner's does not. None while its owner holds it too.
+  std::optional<ConnectionId> carry_owner(const Object& o, ConnectionId owner) const;
   bool unfit_fight_owner(const Connection& c, std::uint64_t now_us) const;
   // A boss's owner in a cutscene of its own for fight_owner_cutscene_us while the boss plays none of its own, is in
   // no attack, holds no Link of that game and has held one move that long (its AI stands in that event).
@@ -1131,6 +1269,8 @@ class Session {
   bool owner_hit_lately(const Object& o, std::uint64_t now_us) const;
   // attack_hold_max_us: its owner's attack runs (never moved but by a turn or an unfit owner).
   bool mid_attack(const Object& o, std::uint64_t now_us) const;
+  // ai-turns: how many plain enemies in a fight this game owns (a turn goes to the near player with the fewest).
+  std::size_t fighting_enemies(ConnectionId owner, std::uint64_t now_us) const;
   // Boss turns (boss_turn_us): the player whose turn it is now, if a boss
   // root in its fight is due for one at a calm moment.
   std::optional<ConnectionId> next_turn(Object& o, ConnectionId owner, std::uint64_t now_us);
@@ -1159,9 +1299,11 @@ class Session {
                      std::uint8_t channel, const protocol::Message& m);
   std::optional<ConnectionId> connection_of(std::uint8_t number) const;
   bool within_rate(Connection& c, std::uint8_t channel, std::size_t bytes, std::uint64_t now_us);
+  void count_rate_limited(const Connection& c, const protocol::Message& message);  // row 405: stats_.rate_limited(_by)
   // why: more for the server's log (which version is older), or empty.
   void refuse(ConnectionId id, Connection& c, protocol::RefuseReason reason,
-              std::uint64_t now_us, const std::string& why = {});
+              std::uint64_t now_us, const std::string& why = {},
+              std::optional<protocol::JoinWorld> world = std::nullopt);
   // `why` goes into the log line: every drop says its reason.
   void remove_player(ConnectionId id, protocol::LeaveReason reason, std::uint64_t now_us,
                      const std::string& why = {});
@@ -1169,6 +1311,7 @@ class Session {
   std::uint8_t free_number(std::uint8_t preferred = 0) const;
   std::uint8_t max_players() const;  // config_.max_players, 1 to kMaxPlayers
 
+  bool race_held(const protocol::Message& m);  // race mode drops it (counted)
   void send(ConnectionId to, std::uint8_t channel, const protocol::Message& m);
   void send_to_others(ConnectionId except, std::uint8_t channel,
                       const protocol::Message& m);
@@ -1209,6 +1352,9 @@ class Session {
   // the session empties. `pvp_set_by_` is PVP_MODE's set_by (0: the server).
   bool pvp_ = false;
   std::uint8_t pvp_set_by_ = 0;
+  // Wait for the party now, as pvp_ (docs/party-wait.md).
+  bool party_wait_ = false;
+  std::uint8_t party_wait_set_by_ = 0;
   // Down but not out now: config_.dbno until the host changes it; back to
   // it when the session empties.
   protocol::DbnoMode dbno_;
@@ -1221,10 +1367,9 @@ class Session {
   // told, so its game gets their beaten sets (G2, #241). Forgotten when the host loads a save and when the session
   // empties.
   std::map<std::pair<std::uint8_t, std::string>, protocol::BossScene> boss_beaten_;
-  // Difficulty (protocol/difficulty.hpp): automatic, by the number of
-  // players, until the host chooses; the host's choice then stays whoever
-  // joins or leaves, a new host included. Automatic again when the session
-  // empties. `difficulty_set_by_` is DIFFICULTY's set_by; `difficulty_told_`
+  // Difficulty (protocol/difficulty.hpp): the lobby's (SessionConfig::difficulty, automatic by default) until the
+  // host chooses; the host's choice then stays whoever joins or leaves, a new host included. The lobby's again
+  // when the session empties (lobby_difficulty). `difficulty_set_by_` is DIFFICULTY's set_by; `difficulty_told_`
   // the values the players in the session were last told.
   protocol::DifficultyChoice difficulty_;
   std::uint8_t difficulty_set_by_ = 0;
@@ -1234,6 +1379,7 @@ class Session {
   // host leaves until the new host sends its own; forgotten when the session
   // empties.
   std::optional<protocol::ModSettings> mod_settings_;
+  bool race_ = false;  // race mode (coop/protocol/race.hpp): on until the session empties
   // Every shared flag value the host has sent, by key. Kept when
   // the host leaves; forgotten when the session empties.
   std::map<protocol::FlagKey, protocol::FlagEntry> flags_;

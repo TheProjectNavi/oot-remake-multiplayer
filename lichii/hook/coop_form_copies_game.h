@@ -1,0 +1,58 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// Enemy forms in co-op (row 342 P3), the game's side. The rules are in coop_form_copies.h; this file hands them the
+// game and the session:
+// - our form (coop_enemy_forms_game.cpp tells SetOurs each frame and OurMoveTaken for each move the game took) is
+//   sent as PLAYER_FORM and FORM_MOVES (Frame, present thread, only in a session);
+// - the others' messages (OnEvent, network thread) become copies: Frame asks the copy director for each wanted
+//   CoopFormCopy_<X> at that player's sampled place (CoopSpawn::Director::SetFormCopies, the game's own create);
+// - the caller (calc thread, CoopCallerOrders::kFormCopies) holds each live copy in its fight brain verb
+//   (CoopEnemyFormsGame::kDrivenBrainVerb, as our own form) until its own AI names a node, asks it the sender's
+//   moves through the game's request action verb with that node (as boss copies), sets every rigid body of it to
+//   layer mask 0 by the game's own setter (it pushes nobody: coop_form_copies.h Body) and so puts it on the player's
+//   sampled place every frame through the game's physics-aware setter (it has no world contact of its own);
+// - the action and brain verb wraps (hookshot, any game thread): a copy's own AI's asks are answered as taken (its
+//   node learnt), its own brain changes refused; the world's (fall, land, hit reactions, death) stay the game's;
+// - the puppet glue (coop_fairy.cpp Publish) hides the Link copy of every player whose form copy is live.
+// Forms off (LICHII_COOP_ENEMY_FORMS=0), no session, or a pack without the copy: nothing is sent or made.
+#pragma once
+
+#include <cstdint>
+#include <optional>
+#include <set>
+#include <string>
+#include <string_view>
+
+#include "coop/protocol/messages.hpp"
+#include "coop_boss_native.h"
+
+namespace coop::host {
+class Session;
+}
+namespace coop::net {
+struct Event;
+}
+
+namespace CoopFormCopiesGame {
+
+
+// coop_enemy_forms_game.cpp, present thread, each frame: our form now (on: its Session's epoch and enemy kind).
+void SetOurs(bool on, std::uint64_t epoch, std::string_view kind);
+// coop_enemy_forms_game.cpp, calc thread: a move our form's game took (the request action verb answered taken).
+void OurMoveTaken(const coop::protocol::BossAction& action);
+
+// Network thread (coop_hook.cpp's event loop).
+void OnEvent(const coop::net::Event& event);
+// Present thread, each frame, before the puppets are planned. session null: not connected.
+void Frame(std::uint64_t main_base, const std::optional<std::string>& scene, coop::host::Session* session,
+           std::uint64_t server_now_us);
+// Present thread (coop_fairy.cpp Publish): the players whose Link copy is hidden (their form's copy is live).
+std::set<std::uint8_t> HideLinkOf();
+
+// The wraps (any game thread).
+bool IsCopy(std::uint64_t bsa) noexcept;
+bool OnBrainVerb(std::uint64_t bsa, bool own, std::int32_t now) noexcept;  // (as CoopEnemyFormsGame::OnBrainVerb)
+bool OnRequest(std::uint64_t bsa, const CoopBossNative::Request& request, bool own, std::uint64_t* answer,
+               std::optional<std::int32_t> brain);  // (as CoopEnemyFormsGame::OnRequest)
+
+}  // namespace CoopFormCopiesGame

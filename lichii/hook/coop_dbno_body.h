@@ -55,7 +55,8 @@
 //   up). The others see it through the existing paths: Link puppets copy his
 //   bones (coop_pose.h), Character Select puppets play the AS command, frame
 //   and rate PLAYER_SAMPLE reads from slot 0 (rate 0: held there too). A
-//   child keeps the crawl's own clips: nothing is played on a child.
+//   child keeps the crawl's own clips; once the game's crawl ended (or could
+//   not start) in a down, its lying wait is played on him (kChildLyingPose).
 //   Riding (adult only: slot 0's command a horse one): no crawl is asked and
 //   nothing skipped while our Link is on a horse (the game's ride goes on,
 //   shielded and unseen); the round starts once he is off it.
@@ -91,7 +92,7 @@
 //   it is perceived) or attack a talking player mid-event, which the game never
 //   does to its own Link in an event. Out again when the bit clears.
 // - Heal. The revive's life goes in through the game's own Life step (patch
-//   0007) as a negative sum, the game's heal (as LifeWrite::heal for bosses);
+//   0007) as a negative sum, written as life by the hook (HealInStep; as LifeWrite::heal for bosses);
 //   written directly only when the step has not taken it in kHealWaitUs.
 //
 // The crawl needs Hookshot's action verb wrap (patch 0013) to learn our
@@ -123,6 +124,40 @@ inline constexpr std::uint64_t kInvincibleNoReaction = 0x8d75e0;  // main+, (lif
 inline constexpr std::uint64_t kInvincibleList = 0xb34800;  // main+, the same for the other list (not used: the test's check)
 inline constexpr std::uint64_t kEmitterSwitch = 0x1278e0;  // main+, (emitter + 0x20, &key, enable)
 inline constexpr std::uint64_t kAsSlotRate = 0xd4;         // an AS slot's rate (f32), as PLAYER_SAMPLE reads it
+// Issue 337: our Link's "do action" (what the game's A press would do now). main+0x203b70 writes it each
+// frame from the attention target's ActionType (only in some verbs: Walk and Wait yes, the damage verb 134
+// no); the crawl's enter (ExecutePlayerCrawl, main+0x27d2bf0) fails at once unless it is Crawl.
+inline constexpr std::uint64_t kActorComponents = 0x270;
+inline constexpr std::uint64_t kComponentWork = 0x358;    // [actor+0x270]+0x358, the player's work object
+inline constexpr std::uint64_t kWorkDoAction = 0x1850;    // u32
+inline constexpr std::uint32_t kDoActionCrawl = 14;       // (= the attention ActionType Crawl)
+// downed-fp-adult: the game's own 'Crawl' camera. ExecutePlayerCameraSwitcher (update main+0x27bf960, slot 30 of its
+// vtable; name getter main+0x27c0900) reads its AI owner's camera state, [[owner+0x270]+0x360]+0x7d0 (u64), and at
+// main+0x27bfba8 picks its camera type 4 = its 'Crawl' output (the child's low crawl view; one GameParameter preset
+// for both ages) while bit 20 is set (after bits 12, 29 and 19, which win). A downed adult runs no crawl, so the game
+// never sets it for him: StepPose sets it while he is held lying and clears it again when he is not.
+// crawl-cam-child: nor for a downed child in open ground (owner's 0.12.0 / rc17 play: no low view while he crawls or
+// lies). No store of bit 20 to +0x7d0/+0x7d2 is near any of the Player's crawl nodes (crawl-44-8), so the game's own
+// crawl does not set it; the child's crawlspace view comes from elsewhere. So StepPose sets it for a downed child too,
+// while our Crawl is taken (crawling or laid down); off while spectating, carried (an event) or up.
+// crawl-44-8: the owner is the PlayerCamera actor (romfs Pack/Actor/PlayerCamera), NOT our Link. Component slot 0x360
+// is read only by the ExecutePlayerCamera* AI nodes (main+0x279eac8..0x27c0870, every one of them) and by camera
+// code that reaches the camera through an actor link (main+0xb913e0); the Player's own nodes use slot 0x358
+// (ExecutePlayerCrawl main+0x27d2c20), and the owner's rc17f log read our Link's slot 0x360 as 0. So the bit is set
+// on the PlayerCamera's component, found on the actor list by name.
+inline constexpr std::uint64_t kComponentState = 0x360;   // [camera+0x270]+0x360, the PlayerCamera's state component
+inline constexpr std::uint64_t kStateFlags = 0x7d0;       // its u64 flags (the camera's +2000)
+inline constexpr std::uint32_t kCrawlCameraBit = 1u << 20;  // camera type 4, 'Crawl'
+inline constexpr std::string_view kCameraActor = "PlayerCamera";  // the actor's name (actor+0x260 -> C string)
+// The live actor list, as coop_objects.cpp / coop_drops.cpp walk it (docs/objects.md): [main+kActorManagerPtr]
+// +0x118 -> lists; head = lists+0x670; node = [node] until head; a node's actor is [node+0x10] (its node at +0x538).
+inline constexpr std::uint64_t kManagerLists = 0x118;
+inline constexpr std::uint64_t kListHead = 0x670;
+inline constexpr std::uint64_t kNodeOwner = 0x10;
+inline constexpr std::uint64_t kActorNode = 0x538;
+inline constexpr std::uint64_t kActorNameText = 0x260;
+inline constexpr std::size_t kMaxActorWalk = 8192;
+inline constexpr int kCameraFindFrames = 60;  // a missing PlayerCamera is looked up again at most this often
 // Our key for both (the game keys each by a name's hash; any value no game name has).
 inline constexpr std::uint32_t kOurKey = 0xC0DB0D01u;
 // Our block in guest memory: the action request, the key, the AS play
@@ -132,7 +167,20 @@ inline constexpr std::size_t kBlockPlay = kBlockKey + 8;
 inline constexpr std::size_t kPlaySize = 0x30;
 inline constexpr std::size_t kBlockText = kBlockPlay + kPlaySize;
 inline constexpr std::size_t kTextSize = 0x20;
-inline constexpr std::size_t kBlockSize = kBlockText + kTextSize;
+inline constexpr std::size_t kBlockDir = kBlockText + kTextSize;  // f32 x3: our steer's direction (patch 0056)
+inline constexpr std::size_t kBlockSize = kBlockDir + 0x10;
+// Rows 44 + 337 (patch 0056): the game's move + body turn along a direction, (work, &dir, speed s0), and its mover's
+// wanted move alone (the same args; speed 0 = a stop). c_266.cpp f_7102e78250, c_053.cpp f_71009352f0.
+inline constexpr std::uint64_t kMoveTurn = 0x2e78250;
+inline constexpr std::uint64_t kMoverSet = 0x9352f0;
+// downed-ledge-0122: the game's own "the world moves Link" checks, (actor[, 0]) -> bool in w0 bit 0. Its next-verb
+// judgment main+0x7fb090 (c_046.cpp f_71007fb090, asked by Player.scheduler.wait / walk / fall ...) asks them in
+// this order and answers Swim (84) / Fall (33) / Slide (35) (L_71007fb23c -> L_71007fb4d4 / 4dc / 4e4). x0 is the
+// Player actor itself (each reads [x0+0x270]+0x358, the work object). Reads only, but for the Fall check's own
+// bit 0x8000 in work+0x1c34 (the write the game makes on each such ask).
+inline constexpr std::uint64_t kWantsSwim = 0x7f5390;   // c_045.cpp f_71007f5390
+inline constexpr std::uint64_t kWantsFall = 0x7f76b0;   // c_046.cpp f_71007f76b0
+inline constexpr std::uint64_t kWantsSlide = 0x7f7c80;  // c_046.cpp f_71007f7c80 (x1 = 0, as the judgment)
 }  // namespace addr
 
 // Player action verbs (Player.scheduler.*.module.ainb, ExecuteBSASetActionVerb).
@@ -171,9 +219,30 @@ inline constexpr std::array<std::int32_t, 10> kPassVerbs{verb::kFall,     verb::
 constexpr std::int32_t DownVerb(bool /*adult*/) { return verb::kCrawl; }
 constexpr std::int32_t UpVerb(bool lying_pose) { return lying_pose ? verb::kLDamageStandUp : verb::kWait; }
 constexpr const char* VerbName(std::int32_t v) {
-    return v == verb::kCrawl ? "Crawl" : v == verb::kLDamageStandUp ? "LDamageStandUp" : "Wait";
+    return v == verb::kCrawl            ? "Crawl"
+           : v == verb::kLDamageStandUp ? "LDamageStandUp"
+           : v == verb::kSwim           ? "Swim"
+           : v == verb::kFall           ? "Fall"
+           : v == verb::kSlide          ? "Slide"
+                                        : "Wait";
 }
-// The adult's lying pose: the game's own AS command, held at frame 0.
+// downed-ledge-0122: the game's own checks for a move of the world (addr::kWantsSwim ...), in the order of its
+// next-verb judgment, each with the verb it answers. Player.scheduler.crawl's selector (SelectorPlayerSchedulerCrawl,
+// c_248.cpp f_7102b34290) never asks that judgment (its children: Crawl, Wait, Walk, LockOnWait, LockOnMove, nothing
+// else): in the game a crawl is inside a tunnel, its walls the only edge. So a downed Link in our Crawl over a ledge or
+// in deep water was never asked Fall or Swim; we ask them for him, the way the game's own Walk / Wait would.
+struct WorldCheck {
+    std::uint64_t function;  // main+
+    std::int32_t verb;
+};
+inline constexpr std::array<WorldCheck, 3> kWorldChecks{WorldCheck{addr::kWantsSwim, verb::kSwim},
+                                                        WorldCheck{addr::kWantsFall, verb::kFall},
+                                                        WorldCheck{addr::kWantsSlide, verb::kSlide}};
+// The adult's lying pose: the game's own AS command, held at frame 0. Every leaf of its tree
+// (Damage_Down_{F,B,L,R,Half}_StandUp, per weapon and slope) has Link lying at frame 0 (the clips'
+// base frame in Player_Adult_01_Animation: Skl_Root turned 90 degrees, 0.15-0.4 m up; standing is
+// about 0.85 m). It is played with no fade-in (CoopPuppet::addr::FadeInFrames): at rate 0 the
+// game's default fade from the pose before never finishes, and the adult knelt half way (rc17j).
 inline constexpr std::string_view kLyingPose = "DamageLStand";
 inline constexpr float kHeldRate = 0.0f;
 inline constexpr float kPlayRate = 1.0f;
@@ -195,7 +264,96 @@ struct AsSlot {
     float frame = 0.0f;
     float rate = 1.0f;
 };
+// The actor's AS controller ([[[actor+0x270]+0x40]+0x18]+0x18, CoopPuppet::addr::kControllerPath), or 0: the x0 of
+// the game's slot play main+0x2028f0 (patch 0059) for that actor.
+std::uint64_t ReadAsController(CoopPuppet::Guest& guest, std::uint64_t actor);
 std::optional<AsSlot> ReadSlot0(CoopPuppet::Guest& guest, std::uint64_t actor);
+// Issue 337: the actor's do action (addr::kWorkDoAction), or nothing (no actor, no work object).
+std::optional<std::uint32_t> ReadDoAction(CoopPuppet::Guest& guest, std::uint64_t actor);
+// Issue 337 (no offer at KokiriForest_Child FrontDekuTree, and in VolvagiaStage while Link was in LockOnWait):
+// the do action is the ActionType of the receiver's pick, main+0x206d80(receiver, 0, -1, -1) (c_011.cpp:35500):
+// the receiver ([actor+0x270]+0x158) keeps its targets as a sorted list ([recv+0x30] -> entry pointers, entry[0]
+// -> the target record: u16 +0x20 bit 0 = valid, u32 +0x34 = ActionType); the pick walks the range from index
+// [recv+0x38] up to the first of [recv+0x3c], [recv+0x40..0x60] that is set (else the count [recv+0x28]) and
+// takes the first record whose ActionType is not 0. Read when the game offered no Crawl, so a run says whether
+// our CrawlAnchor (ActionType 14) was in that range and what came before it. Not read in mode 2 (u32 +0x108).
+namespace attn {
+inline constexpr std::uint64_t kComponentReceiver = 0x158;
+inline constexpr std::uint64_t kCount = 0x28, kList = 0x30, kStart = 0x38, kEnd = 0x3c, kEndMore = 0x40;
+inline constexpr std::size_t kEndMoreSlots = 9;  // +0x40 .. +0x60
+inline constexpr std::uint64_t kMode = 0x108;
+inline constexpr std::uint64_t kRecordFlags = 0x20, kRecordActionType = 0x34;
+inline constexpr std::size_t kMaxEntries = 16;
+}  // namespace attn
+struct AttentionRange {
+    std::int32_t count = 0, start = -1, end = -1;
+    std::uint32_t mode = 0;
+    std::vector<std::int64_t> types;  // each entry's ActionType from 0 (-1: no record / not valid), at most kMaxEntries
+};
+std::optional<AttentionRange> ReadAttention(CoopPuppet::Guest& guest, std::uint64_t actor);
+// Row 337 root fix (patch 0051, hos_coop_attention_pick.h): the receiver's list entry the pick answers for our downed
+// child: the first in the whole list [0, count) (not only category 0) whose entry -> record is valid (+0x20 bit 0) and whose
+// ActionType is Crawl (14): our CrawlAnchor's (or a crawlspace mouth's, the same crawl). Nothing when there is none
+// (the game's own pick then runs). At most kPickEntries entries are read.
+inline constexpr std::int32_t kPickEntries = 64;
+using GuestRead = std::function<bool(std::uint64_t address, void* out, std::size_t size)>;
+std::optional<std::uint64_t> CrawlEntry(const GuestRead& read, std::uint64_t receiver);
+// One line: "mode M, N targets, pick range [S, E): i:type ...", our anchor's type (14) marked.
+std::string DescribeAttention(const AttentionRange& r);
+// Issue 337: whether an AS command of our child Link's is one of the game's
+// own crawl: Crouch / CrouchLockOnMove / CrouchLockOnMoveEnd, the three
+// commands of AS/Player_Child.root.asb that play the Tunnel_* clips. A Crawl
+// verb "taken" by the BSA is only the crawl when slot 0 shows one of these.
+bool CrawlCommand(std::string_view as_command);
+// Issue 337, part 2: the three by name. kCrawlMove lies him down and moves him (Tunnel_St, Tunnel_Move_F),
+// kCrawlEnd gets him up (Tunnel_Ed, Tunnel_Ed_B), kChildLyingPose is the lying wait (Tunnel_Wait).
+// The game's crawl ends by itself as soon as there is room to stand up (ExecutePlayerCrawl's state 4 leaves on
+// main+0x301ac50, a shape cast of his standing body): in a tunnel never, in open ground at once. A downed child
+// then stood for the rest of the down. So once the game's crawl ran and ended in a down (or could not start:
+// no offer in kOfferWaitReads frames, or kMaxFalseStarts false starts), the child is laid down the way the
+// adult is: our Crawl holds the slot and the game's own kChildLyingPose is played on his AS slot 0 through
+// the game's play call (at kPlayRate: the clip is the game's lying wait), played again whenever slot 0 shows
+// anything else. The crawl's own get-up (kCrawlEnd) is left to finish first: its node waits for that clip's end.
+inline constexpr std::string_view kChildLyingPose = "Crouch";
+inline constexpr std::string_view kCrawlMove = "CrouchLockOnMove";
+inline constexpr std::string_view kCrawlEnd = "CrouchLockOnMoveEnd";
+
+// Issue 337: the game enters its crawl from a CrawlAnchor's attention (the
+// actor at each crawlspace mouth: AttentionSender ClientParam "Crawl",
+// ActionType Crawl, child only by Sequence_IsChildhood). The verb alone is
+// taken by the BSA but does not crawl. So a downed child gets the game's own
+// CrawlAnchor, made by the copy director (coop_spawn.h, a real actor, never
+// sent), kAnchorAhead in front of him and facing him, the way a mouth's
+// anchor faces an arriving Link (the scenes' anchors: +Z out of the tunnel).
+// Moved with him each frame; deleted when he is up, in an event, or adult
+// (an adult has no crawl: the anchor's check is childhood only).
+inline constexpr std::string_view kAnchorActor = "CrawlAnchor";
+inline constexpr float kAnchorAhead = 0.3f;
+// The copy director's key: kAnchorKey + the down's number (a key it made once
+// is never made anew), remade after it went by itself (a scene load) up to
+// kAnchorRemakes times.
+inline constexpr std::uint64_t kAnchorKey = 0x337c0000'00000000ull;
+inline constexpr std::uint8_t kAnchorRemakes = 8;
+struct AnchorSpot {
+    std::array<float, 3> position{};
+    CoopPuppet::Mat3 rotation{1, 0, 0, 0, 1, 0, 0, 0, 1};  // rows, a turn about Y only
+    std::uint32_t down = 0;  // SetAnchor numbers each new one (none before it)
+    bool operator==(const AnchorSpot&) const = default;
+};
+// Where the anchor goes for our Link at `link` turned by `rows` (his actor's
+// rotation rows; +Z is his front), or nothing when no anchor is wanted.
+std::optional<AnchorSpot> AnchorFor(bool lying, bool event, bool adult, const std::array<float, 3>& link,
+                                    const CoopPuppet::Mat3& rows);
+// The frame sets it, the copy director's feeder (coop_spawn) reads it.
+void SetAnchor(std::optional<AnchorSpot> spot);
+std::optional<AnchorSpot> Anchor();
+// Issue 337: the copy director (coop_spawn, at "is actor") says the anchor of down `down` is a live actor. The
+// game reads a Crawl ask against the CrawlAnchor's attention, so a child's Crawl is asked only once the anchor of
+// this down is live (asked before it, verb 234 was taken and slot 0 stayed DamageS: run crawl-337-2-r2).
+void AnchorLive(std::uint32_t down);
+// The anchor of the current down is a live actor (a down with no anchor wanted: false). A child's Crawl waits
+// only while an anchor is wanted and not live (no anchor wanted, e.g. no rotation read: asked as before).
+bool AnchorReady();
 constexpr bool Passes(std::int32_t v) {
     for (const std::int32_t p : kPassVerbs) {
         if (p == v) {
@@ -205,9 +363,11 @@ constexpr bool Passes(std::int32_t v) {
     return false;
 }
 
-// A raise of our Link's life (a revive, a respawn) for the Life step: the
-// step takes it as a negative sum; the frame writes it directly when the step
-// has not within kHealWaitUs (it skips frames with no life value).
+// A raise of our Link's life (a revive, a respawn) for the Life step: given
+// as a negative sum, which the hook writes to the life itself (the game clamps
+// a negative sum to 0: CoopActorEvents::HealInStep, review-b212-2); the frame
+// writes it directly when the step has not within kHealWaitUs (it skips frames
+// with no life value).
 inline constexpr std::uint64_t kHealWaitUs = 250'000;
 
 constexpr std::int32_t Raised(std::int32_t life, std::int32_t sum, std::int32_t to) {
@@ -238,6 +398,7 @@ public:
         bool lying = false;          // downed (or spectating): crawl, shielded, unseen
         bool event = false;          // our Link in an event: the event drives it
         bool adult = false;          // our Link is Player_Adult (the same Crawl, laid down by kLyingPose)
+        bool spectating = false;     // bled out, the camera watches a player still up (lying stays on): no Crawl view
         std::uint64_t actor = 0;     // our Link (the AS pose; 0: none)
         std::uint64_t bsa = 0;       // our Link's BSA component (0: none)
         std::uint64_t life = 0;      // our Link's Life component (0: none)
@@ -286,15 +447,206 @@ public:
         std::uint64_t poses = 0;       // kLyingPose played held on our adult Link (again: the game played another)
         std::uint64_t releases = 0;    // ... played on at kPlayRate (getting up)
         std::uint64_t riding = 0;      // frames lying on a horse (no crawl asked)
+        std::uint64_t game_crawl = 0;  // frames a child's slot 0 showed the game's own crawl (issue 337)
+        std::uint64_t crawl_ended = 0; // downs in which the game's crawl ran and ended by itself (issue 337)
+        std::uint64_t lie_downs = 0;   // downs a child was laid down by kChildLyingPose (any reason)
+        std::uint64_t late_offers = 0; // downed-move-0130: a laid-down child given back to the game's late Crawl offer
+        std::uint64_t child_poses = 0; // kChildLyingPose played on our child Link (again: slot 0 showed another)
+        std::uint64_t ground_moves = 0;   // the game's Walk / Wait let through for a Link held in a lying pose
+        std::uint64_t kept_crawling = 0;  // the game's "room to stand up" answered "no room" (NoRoom, patch 0046)
+        std::uint64_t plays_skipped = 0;  // the game's own slot-0 plays skipped on a Link held in a pose (SkipPlay, 0049)
+        std::uint64_t crawl_picks = 0;    // the game's attention pick answered with the Crawl entry (PickCrawl, 0051)
+        std::uint64_t crawl_turns = 0;    // frames the crawl's axis was turned toward the stick (TurnAxis, 0055)
+        std::uint64_t steers = 0;         // frames our held lying Link was moved along the stick (StepSteer, 0056)
+        std::uint64_t steer_stops = 0;    // ... and steers ended by a stop
+        std::uint64_t still_holds = 0;    // frames our held lying Link was kept still, the stick let go (adult-slide)
+        std::uint64_t crawl_camera = 0;   // frames the Crawl camera bit was wanted for our downed Link (CrawlCamera)
+        std::uint64_t crawl_camera_set = 0;  // switcher updates that set it (SwitcherCamera, patch 0064: it was off)
+        std::uint64_t up_leftovers = 0;   // row 329: stand-ups asked because our Crawl was still his action after up
+        std::uint64_t up_holds = 0;       // row 329: holds of ours found still set after up (and let go)
+        std::uint64_t world_checks = 0;   // downed-ledge-0122: the game's own Swim / Fall / Slide checks called
+        std::uint64_t world_moves = 0;    // ... a yes, its verb asked for our crawling Link and taken
         std::vector<std::int32_t> skipped_verbs;  // the first distinct ones (the log)
     };
     Counts Totals() const;
     // Log lines since the last call.
     std::vector<std::string> TakeNotes();
+    // Any thread (issue 337): our lying child's slot 0 shows the game's own
+    // crawl now (CrawlCommand): the pad then gives the game the full stick.
+    bool GameCrawl() const noexcept { return game_crawl_.load(std::memory_order_acquire); }
+    // A game thread (patch 0046's wrap of main+0x301ac50, hos_coop_crawl.h; 0.13.0 downed-move): the game's crawl
+    // asks whether `actor` has room to stand up; true would end it (its state 4 -> 5, the get-up). True here = answer
+    // "no room" for this call: `actor` is our Link, lying, in no event, a child (the crawl's clips are the child's)
+    // and our Crawl taken. So the game's crawl lasts the down where a standing body fits (open ground: it ended at
+    // once, and the downed child lay still in kChildLyingPose with no movement and no crawl camera). Up again
+    // (revived, bled out, rules off) or any other actor: the game's own check.
+    bool NoRoom(std::uint64_t actor);
+    // A game thread (patch 0049's wrap of the game's AS play request main+0x2022a0, hos_coop_pose_play.h; 0.13.0
+    // downed-move root fix): the game asks to play `command` on `slot` of `actor`. True here = skip it as played
+    // (the request's own "already playing" answer): `actor` is our Link held in a lying pose (an adult's kLyingPose,
+    // a child's kChildLyingPose: held_actor_), the slot is 0 and the command is not the held pose itself
+    // (DamageLStand for an adult, Crouch for a child) nor a horse's.
+    // The game's ground verbs (kWalk 1 / kWait 40, let through by Skip so they read the stick) then move him without
+    // playing their Wait / Walk / Run over the pose: before, StepPose played the pose again every frame the game had
+    // played its own (3385x in run-182cd53b), and the game's Wait won on screen (he stood, flickering).
+    // Any other actor, slot or time: the game's own play. Lock-free unless `actor` is the held one.
+    bool SkipPlay(std::uint64_t actor, std::int32_t slot, std::string_view command);
+    // The Link whose slot-0 plays SkipPlay skips now (0: none). For tests and the log.
+    std::uint64_t HeldActor() const noexcept { return held_actor_.load(std::memory_order_acquire); }
+    // Row 44 root fix (patch 0059's wrap of the game's slot play main+0x2028f0, hos_coop_pose_slot.h; a game thread):
+    // every AS play reaches that function (x0 the AS controller, x1 the command's name, w2 the slot), also the plays
+    // that never pass 0049's or 0057's request: the Player's own state steps call it straight (main+0x2681830,
+    // main+0x2681970, ...), so in rc17f SkipPlay was never reached and a held downed Link stood upright on screen
+    // ('LockOnWait' for a child, 'DamageS' for an adult) every frame. True = skip it as played, as SkipPlay answers:
+    // `controller` is our held Link's (held_controller_), the slot 0. Lock-free unless the controller is the held one.
+    bool SkipSlotPlay(std::uint64_t controller, std::int32_t slot, std::string_view command);
+    // The held Link's AS controller (0: none held, or not read). For tests and the wrap.
+    std::uint64_t HeldController() const noexcept { return held_controller_.load(std::memory_order_acquire); }
+    // Row 337 root fix (patch 0051's wrap of the game's attention pick main+0x206d80, a game thread): the game's pick
+    // takes only category 0 of the receiver's sorted list, so a target sorted before our CrawlAnchor (the Deku Tree's
+    // Talk, the other player) hid it: no Crawl offer, no crawl, no crawl camera, and the child was laid down still
+    // (runs at KokiriForest_Child FrontDekuTree; one offer in VolvagiaStage with nothing else near). For our downed
+    // child's receiver (lying, no event, a child, this down's anchor wanted) and the arguments (0, -1, -1), the pick
+    // answers the list's Crawl entry (CrawlEntry), so the game's do action reads Crawl and its crawl's enter finds the
+    // anchor. Anything else (another receiver, other arguments, no Crawl entry): nothing, the game's own pick.
+    // Lock-free unless `receiver` is ours.
+    std::optional<std::uint64_t> PickCrawl(std::uint64_t receiver, std::uint64_t mask, std::uint32_t a2,
+                                           std::uint32_t a3, const GuestRead& read);
+    // Our downed child's attention receiver while PickCrawl answers for it (0: none). For tests and the log.
+    std::uint64_t PickReceiver() const noexcept { return pick_receiver_.load(std::memory_order_acquire); }
+
+    // Rows 44 + 337 (patch 0055's wrap of the crawl's move step main+0x27d3640, hos_coop_crawl_turn.h; a game thread):
+    // the game's crawl moves Link by Tunnel_Move_F/B's root motion along the axis its enter wrote ONCE (node +0x6c,
+    // from the anchor's facing: a tunnel is straight), and its main+0x2e78250 turns his body to that axis every frame
+    // (main+0x9318e0 builds a look matrix from it, main+0x930b60 sets the body's turn toward it). The game has no turn
+    // input, so a downed child crawled only straight on. TurnAxis turns that axis toward the stick (camera-relative,
+    // the screen's sides, CoopEnemyForms::StickOnGround): the game's own step then crawls him and turns his body along it.
+    // The line the stick points along is taken with the sign nearest the axis (stick back = the game's back crawl,
+    // never a half turn), turned at most kCrawlTurnRadPerS; the axis keeps its height part and its length.
+    // Nothing (the axis stays): the stick inside kCrawlTurnDeadZone or not a number, a horizontal axis of no length.
+    // Pure.
+    static std::optional<std::array<float, 3>> TurnedAxis(const std::array<float, 3>& axis, float stick_yaw,
+                                                          float stick_length, double dt_s);
+    // Our design value (no game turn rate exists for a crawl: a tunnel is straight): 120 degrees a second; the body
+    // follows at the game's own turn (main+0x930b60). A step longer than kCrawlTurnMaxStepS (a stall) counts as it.
+    static constexpr float kCrawlTurnRadPerS = 2.0943951f;
+    static constexpr double kCrawlTurnMaxStepS = 1.0 / 15.0;
+    static constexpr float kCrawlTurnDeadZone = 0.25f;  // the stick's length below which the axis stays
+    // A stick more than this from the axis (within 60 degrees of straight back) is the back crawl; less, even
+    // square to it, turns toward the stick (our design value: sideways is the turn input and is never a tie).
+    static constexpr float kCrawlBackRad = 2.0943951f;  // 120 degrees
+    // The crawl's state that moves (f_71027d2fb0's state 4: Tunnel_Move_F/B; c_229.cpp f_71027d3640).
+    static constexpr std::uint32_t kCrawlMoveState = 4;
+    // A stick noted longer ago than this is not used (the pad stopped: a pause, a load).
+    static constexpr std::uint64_t kCrawlStickFreshUs = 200'000;
+    // Any thread (the downed pad, coop_dbno_game OnPad): our Link's left stick, -1..1 each (y up = forward).
+    void NoteStick(float x, float y, std::uint64_t now_us);
+    struct StickNow {
+        float x = 0;
+        float y = 0;
+    };
+    // The stick noted within kCrawlStickFreshUs of now_us, or nothing.
+    std::optional<StickNow> FreshStick(std::uint64_t now_us) const;
+    // Our Link while the game's own crawl runs on him (a downed child, our Crawl taken, slot 0 the game's crawl),
+    // else 0: the wrap's one compare for every other crawl. Lock-free.
+    std::uint64_t TurnActor() const noexcept { return turn_actor_.load(std::memory_order_acquire); }
+    // The axis to write for the crawl node of `actor` in `state` with `axis` now, or nothing (the game's own axis):
+    // `actor` is our downed child (lying, no event, our Crawl taken, the game's crawl in slot 0), the state is
+    // kCrawlMoveState and `ground` is the stick on the ground (StickOnGround: yaw, length) from a usable camera.
+    struct Ground {
+        float yaw = 0;
+        float length = 0;
+    };
+    std::optional<std::array<float, 3>> TurnAxis(std::uint64_t actor, std::uint32_t state,
+                                                 const std::array<float, 3>& axis, std::optional<Ground> ground,
+                                                 std::uint64_t now_us);
+
+    // Rows 44 + 337, a downed Link held lying (an adult in kLyingPose, a child in kChildLyingPose: held_actor_,
+    // patch 0056, hos_coop_steer_move.h). Held lying, the game's own Walk/Wait plays are skipped (patch 0049), and the
+    // game's ground move follows the playing clip's root motion (main+0x973520 -> main+0x9340f0): the held pose has
+    // none, so nothing moved him ("plays the crawl animation but cannot move"). The game's own move + body turn along a
+    // direction is main+0x2e78250(Player work [[actor+0x270]+0x358], &dir f32x3, speed s0), the call the child's crawl
+    // moves with (c_229.cpp f_71027d3640 state 4): main+0x9352f0 stores the wanted direction (mover +448, normalised)
+    // and speed (x 60 per second, mover +472, capped at main+0x3e41004 = 0.926), main+0x9318e0 + main+0x930b60 turn
+    // the body to the direction. The game's own nodes write the same mover (a stop: speed 0, f_71026b20d0), in any
+    // order with our caller, so while we steer the wrap of main+0x9352f0 skips every write for our Link's work but
+    // ours (SkipMove), and a steer's end is one stop through the same mover (speed 0).
+    // adult-slide-0130 (rc17n: a downed adult slid ~5 m/s across Hyrule Field with no stick): held lying, his mover is
+    // ours on EVERY frame, not only while the stick is pushed. The stick let go, our own call is the mover at speed 0
+    // (main+0x9352f0, our direction block), and SkipMove keeps skipping the game's own writes for him. Else the game's
+    // nodes still moved him: the adult's taken Crawl (verb 234, no adult clips) moves Link along slot 0's root motion
+    // when it is over the game's threshold (c_229.cpp f_71027d3640 L_71027d37b4: main+0x973520 -> main+0x9352f0) or
+    // walks him toward its start point (L_71027d3800), and slot 0 is the held DamageLStand at full weight since
+    // crawl-adult-pose (fade-in 0).
+    struct Steer {
+        std::array<float, 3> dir{};  // on the ground, length 1
+        float speed = 0;             // per frame (the mover's own x 60)
+    };
+    // The move for the stick on the ground (StickOnGround: yaw as Pad::camera_yaw, length 0..1), or nothing (inside
+    // kCrawlTurnDeadZone, not a number). Pure.
+    static std::optional<Steer> SteerFor(float stick_yaw, float stick_length);
+    // crawl-44-turn (A's crawl design): the held steer's move along a heading, as the game's crawl turns (TurnAxis).
+    // The first stick of a down sets the heading (`heading` empty: it becomes the stick's direction). Then any stick
+    // off it, back too, turns the heading toward the stick at most kCrawlTurnRadPerS (dt_s capped at
+    // kCrawlTurnMaxStepS) while he moves along it (dir = heading): the game's move + turn faces his body along his
+    // move, so a back move along -heading turned him round anyway (crawl-44-6, rc17d). Nothing (the heading stays):
+    // inside kCrawlTurnDeadZone, not a number. Pure.
+    static std::optional<Steer> SteerAlong(std::optional<std::array<float, 3>>& heading, float stick_yaw,
+                                           float stick_length, double dt_s);
+    // Our design value (the game has no lying move; its crawl's speed is the child clip's root motion): 1 m/s at a
+    // full stick, the slow crawl docs/play-online.md promises. The mover's own frame is 1/60 s (its x 60).
+    static constexpr float kSteerMetresPerS = 1.0f;
+    // Any thread (the downed pad): the stick on the ground from the camera, given the stick (-1..1, y up = forward).
+    using GroundOf = std::function<std::optional<Ground>(float x, float y)>;
+    void SetGroundOf(GroundOf ground);
+    // Patch 0056's answer, lock-free (a game thread; main+0x9352f0 runs for every mover): skip the game's own
+    // move write `work`, `dir` (its x0, x1) because it is our steered Link's and not our own call.
+    // A steer not renewed within kSteerFreshUs is not ours any more (the callers stopped: a load, a pause), so a
+    // mover reusing that work's memory is never skipped.
+    bool SkipMove(std::uint64_t work, std::uint64_t dir, std::uint64_t now_us) const noexcept {
+        const std::uint64_t ours = steer_work_.load(std::memory_order_acquire);
+        if (ours == 0 || work != ours || dir == steer_dir_.load(std::memory_order_acquire)) {
+            return false;
+        }
+        const std::uint64_t at = steer_at_us_.load(std::memory_order_acquire);
+        return now_us >= at && now_us - at <= kSteerFreshUs;
+    }
+    static constexpr std::uint64_t kSteerFreshUs = 100'000;
+    // Our steered Link's work (0: none): the tests and the log.
+    std::uint64_t SteerWork() const noexcept { return steer_work_.load(std::memory_order_acquire); }
+    // Whether the hello saw patch 0056 (without it the steer is not asked: the game's stops would cancel it).
+    void SetSteerWrapped(bool on) noexcept { steer_wrapped_.store(on, std::memory_order_release); }
+    // cam-shake-0131 (patch 0064, wrap 41): the PlayerCamera switcher's update (main+0x27bf960, x0 its node), on the
+    // game's thread right before it reads its owner's flags word (main+0x27bfba8). The game rebuilds that word every
+    // frame (owner-final3 B: 2618 of 2619 frames found bit 20 cleared again), so a set from the present thread landed
+    // before or after the read by chance and the view flipped between Crawl and the normal camera: the camera shook.
+    // Here bit 20 is set on the very word the switcher reads, only while CrawlCamera wants it there. True: set.
+    bool SwitcherCamera(CoopPuppet::Guest& guest, std::uint64_t node);
+    // Whether the hello saw patch 0064 (without it the Crawl view is not asked: no write from the present thread).
+    void SetCameraWrapped(bool on) noexcept { camera_wrapped_.store(on, std::memory_order_release); }
+    // The flags address the wrap sets the bit at (0: none): the tests and the log.
+    std::uint64_t CameraWant() const noexcept { return camera_want_.load(std::memory_order_acquire); }
 
     // Ask again at most this often while lying and not known to crawl.
     static constexpr std::uint64_t kAskEveryMs = 500;
     static constexpr int kMaxAsks = 6;  // then left until our Link's next Walk/Wait (see kRetryMs)
+    // Issue 337 (a child with this down's CrawlAnchor): a taken Crawl whose crawl is not in slot 0 after this
+    // many frames gives the slot back to the game and waits for its next offer; at most kMaxFalseStarts in a
+    // row a down (a crawl that ran in between starts the count again).
+    static constexpr int kCrawlStartReads = 30;
+    static constexpr int kMaxFalseStarts = 3;
+    // Issue 337, part 2: a downed child the game offers no Crawl for this many frames is laid down by
+    // kChildLyingPose (180: the patience of the game's own crawl, the timers of ExecutePlayerCrawl's states
+    // 0, 1 and 2). kCrawlEnd's clip is over when its frame stood still for kEndStallReads reads.
+    static constexpr int kOfferWaitReads = 180;
+    // downed-move-0130 (rc17b game-out-B :12900 / :13011): the anchor can get into the receiver's list after the
+    // kOfferWaitReads wait (he slid there), and the game then offers Crawl. A child laid down only because no offer
+    // came (never after a crawl that ran) is given back to that late offer, as a false start gives the slot back:
+    // the game's verbs run one frame, then Crawl is asked on the offer. At most kMaxLateOffers times a down.
+    static constexpr int kMaxLateOffers = 1;
+    static constexpr int kEndStallReads = 2;
+    // Any thread: our child is laid down by kChildLyingPose in this down (the log, the tests).
+    bool LaidDown() const;
     // A round that ended refused (or out of asks) on the spot starts again on
     // the ground only this long after its last ask (moved by the world: at once).
     static constexpr std::uint64_t kRetryMs = 5000;
@@ -303,9 +655,47 @@ public:
     static constexpr int kSpotRounds = 3;
     // The request's result when the slot already took one this frame.
     static constexpr std::uint64_t kSlotBusy = CoopBossNative::addr::kActionSlotBusy;
+    // Row 329 ("revived, stuck in place": a revived Link who cannot move until a reload) + hot-ideas-study item 3
+    // (a revive is watched through to the end, and what the down left behind is cleared). Our Crawl (verb 234) holds
+    // our Link's main action slot for the whole down (the adult has no crawl clips: it only holds the slot; a laid
+    // down child's crawl node ended or never started). Getting up was left to ONE ask (Wait, or the adult's
+    // LDamageStandUp), and to no ask at all when the game's own request ran on the slot that frame (held_back_: any
+    // request, also one the BSA refused) or the stand-up was refused: whether the action really left our Crawl was
+    // never read. If it did not, the game's crawl node with no anchor and no clips kept him where he lay.
+    // The after-up watch: from the up of a down in which our Crawl was taken, for kUpWatchReads frames (not counted
+    // while an event drives him), once kUpSettleReads frames have passed (the game's own stand-up has its frames),
+    // our Link's main action verb is read where the game keeps it (the BSA's action verbs, CoopBossNative::addr::
+    // ActionVerbAt: +0x54 + 4 x slot, as the game's own action queries read them). Still our Crawl: the game's own
+    // stand-up is asked through its request (UpVerb: LDamageStandUp while slot 0 shows the adult's kLyingPose, else
+    // Wait), at most kUpFixes times kUpFixEveryReads frames apart, each noted. Any other verb: the watch is over.
+    // Not for a child whose game crawl ran at the up (CrawlCommand in slot 0, not laid down): that crawl is the
+    // game's own, its "room to stand up" check is the game's again (NoRoom), it ends where he fits.
+    // The same settle frame checks the holds the down put on him (SkipPlay's held Link, TurnAxis's, PickCrawl's
+    // receiver, SkipMove's steer, the Crawl camera bit, the shield and the unseen key): one still set is noted and
+    // let go.
+    static constexpr int kUpWatchReads = 180;
+    static constexpr int kUpSettleReads = 20;
+    static constexpr int kUpFixEveryReads = 20;
+    static constexpr int kUpFixes = 3;
+    // Any thread: the after-up watch is on (for tests and the log).
+    bool UpWatching() const;
 
 private:
-    enum class Pending : std::uint8_t { none, malloc, crawl, stand, shield, unseen, puppet, pose };
+    enum class Pending : std::uint8_t { none, malloc, crawl, stand, shield, unseen, puppet, pose, steer, world, world_ask };
+    // downed-ledge-0122 (the lock is held): while our Crawl is his action (crawling_, either age), the game's own
+    // Swim / Fall / Slide checks (kWorldChecks) once a frame, in its order, up to the first yes; a yes asks that
+    // verb on his slot (Ask), and taken it is handled as a kPassVerbs verb the game let through (Skip): the crawl
+    // ends, the mover is the game's (ReleaseMover), airborne_ until a ground verb, the crawl asked again there.
+    std::optional<CoopPuppet::Call> StepWorld(CoopPuppet::Guest& guest, std::uint64_t main_base);
+    // Our held Link's move this frame (SteerFor through main+0x2e78250), his still frame (the mover at speed 0, the
+    // stick let go: adult-slide-0130), or the stop once he is not held any more.
+    std::optional<CoopPuppet::Call> StepSteer(CoopPuppet::Guest& guest, std::uint64_t main_base, std::uint64_t now_us);
+    // (the lock is held) adult-slide-0130 + review-c123-34: a pass verb (kPassVerbs: a fall, a slide, swimming, a
+    // dive, the void, an event) was let through for our Link: the world moves him, so SkipMove stops skipping the
+    // game's mover writes for him from this very write on (not a frame later when StepPose drops the hold), and
+    // StepSteer neither steers nor stills him until a ground verb (Walk / Wait) clears airborne_. No stop of ours:
+    // the game's fall / swim owns his mover.
+    void ReleaseMover() noexcept { steer_work_.store(0, std::memory_order_release); }
     // A keyed state of ours on one component: on while lying.
     struct Hold {
         std::uint64_t on_at = 0;  // the component it is on (0: off)
@@ -319,11 +709,56 @@ private:
     void Note(std::string line);
     // The adult's lying pose this frame: play it held, or on to get up.
     std::optional<CoopPuppet::Call> StepPose(CoopPuppet::Guest& guest, std::uint64_t main_base);
-    std::optional<CoopPuppet::Call> Play(CoopPuppet::Guest& guest, float rate, std::uint64_t main_base);
+    void StepOffer(CoopPuppet::Guest& guest);  // (the lock is held) once a frame: awaits_offer_
+    std::optional<CoopPuppet::Call> Play(CoopPuppet::Guest& guest, std::string_view command, float rate,
+                                         std::uint64_t main_base);
+    void LieDown(std::string why);  // (the lock is held) lie_ on, noted once a down
+    // (the lock is held; the block exists) Row 329: the after-up watch's step this frame (kUpWatchReads).
+    std::optional<CoopPuppet::Call> UpWatch(CoopPuppet::Guest& guest, std::uint64_t main_base);
+    void UpHolds();             // (the lock is held) the settle frame's check of our own holds
+    int up_watch_ = 0;          // frames the after-up watch still reads (0: off)
+    bool up_tried_ = false;     // ... this frame's step done
+    int up_reads_ = 0;          // ... frames read since the up
+    int up_fixes_ = 0;          // ... stand-ups it asked
+    int up_next_fix_ = 0;       // ... the up_reads_ of its next ask
+    bool up_ours_ = false;      // ... the Crawl at the up was ours (not the game's crawl running on a child)
+    // ... its ask is due but the game's own request took the slot first: Skip clears our slot for it (one frame).
+    // Read by Skip under the lock.
+    bool up_clear_ = false;
 
     mutable std::mutex mutex_;
     Wanted want_;
     std::atomic<std::uint64_t> bsa_{0};  // want_.bsa, read without the lock by Skip
+    std::atomic<std::uint64_t> held_actor_{0};  // our Link while held in a lying pose (StepPose; 0 when up): SkipPlay
+    std::atomic<std::uint64_t> held_controller_{0};  // held_actor_'s AS controller (SetHeld; 0 with it): SkipSlotPlay
+    void SetHeld(CoopPuppet::Guest* guest, std::uint64_t actor);  // (the lock is held) held_actor_ + held_controller_
+    bool play_noted_ = false;                   // SkipPlay's first skip of this hold noted
+    std::atomic<std::uint64_t> pick_receiver_{0};  // our downed child's attention receiver (StepOffer; 0 when up): PickCrawl
+    bool pick_noted_ = false;                   // PickCrawl's first answer of this down noted
+    bool pick_none_noted_ = false;              // ... and its first "no Crawl entry in the list"
+    std::atomic<std::uint64_t> turn_actor_{0};  // our Link while the game's crawl runs on him (StepPose): TurnAxis
+    std::atomic<std::uint32_t> stick_x_bits_{0}, stick_y_bits_{0};  // NoteStick's floats
+    std::atomic<std::uint64_t> stick_at_us_{0};                     // ... and when (0: never)
+    std::uint64_t turn_last_us_ = 0;  // TurnAxis's last call that turned or held (0: none this crawl)
+    bool turn_noted_ = false;         // TurnAxis's first turn of this down noted
+    bool turn_camera_noted_ = false;  // ... and its first "no camera"
+    // Patch 0056 (StepSteer): our held Link's work while we steer him (SkipMove's compare), our direction's
+    // address (block_ + kBlockDir: our own call passes it), whether the hello saw the wrap.
+    std::atomic<std::uint64_t> steer_work_{0};
+    std::atomic<std::uint64_t> steer_dir_{0};
+    std::atomic<std::uint64_t> steer_at_us_{0};  // the last steer's time (StepSteer's now)
+    std::uint64_t steer_actor_ = 0;              // the Link of steer_work_ (the stop's check)
+    std::atomic<bool> steer_wrapped_{false};
+    bool steer_tried_ = false;        // this frame's StepSteer done
+    bool steer_noted_ = false;        // the first steer of this down noted
+    bool still_noted_ = false;        // the first still frame of this down noted (adult-slide)
+    // crawl-44-turn: the held steer's heading (SteerAlong) for steer_heading_actor_, kept while the stick is let go,
+    // reset by a new down or another held Link; the time of its last step (its turn's dt).
+    std::optional<std::array<float, 3>> steer_heading_;
+    std::uint64_t steer_heading_actor_ = 0;
+    std::uint64_t steer_heading_us_ = 0;
+    bool steer_camera_noted_ = false; // ... and its first "no camera"
+    bool steer_unwrapped_noted_ = false;  // "no patch 0056" noted (once a session)
     // Learnt from our Link's own scheduler requests (Walk / Wait: its main slot).
     std::uint64_t node_ = 0;
     std::int32_t slot_ = 0;
@@ -340,9 +775,14 @@ private:
     std::uint64_t last_ask_ms_ = 0;
     bool blocked_ = false;      // this round's crawl was really refused (not kSlotBusy)
     bool airborne_ = false;     // a kPassVerbs verb let through, no Walk/Wait since
+    std::size_t world_next_ = 0;   // StepWorld: this frame's next check (kWorldChecks.size(): done)
+    std::int32_t world_verb_ = 0;  // ... the verb of this frame's yes (0: none)
+    int world_refusals_noted_ = 0; // ... its asks refused, noted (the first three a down)
     bool moved_ = false;        // the world moved our Link since this round started
     bool ground_seen_ = false;  // a Walk/Wait of the game's while not crawling (Next may start a round)
     bool cleared_noted_ = false;
+    bool kept_noted_ = false;   // NoRoom's line, once a down
+    bool ground_noted_ = false; // the posed Link's ground move line, once a down
     int spot_rounds_ = 0;       // rounds since our Link last moved (kSpotRounds)
     // The game's own request ran on our slot since the caller's last frame
     // (Skip let it through): the slot is busy until the BSA's next update.
@@ -350,6 +790,9 @@ private:
     bool held_back_ = false;    // ... as the caller read it at this frame's start
     // The adult's lying pose (kLyingPose).
     bool riding_ = false;              // slot 0 plays a horse command (read each frame, adults)
+    bool anchor_wait_noted_ = false;  // (calc thread) the wait for this down's anchor logged once
+    std::atomic<bool> game_crawl_{false};  // slot 0 plays the game's crawl (read each frame, a lying child)
+    std::string crawl_seen_;           // slot 0's command when game_crawl_ last changed (the log)
     bool pose_tried_ = false;          // this frame's pose step done
     float pending_rate_ = 0.0f;        // the play call in flight
     std::uint64_t posed_actor_ = 0;    // the actor the pose was last held on (0: none)
@@ -357,15 +800,46 @@ private:
     bool standing_ = false;            // an adult up from the pose: LDamageStandUp asked, the game's own skipped
     int up_asks_ = 0;
     std::string pose_seen_;            // what slot 0 played when the pose was played again (the log)
+    // downed-fp-adult: the Link whose kCrawlCameraBit is wanted (0: none).
+    std::uint64_t camera_actor_ = 0;
+    std::uint64_t camera_flags_ = 0;   // the flags address it is wanted at ([[camera+0x270]+0x360]+0x7d0)
+    // cam-shake-0131: the flags address the switcher's wrap (patch 0064) sets the bit at (0: none), published by
+    // CrawlCamera; the sets it made (game's thread); whether the hello saw the wrap.
+    std::atomic<std::uint64_t> camera_want_{0};
+    std::atomic<std::uint64_t> camera_switch_sets_{0};
+    std::atomic<bool> camera_wrapped_{false};
+    bool camera_unwrapped_noted_ = false;  // (once a down) no wrap: no Crawl view
+    std::uint64_t camera_cam_ = 0;     // crawl-44-8: the PlayerCamera actor that word belongs to (0: not found yet)
+    int camera_find_wait_ = 0;         // frames until a missing PlayerCamera is looked up again
+    bool camera_miss_noted_ = false;  // (once a down) the Crawl camera bit could not be set: which step failed
+    void CrawlCamera(CoopPuppet::Guest& guest, std::uint64_t main_base, std::uint64_t actor);
     // A crawl round is on: the game's own requests are skipped to free the slot.
+    // (Not while a child waits for the game's offer: the game works the offer out in its own Walk / Wait.)
     bool Trying() const noexcept {
         return want_.lying && !want_.event && learnt_ && !crawling_ && !airborne_ && !blocked_ &&
-               !riding_ && asks_ < kMaxAsks;
+               !riding_ && asks_ < kMaxAsks && !awaits_offer_;
     }
+    // Issue 337: a downed child with this down's CrawlAnchor, and the game's do action is not Crawl (yet):
+    // nothing is asked and the game's own verbs run.
+    bool awaits_offer_ = false;
+    std::vector<std::uint32_t> offers_seen_;  // the other do actions read while waiting (the log, once each a down)
+    int start_reads_ = 0;    // frames a taken Crawl has not been in slot 0
+    int false_starts_ = 0;   // ... times in a row this down
+    // Issue 337, part 2 (a child, this down).
+    bool lie_ = false;         // laid down by kChildLyingPose: no offer is waited for, the slot is not given back
+    bool lie_no_offer_ = false;  // ... because the game offered no Crawl in kOfferWaitReads frames (a late one is taken)
+    int late_offers_ = 0;        // late offers taken this down (kMaxLateOffers)
+    bool crawl_ran_ = false;   // slot 0 showed the game's crawl under our taken Crawl
+    int crawl_frames_ = 0;     // ... for this many frames (the log)
+    int offer_waits_ = 0;      // frames waited for the game's offer
+    float end_frame_ = -1.0f;  // kCrawlEnd's frame at the last read
+    int end_stalls_ = 0;       // reads it stood still
+    bool pending_child_ = false;  // the play call in flight is kChildLyingPose
     Hold shield_;
     Hold unseen_;
     std::map<std::uint8_t, Hold> puppets_;  // by player number: their puppet's emitter
     PuppetActor puppet_actor_;
+    GroundOf ground_of_;
     std::uint8_t pending_number_ = 0;  // the puppet hold call in flight
     std::string pending_why_;
     bool pending_on_ = false;    // the hold call in flight turns on (else off)

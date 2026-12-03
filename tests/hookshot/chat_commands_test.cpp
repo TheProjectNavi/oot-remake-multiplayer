@@ -15,8 +15,12 @@
 
 #include "coop_dbno.h"
 #include "coop_field_boss.h"
+#include "coop_invasion.h"   // (Navi)
+#include "coop_possess.h"    // (Navi)
 #include "coop_difficulty.h"
+#include "coop_emote.h"
 #include "coop_lobby.h"
+#include "coop_party_wait.h"
 #include "coop_pause_menu.h"
 #include "coop_pvp.h"
 #include "coop_teleport.h"
@@ -57,6 +61,9 @@ bool Taken(const std::string& text) {
     if (CoopTeleport::Parse(text) || CoopPvp::Parse(text)) {
         return true;
     }
+    if (const auto c = CoopEmote::Parse(text)) {
+        return c->kind != CoopEmote::Command::Kind::unknown;
+    }
     if (const auto c = CoopDbno::Parse(text)) {
         return c->kind != CoopDbno::Command::Kind::bad;
     }
@@ -66,9 +73,14 @@ bool Taken(const std::string& text) {
     if (const auto c = CoopDifficulty::ParseCommand(text)) {
         return c->kind != CoopDifficulty::Command::Kind::bad;
     }
+    if (const auto c = CoopPartyWait::Parse(text)) {
+        return *c != CoopPartyWait::Command::bad;
+    }
     if (const auto c = CoopFieldBoss::Parse(text)) {   // (Navi)
         return c->kind != CoopFieldBoss::Command::Kind::bad;
     }
+    if (CoopPossess::Parse(text)) return true;   // (Navi)
+    if (const auto c = CoopInvasion::ParseCommand(text)) return *c != CoopInvasion::Command::bad;   // (Navi)
     return false;
 }
 
@@ -101,7 +113,11 @@ TEST_CASE("chat commands: every command the game handles is on the Commands page
     const std::map<std::string, std::string> files = {
         {"Teleport", "lichii/hook/coop_teleport.cpp"}, {"Pvp", "lichii/hook/coop_pvp.cpp"},
         {"Dbno", "lichii/hook/coop_dbno.cpp"},         {"Difficulty", "lichii/hook/coop_difficulty.cpp"},
-        {"Lobby", "lichii/hook/coop_lobby.cpp"},       {"FieldBoss", "lichii/hook/coop_field_boss.cpp"},
+        {"Lobby", "lichii/hook/coop_lobby.cpp"},       {"Emote", "lichii/hook/coop_emote.cpp"},
+        {"PartyWait", "lichii/hook/coop_party_wait.cpp"},
+        {"FieldBoss", "lichii/hook/coop_field_boss.cpp"},
+        {"Possess", "lichii/hook/coop_possess.cpp"},   // (Navi)
+        {"InvasionGame", "lichii/hook/coop_invasion_game.cpp"},
     };
     const std::string hook = Code(ReadSource("lichii/hook/coop_hook.cpp"));
     const auto begin = hook.find("bool SendChat(const std::string& text) {");

@@ -9,7 +9,8 @@ for ours, built from the player's own files at pack time:
 
   UI/Layout2Archive/Common: CoopMenu_00.buil, four copies as the game's layouts: Key Items' layout (ImportantMenu_01:
       the vignette window W_Window_00, its In / InChallenge / InFromChallenge animations) under our name, Key Items'
-      own content stored hidden (its ring of items, the detail box, the demo message), and Pa_CoopMinus_00 (a part of
+      own content stored hidden (its ring of items, the detail box, the demo message), its not-open backdrop
+      P_NotOpen_00 stored shown (row 339), and Pa_CoopMinus_00 (a part of
       the System page's layout, PaSystemMenu_00: its rows, the Options list and the help caption, as pause_menu.py
       makes it) under the root (the vignette and its window come and go with the page's own In / Out animations, the
       co-op module slides our rows with them on the game's curve); stored hidden, the module shows it once its rows
@@ -45,6 +46,20 @@ COPIES = 4                             # (every layout is stored four times in i
 # Key Items' own content, stored hidden in our copy: the ring of items (Pa_Parts_00, N_Info_00..08), the detail box
 # (N_DetailIn_00: the item's picture, name and caption) and the demo message (N_DemoMessage).
 HIDE = ("Pa_Parts_00",) + tuple("N_Info_%02d" % i for i in range(9)) + ("N_DetailIn_00", "N_DemoMessage")
+# The page's backdrop (row 339, the owner on rc2: "Right now it's just black"): the - menu pages' own full-screen
+# background, Key Items' P_NotOpen_00 (4080 x 2160, the game's MenuOpenBg_00 picture; Map and Threads of Time have the
+# same pane), which the game shows on a page not open yet. It is in N_IsOpen_01, stored hidden and shown only by the
+# IsOpen animation, which nothing plays on our screen: so the group is stored shown here. It is drawn first, under the
+# vignette window (N_IsOpen_00/W_Window_00) and our rows, and over the Map's black BG_00 left open under ours (0.12.0
+# showed that BG_00 alone). Its "not open" message (Pa_Message_00, the same group) stays hidden.
+BACKDROP = "N_IsOpen_01"
+BACKDROP_PICTURE = "P_NotOpen_00"
+BACKDROP_HIDE = ("Pa_Message_00",)
+# Row 339b: that message box (PaMenuMessage_00: the game's MenuMessageBase_00 frame and its T_Message_00 words, the box
+# Key Items shows on a page not open yet) is also our empty list's note (the browser's "Looking for games..."): moved
+# over the list on the right (its centre at the list's x, pause_menu.ROW_X from the page's place; its own y kept) and
+# still stored hidden; the co-op module shows it with the note's words (Coop_Minus_22), else the note stays a line.
+NOTE = "Pa_Message_00"
 # (under the root: a new pane is the last one, and only the root's subtree reaches it (ui_pack's notes), not the guide
 # group's; the co-op module slides the rows in and out on the game's curve with the page's own In and Out)
 PAGE_PARENT = "RootPane"
@@ -91,8 +106,9 @@ def layout_name(d):
     return ui_pack._cstr(d, ui_pack._q(d, ui_pack._root(d) + 0x10))
 
 
-def hide(d, names):
-    """The layout with each pane in `names` stored hidden (bit 0 of its kind word cleared, the game's own way)."""
+def hide(d, names, shown=False):
+    """The layout with each pane in `names` stored hidden (bit 0 of its kind word cleared, the game's own way), or
+    stored shown with `shown`."""
     out = bytearray(d)
     panes, _ = ui_pack.read_layout(d)
     by = {p.name: p for p in panes}
@@ -100,7 +116,8 @@ def hide(d, names):
         if n not in by:
             raise CoopMenuError("%s has no %s" % (SOURCE, n))
         rec = by[n].record
-        struct.pack_into("<I", out, rec + 0x38, struct.unpack_from("<I", out, rec + 0x38)[0] & ~1)
+        word = struct.unpack_from("<I", out, rec + 0x38)[0]
+        struct.pack_into("<I", out, rec + 0x38, (word | 1) if shown else (word & ~1))
     return bytes(out)
 
 
@@ -108,12 +125,15 @@ def make_layout(source, place, size):
     """CoopMenu_00.buil from Key Items' layout (see the notes); place / size: pause_menu.shown_page."""
     panes, _ = ui_pack.read_layout(source)
     names = {p.name for p in panes}
-    for n in (PAGE_SOURCE, "W_Window_00"):
+    for n in (PAGE_SOURCE, "W_Window_00", BACKDROP_PICTURE, NOTE):
         if n not in names:
             raise CoopMenuError("%s has no %s" % (SOURCE, n))
     if pause_menu.MINUS_PAGE in names:
         raise CoopMenuError("%s has %s already" % (SOURCE, pause_menu.MINUS_PAGE))
-    d = hide(rename(source, SCREEN), HIDE)
+    d = hide(hide(rename(source, SCREEN), HIDE + BACKDROP_HIDE), (BACKDROP, BACKDROP_PICTURE), shown=True)
+    nx = ui_pack.frame_offset(d, NOTE, PAGE_PARENT)[0] + struct.unpack_from("<f", d, next(
+        p for p in panes if p.name == NOTE).record + 0x1c)[0]
+    d = ui_pack.move_panes(d, {NOTE: (place[0] + pause_menu.ROW_X - nx, 0.0)})
     sx, sy = struct.unpack_from("<ff", d, next(p for p in panes if p.name == PAGE_SOURCE).record + 0x1c)
     move = (place[0] - sx, place[1] - sy)   # (the copy's translate under the root is the source's plus the move)
     return ui_pack.clone_parts(d, [ui_pack.Copy(PAGE_SOURCE, pause_menu.MINUS_PAGE, move, parent=PAGE_PARENT,

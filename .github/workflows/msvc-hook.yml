@@ -1,0 +1,98 @@
+name: MSVC module
+
+# The Hookshot module (hookshot_coop + coop_server) compiled with the MSVC the shipping module is built with:
+# Visual Studio 2022, toolset 14.44 (cl 19.44), as coord-multiplayer offline/module-0116.ps1, local-ci.ps1 and
+# tools/release/make_kit_hookshot.ps1 use on the build PC. Compile only: no tests, no kit, no game.
+#
+# Why its own job (ci-msvc-hook, 2026-11-30): Build's `windows` job does compile hookshot_coop (COOP_BUILD_HOOKSHOT
+# defaults ON under MSVC), but on windows-latest, which is Visual Studio 18 (cl 19.52). d7af52031's StripLine
+# declaration (a defaulted function-pointer parameter followed by `std::string_view = {}`) is accepted by 19.52 and
+# rejected by 19.44 (C2065/C2275), so three green Builds let it through to the rc build.
+#
+# Runs:
+# - from Build (`windows-hook`, workflow_call) on a push to main or integrate-*, a pull request into main, a pull
+#   request from a fork, and a manual run whose scope is full;
+# - on its own on a push to a work branch that touches a file the module compiles (the paths below). Build does not
+#   run on work-branch pushes (MERGE FIRST), so this compile is the only CI a hook change gets before its batch.
+on:
+  workflow_call:
+  push:
+    branches-ignore:
+      - main
+      - "integrate-*"
+      - "release-*"
+    paths:
+      - "hookshot/src/**"
+      - "hookshot/compat/**"
+      - "hookshot/patches/**"
+      - "hookshot/CMakeLists.txt"
+      - "lichii/hook/**"
+      - "lichii/patches/**"
+      - "coop/**"
+      - "server/**"
+      - "CMakeLists.txt"
+      - "cmake/**"
+      - ".github/workflows/msvc-hook.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  msvc-module:
+    # Build's rule (build.yml `concurrency`): a newer run on a work branch cancels the older one; main, integrate-*,
+    # release-* and tags keep every commit's run (the commit is in the group). In a call from Build, github.workflow
+    # and github.event_name are Build's, so its group never meets this workflow's own push runs.
+    concurrency:
+      group: msvc-hook-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/integrate-') || startsWith(github.ref, 'refs/heads/release-') || startsWith(github.ref, 'refs/tags/')) && format('-{0}', github.sha) || '' }}
+      cancel-in-progress: ${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/heads/integrate-') && !startsWith(github.ref, 'refs/heads/release-') && !startsWith(github.ref, 'refs/tags/') }}
+    # windows-2022 has Visual Studio 2022 (toolset 14.44); windows-latest is Visual Studio 18 (14.52), not what ships.
+    runs-on: windows-2022
+    timeout-minutes: 45
+    env:
+      SCCACHE_GHA_ENABLED: "true"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - name: Fetched libraries cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        with:
+          path: .deps
+          key: deps-${{ hashFiles('cmake/enet.cmake', 'cmake/doctest.cmake', 'cmake/monocypher.cmake') }}
+      - name: Fetch libraries (ENet, Monocypher) at their pinned commits
+        shell: bash
+        run: |
+          fetch() {  # name, url, cmake file with the GIT_TAG commit
+            local dir=".deps/$1" rev
+            rev=$(sed -n 's/.*GIT_TAG *\([0-9a-f]\{40\}\).*/\1/p' "$3")
+            [ -n "$rev" ] || { echo "no GIT_TAG commit in $3"; exit 1; }
+            if [ -f "$dir.rev" ] && [ "$(cat "$dir.rev")" = "$rev" ]; then return; fi
+            rm -rf "$dir"; git init -q "$dir"
+            git -C "$dir" fetch -q --depth 1 "$2" "$rev"
+            git -C "$dir" checkout -q FETCH_HEAD
+            echo "$rev" > "$dir.rev"
+          }
+          fetch enet https://github.com/lsalzman/enet.git cmake/enet.cmake
+          fetch monocypher https://github.com/LoupVaillant/Monocypher.git cmake/monocypher.cmake
+      - name: MSVC environment (Visual Studio 2022, toolset 14.44)
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756  # v1.13.0
+        with:
+          toolset: "14.44"
+      # A runner image with another compiler must fail here, never compile green with it.
+      - name: Compiler is cl 19.44 (the shipping module's)
+        shell: bash
+        run: |
+          v=$(cl 2>&1 | head -1)
+          echo "$v"
+          echo "$v" | grep -q 'Version 19\.44\.' || { echo "::error::want cl 19.44 (VS 2022 toolset 14.44), got: $v"; exit 1; }
+      - name: sccache
+        uses: mozilla-actions/sccache-action@7d986dd989559c6ecdb630a3fd2557667be217ad  # v0.0.9
+      - name: Compile the Hookshot module (hookshot_coop, coop_server)
+        shell: bash
+        run: |
+          cmake -S . -B build -G Ninja -DCOOP_BUILD_TESTS=OFF -DCOOP_BUILD_HOOKSHOT=ON -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache \
+            -DFETCHCONTENT_SOURCE_DIR_ENET="$(pwd -W)/.deps/enet" \
+            -DFETCHCONTENT_SOURCE_DIR_MONOCYPHER="$(pwd -W)/.deps/monocypher"
+          cmake --build build --target hookshot_coop coop_server --parallel
+      - name: sccache stats
+        if: always()
+        run: sccache --show-stats

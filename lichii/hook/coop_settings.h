@@ -27,6 +27,9 @@ struct Settings {
     // player-key.txt beside coop.ini (LoadPlayerKey); sent sealed in JOIN_PROOF so the
     // host's mutes and bans follow this player, not the name.
     std::optional<std::array<std::uint8_t, 16>> player_key;
+    // This game hosts (Hookshot's menu started our own server): the seed gate never checks its first player, so its
+    // HELLO names the seeds known now and waits for no hash (docs/seed-gate.md). Not read from coop.ini.
+    bool hosting = false;
     bool enabled() const { return !server.empty(); }
 };
 

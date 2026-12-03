@@ -863,6 +863,7 @@ std::optional<CoopPuppet::Call> Remover::Step(CoopPuppet::Guest& guest, bool aft
 #include "coop_every.h"
 #include "coop_objects.h"
 #include "coop_spawn.h"
+#include "coop_core_switches.h"
 #include "coop_svc.h"
 
 namespace CoopDrops {
@@ -905,8 +906,8 @@ bool EnvOn(const char* name) {
 // these switches) to create and delete.
 bool On() {
     static const bool on = Env("LICHII_COOP_DROPS") != "0" &&
-                           (EnvOn("LICHII_COOP_PUPPET") || EnvOn("LICHII_COOP_DEBUG_PUPPET") ||
-                            EnvOn("LICHII_COOP_SPAWN"));
+                           (CoopCoreSwitches::Puppets() || EnvOn("LICHII_COOP_DEBUG_PUPPET") ||
+                            CoopCoreSwitches::Spawn());
     return on;
 }
 

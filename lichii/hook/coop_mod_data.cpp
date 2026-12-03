@@ -1,344 +1,309 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "coop_mod_data.h"
-
-#include <algorithm>
 #include <mutex>
-#include <set>
-#include <utility>
-
+#include <tuple>
+#include <variant>
 #include "coop/host/session.hpp"
 #include "coop/net/client.hpp"
-
-#ifdef LICHII_COOP
-#include "common/logging.h"
-#endif
+#include "coop/protocol/codec.hpp"
 
 namespace CoopModData {
+namespace {
+namespace proto = coop::protocol;
+}  // namespace
 
-using coop::net::EventKind;
-using coop::protocol::ModData;
+const char* Words(SetResult result) {
+    switch (result) {
+    case SetResult::done: return "done";
+    case SetResult::bad_id: return "not a mod id";
+    case SetResult::bad_key: return "not a key (1 to 32 of a-z 0-9 _)";
+    case SetResult::too_long: return "longer than 64 bytes";
+    case SetResult::too_many_keys: return "a 9th key (a mod has at most 8: clear one first)";
+    case SetResult::too_many_mods: return "a 17th mod with values";
+    }
+    return "?";
+}
+
+SetResult Store::Set(std::string_view mod_id, std::string_view key, std::span<const std::uint8_t> value) {
+    if (!proto::is_mod_id(mod_id)) return SetResult::bad_id;
+    if (!proto::is_mod_key(key)) return SetResult::bad_key;
+    if (value.size() > proto::kMaxModDataBytes) return SetResult::too_long;
+    auto mod = mine_.find(mod_id);
+    if (value.empty()) {
+        if (mod != mine_.end()) {
+            if (auto k = mod->second.find(key); k != mod->second.end()) mod->second.erase(k);
+            if (mod->second.empty()) mine_.erase(mod);
+        }
+        return SetResult::done;
+    }
+    if (mod == mine_.end()) {
+        if (mine_.size() >= proto::kMaxModDataMods) return SetResult::too_many_mods;
+        mod = mine_.emplace(std::string(mod_id), std::map<std::string, Bytes, std::less<>>{}).first;
+    }
+    auto k = mod->second.find(key);
+    if (k == mod->second.end()) {
+        if (mod->second.size() >= proto::kMaxModDataKeysPerMod) {
+            if (mod->second.empty()) mine_.erase(mod);
+            return SetResult::too_many_keys;
+        }
+        mod->second.emplace(std::string(key), Bytes(value.begin(), value.end()));
+    } else {
+        k->second.assign(value.begin(), value.end());
+    }
+    return SetResult::done;
+}
+
+std::optional<Bytes> Store::Get(std::uint8_t player, std::string_view mod_id, std::string_view key) const {
+    const Values* values = &mine_;
+    if (player != 0 && player != number_) {
+        const auto p = others_.find(player);
+        if (p == others_.end()) return std::nullopt;
+        values = &p->second;
+    }
+    const auto mod = values->find(mod_id);
+    if (mod == values->end()) return std::nullopt;
+    const auto k = mod->second.find(key);
+    if (k == mod->second.end()) return std::nullopt;
+    return k->second;
+}
+
+void Store::Note(std::uint8_t player, const std::string& mod_id, const std::string& key, const Bytes& value) {
+    if (changes_.size() >= kMaxChanges) {
+        changes_.erase(changes_.begin());
+        ++dropped_;
+    }
+    changes_.push_back(Change{player, mod_id, key, value});
+}
+
+void Store::Received(const proto::ModData& data) {
+    if (data.player_number == 0 || data.player_number == number_) return;  // ours never comes back
+    Values& values = others_[data.player_number];
+    auto mod = values.find(data.mod_id);
+    if (data.value.empty()) {
+        if (mod == values.end()) return;
+        const auto k = mod->second.find(data.key);
+        if (k == mod->second.end()) return;
+        mod->second.erase(k);
+        if (mod->second.empty()) values.erase(mod);
+        if (values.empty()) others_.erase(data.player_number);
+    } else {
+        if (mod == values.end()) mod = values.emplace(data.mod_id, std::map<std::string, Bytes, std::less<>>{}).first;
+        Bytes& slot = mod->second[data.key];
+        if (slot == data.value) return;
+        slot = data.value;
+    }
+    Note(data.player_number, data.mod_id, data.key, data.value);
+}
+
+void Store::PlayerLeft(std::uint8_t player) {
+    const auto p = others_.find(player);
+    if (p == others_.end()) return;
+    for (const auto& [mod_id, keys] : p->second) {
+        for (const auto& entry : keys) Note(player, mod_id, entry.first, {});
+    }
+    others_.erase(p);
+}
+
+void Store::ForgetOthers() {
+    while (!others_.empty()) PlayerLeft(others_.begin()->first);
+}
+
+void Store::Welcomed(std::uint8_t number) {
+    ForgetOthers();
+    number_ = number;
+    sent_.clear();
+    last_send_ms_.reset();
+    ++connection_;
+}
+
+void Store::Left() {
+    ForgetOthers();
+    number_ = 0;
+    sent_.clear();
+    last_send_ms_.reset();
+    ++connection_;
+}
+
+std::optional<proto::ModData> Store::Next(std::uint64_t now_ms) const {
+    if (number_ == 0) return std::nullopt;
+    if (last_send_ms_ && now_ms - *last_send_ms_ < proto::kModDataSendGapMs) return std::nullopt;
+    // A cleared key first (the server then has room for a new one).
+    for (const auto& [mod_id, keys] : sent_) {
+        const auto mod = mine_.find(mod_id);
+        for (const auto& entry : keys) {
+            if (mod == mine_.end() || !mod->second.contains(entry.first)) {
+                return proto::ModData{proto::kPlayerSelf, mod_id, entry.first, {}};
+            }
+        }
+    }
+    std::optional<proto::ModData> first;
+    for (const auto& [mod_id, keys] : mine_) {
+        const auto mod = sent_.find(mod_id);
+        for (const auto& [key, value] : keys) {
+            if (mod != sent_.end()) {
+                const auto k = mod->second.find(key);
+                if (k != mod->second.end() && k->second == value) continue;
+            }
+            if (std::tie(mod_id, key) > std::tie(last_sent_.first, last_sent_.second)) {
+                return proto::ModData{proto::kPlayerSelf, mod_id, key, value};
+            }
+            if (!first) first = proto::ModData{proto::kPlayerSelf, mod_id, key, value};
+        }
+    }
+    return first;
+}
+
+void Store::MarkSent(const proto::ModData& data, std::uint64_t now_ms, std::uint64_t connection) {
+    if (connection != connection_) return;  // sent on a connection that is gone: the new one sends it again
+    last_send_ms_ = now_ms;
+    if (data.value.empty()) {
+        if (const auto mod = sent_.find(data.mod_id); mod != sent_.end()) {
+            mod->second.erase(data.key);
+            if (mod->second.empty()) sent_.erase(mod);
+        }
+        return;
+    }
+    sent_[data.mod_id][data.key] = data.value;
+    last_sent_ = {data.mod_id, data.key};
+}
+
+std::vector<Change> Store::TakeChanges() {
+    std::vector<Change> out;
+    out.swap(changes_);
+    return out;
+}
+
+// ---- the game's glue ----
 
 namespace {
 
-bool ValidKey(const std::string& key) {
-    if (key.empty() || key.size() > coop::protocol::kMaxModDataKeyChars) {
-        return false;
-    }
-    for (const char c : key) {
-        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_')) {
-            return false;
-        }
-    }
-    return true;
+struct Glue {
+    std::mutex mutex;
+    Store store;
+    std::map<std::uint8_t, std::string> names;  // everyone in the session, this game's own too
+    std::uint8_t host = 0;                      // (Navi) the host's number (HostNumber)
+};
+
+Glue& TheGlue() {
+    static Glue g;
+    return g;
 }
 
-bool ValidModId(const std::string& id) {
-    if (id.empty() || id.size() > coop::protocol::kMaxModIdChars) {
-        return false;
+}  // namespace
+
+void OnEvent(const coop::net::Event& event, coop::net::Client& client) {
+    using coop::net::EventKind;
+    Glue& g = TheGlue();
+    std::lock_guard lock(g.mutex);
+    switch (event.kind) {
+    case EventKind::welcomed:
+    case EventKind::reconnected:
+        g.store.Welcomed(client.player_number());
+        g.host = client.host_number();
+        g.names.clear();
+        for (const auto& p : client.players()) g.names[p.number] = p.nickname;
+        return;
+    case EventKind::disconnected:
+    case EventKind::connect_failed:
+    case EventKind::refused:
+        g.store.Left();
+        g.names.clear();
+        g.host = 0;
+        return;
+    case EventKind::host_changed:   // (Navi)
+        g.host = client.host_number();
+        return;
+    case EventKind::player_joined:
+        g.names[event.player] = event.nickname;
+        return;
+    case EventKind::player_left:
+        g.store.PlayerLeft(event.player);
+        g.names.erase(event.player);
+        return;
+    case EventKind::message:
+        if (const auto* data = std::get_if<proto::ModData>(&event.message)) g.store.Received(*data);
+        return;
+    default:
+        return;
     }
-    for (const char c : id) {
-        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-')) {
-            return false;
-        }
-    }
-    return true;
 }
 
+void Frame(coop::host::Session* session, std::uint64_t now_ms) {
+    Glue& g = TheGlue();
+    std::optional<proto::ModData> next;
+    std::uint64_t connection = 0;
+    {
+        std::lock_guard lock(g.mutex);
+        if (session == nullptr) {
+            if (g.store.number() != 0) {
+                g.store.Left();  // (a stop without a disconnect event)
+                g.names.clear();
+                g.host = 0;
+            }
+            return;
+        }
+        next = g.store.Next(now_ms);
+        connection = g.store.connection();
+    }
+    if (!next) return;
+    const bool sent = session->with_client([&](coop::net::Client& client) {
+        return client.state() == coop::net::State::connected && client.send(*next);
+    });
+    if (sent) {
+        std::lock_guard lock(g.mutex);
+        g.store.MarkSent(*next, now_ms, connection);
+    }
+}
+
+SetResult Set(std::string_view mod_id, std::string_view key, std::span<const std::uint8_t> value) {
+    Glue& g = TheGlue();
+    std::lock_guard lock(g.mutex);
+    return g.store.Set(mod_id, key, value);
+}
+
+std::optional<Bytes> Get(std::uint8_t player, std::string_view mod_id, std::string_view key) {
+    Glue& g = TheGlue();
+    std::lock_guard lock(g.mutex);
+    return g.store.Get(player, mod_id, key);
+}
+
+std::vector<std::pair<std::uint8_t, std::string>> Players() {
+    Glue& g = TheGlue();
+    std::lock_guard lock(g.mutex);
+    std::vector<std::pair<std::uint8_t, std::string>> out;
+    if (g.store.number() == 0) return out;
+    for (const auto& [number, name] : g.names) out.emplace_back(number, name);
+    return out;
+}
+
+std::uint8_t MyNumber() {
+    Glue& g = TheGlue();
+    std::lock_guard lock(g.mutex);
+    return g.store.number();
+}
+
+std::vector<Change> TakeChanges() {
+    Glue& g = TheGlue();
+    std::lock_guard lock(g.mutex);
+    return g.store.TakeChanges();
+}
+
+std::uint8_t HostNumber() {   // (Navi)
+    Glue& g = TheGlue();
+    std::lock_guard lock(g.mutex);
+    return g.store.number() != 0 ? g.host : std::uint8_t{0};
+}
+
+// ---- (Navi) the custom model a player wears: "coop" / "skin" ----
+
+namespace {
 int HexDigit(char c) {
     if (c >= '0' && c <= '9') return c - '0';
     if (c >= 'a' && c <= 'f') return c - 'a' + 10;
     if (c >= 'A' && c <= 'F') return c - 'A' + 10;
     return -1;
 }
-
 }  // namespace
-
-bool Store::Set(const std::string& mod_id, const std::string& key, Bytes value) {
-    if (!ValidModId(mod_id) || !ValidKey(key) || value.size() > coop::protocol::kMaxModDataValueBytes) {
-        return false;
-    }
-    const Key k{mod_id, key};
-    const auto it = ours_.find(k);
-    if (value.empty()) {
-        if (it != ours_.end()) {
-            ours_.erase(it);
-            due_[k] = true;
-            cleared_[k] = false;
-        }
-        return true;
-    }
-    if (it == ours_.end()) {
-        // (Navi) A new key: within the server's limits, or the server drops it without a word.
-        std::size_t keys = 0;
-        std::set<std::string> mods;
-        for (const auto& entry : ours_) {
-            mods.insert(std::get<0>(entry.first));
-            if (std::get<0>(entry.first) == mod_id) {
-                ++keys;
-            }
-        }
-        if (keys >= coop::protocol::kMaxModDataKeys ||
-            (mods.count(mod_id) == 0 && mods.size() >= coop::protocol::kMaxModDataMods)) {
-            return false;
-        }
-    }
-    cleared_.erase(k);
-    if (it == ours_.end() || it->second != value) {
-        ours_[k] = std::move(value);
-        due_[k] = true;
-    }
-    return true;
-}
-
-bool Store::OnEvent(const coop::net::Event& event) {
-    switch (event.kind) {
-    case EventKind::welcomed:
-    case EventKind::reconnected: {
-        // A new session, or a server that may have lost us: the others' values come again from the
-        // server, ours go out again.
-        const bool had = !theirs_.empty();
-        theirs_.clear();
-        for (const auto& [k, v] : ours_) {
-            due_[k] = true;
-        }
-        // (Navi) A new connection: the server holds none of ours, so a cleared key needs no empty value any more
-        // (a clear still waiting to go stays due: sending it is harmless).
-        cleared_.clear();
-        return had;
-    }
-    case EventKind::player_left:
-        return theirs_.erase(event.player) != 0;
-    case EventKind::message:
-        if (const auto* d = std::get_if<ModData>(&event.message);
-            d != nullptr && d->player_number != coop::protocol::kPlayerSelf) {
-            auto& values = theirs_[d->player_number];
-            const Key k{d->mod_id, d->key};
-            if (d->value.empty()) {
-                return values.erase(k) != 0;
-            }
-            const auto it = values.find(k);
-            if (it != values.end() && it->second == d->value) {
-                return false;
-            }
-            values[k] = d->value;
-            return true;
-        }
-        return false;
-    default:
-        return false;
-    }
-}
-
-std::vector<ModData> Store::TakeSend(std::uint64_t now_ms) {
-    std::vector<ModData> out;
-    // (Navi) Every kRefreshMs all of ours again (and the clears of this session), so a value the server dropped is
-    // right again within that time.
-    if (!sent_once_ || now_ms < last_refresh_ms_ || now_ms - last_refresh_ms_ >= kRefreshMs) {
-        if (sent_once_) {
-            for (const auto& entry : ours_) {
-                due_[entry.first] = true;
-            }
-            // A clear goes out once more, at the first refresh after it, then is forgotten: a cleared key never
-            // takes the budget for long.
-            for (auto it = cleared_.begin(); it != cleared_.end();) {
-                if (it->second) {
-                    it = cleared_.erase(it);
-                } else {
-                    due_[it->first] = true;
-                    it->second = true;
-                    ++it;
-                }
-            }
-        }
-        last_refresh_ms_ = now_ms;
-    }
-    if (due_.empty() || (sent_once_ && now_ms >= last_send_ms_ && now_ms - last_send_ms_ < kSendEveryMs)) {
-        return out;
-    }
-    // (Navi) At most kSendBudget in any kBudgetWindowMs: the server's limit, all mods together.
-    std::erase_if(window_, [&](std::uint64_t t) { return now_ms < t || now_ms - t >= kBudgetWindowMs; });
-    if (window_.size() >= kSendBudget) {
-        return out;
-    }
-    const std::size_t room = kSendBudget - window_.size();
-    std::vector<Key> keys;
-    for (const auto& [k, due] : due_) {
-        if (due) {
-            keys.push_back(k);
-        }
-    }
-    // The longest-waiting first (never sent: first of all), then in key order: a value that changes all the time
-    // cannot keep the others waiting.
-    const auto sent_at = [&](const Key& k) {
-        const auto it = sent_ms_.find(k);
-        return it == sent_ms_.end() ? std::uint64_t{0} : it->second + 1;
-    };
-    std::stable_sort(keys.begin(), keys.end(), [&](const Key& a, const Key& b) { return sent_at(a) < sent_at(b); });
-    if (keys.size() > room) {
-        keys.resize(room);
-    }
-    for (const Key& k : keys) {
-        ModData d;
-        d.mod_id = std::get<0>(k);
-        d.key = std::get<1>(k);
-        if (const auto it = ours_.find(k); it != ours_.end()) {
-            d.value = it->second;
-        }
-        out.push_back(std::move(d));
-        due_.erase(k);
-        sent_ms_[k] = now_ms;
-        window_.push_back(now_ms);
-    }
-    std::erase_if(due_, [](const auto& entry) { return !entry.second; });
-    if (!out.empty()) {
-        last_send_ms_ = now_ms;
-        sent_once_ = true;
-    }
-    return out;
-}
-
-std::optional<Bytes> Store::Ours(const std::string& mod_id, const std::string& key) const {
-    const auto it = ours_.find(Key{mod_id, key});
-    if (it == ours_.end()) {
-        return std::nullopt;
-    }
-    return it->second;
-}
-
-std::optional<Bytes> Store::Of(std::uint8_t player, const std::string& mod_id, const std::string& key) const {
-    const auto p = theirs_.find(player);
-    if (p == theirs_.end()) {
-        return std::nullopt;
-    }
-    const auto it = p->second.find(Key{mod_id, key});
-    if (it == p->second.end()) {
-        return std::nullopt;
-    }
-    return it->second;
-}
-
-namespace {
-std::mutex g_mutex;
-Store g_store;   // guarded
-bool g_connected = false;   // guarded: sends wait for a session
-SessionView g_view;         // guarded: (Navi) who is in the session
-}  // namespace
-
-SessionView ViewOf(bool in_session, std::uint8_t me, std::uint8_t host,
-                   std::vector<std::pair<std::uint8_t, std::string>> players) {
-    SessionView v;
-    if (!in_session || me == 0) {
-        return v;   // (not in a session: no one, not even ourselves)
-    }
-    v.in_session = true;
-    v.me = me;
-    v.host = host;
-    std::sort(players.begin(), players.end());
-    players.erase(std::unique(players.begin(), players.end(),
-                              [](const auto& a, const auto& b) { return a.first == b.first; }),
-                  players.end());
-    std::erase_if(players, [](const auto& p) { return p.first == 0 || p.first > coop::protocol::kMaxPlayers; });
-    v.players = std::move(players);
-    return v;
-}
-
-std::optional<Bytes> Ours(const std::string& mod_id, const std::string& key) {
-    std::lock_guard lock(g_mutex);
-    return g_store.Ours(mod_id, key);
-}
-
-SessionView Session() {
-    std::lock_guard lock(g_mutex);
-    return g_view;
-}
-
-bool Set(const std::string& mod_id, const std::string& key, Bytes value) {
-    std::lock_guard lock(g_mutex);
-    return g_store.Set(mod_id, key, std::move(value));
-}
-
-std::optional<Bytes> Of(std::uint8_t player, const std::string& mod_id, const std::string& key) {
-    std::lock_guard lock(g_mutex);
-    return g_store.Of(player, mod_id, key);
-}
-
-void OnEvent(const coop::net::Event& event, coop::net::Client& client) {
-    bool changed = false;
-    {
-        std::lock_guard lock(g_mutex);
-        changed = g_store.OnEvent(event);
-        if (event.kind == EventKind::welcomed || event.kind == EventKind::reconnected) {
-            g_connected = true;
-        } else if (event.kind == EventKind::disconnected || event.kind == EventKind::refused) {
-            g_connected = false;
-        }
-        // (Navi) Who is in the session, after each event that can change it (players() and host_number() are
-        // already updated when the event comes).
-        switch (event.kind) {
-        case EventKind::welcomed:
-        case EventKind::reconnected:
-        case EventKind::disconnected:
-        case EventKind::refused:
-        case EventKind::player_joined:
-        case EventKind::player_left:
-        case EventKind::host_changed: {
-            std::vector<std::pair<std::uint8_t, std::string>> players;
-            for (const auto& p : client.players()) {
-                players.emplace_back(p.number, p.nickname);
-            }
-            g_view = ViewOf(g_connected, client.player_number(), client.host_number(), std::move(players));
-            break;
-        }
-        default:
-            break;
-        }
-    }
-#ifdef LICHII_COOP
-    if (const auto* d = std::get_if<ModData>(&event.message);
-        changed && event.kind == EventKind::message && d != nullptr) {
-        if (d->mod_id == "coop" && d->key == "skin") {
-            const auto skin = SkinOf(d->value);
-            LOG_INFO(Core, "coop: skin: P{} wears {}", d->player_number,
-                     skin && !skin->first.empty() ? skin->first : std::string("Link"));
-        } else {
-            LOG_INFO(Core, "coop: mod data: P{} {}/{} ({} bytes)", d->player_number, d->mod_id, d->key,
-                     d->value.size());
-        }
-    }
-#else
-    (void)changed;
-#endif
-}
-
-void Frame(coop::host::Session* session, std::uint64_t now_ms) {
-    if (session == nullptr) {
-        return;
-    }
-    std::vector<ModData> send;
-    {
-        std::lock_guard lock(g_mutex);
-        if (!g_connected) {
-            return;
-        }
-        send = g_store.TakeSend(now_ms);
-    }
-    if (send.empty()) {
-        return;
-    }
-    session->with_client([&](coop::net::Client& c) {
-        for (const ModData& d : send) {
-            c.send(d);
-        }
-    });
-#ifdef LICHII_COOP
-    for (const ModData& d : send) {
-        if (d.mod_id == "coop" && d.key == "skin") {
-            const auto skin = SkinOf(d.value);
-            LOG_INFO(Core, "coop: skin: sent: we wear {}", skin && !skin->first.empty() ? skin->first : std::string("Link"));
-        }
-    }
-#endif
-}
 
 Bytes SkinValue(const std::string& id, const std::string& sha256_hex) {
     if (id.empty() || sha256_hex.size() != 64) {
@@ -353,7 +318,7 @@ Bytes SkinValue(const std::string& id, const std::string& sha256_hex) {
         }
         out.push_back(static_cast<std::uint8_t>(hi * 16 + lo));
     }
-    return out.size() <= coop::protocol::kMaxModDataValueBytes ? out : Bytes{};
+    return out.size() <= coop::protocol::kMaxModDataBytes ? out : Bytes{};
 }
 
 std::optional<std::pair<std::string, std::string>> SkinOf(const Bytes& value) {

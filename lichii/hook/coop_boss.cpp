@@ -89,6 +89,17 @@ std::span<const std::string_view> Bodies(const Room& room) {
     return {&room.boss, 1};
 }
 
+std::span<const std::string_view> AppearBodies(const Room& room) {
+    static constexpr std::array<std::string_view, 2> kSisters{"Enemy_DungeonBoss_Koume", "Enemy_DungeonBoss_Kotake"};
+    if (room.boss == "Enemy_DungeonBoss_Gohma") return {};  // placed (no IsIntendedForEventAppear)
+    if (room.boss == "Enemy_DungeonBoss_Twinrova") return kSisters;
+    return {&room.boss, 1};
+}
+
+bool MayMoveIn(const Room& room, std::optional<bool> made) {
+    return AppearBodies(room).empty() || made == true;
+}
+
 std::string_view ShutInFlag(const Room& room) {
     return room.index == 0 ? std::string_view("InsideTheDekuTree_BossArea_ShutIn") : std::string_view();
 }
@@ -245,6 +256,7 @@ void Sync::Reset() {
     pulls_ = 0;
     pulled_at_ = 0;
     gave_up_ = false;
+    unmade_said_ = false;
     remotes_.clear();
     std::lock_guard lock(inbox_mutex_);
     inbox_.clear();
@@ -703,6 +715,16 @@ Actions Sync::Step(const Local& local, std::uint64_t now_us) {
     if (dungeon == nullptr || beaten(*dungeon) || !FightActive(*dungeon, now_us)) {
         pulls_ = 0;
         gave_up_ = false;
+        unmade_said_ = false;
+        return out;
+    }
+    if (!MayMoveIn(*dungeon, local.boss_made)) {
+        // Row 361: past the door our game would have no boss (its appear event is the door's): walk in.
+        if (!std::exchange(unmade_said_, true)) {
+            out.log.push_back("another player is in the boss room of " + std::string(dungeon->scene) +
+                              ": not moving in (our game makes " + std::string(dungeon->boss) +
+                              " only with its own event at the door; walk in through it)");
+        }
         return out;
     }
     if (gave_up_ || (pulls_ > 0 && now_us - pulled_at_ < kPullEveryUs)) {

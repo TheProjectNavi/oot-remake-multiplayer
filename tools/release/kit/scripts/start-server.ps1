@@ -59,9 +59,12 @@ $access += @('--password-env', 'OOT_COOP_SERVER_PASSWORD')
 $hosting = Get-ServerHostingArgs $kitAccess $password $Allow.Trim()
 $access += $hosting.Args
 if ($kitAccess.RelayKey) { $env:OOT_COOP_RELAY_KEY = $kitAccess.RelayKey }
-# PvP (coop-options.ini pvp = on): players can hurt each other. The host's value is the
-# whole session's; the host can change it in the game with /pvp.
-if ($kitAccess.Pvp) { $access += @('--pvp', 'on') }
+# PvP (coop-options.ini pvp = on, or no pvp line: on by default since row 309): players can hurt
+# each other. The host's value is the whole session's; the host can change it in the game with /pvp.
+# Both always named: a bare coop_server has them on too, but the host's line decides.
+$access += @('--pvp', $(if ($kitAccess.Pvp) { 'on' } else { 'off' }))
+# Wait for the party (coop-options.ini party_wait = off turns it off; on by default, as the game's own Host).
+$access += @('--party-wait', $(if ($kitAccess.PartyWait) { 'on' } else { 'off' }))
 
 $logs = Join-Path $kit 'logs'
 New-Item -ItemType Directory -Force -Path $logs | Out-Null
@@ -79,8 +82,8 @@ elseif ($madePassword) {
 }
 else { Write-Host "Join password: $password   (server_password in coop-options.ini). Send it with the address to your friends in DMs only." }
 Write-Host 'Every session has a join password, and the traffic is encrypted with it.'
-if ($kitAccess.Pvp) { Write-Host 'PvP: on (pvp in coop-options.ini): players can hurt each other. /pvp off in the game chat turns it off.' }
-else { Write-Host 'PvP: off (players cannot hurt each other; pvp = on in coop-options.ini, or /pvp on in the game chat).' }
+if ($kitAccess.Pvp) { Write-Host 'PvP: on (pvp in coop-options.ini, on by default): players can hurt each other. /pvp off in the game chat turns it off.' }
+else { Write-Host 'PvP: off (pvp = off in coop-options.ini: players cannot hurt each other; pvp = on there, or /pvp on in the game chat).' }
 # Which address the others type (hosting.ps1): VPN, internet (one HTTPS question to a fixed
 # service, unless coop-options.ini says public_address_lookup = no), home network. The best
 # one goes to the clipboard.

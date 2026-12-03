@@ -22,6 +22,15 @@ int Neighbour(int f, Dir dir) {
     return to >= 0 && to < kOptions ? to : -1;
 }
 
+std::uint64_t GameKeys(std::uint64_t in, std::uint64_t down, std::uint64_t his, bool mixer, std::uint64_t* kept) {
+    constexpr std::uint64_t kDirs = kUp | kDown | kLeft | kRight | kStickUp | kStickDown | kStickLeft | kStickRight;
+    constexpr std::uint64_t kOurs = kB | kMinus;   // (the keys co-op may take: B leaves its mixer, - stays in it)
+    *kept = (*kept | (down & kOurs & ~his)) & in;   // (taken at its press, co-op's until let go)
+    std::uint64_t pass = kDirs | kOurs | kPlus;
+    if (mixer) pass &= ~kOurs;   // (B leaves co-op's mixer, not his screen; - does not close his screen from it)
+    return in & pass & ~*kept;
+}
+
 void Driver::Open(const CoopLook::Look& look, std::uint16_t character) {
     page_.SetPaged(true);
     page_.SetCharacter(character, false);
@@ -66,13 +75,21 @@ std::uint64_t Driver::Pad(std::uint64_t down) {
     return his;
 }
 
-// A value as his screen writes its values ("Game's own", "As the tunic"): its first letter a capital, after the
+// A value as his screen writes its values ("Default", "Same as tunic"): its first letter a capital, after the
 // translation (the colour names are lower case for chat and the files, "red"; capitalised before it, "Red" would be
 // another line of the table, zh's "红" of a colour's red part, not the colour "红色"). A text not starting with an
 // ASCII letter (#RRGGBB, Chinese) comes back unchanged.
 std::string Capitalised(std::string s) {
     if (!s.empty() && s[0] >= 'a' && s[0] <= 'z') s[0] = static_cast<char>(s[0] - 'a' + 'A');
     return s;
+}
+
+Driver::Keys Driver::KeysNow() const {
+    Keys k;
+    if (!active_ || page_.editing()) return k;
+    k.page = page_.GroupsOffered() > 1;
+    k.mix = page_.GroupsOffered() >= 1;
+    return k;
 }
 
 Texts Driver::Shown() const { return Shown(CoopI18n::Current()); }
@@ -89,16 +106,17 @@ Texts Driver::Shown(const CoopI18n::Lang* lang) const {
     // hint (more than one page), then the A hint (any set with colours: it opens the mixer) follow only while the
     // whole stays within it, the A hint dropped before the Y hint.)
     const auto add = [&](const char* hint) {
+        if (keys_shown_) return;   // (the keys show as the game's guide keys: KeysNow)
         const std::string more = "  " + CoopI18n::Tr(lang, hint);
         if (t.title.size() + more.size() <= kTitleBytes) t.title += more;
     };
     if (!page_.editing() && page_.GroupsOffered() > 1) add("Y: page");
-    if (!page_.editing() && page_.GroupsOffered() >= 1) add("A: exact hue");
+    if (!page_.editing() && page_.GroupsOffered() >= 1) add("A: Fine-tune");
     for (int f = 0; f < kOptions; ++f) {
         const std::size_t r = static_cast<std::size_t>(f + 1);
         if (r >= v.rows.size()) break;
         t.labels[static_cast<std::size_t>(f)] = CoopI18n::Tr(lang, v.rows[r].name);
-        // (an action row, Game's own colour or Done, has no value of its own: its key)
+        // (an action row, Default colour or Done, has no value of its own: its key)
         t.values[static_cast<std::size_t>(f)] = v.rows[r].kind == 0 ? std::string("A") : Capitalised(CoopI18n::Tr(lang, v.rows[r].value));
     }
     return t;

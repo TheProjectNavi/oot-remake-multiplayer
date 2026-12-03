@@ -17,8 +17,10 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <mutex>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "coop_local.h"
@@ -88,7 +90,9 @@ struct Facts {
 class Game final : public CoopLocal::Game {
 public:
     explicit Game(Deps deps)
-        : deps_(std::move(deps)), views_(CoopLocalView::Memory{deps_.main_base, deps_.read, deps_.write, deps_.log}) {}
+        : deps_(std::move(deps)),
+          views_(CoopLocalView::Memory{deps_.main_base, deps_.read, deps_.write, deps_.log}),
+          others_(CoopLocalView::Memory{deps_.main_base, deps_.read, deps_.write, deps_.log}) {}
 
     bool Supported() const override;
     std::vector<CoopLocal::Device> Devices() const override;
@@ -117,6 +121,11 @@ public:
     void Note(const std::string& line) const { Say(line); }
     // Tests (LICHII_COOP_LOCAL_VIEWS=<2 to 4>): the views split for that many players with no second player.
     void ForceViews(int players) { forced_views_ = players; }
+    // Split screen (coop_local_layer.h SetUp, any thread): the game's Main scene has `views` views, the extra players'
+    // layers `layers` (player 2 first). From the next frame the screen is split for that many players, in play or
+    // not, each extra layer shows its player's Link (player 1's camera until that player is in).
+    void UseSplit(int views, std::vector<std::uint64_t> layers);
+    int SplitViews() const { return others_.Any() ? split_views_ : 0; }
     std::optional<CoopPuppet::Vec3> FirstLink() const { return facts_.game ? facts_.position : std::nullopt; }
 
 private:
@@ -148,6 +157,10 @@ private:
 
     Deps deps_;
     CoopLocalView::Views views_;
+    CoopLocalView::Others others_;
+    int split_views_ = 0;
+    std::mutex split_mutex_;
+    std::optional<std::pair<int, std::vector<std::uint64_t>>> split_pending_;
     CoopLocalView::Want want_;   // from the last Apply
     int forced_views_ = 0;
     Facts facts_;
@@ -193,11 +206,24 @@ bool HasSeats();
 
 // hos_coop_wrap; its return value.
 int Wrap(std::uint32_t id, int phase, std::uint64_t* x);
+// Rows 368/369 (the Player's real pad read, patch 0017 r2): the controller index an extra local player's Player
+// reads (1-3), 0 for every other actor. Any thread.
+int PadOf(std::uint64_t actor);
 // Tests (LICHII_COOP_LOCAL=<slot>): at the first frame in play, local co-op
 // starts with the keyboard for player 1 and pad `slot` for player 2.
 void AutoStart(int slot);
 // Tests: the views split for 2 to 4 players with no second player (LICHII_COOP_LOCAL_VIEWS).
 void ForceViews(int players);
+// Split screen's start (LICHII_COOP_LOCAL_SPLIT=<2 to 4>, the kit's local co-op): at the first frame in play local
+// co-op starts by itself, player 1 with the keyboard (and the first controller when there is one for every player), players
+// 2 to N with the next connected controllers (as many as are connected, at least one: it waits for one). SplitSeats
+// is the choice, pure for the tests.
+std::vector<CoopLocal::Seat> SplitSeats(int players, const std::vector<CoopLocal::Device>& devices);
+// Asks for that start (the hook, once at module start from LICHII_COOP_LOCAL_SPLIT); tried each frame in play until
+// it starts.
+void SplitStart(int players);
+// The game's Main scene was set up with `views` views (coop_local_layer.h SetUp): Game::UseSplit. Any thread.
+void UseSplit(int views, std::vector<std::uint64_t> layers);
 // The first Link's place this frame when in play (calc thread).
 std::optional<CoopPuppet::Vec3> FirstLink();
 

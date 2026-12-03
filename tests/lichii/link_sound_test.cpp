@@ -3,6 +3,7 @@
 // that start a sound on a puppet. Guest memory is fake pages.
 #include <doctest/doctest.h>
 
+#include <algorithm>
 #include <array>
 #include <cstring>
 #include <map>
@@ -91,8 +92,16 @@ void PutAsset(FakeGuest& g, const std::string& name) {
 
 void Reset() {
     SetOurUser(0);
+    SetOurEffectUser(0);
+    SetOurPieceEffectUsers({});
+    SetOurNaviEffectUser(0);
     SetProbe(false);
     TakeCaught();
+    TrackOurEffects("", ~std::uint64_t{0});  // every watched key ends
+    for (std::uint8_t piece = 1; piece <= kNaviPiece; ++piece) {
+        TrackOurEffects("", ~std::uint64_t{0}, piece);
+    }
+    TakeCaughtEffects();
     TakeProbeLines();
 }
 
@@ -432,4 +441,488 @@ TEST_CASE("link sound: a call not made is never left waiting") {
     c = Next(p, b, g, kMain, kActor, kUser, kBlock, kLongestMs + 10, none, "P2", say, false);
     REQUIRE(c);
     CHECK(c->function == kMain + CoopPuppetSound::addr::kKill);
+}
+
+// --- Effects (row 310) ---------------------------------------------------------
+
+TEST_CASE("link effect: the emit wrap keeps our Link's effect keys apart from its sounds") {
+    Clean clean;
+    FakeGuest g;
+    constexpr std::uint64_t kOurEffects = 0x11000;
+    PutAsset(g, "Charge_RotationCut_Full");
+    CHECK_FALSE(OnEmit(kOurEffects, kCell, g.AsRead()));  // not known yet
+    SetOurUser(kOurUser);
+    SetOurEffectUser(kOurEffects);
+    CHECK(OnEmit(kOurEffects, kCell, g.AsRead()));
+    CHECK_FALSE(OnEmit(kOurEffects + 8, kCell, g.AsRead()));  // another actor's effects
+    CHECK(TakeCaught().empty());                               // not a sound
+    CHECK(TakeCaughtEffects() == std::vector<EffectOut>{{"Charge_RotationCut_Full", false}});
+    CHECK(OnEmit(kOurUser, kCell, g.AsRead()));                // the sound user still goes as a sound
+    CHECK(TakeCaught().size() == 1);
+    CHECK(TakeCaughtEffects().empty());
+}
+
+TEST_CASE("link effect: a sent key the user no longer plays gets one end, a held one does not") {
+    EffectEnds e;
+    e.Started("Charge_RotationCut_Loop", 1000);
+    e.Started("DinFire", 1000);
+    CHECK(e.Check("", 1200).empty());  // too soon: a start not yet in the list
+    CHECK(e.Check("Charge_RotationCut_Loop, DinFire", 1400).empty());
+    CHECK(e.Check("Charge_RotationCut_Loop", 1500) == std::vector<std::string>{"DinFire"});
+    CHECK(e.Check("Charge_RotationCut_Loop", 1600).empty());  // once
+    e.Started("Charge_RotationCut_Loop", 1600);              // started again: counted from now
+    CHECK(e.Check("", 1800).empty());
+    CHECK(e.Check("", 1900) == std::vector<std::string>{"Charge_RotationCut_Loop"});
+    CHECK(e.Size() == 0);
+    for (int i = 0; i < static_cast<int>(kTrackedMax) + 4; ++i) {
+        e.Started("Key_" + std::to_string(i), 2000 + i);
+    }
+    CHECK(e.Size() == kTrackedMax);  // the oldest go
+}
+
+TEST_CASE("link effect: the module's tracker turns a gone key into an end to send") {
+    Clean clean;
+    FakeGuest g;
+    constexpr std::uint64_t kOurEffects = 0x11000;
+    SetOurEffectUser(kOurEffects);
+    PutAsset(g, "Chm_Magic_Item_NayruLove_Sphere_00");
+    REQUIRE(OnEmit(kOurEffects, kCell, g.AsRead()));
+    TakeCaughtEffects();
+    TrackOurEffects("", ~std::uint64_t{0});
+    CHECK(TakeCaughtEffects() == std::vector<EffectOut>{{"Chm_Magic_Item_NayruLove_Sphere_00", true}});
+}
+
+TEST_CASE("link effect: a puppet plays a key in the effect cells on its effect user, and an end stops it") {
+    FakeGuest g = Puppet();
+    Player p = EffectPlayer();
+    Budget b;
+    std::vector<std::string> said;
+    const auto say = [&said](const std::string& s) { said.push_back(s); };
+    const auto none = [] { return std::string(); };
+    p.heard.Push("DinFire", 1000);
+    auto c = Next(p, b, g, kMain, kActor, kUser, kBlock, 1000, none, "P2", say, true);
+    REQUIRE(c);
+    CHECK(c->function == kMain + addr::kSearchAsset);
+    CHECK(c->x[1] == kBlock + block::kEffectAsset);
+    CHECK(c->x[2] == kBlock + block::kEffectText);
+    CHECK(g.TextAt(kBlock + block::kEffectText) == "DinFire");
+    CHECK(g.TextAt(kBlock + CoopPuppetSound::block::kText).empty());  // the sound cells untouched
+    g.Put<std::uint64_t>(kBlock + block::kEffectAsset, 0xd1f);
+    Finish(p, 1, g, kBlock, "P2", say, true);
+    c = Next(p, b, g, kMain, kActor, kUser, kBlock, 1001, none, "P2", say, true);
+    REQUIRE(c);
+    CHECK(c->function == kMain + addr::kEmit);
+    CHECK(c->x[0] == kUser);
+    CHECK(c->x[1] == kBlock + block::kEffectAsset);
+    CHECK(c->x[2] == kBlock + block::kEffectHandle);
+    Finish(p, 1, g, kBlock, "P2", say, true);
+    // Still playing long past a sound's kLongestMs: an effect waits for its end.
+    CHECK_FALSE(Next(p, b, g, kMain, kActor, kUser, kBlock, 1001 + kLongestMs, none, "P2", say, true));
+    End(p, "DinFire");
+    c = Next(p, b, g, kMain, kActor, kUser, kBlock, 1001 + kLongestMs, none, "P2", say, true);
+    REQUIRE(c);
+    CHECK(c->function == kMain + CoopPuppetSound::addr::kKill);
+    CHECK(c->x[0] == kBlock + block::kEffectHandle);
+    Finish(p, 0, g, kBlock, "P2", say, true);
+    CHECK(p.started[0].name.empty());
+    CHECK(said == std::vector<std::string>{"P2 effect 'DinFire'", "P2 effect 'DinFire' ended"});
+}
+
+TEST_CASE("link effect: an end for a key still waiting drops it, and one without an end stops at kEffectLongestMs") {
+    FakeGuest g = Puppet();
+    Player p = EffectPlayer();
+    Budget b;
+    const auto say = [](const std::string&) {};
+    const auto none = [] { return std::string(); };
+    p.heard.Push("Charge_RotationCut", 1000);
+    End(p, "Charge_RotationCut");
+    CHECK(p.heard.Empty());
+    CHECK_FALSE(Next(p, b, g, kMain, kActor, kUser, kBlock, 1000, none, "P2", say, false));  // nothing to stop
+    p.assets["Blur_Default"] = 0xb1;
+    p.heard.Push("Blur_Default", 2000);
+    auto c = Next(p, b, g, kMain, kActor, kUser, kBlock, 2000, none, "P2", say, false);
+    REQUIRE(c);
+    CHECK(c->function == kMain + addr::kEmit);
+    Finish(p, 1, g, kBlock, "P2", say, false);
+    CHECK_FALSE(Next(p, b, g, kMain, kActor, kUser, kBlock, 2000 + kEffectLongestMs - 1, none, "P2", say, false));
+    c = Next(p, b, g, kMain, kActor, kUser, kBlock, 2000 + kEffectLongestMs, none, "P2", say, false);
+    REQUIRE(c);
+    CHECK(c->function == kMain + CoopPuppetSound::addr::kKill);
+}
+
+TEST_CASE("link effect: what a player casts is kept until its end or kEffectLongestMs (the PvP hand-over)") {
+    NoteEffect(5, "DinFire", false, 1000);
+    NoteEffect(5, "Charge_RotationCut_Loop", false, 1100);
+    auto now = Casting(5, 1200);
+    REQUIRE(now.size() == 2);
+    CHECK(now[0].name == "DinFire");
+    CHECK(now[0].at_ms == 1000);
+    NoteEffect(5, "DinFire", true, 1300);
+    now = Casting(5, 1300);
+    REQUIRE(now.size() == 1);
+    CHECK(now[0].name == "Charge_RotationCut_Loop");
+    CHECK(Casting(5, 1100 + kEffectLongestMs).empty());
+    CHECK(Casting(0, 1000).empty());
+    CHECK(Casting(17, 1000).empty());
+}
+
+TEST_CASE("link effect: the effect cells sit after the dress cells, inside the puppet's block") {
+    CHECK(block::kEffectAsset >= CoopPuppet::block::kDress + 0x100);
+    CHECK(block::kEffectEnd <= CoopPuppet::block::kSize);
+    CHECK(EffectCells().handle != Player{}.cells.handle);
+    // The held pieces' cells: after the Link's, inside the block, their own handles.
+    const Player piece = PieceEffectPlayer();
+    CHECK(piece.cells.asset == block::kEffectEnd);
+    CHECK(piece.cells.text == block::kPieceText);
+    CHECK(piece.cells.handle == block::kPieceHandle);
+    CHECK(piece.cells.longest_ms == kEffectLongestMs);
+    CHECK(block::kPieceEnd <= CoopPuppet::block::kSize);
+    CHECK(piece.piece == 0);
+}
+
+TEST_CASE("link effect: a held piece's key (the sword trail) is caught as that slot's, and ends on its own user") {
+    Clean clean;
+    FakeGuest g;
+    constexpr std::uint64_t kOurEffects = 0x11000;
+    constexpr std::uint64_t kSword = 0x12000;
+    PutAsset(g, "Blur_Default");
+    CHECK_FALSE(OnEmit(kSword, kCell, g.AsRead()));  // no piece known: not ours
+    SetOurEffectUser(kOurEffects);
+    std::array<std::uint64_t, kPieces> pieces{};
+    pieces[0] = kSword;  // slot 0: the sword
+    SetOurPieceEffectUsers(pieces);
+    CHECK(OurPieceEffectUser(0) == kSword);
+    CHECK(OurPieceEffectUser(kPieces) == 0);
+    REQUIRE(OnEmit(kSword, kCell, g.AsRead()));
+    CHECK(TakeCaughtEffects() == std::vector<EffectOut>{{"Blur_Default", false, 1}});
+    // Still on the sword's list: no end; the Link's own tracker does not end it either.
+    TrackOurEffects("Blur_Default", ~std::uint64_t{0}, 1);
+    TrackOurEffects("", ~std::uint64_t{0});
+    CHECK(TakeCaughtEffects().empty());
+    TrackOurEffects("", ~std::uint64_t{0}, 1);
+    CHECK(TakeCaughtEffects() == std::vector<EffectOut>{{"Blur_Default", true, 1}});
+    TrackOurEffects("", ~std::uint64_t{0}, static_cast<std::uint8_t>(kNaviPiece + 1));  // no such piece: nothing
+    CHECK(TakeCaughtEffects().empty());
+}
+
+TEST_CASE("link effect: our Navi's key (her lock-on) is caught as piece kNaviPiece and ends on her own user (row 316)") {
+    Clean clean;
+    FakeGuest g;
+    constexpr std::uint64_t kOurEffects = 0x11000;
+    constexpr std::uint64_t kNavi = 0x13000;
+    static_assert(kNaviPiece == coop::protocol::kLinkEffectNavi);
+    PutAsset(g, "LockOn_St");
+    SetOurEffectUser(kOurEffects);
+    CHECK_FALSE(OnEmit(kNavi, kCell, g.AsRead()));  // her user not known (she is not out): not ours
+    CHECK(TakeCaughtEffects().empty());
+    SetOurNaviEffectUser(kNavi);
+    CHECK(OurNaviEffectUser() == kNavi);
+    REQUIRE(OnEmit(kNavi, kCell, g.AsRead()));
+    CHECK(TakeCaughtEffects() == std::vector<EffectOut>{{"LockOn_St", false, kNaviPiece}});
+    // Our Link's own key is still the Link's (piece 0), not hers.
+    PutAsset(g, "Charge_RotationCut");
+    REQUIRE(OnEmit(kOurEffects, kCell, g.AsRead()));
+    CHECK(TakeCaughtEffects() == std::vector<EffectOut>{{"Charge_RotationCut", false, 0}});
+    // Still on her list: no end; the Link's tracker does not end hers.
+    TrackOurEffects("LockOn_St", ~std::uint64_t{0}, kNaviPiece);
+    CHECK(TakeCaughtEffects().empty());
+    TrackOurEffects("", ~std::uint64_t{0}, kNaviPiece);  // gone (or she was put away: an empty list)
+    CHECK(TakeCaughtEffects() == std::vector<EffectOut>{{"LockOn_St", true, kNaviPiece}});
+    TrackOurEffects("", ~std::uint64_t{0});
+    CHECK(TakeCaughtEffects() == std::vector<EffectOut>{{"Charge_RotationCut", true, 0}});
+}
+
+TEST_CASE("link effect: the Navi Player plays on the fairy's user in its own cells (row 316)") {
+    FakeGuest g = Puppet();
+    Player p = NaviEffectPlayer();
+    Budget b;
+    std::vector<std::string> said;
+    const auto say = [&said](const std::string& s) { said.push_back(s); };
+    const auto none = [] { return std::string(); };
+    p.heard.Push("Talk", 1000);
+    auto c = Next(p, b, g, kMain, kActor, kUser, kBlock, 1000, none, "P2", say, true);
+    REQUIRE(c);
+    CHECK(c->function == kMain + addr::kSearchAsset);
+    CHECK(c->x[1] == kBlock + block::kNaviAsset);
+    CHECK(g.TextAt(kBlock + block::kNaviText) == "Talk");
+    CHECK(g.TextAt(kBlock + block::kEffectText).empty());  // the Link's and the pieces' cells untouched
+    CHECK(g.TextAt(kBlock + block::kPieceText).empty());
+    g.Put<std::uint64_t>(kBlock + block::kNaviAsset, 0xb2);
+    Finish(p, 1, g, kBlock, "P2", say, true);
+    c = Next(p, b, g, kMain, kActor, kUser, kBlock, 1001, none, "P2", say, true);
+    REQUIRE(c);
+    CHECK(c->function == kMain + addr::kEmit);
+    CHECK(c->x[2] == kBlock + block::kNaviHandle);
+    Finish(p, 1, g, kBlock, "P2", say, true);
+    CHECK(said == std::vector<std::string>{"P2 Navi effect 'Talk'"});
+    // A new fairy (another actor): the old one's handles and assets are forgotten, nothing is killed on it.
+    End(p, "Talk");
+    c = Next(p, b, g, kMain, kActor + 0x1000, kUser, kBlock, 1002, none, "P2", say, true);
+    CHECK_FALSE(c);
+}
+
+TEST_CASE("link effect: the piece Player stops the old piece's key before it moves to another slot (review-c123-22)") {
+    FakeGuest g = Puppet();
+    Player p = PieceEffectPlayer();
+    Budget b;
+    std::vector<std::string> said;
+    const auto say = [&said](const std::string& s) { said.push_back(s); };
+    const auto none = [] { return std::string(); };
+    p.want = 1;  // the first key, slot 0: no call, it moves at once
+    CHECK_FALSE(Leave(p, kMain, kBlock));
+    CHECK(p.piece == 1);
+    p.heard.Push("Blur_Default", 1000);
+    auto c = Next(p, b, g, kMain, kActor, kUser, kBlock, 1000, none, "P2", say, false);
+    REQUIRE(c);
+    g.Put<std::uint64_t>(kBlock + block::kPieceAsset, 0xb1);
+    Finish(p, 1, g, kBlock, "P2", say, false);
+    c = Next(p, b, g, kMain, kActor, kUser, kBlock, 1001, none, "P2", say, false);
+    REQUIRE(c);
+    CHECK(c->function == kMain + addr::kEmit);
+    Finish(p, 1, g, kBlock, "P2", say, false);
+    REQUIRE(p.started[0].name == "Blur_Default");
+    p.want = 2;  // a key for slot 1 while slot 0's still plays: its kill first, then the move
+    c = Leave(p, kMain, kBlock);
+    REQUIRE(c);
+    CHECK(c->function == kMain + CoopPuppetSound::addr::kKill);
+    CHECK(c->x[0] == kBlock + block::kPieceHandle);
+    CHECK(p.piece == 1);
+    CHECK_FALSE(Leave(p, kMain, kBlock));  // the kill call waits: nothing more
+    Finish(p, 0, g, kBlock, "P2", say, false);
+    CHECK(p.started[0].name.empty());
+    CHECK_FALSE(Leave(p, kMain, kBlock));
+    CHECK(p.piece == 2);
+}
+
+TEST_CASE("link effect: the piece Player plays on the piece's user in its own cells") {
+    FakeGuest g = Puppet();
+    Player p = PieceEffectPlayer();
+    p.piece = 1;
+    Budget b;
+    std::vector<std::string> said;
+    const auto say = [&said](const std::string& s) { said.push_back(s); };
+    const auto none = [] { return std::string(); };
+    p.heard.Push("Blur_Default", 1000);
+    auto c = Next(p, b, g, kMain, kActor, kUser, kBlock, 1000, none, "P2", say, true);
+    REQUIRE(c);
+    CHECK(c->function == kMain + addr::kSearchAsset);
+    CHECK(c->x[1] == kBlock + block::kPieceAsset);
+    CHECK(g.TextAt(kBlock + block::kPieceText) == "Blur_Default");
+    CHECK(g.TextAt(kBlock + block::kEffectText).empty());  // the Link's effect cells untouched
+    g.Put<std::uint64_t>(kBlock + block::kPieceAsset, 0xb1);
+    Finish(p, 1, g, kBlock, "P2", say, true);
+    c = Next(p, b, g, kMain, kActor, kUser, kBlock, 1001, none, "P2", say, true);
+    REQUIRE(c);
+    CHECK(c->function == kMain + addr::kEmit);
+    CHECK(c->x[2] == kBlock + block::kPieceHandle);
+    Finish(p, 1, g, kBlock, "P2", say, true);
+    CHECK(said == std::vector<std::string>{"P2 piece effect 'Blur_Default'"});
+}
+
+TEST_CASE("link effect: a full received queue drops the oldest non-end, never an effect's end (review-mod-153)") {
+    std::vector<Sound> q;
+    q.push_back(Sound{"Charge_RotationCut", 1, true, true});  // the held charge's end, oldest
+    for (std::uint64_t i = 0; i < 5; ++i) {
+        q.push_back(Sound{"Pl_Voice_Attack_0" + std::to_string(i), 2 + i, false, false});
+    }
+    MakeRoom(q, 6);
+    REQUIRE(q.size() == 5);
+    CHECK(q.front().name == "Charge_RotationCut");  // the end stays
+    CHECK(q[1].name == "Pl_Voice_Attack_01");        // the oldest sound went
+    std::vector<Sound> ends;
+    for (std::uint64_t i = 0; i < 3; ++i) {
+        ends.push_back(Sound{"E" + std::to_string(i), i, true, true});
+    }
+    MakeRoom(ends, 3);  // only ends: the oldest goes
+    REQUIRE(ends.size() == 2);
+    CHECK(ends.front().name == "E1");
+    std::vector<Sound> small{Sound{"A", 0, false, false}};
+    MakeRoom(small, 4);  // room already: nothing goes
+    CHECK(small.size() == 1);
+}
+
+TEST_CASE("link effect: ends waiting are kept once each, and a full list drops an end for a key not started first") {
+    Player p = EffectPlayer();
+    p.started[0] = {"Charge_RotationCut", 0};
+    End(p, "Charge_RotationCut");
+    End(p, "Charge_RotationCut");
+    CHECK(p.ended.size() == 1);  // once
+    for (std::size_t i = 1; i < kEndedMax; ++i) {
+        End(p, "NotStarted_" + std::to_string(i));
+    }
+    REQUIRE(p.ended.size() == kEndedMax);
+    End(p, "Blur_Default");
+    REQUIRE(p.ended.size() == kEndedMax);
+    CHECK(p.ended.front() == "Charge_RotationCut");  // the started key's end is kept, though the oldest
+    CHECK(std::find(p.ended.begin(), p.ended.end(), "NotStarted_1") == p.ended.end());
+    CHECK(p.ended.back() == "Blur_Default");
+}
+
+// --- Row 316: her Navi's red (Status_Red) --------------------------------------------------------------------------
+
+TEST_CASE("navi red: the sender sends the start, again every kNaviRedRepeatMs while red, and one end (row 316)") {
+    CHECK(IsNaviRed("Mat_Status_Red"));
+    CHECK(IsNaviRed("Status_Red"));
+    CHECK_FALSE(IsNaviRed("Mat_Status_Default"));
+    CHECK_FALSE(IsNaviRed(""));
+    NaviRedSender s;
+    CHECK_FALSE(s.Step(false, 1000).has_value());  // never red: nothing
+    CHECK(s.Step(true, 1000) == EffectOut{"Status_Red", false, kNaviPiece});
+    CHECK_FALSE(s.Step(true, 1100).has_value());
+    CHECK_FALSE(s.Step(true, 1000 + kNaviRedRepeatMs - 1).has_value());
+    CHECK(s.Step(true, 1000 + kNaviRedRepeatMs) == EffectOut{"Status_Red", false, kNaviPiece});  // a late joiner
+    CHECK(s.Step(false, 3200) == EffectOut{"Status_Red", true, kNaviPiece});
+    CHECK_FALSE(s.Step(false, 3300).has_value());  // one end only
+    CHECK(s.Step(true, 3400) == EffectOut{"Status_Red", false, kNaviPiece});  // red again: at once
+    // The module's sender puts them with the caught effects (sent next frame); not on the ELink tracker.
+    Clean clean;
+    NoteOurNaviRed(true, 5000);
+    CHECK(TakeCaughtEffects() == std::vector<EffectOut>{{"Status_Red", false, kNaviPiece}});
+    TrackOurEffects("", ~std::uint64_t{0}, kNaviPiece);  // her ELink list never has it: no end from the tracker
+    CHECK(TakeCaughtEffects().empty());
+    NoteOurNaviRed(false, 5100);
+    CHECK(TakeCaughtEffects() == std::vector<EffectOut>{{"Status_Red", true, kNaviPiece}});
+}
+
+namespace {
+// A fairy with an AS controller (CoopPuppet::addr::kControllerPath) and an ASB file of `commands` commands whose
+// partials are `partials` (as OneShotASPlay's lookup reads them).
+constexpr std::uint64_t kRedFairy = 0x40000;
+constexpr std::uint64_t kRedCtrl = 0x45000;
+constexpr std::uint64_t kAsFileAt = 0x48000;
+constexpr std::uint64_t kRedBlock = 0x50000;
+constexpr std::uint64_t kRedMain = 0x7100000000;
+
+void PutFairy(FakeGuest& g, std::uint32_t commands, const std::vector<std::string>& partials, std::uint8_t blend = 0,
+              std::uint64_t fairy = kRedFairy) {
+    namespace pa = CoopPuppet::addr;
+    std::uint64_t at = fairy;
+    std::uint64_t next = 0x41000;
+    for (std::size_t i = 0; i < pa::kControllerPath.size(); ++i) {
+        const std::uint64_t to = i + 1 == pa::kControllerPath.size() ? kRedCtrl : next;
+        g.Put<std::uint64_t>(at + pa::kControllerPath[i], to);
+        at = to;
+        next += 0x1000;
+    }
+    g.Put<std::uint8_t>(kRedCtrl + addr::kAsBlendKind, blend);
+    constexpr std::uint64_t kRes = 0x46000, kR = 0x47000, kNames = 0x47800;
+    g.Put<std::uint64_t>(kRedCtrl + addr::kAsResource, kRes);
+    g.Put<std::uint64_t>(kRes + addr::kAsResourceInner, kR);
+    g.Put<std::uint64_t>(kR + addr::kAsFile, kAsFileAt);
+    g.Put<std::uint64_t>(kR + addr::kAsPartials, kNames);
+    g.Put<std::uint32_t>(kAsFileAt + addr::kAsbCommandCount, commands);
+    g.Put<std::int32_t>(kAsFileAt + addr::kAsbPartialCount, static_cast<std::int32_t>(partials.size()));
+    constexpr std::uint32_t kPool = 0x400;
+    g.Put<std::uint32_t>(kAsFileAt + addr::kAsbPool, kPool);
+    std::int32_t offset = 0x10;
+    for (std::size_t i = 0; i < partials.size(); ++i) {
+        g.Put<std::int32_t>(kNames + 16 * i, offset);
+        g.PutText(kAsFileAt + kPool + static_cast<std::uint64_t>(offset), partials[i]);
+        offset += static_cast<std::int32_t>(partials[i].size()) + 1;
+    }
+    g.Map(kRedBlock, CoopPuppet::block::kSize);
+}
+}  // namespace
+
+TEST_CASE("navi red: the partial's slot is found the game's way, and the game's own fairy file has no commands") {
+    FakeGuest g;
+    PutFairy(g, 40, {"Upper", "MaterialAnim"});
+    CHECK(AsController(g, kRedFairy) == kRedCtrl);
+    CHECK(PartialSlot(g, kRedCtrl, "MaterialAnim") == 1);
+    CHECK(PartialSlot(g, kRedCtrl, "Upper") == 0);
+    CHECK(PartialSlot(g, kRedCtrl, "Material") == -1);  // a whole name only
+    CHECK(PartialSlot(g, 0, "MaterialAnim") == -1);
+    FakeGuest dm;
+    PutFairy(dm, 0, {"Upper", "MaterialAnim"});  // AS/Dm_Npc_Navi.root.asb: 0 commands
+    CHECK(PartialSlot(dm, kRedCtrl, "MaterialAnim") == -2);
+}
+
+TEST_CASE("navi red: a heard start plays Mat_Status_Red on the fairy's MaterialAnim slot, and an end removes it") {
+    FakeGuest g;
+    PutFairy(g, 40, {"Upper", "MaterialAnim"}, 1);
+    NaviRed red;
+    CHECK_FALSE(NaviRedNext(red, g, kRedMain, kRedFairy, kRedBlock, 1000).has_value());  // nothing heard
+    HeardNaviRed(red, false, 1000);
+    auto c = NaviRedNext(red, g, kRedMain, kRedFairy, kRedBlock, 1000);
+    REQUIRE(c.has_value());
+    CHECK(c->function == kRedMain + CoopPuppet::addr::kPlayAs);
+    const std::uint64_t at = kRedBlock + block::kNaviRedRequest;
+    CHECK(c->x[0] == at);
+    CHECK(g.Get<std::uint64_t>(at + 0x00) == kRedFairy);
+    CHECK(g.TextAt(g.Get<std::uint64_t>(at + 0x08)) == "Mat_Status_Red");
+    CHECK(g.Get<std::int32_t>(at + 0x10) == 1);
+    CHECK(g.Get<float>(at + 0x14) == 1.0f);
+    CHECK(g.Get<float>(at + 0x18) == -1.0f);
+    CHECK(g.Get<float>(at + 0x1c) == -1.0f);
+    CHECK(g.Get<std::uint8_t>(at + 0x20) == 1);
+    CHECK(g.Get<std::uint64_t>(at + 0x28) == 0);
+    NaviRedDropped(red);  // not made: asked again
+    REQUIRE(NaviRedNext(red, g, kRedMain, kRedFairy, kRedBlock, 1010).has_value());
+    NaviRedFinish(red);
+    CHECK(red.shown);
+    CHECK_FALSE(NaviRedNext(red, g, kRedMain, kRedFairy, kRedBlock, 1020).has_value());  // shown: nothing more
+    HeardNaviRed(red, false, 3000);  // the sender's repeat keeps it
+    CHECK_FALSE(NaviRedNext(red, g, kRedMain, kRedFairy, kRedBlock, 3000 + kNaviRedHoldMs - 1).has_value());
+    HeardNaviRed(red, true, 4000);
+    c = NaviRedNext(red, g, kRedMain, kRedFairy, kRedBlock, 4000);
+    REQUIRE(c.has_value());
+    CHECK(c->function == kRedMain + addr::kRemoveAs);
+    CHECK(c->x[0] == kRedCtrl);
+    CHECK(c->x[1] == 1);
+    CHECK(c->x[2] == 3);  // b == 1: 3, as OneShotASRemove
+    CHECK(c->s0 == -1.0f);
+    NaviRedFinish(red);
+    CHECK_FALSE(red.shown);
+    CHECK_FALSE(NaviRedNext(red, g, kRedMain, kRedFairy, kRedBlock, 4010).has_value());
+}
+
+TEST_CASE("navi red: a new fairy plays it again, a lost end ends at kNaviRedHoldMs, the remove keeps the blend byte") {
+    FakeGuest g;
+    PutFairy(g, 40, {"Upper", "MaterialAnim"}, 0xff);
+    constexpr std::uint64_t kOther = 0x60000;
+    PutFairy(g, 40, {"Upper", "MaterialAnim"}, 0xff, kOther);  // a second fairy (made again), same controller
+    NaviRed red;
+    HeardNaviRed(red, false, 1000);
+    REQUIRE(NaviRedNext(red, g, kRedMain, kRedFairy, kRedBlock, 1000).has_value());
+    NaviRedFinish(red);
+    CHECK(red.shown);
+    // The fairy made again at another address: her AS has no red, so it is played on her.
+    auto c = NaviRedNext(red, g, kRedMain, kOther, kRedBlock, 1100);
+    REQUIRE(c.has_value());
+    CHECK(c->function == kRedMain + CoopPuppet::addr::kPlayAs);
+    CHECK(g.Get<std::uint64_t>(kRedBlock + block::kNaviRedRequest) == kOther);
+    NaviRedFinish(red);
+    // No fairy: nothing, and nothing shown.
+    CHECK_FALSE(NaviRedNext(red, g, kRedMain, 0, kRedBlock, 1200).has_value());
+    CHECK_FALSE(red.shown);
+    // Her AS not readable (a fairy being made): nothing now, asked again later.
+    FakeGuest empty;
+    empty.Map(kRedBlock, CoopPuppet::block::kSize);
+    CHECK_FALSE(NaviRedNext(red, empty, kRedMain, kRedFairy, kRedBlock, 1250).has_value());
+    CHECK(red.unable == 0);
+    c = NaviRedNext(red, g, kRedMain, kRedFairy, kRedBlock, 1300);
+    REQUIRE(c.has_value());
+    NaviRedFinish(red);
+    // No start for kNaviRedHoldMs (the end was lost): removed, with w2 = (s8)b (here -1, as the game's own call).
+    c = NaviRedNext(red, g, kRedMain, kRedFairy, kRedBlock, 1000 + kNaviRedHoldMs);
+    REQUIRE(c.has_value());
+    CHECK(c->function == kRedMain + addr::kRemoveAs);
+    CHECK(c->x[2] == 0xffffffffu);
+}
+
+TEST_CASE("navi red: a fairy of the game's own file (no commands) is never asked") {
+    FakeGuest g;
+    PutFairy(g, 0, {"Upper", "MaterialAnim"});
+    NaviRed red;
+    HeardNaviRed(red, false, 1000);
+    CHECK_FALSE(NaviRedNext(red, g, kRedMain, kRedFairy, kRedBlock, 1000).has_value());
+    CHECK(red.unable == kRedFairy);
+    CHECK_FALSE(NaviRedNext(red, g, kRedMain, kRedFairy, kRedBlock, 1100).has_value());
+    CHECK_FALSE(red.shown);
+}
+
+TEST_CASE("navi red: its cells sit after the Navi's effect cells, inside the puppet's block") {
+    CHECK(block::kNaviRedText == block::kNaviEnd);
+    CHECK(block::kNaviRedRequest == block::kNaviRedText + 0x20);
+    CHECK(block::kNaviRedEnd <= CoopPuppet::block::kSize);
 }

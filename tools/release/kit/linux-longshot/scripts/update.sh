@@ -300,7 +300,7 @@ else
     if [[ $action == launch && -n $left && $(kit_auto_update) == yes ]]; then
         # (auto_update = ask: start.sh asked already)
         a=n
-        kit_tty && { read -r -t 20 -p "You went back to $current on purpose. Co-op $tag is out, newer than $left. Update now? [y/N] " a || a=n; }
+        kit_tty && { read -r -t 20 -p "You went back to $current on purpose. Co-op $tag is out, newer than $left. Update now? [y/N] (type Y or N, then Enter; no answer in 20 s: no) " a || a=n; }
         [[ $a =~ ^[yY] ]] || { echo "Staying on $current. bash scripts/update.sh updates when you want."; exit 0; }
     fi
     if ((back)); then
@@ -412,6 +412,22 @@ for rel in "${files[@]}"; do
              { note = "" }
              END { if (add != "") printf "\n%s", add }' "$KIT/$rel" "$new/$rel" >"$work/options.add" || restore
         cat "$work/options.add" >>"$KIT/$rel" || restore
+        # native-off-0130 (as update.ps1's Merge-KitOptions): once, when the new file names 'options_migrated_native =
+        # 0130' and the player's does not, the native player is turned off: an on line ('=1' / '=on') or a line behind
+        # '#' (the module reads none of those, so it was on) becomes 'LICHII_COOP_NATIVE_PLAYER=0', a file without one
+        # gets it; the marker is added, so a 1 written afterwards stays.
+        marker='^[[:space:]]*options_migrated_native[[:space:]]*=[[:space:]]*0130[[:space:]]*$'
+        if grep -qE "$marker" "$new/$rel" && ! grep -qE "$marker" "$KIT/$rel"; then
+            sed -i -E -e 's/^[[:space:]]*LICHII_COOP_NATIVE_PLAYER[[:space:]]*=[[:space:]]*(1|on)[[:space:]]*$/LICHII_COOP_NATIVE_PLAYER=0/'                 -e 's/^[[:space:]]*#[[:space:]]*LICHII_COOP_NATIVE_PLAYER[[:space:]]*=.*$/LICHII_COOP_NATIVE_PLAYER=0/' "$KIT/$rel" || restore
+            grep -qE '^[[:space:]]*LICHII_COOP_NATIVE_PLAYER[[:space:]]*=' "$KIT/$rel" ||
+                printf 'LICHII_COOP_NATIVE_PLAYER=0
+' >>"$KIT/$rel" || restore
+            printf '
+# Which one-time changes Update made to this file (0130: the native player turned off once for 0.13.0).
+# Leave it as it is.
+options_migrated_native = 0130
+' >>"$KIT/$rel" || restore
+        fi
         continue
     fi
     keep_old "$rel" || restore

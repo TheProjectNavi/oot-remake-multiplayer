@@ -26,10 +26,16 @@
 #include <utility>
 #include <vector>
 
+#include "coop/host/as_vars.hpp"
 #include "coop/protocol/messages.hpp"
+#include "coop_as_vars.h"
+#include "coop_char_colours.h"  // row 353: GearPiece (a parked real Player's hidden gear)
+#include "coop_native_keep.h"  // row 405: the real Player kept on its player's place
 #include "coop_native_player.h"
 #include "coop_ocarina.h"
 #include "coop_follow.h"
+#include "coop_lift_player.h"
+#include "coop_puppet_body.h"
 #include "coop_snap.h"
 #include "coop_link_sound.h"
 #include "coop_puppet_flame.h"
@@ -80,6 +86,16 @@ inline constexpr std::uint64_t kActorRotation = 0x328;
 inline constexpr std::uint64_t kActorPositionRequest = 0x358;
 inline constexpr std::uint64_t kActorRotationRequest = 0x364;
 inline constexpr std::uint32_t kStatePresent = 4;
+// The game's suspend: off the run list while one of its suspend reasons is set (main+0x1a6608 -> 0x1a67a8: +0x2c = 5).
+inline constexpr std::uint32_t kStateSuspended = 5;
+// The actor's request word (u32, its step main+0x1a64ac reads it): bits 10-15 are the game's suspend reasons. One set
+// on a present actor asks state 5 (main+0x1a6608 -> 0x1a67a8 writes 5 and calls vtable +0xc8); state 5 goes back
+// to 4 only once all six are clear (main+0x1a66f0). The only setters are in main+0xadbe0 (0xafe84 and 0xb00a4:
+// 0x400 << reason). Read for the log only (pickup-invis-fable-2), never written.
+inline constexpr std::uint64_t kActorRequest = 0x30;
+inline constexpr std::uint32_t kRequestSuspendReasons = 0xfc00;
+// The game's own wake request for a state-5 actor with no reason left (main+0x1a66f0..0x1a6704: orr #0x200000).
+inline constexpr std::uint32_t kRequestWake = 0x200000;
 inline constexpr std::uint64_t kLinkHolder = 0x08;
 inline constexpr std::uint64_t kLinkId = 0x10;
 inline constexpr std::uint64_t kHolderActor = 0x40;
@@ -90,6 +106,18 @@ inline constexpr std::uint64_t kHolderId = 0x48;
 // bytes each, the first 8 point to the slot); slot +0x10 the command name,
 // +0xe8 the frame.
 inline constexpr std::uint64_t kPlayAs = 0x2022a0;      // (request)
+// The request's floats, as the game's own AI node ExecuteASPlayByPlug (main+0xacd500, inputs PlayRate,
+// DefaultMorphFrame, ForceFadeInFrame in Node.Product.111.aidefn) fills them: +0x14 PlayRate; +0x18
+// DefaultMorphFrame, when >= 0 written to the slot's +0xe8 before the play (kept by the slot; the node saves the old
+// value first); +0x1c ForceFadeInFrame, handed to this one play (main+0x2028f0's s1, the slot's +0xec): -1 = the
+// slot's default morph from the pose before.
+inline constexpr std::uint64_t kPlayRate = 0x14, kPlayDefaultMorph = 0x18, kPlayFadeIn = 0x1c;
+inline constexpr float kFadeInDefault = -1.0f;
+// crawl-adult-pose: the fade-in from the pose before runs on the slot's own clock, so a play at rate 0 (a held pose:
+// the downed adult's DamageLStand at frame 0) never finishes it and the body stays part way between the two (rc17j:
+// a downed adult knelt, knees bent and arms out, between standing and the clip's lying frame 0). A held play is
+// therefore asked with no fade-in: the clip's own frame shows at once. Every other play keeps the game's default.
+constexpr float FadeInFrames(float rate) { return rate == 0.0f ? 0.0f : kFadeInDefault; }
 inline constexpr std::uint64_t kSetAsFrame = 0x37b5d70; // (controller, slot, s0 = frame)
 inline constexpr std::array<std::uint64_t, 4> kControllerPath{0x270, 0x40, 0x18, 0x18};
 inline constexpr std::uint64_t kSlotCount = 0x18;
@@ -107,7 +135,24 @@ inline constexpr std::int32_t kMaxAsSlots = 8;  // slots synced from slot 0
 // 0x200]; 0x2df7b20(eu, kind, &char*, state 2, -1, 1, 0) wears the named
 // piece in a slot kind, as the game's own GameData path does.
 inline constexpr std::uint64_t kEquip = 0x2df7b20;
+// Looks G3 (review-looks-0130): the equip call writes OUR save in one place. For boots (kind 9) its
+// f_7101013f20, after the piece is made, gets the global GameData manager's `PlayerStatus` struct (0x060890b0)
+// member 0x8fc90019, the saved Bool 0x68a52a09 (GameDataList: default true, SaveFileIndex 0), and sets it to
+// true when it is false: whoever wears the boots, a puppet too. Its only reader is the armor take-off's
+// f_71002147a0 (via kUnequipArmor), which then switches the belt materials Mt_Belt_C / Mt_Belt_A. No other kind,
+// and none of the other gear calls (kEquipChangeState, kEquipState, kUnequipArmor, kShowHeadArmor,
+// kHeadArmorHairBack) reach a GameData write. The game's get there (f_7100179f70) reads only the entry's live byte
+// (+0x16), and the set is a push into the Bool queue (f_7100608a10, M + 0x30/0x38/0x40). So for a co-op actor's
+// boots the Director's call carries that live byte as Call::hold_one: the runtime makes it read 1 around the game
+// call itself and puts back the value it read right after (CoopCallers::HoldOne): the game's get is true, nothing
+// is queued, and the saved copy (+0x17, the byte the save takes: docs/flags.md "Functions") and the save-file mask
+// are never touched. Their boots are worn whatever our flag is.
+inline constexpr std::uint32_t kBootsKind = 9;
+inline constexpr std::uint32_t kBootsWriteFlag = 0x68a52a09;
 inline constexpr std::uint64_t kActorParts = 0x270;
+// [parts + 0x50]: the actor's physics (0: no body). The engine's setter main+0xc6fd60 tests it to choose between the
+// body and the pending transform (kActorPositionRequest).
+inline constexpr std::uint64_t kPartsPhysics = 0x50;
 inline constexpr std::uint64_t kActorName = 0x260;  // -> the actor's name, a C string
 inline constexpr std::uint64_t kPartsEquipmentUser = 0x200;
 // In hand or put away: 0xe34c40(eu, slot, state) is the game's own change of
@@ -179,6 +224,15 @@ inline constexpr std::uint64_t kEquipRecordFlags = 0xa0;  // u32, logged only
 // actor seen has (docs/objects.md). A plain write is undone within a frame.
 inline constexpr std::uint64_t kActorVtable = 0x4b25e18;
 inline constexpr std::uint64_t kSetMatrix = 0x4c6580;
+// Main's segments as loaded (1.1.1, coord refs main-map.md: "text 0x0, rodata 0x3c47000, data 0x484d000"; rodata's
+// start is also CoopSvc::kCaveEnd / CoopGameBuild cave_end; the end is the loaded image's size, 0x4ea0000 bytes of
+// the main.flat dump; the actor vtable above lies in data). A function pointer read from a game object is called
+// only when it is in text and its vtable in data (Director::NativeGravity).
+inline constexpr std::uint64_t kMainTextEnd = 0x3c47000;
+inline constexpr std::uint64_t kMainDataStart = 0x484d000;
+inline constexpr std::uint64_t kMainEnd = 0x4ea0000;
+static_assert(kActorVtable >= kMainDataStart && kActorVtable < kMainEnd);
+static_assert(kSetMatrix < kMainTextEnd);
 }  // namespace addr
 
 // The slot kinds the puppet wears, in Target::gear order: weapon, shield,
@@ -211,6 +265,7 @@ inline constexpr std::uint64_t kSetMatrix = 0x4c6580;
 // saw it vanish (or something else in the hand) while it played.
 inline constexpr std::size_t kGearCount = 13;
 inline constexpr std::size_t kGearHead = 2;  // the mask
+inline constexpr std::size_t kGearArmor = 3;  // the tunic (Armor_Adult_Goron, Armor_Adult_Zora, ...)
 inline constexpr std::size_t kGearHeld = 5;  // index of the held item
 inline constexpr std::size_t kGearHand = 6;  // the gauntlets
 inline constexpr std::size_t kGearSubWeapon = 7;
@@ -293,12 +348,34 @@ constexpr bool CopyRefused(std::string_view worn, std::string_view made) {
 // that is drawn or put away.
 inline constexpr std::array<int, kGearCount> kGearSlots{0, 4, -1, -1, -1, 3, -1, 1, 2, 5, 6, -1, -1};
 
+// Row 316: player n's live fairy in our game (0: none), where their Navi's LINK_EFFECT keys play. Set by the
+// fairies' glue (coop_fairy.cpp, CoopFairy::FairyActor) when it starts; none set (a test, fairies off): her keys wait
+// and go stale. Any thread sets it; the calc thread calls it.
+using FairyOf = std::uint64_t (*)(std::uint8_t number);
+void SetFairyOf(FairyOf of);
+
 // A puppet's memory block, from the game's malloc, kept for the whole run.
 
 namespace block {
-inline constexpr std::uint64_t kSize = 0x880;  // to 0x778: coop_puppet_flame.h's key and handle; then kDress
+inline constexpr std::uint64_t kSize = 0xb88;  // (0xab0 to 0xb88: kWalkRequest; 0xaa0 to 0xab0: kThrowFlyDir; 0xa90 to 0xaa0: kNativeStill) to 0x778: coop_puppet_flame.h's key and handle; then kDress; 0x880 to 0x980: coop_link_sound.h's effect cells (row 310: the Link's, then its held pieces'); then kNativeLook; 0x990 to 0xa10: her Navi's effect cells (row 316); 0xa10 to 0xa60: her Navi's red (CoopLinkSound::block::kNaviRed*); 0xa60 to 0xa80: the third-game hold's link and name (kThirdLink, kThirdName)
 // Character Select's colours on the puppet (coop_char_colours.h: names and arguments of its calls).
 inline constexpr std::uint64_t kDress = 0x780;      // CoopCharColours::kCellBytes
+// Row 11 looks: a real Player's texture copier's argument (CoopNativeLook::kCellBytes).
+inline constexpr std::uint64_t kNativeLook = 0x980;
+// lift-hot-model-b step 2: a carrier's real Player's actor link to the donor it holds (CoopLiftPlayer::third_hold,
+// 0x18 bytes), and the const char* name its lift call is given a pointer to.
+inline constexpr std::uint64_t kThirdLink = 0xa60;  // rc17r merge: after her Navi's red cells (0x990 to 0xa60, coop_link_sound.h), where it collided
+inline constexpr std::uint64_t kThirdName = 0xa78;
+// carry-fable S2/S3 (a copy's slot only: a real Player's kThirdLink is its Lifter's): the link cell our Link's Rider is
+// given is kThirdLink too; the throw's velocity (4 x f32) the velocity call points at:
+inline constexpr std::uint64_t kSeatVelocity = 0xa80;
+// sweep-fix-a A2 (a real Player's slot): the zero velocity (4 x f32) a parked real Player's SetLinearVelocity is given.
+inline constexpr std::uint64_t kNativeStill = 0xa90;
+// throw-c (a real Player's slot, our carrier's): the flat direction (4 x f32) our thrown Link's mover is given.
+inline constexpr std::uint64_t kThrowFlyDir = 0xaa0;
+// hold-c (a real Player's slot): the game's own animation request a carrier's real Player is given (0xd8 bytes,
+// CoopCarriedPose::WalkRequest).
+inline constexpr std::uint64_t kWalkRequest = 0xab0;
 inline constexpr std::uint64_t kCreateArg = 0x000;  // 0x100 bytes
 inline constexpr std::uint64_t kName = 0x100;       // {char*, u32 capacity}
 inline constexpr std::uint64_t kHandles = 0x110;    // kHandleCount slots of 8 bytes
@@ -328,6 +405,23 @@ public:
     virtual ~Guest() = default;
     virtual bool Read(std::uint64_t address, void* out, std::size_t size) = 0;
     virtual bool Write(std::uint64_t address, const void* in, std::size_t size) = 0;
+    // A 32-bit word's bits set and cleared in one step, as the game's own ldset/ldclr do (new = (old | set) & ~clear),
+    // so a bit the game changes in between is never lost; `before` gets the old word. This default is a plain read and
+    // write (fakes, read-only guests); the game's guest (coop_svc.cpp) does it with an atomic on the word.
+    virtual bool Fetch32(std::uint64_t address, std::uint32_t set, std::uint32_t clear, std::uint32_t* before) {
+        std::uint32_t old = 0;
+        if (!Read(address, &old, sizeof old)) {
+            return false;
+        }
+        const std::uint32_t now = (old | set) & ~clear;
+        if (now != old && !Write(address, &now, sizeof now)) {
+            return false;
+        }
+        if (before != nullptr) {
+            *before = old;
+        }
+        return true;
+    }
 };
 
 // One game function for the cave to call.
@@ -340,6 +434,9 @@ struct Call {
     // creates or deletes inside it is the game's own doing, judged as any (a copy enemy's own shot or minion is
     // stopped), not the module's own (CoopActorEvents::Ours).
     bool copy_game = false;
+    // Looks G3: a guest byte that must read 1 while this call runs, put back to what it was as soon as it returns
+    // (CoopCallers::HoldOne, around the game call itself). 0: none.
+    std::uint64_t hold_one = 0;
 };
 
 // A remote player's animation, as PLAYER_SAMPLE field 7 carries it.
@@ -378,6 +475,9 @@ struct Target {
     const char* why = "";     // for the log when `show` changes ("our cutscene", ...); string literals only
     std::optional<Anim> anim;
     std::uint32_t anim_serial = 0;  // goes up with each received animation
+    // Row 307: the player's AS variables (PLAYER_SAMPLE component 8), written into a character's puppet's AS
+    // (coop_as_vars.h Writer). Unset: an older sender, nothing written.
+    std::optional<coop::protocol::AsVars> as_vars;
     // What the player wears, in kGearKinds order; unset: not known yet,
     // "" nothing (not taken off yet; the puppet keeps what it has).
     Gear gear;
@@ -399,7 +499,40 @@ struct Target {
     // LINK_SOUNDs received since the last frame, near enough to hear
     // (coop_link_sound.h): the director takes each one once.
     std::vector<CoopLinkSound::Sound> sounds;
+    // Row 11 looks (coop_native_look.h): while `actor` is the real Player_<Age>, the copy the player would have
+    // without it (their tunic copy, look copy, slot colour): the Director keeps it made and parked out of sight as
+    // number kDonorBase + `number`, and the real Player wears its textures. Empty: none.
+    std::string donor;
+    std::uint64_t look_key = 0;   // Planner::LookKey of the player, with `donor` (NativeLookFailed)
+    // Row 11 animations (Planner::NativeMoves): with `donor`, the player does what only their puppet shows (a sword
+    // swing, a roll, an item...): their real Player is kept, parked out of sight with no input, and the donor is
+    // drawn as their puppet. Back to the real Player = show/hide only: the real Player is never deleted for it.
+    bool native_parked = false;
 };
+// Row 11 looks: the number of player n's parked look donor is kDonorBase + n (no player's: never a bit of a mask,
+// never a protocol number, never a local player's, coop_local_game.h).
+inline constexpr std::uint8_t kDonorBase = 0x40;
+// Row 408: a copy's fresh spare after a lift (Director::FreshCopies) is kFreshBase + the copy's number (a donor's too:
+// up to 0x80 + 0x40 + kMaxPlayers), parked as a donor is: never a player's or a donor's number.
+inline constexpr std::uint8_t kFreshBase = 0x80;
+// The player a slot number is for: a donor's (kDonorBase + n) is player n's, any other number its own. Every lookup of
+// a player's look or shown copy by a slot's number goes through it (a donor has no look of its own).
+inline constexpr std::uint8_t PlayerOf(std::uint8_t slot_number) {
+    return slot_number > kDonorBase && slot_number <= kDonorBase + coop::protocol::kMaxPlayers
+               ? static_cast<std::uint8_t>(slot_number - kDonorBase)
+               : slot_number;
+}
+// Row 376: whose poses a slot's actor takes in the full-body pose copy (Director::PoseFrame, and the check in
+// Director::Next that lets the copy drive it). A look donor drawn as player n's puppet (kDonorBase + n, shown while
+// n's real Player is parked: walking, a swing, an item...) takes player n's, as their plain puppet does; a donor
+// not drawn (parked out of sight) none (0); any other slot its own number. The pose tracks are kept per player
+// number (coop_pose.cpp), so a donor looked up by its own slot number found none and played the bare AS command:
+// the Player's walk command ("Move") is a blend on its own speed variables, which a puppet with no input leaves
+// at 0, so it slid along with no walk cycle.
+inline constexpr std::uint8_t PoseNumberOf(std::uint8_t slot_number, bool drawn) {
+    const std::uint8_t player = PlayerOf(slot_number);
+    return player != slot_number && !drawn ? std::uint8_t{0} : player;
+}
 
 struct Input {
     std::uint64_t main_base = 0;  // 0: no game, nothing is done
@@ -436,8 +569,17 @@ public:
     // The Link puppets' director runs the pose copy (coop_pose.h); others, such
     // as the fairies', do not.
     void SetPoseCopy(bool on) { pose_copy_ = on; }
+    // Row 307: the AS variables probe (coop_as_vars.h, LICHII_COOP_AS_VARS_PROBE=1, reads only).
+    void SetAsVarsProbe(bool on) { as_vars_probe_on_ = on; }
+    // Row 319 (LICHII_COOP_DEBUG_VOICE, reads only): each puppet's and our Link's sound user name, what the
+    // puppet plays and each of the player's sounds started on it (the lines LICHII_COOP_DEBUG_ANIM also gives).
+    void SetDebugVoice(bool on) { debug_voice_ = on; }
+    // The sound debug lines are on (LICHII_COOP_DEBUG_ANIM or LICHII_COOP_DEBUG_VOICE).
+    bool VoiceLines() const { return anim_ || debug_voice_; }
     // Character Select's colour routine (PackCharacterColours): main's offset and the 16 bytes it begins with.
     // offset 0: none, no colours on a character's puppet.
+    // The sound list each puppet's row names (PackSoundLists): added to its "spawned" line.
+    void SetSoundLists(std::map<std::string, std::string, std::less<>> lists) { sound_lists_ = std::move(lists); }
     void SetCharacterApply(std::uint64_t offset, const std::array<std::uint8_t, 16>& head) {
         character_apply_ = offset;
         character_apply_head_ = head;
@@ -447,6 +589,9 @@ public:
     // Move each puppet with the game's own setter as well (addr::kSetMatrix),
     // once a frame: for an actor with a physics body, such as the fairy.
     void SetMatrixCall(bool on) { matrix_call_ = on; }
+    // Row 408's lift-over remake (AfterLiftFrame + FreshCopies), on by default; the fairies' director turns it
+    // off (sweep-fix-a A1: a fairy is never lifted, but its slots share their player's number and so its lift state).
+    void SetAfterLift(bool on) { after_lift_ = on; }
     // Tint each live puppet in its target's colour with this strength (the
     // alpha of the game's hit-flash colour, coop_colors.h); 0, the default,
     // writes no colour (the fairies' director).
@@ -495,13 +640,18 @@ public:
         std::string actor_name;
         std::string anim_name;  // what was last played on it
         std::size_t strays = 0; // actors of its player still being deleted
+        bool parked = false;    // row 11 animations: a real Player parked out of sight (its input: none)
+        // Row 11 first run: its strays that are real Players (CoopNative_<Age>) still in the game: until gone they
+        // get a still pad (CoopPlayerInput::Wraps::SetStill), never the local pad.
+        std::vector<std::uint64_t> stray_players;
     };
     std::vector<SlotView> Slots() const;  // the calc thread, or tests
     // Every live puppet, for co-op's own Customize colours (coop_char_colours.h): its actor, its block's dress
     // cells, its player's options (Target::custom, 0 for Link) and whether it is a character's puppet that the
     // mod's own routine dresses (Dress, verified at its place). The calc thread.
     struct DressView {
-        std::uint8_t number = 0;
+        std::uint8_t number = 0;   // the slot's (a donor's: kDonorBase + n)
+        std::uint8_t player = 0;   // PlayerOf(number): whose look it wears
         std::uint64_t actor = 0;
         std::uint64_t cell = 0;
         std::uint32_t custom = 0;   // (CoopCharColours::ForModel: a character puppet's parts as the mod's options)
@@ -512,14 +662,67 @@ public:
         std::optional<std::uint32_t> hair{};   // the player's hair colour (ForModel: part 19 Link, 20 a character)
     };
     std::vector<DressView> DressTargets() const;
+    // Row 11 looks: each live real Player of a remote player with its look donor (Target::donor), for
+    // CoopNativeLook::Copy. `donor` 0 while the donor is not live yet; `cell` the real Player's block's kNativeLook.
+    struct LookView {
+        std::uint8_t number = 0;
+        std::uint64_t actor = 0;
+        std::uint64_t donor = 0;
+        std::uint64_t cell = 0;
+        std::string donor_name;   // (another donor actor starts the copy anew)
+        std::uint64_t look_key = 0;   // Target::look_key
+        // Equipment handles (bit = handle = the slot of kGearSlots) of the carried pieces (GearIsCarried: the held
+        // item, the tools) their player has none of now: CoopNativeLook::Copy's `idle_handles`.
+        std::uint32_t idle_handles = 0;
+    };
+    std::vector<LookView> NativeLooks() const;
+    // Row 11 animations: the look Dresser's word (CoopNativeLook::Dresser::Dressed): player `number`'s real Player
+    // `actor` wears its player's look (0: none does). Any thread; read by the next calc frame.
+    void SetNativeDressed(std::uint8_t number, std::uint64_t actor) {
+        if (number >= 1 && number <= coop::protocol::kMaxPlayers) native_dressed_[number].store(actor, std::memory_order_relaxed);
+    }
+    // design-look-mismatch: the look Dresser's word (CoopNativeLook::Dresser::Undressed): the equipment handles
+    // (bits) where player `number`'s real Player and its donor differ (0: none). Never a reason to drop the real
+    // Player: Equip wears a piece the game took off again (Undressed). Any thread; read by the next calc frame.
+    void SetNativeUndressed(std::uint8_t number, std::uint32_t handles) {
+        if (number >= 1 && number <= coop::protocol::kMaxPlayers) native_undressed_[number].store(handles, std::memory_order_relaxed);
+    }
     // Any thread: bit n set while puppet n's actor is live in this scene and
     // shown or held (not parked for a hide), as of the last calc frame. The
     // fairies follow it, so a Navi never shows without her puppet (issue 145).
     std::uint32_t LiveMask() const { return live_mask_.load(std::memory_order_relaxed); }
     // Any thread (native puppets phase 4, coop_pvp_native.h): player `number`'s copy actor while it is a live,
     // present `_Pvp` actor in this scene, as of the last calc frame; 0 otherwise (a plain copy, none, a load).
+    // rc17 (native-pvp-0130): the body SHOWN for that player: their real Player's PvP twin while it is shown, its
+    // _Pvp look donor while the twin is parked (a swing, a roll, the shield ...). Hits and replays go to this one.
     std::uint64_t LivePvpActor(std::uint8_t number) const {
         return number < live_pvp_actor_.size() ? live_pvp_actor_[number].load(std::memory_order_relaxed) : 0;
+    }
+    // rc17 (native-pvp-0130): player `number`'s other live _Pvp body, parked (the hidden twin or the hidden donor),
+    // 0 otherwise. Only the copies' Life hold (CopyLives) takes it, so the body shown at the next swap is already
+    // held: the swap is show/hide, a frame apart.
+    std::uint64_t LivePvpParkedActor(std::uint8_t number) const {
+        return number < live_pvp_parked_.size() ? live_pvp_parked_[number].load(std::memory_order_relaxed) : 0;
+    }
+    // Row 433 (rc13): EVERY parked live _Pvp body of player `number` (0 = an empty place), not only the one
+    // LivePvpParkedActor keeps: since rows 408/423 a lift adds more of them at once (the fresh spare hidden 500 m
+    // under until swapped in, the lifted copy parked there before its delete, beside the parked twin or donor).
+    // The lock-on switch (CopyAim) and its hand-over read all of them, so none is left a target far away.
+    static constexpr std::size_t kPvpParkedMax = 4;
+    std::array<std::uint64_t, kPvpParkedMax> LivePvpParkedActors(std::uint8_t number) const {
+        std::array<std::uint64_t, kPvpParkedMax> out{};
+        if (number < live_pvp_parked_all_.size()) {
+            for (std::size_t i = 0; i < kPvpParkedMax; ++i) {
+                out[i] = live_pvp_parked_all_[number][i].load(std::memory_order_relaxed);
+            }
+        }
+        return out;
+    }
+    // Row 382: player `number`'s _Pvp body that is DRAWN at their place (the shown twin, a drawn donor, or their
+    // plain _Pvp puppet while it is not hidden), 0 when none is. Every other live _Pvp body of theirs (the parked
+    // twin or donor, a plain puppet parked for a hide) is no target: the lock-on must never follow it away.
+    std::uint64_t LivePvpAimActor(std::uint8_t number) const {
+        return number < live_pvp_aim_.size() ? live_pvp_aim_[number].load(std::memory_order_relaxed) : 0;
     }
     // Any thread (row 177): player `number`'s puppet actor while it is live, shown and seen by enemies here (a
     // pack with perception, not its quiet copy), as of the last calc frame; 0 otherwise. A hit that player made
@@ -527,14 +730,80 @@ public:
     std::uint64_t LiveSeenActor(std::uint8_t number) const {
         return number < live_seen_actor_.size() ? live_seen_actor_[number].load(std::memory_order_relaxed) : 0;
     }
+    // Any thread (gear-refused-0130, patch 0058): `actor` is one whose gear this Director wears (a puppet, a donor,
+    // another player's real Player; never our own Link or a local co-op player's), as of the last calc frame. The
+    // game's equip from OUR save (main+0x2df6c80) is skipped for it, so its setup cannot replace their pieces.
+    bool DressedByUs(std::uint64_t actor) const {
+        if (actor == 0) return false;
+        for (const auto& a : dressed_actor_) {
+            if (a.load(std::memory_order_relaxed) == actor) return true;
+        }
+        return false;
+    }
+    static constexpr std::size_t kDressedMax = 32;   // published actors (slots with an actor; more are not skipped)
     // The pack's puppets carry a PerceptionEmitter (PlannerSettings::perceived).
     void SetPerceived(bool on) { perceived_.store(on); }
+    // The pack's actors that have a body of their own (PlannerSettings::body_actors; build.py --puppet-body,
+    // and the `_Pvp` copies of --puppet-pvp): a player's copy made from one of them is moved by
+    // CoopPuppetBody::Drive. None (the default): every copy is placed as before.
+    void SetBodyActors(std::vector<std::string> actors) { body_actors_ = std::move(actors); }
+    // Row 317 safety net (lift-create-0121-2): the pack's no-lift twins (PlannerSettings::no_lift_actors,
+    // PackNoLiftActors). A young lifting copy whose create the game drops (state 4) kLiftDropsFallback times,
+    // before that actor was ever taken, gets its twin from then on (FailedLifts). None: never switched.
+    void SetNoLiftActors(std::vector<std::string> actors) { no_lift_actors_ = std::move(actors); }
+    // Lifting actors that do not work here (their twin is used instead); any thread.
+    std::vector<std::string> FailedLifts() const {
+        std::lock_guard lock(tunic_mutex_);
+        return {lift_failed_.begin(), lift_failed_.end()};
+    }
+    static constexpr int kLiftDropsFallback = 3;
+    // Row 7 (puppet-carry-0121): the pack's carry twins (PlannerSettings::carry_actors, PackCarryActors), the young
+    // copies with Ruto's carried pose. While no carry twin was ever made, the first state-4 drop of one, its
+    // kCarryTimeouts-th create timeout or kRefusedFast-th refusal turns the pose off for the session (CarryOff): the
+    // Planner shows the plain copies again (a carried Link plays Link's own Eaten, as 0.13.0 rc2). One log line.
+    void SetCarryActors(std::vector<std::string> actors) { carry_actors_ = std::move(actors); }
+    bool CarryOff() const { return carry_off_.load(); }
+    static constexpr int kCarryTimeouts = 2;
     static_assert(coop::protocol::kMaxPlayers < 32, "LiveMask has one bit per player number");
     std::uint64_t Frames() const { return frames_; }
     void Note(const std::string& text) const { Say(text); }  // any thread
 
     static constexpr int kMaxCallsPerFrame = 8;      // the cave allows 16
     static constexpr std::uint64_t kCreateTimeoutMs = 10000;
+    // rc8 smoke/tours: a create's timeout also needs this many of the game's frames since the create, so a stall
+    // (the game's main thread holding its core 10-12 s at a teleport or at the first real Player's load: 5-13 frames
+    // in 10 s) does not drop a request the game is still making; a real failure with the game running still times
+    // out after kCreateTimeoutMs. SetStallGuard(false): wall time only (tests that stand 10 s for one frame).
+    static constexpr std::uint64_t kCreateTimeoutFrames = 150;
+    void SetStallGuard(bool on) { stall_guard_ = on; }
+    // A new session (any thread): every player's real Player create timeouts in a row start again from 0 (rc8 audit:
+    // a count left from the last session made the first timeout of the next one the fallback). Bit n: player n.
+    void ResetNativeTimeouts(std::uint32_t mask) { native_reset_.fetch_or(mask, std::memory_order_relaxed); }
+    int NativeTimeouts(std::uint8_t number) const {
+        return number < native_timeouts_.size() ? native_timeouts_[number] : 0;
+    }
+    // Row 11: a real Player farther than this from its player's place is put there (the game's own setter);
+    // put back this many frames in a row, it does not follow its player's input: the session's real Players end.
+    static constexpr float kNativeFarM = 1.5f;
+    static constexpr std::uint32_t kNativeFarFrames = 90;
+    // Row 381: one frame of a real Player's settle (Slot::native_settling) from its own AS command `own` (slot 0, as
+    // PlayerReader::read_animation reads the sender's: nothing = not read). A command that is not one of the Player's
+    // stand-and-move ones (Planner::IsNativeMoveCommand) starts or restarts it; it ends once the command has been one
+    // of those for kNativeSettleFrames frames in a row (a one-frame blend between two commands does not show it).
+    // Not read: no settle (as before row 381). Returns whether it settles after this frame.
+    static bool NativeSettle(bool& settling, std::uint32_t& frames, const std::optional<std::string>& own);
+    static constexpr std::uint32_t kNativeSettleFrames = 4;
+    // pickup-invis-fable-2/-3: a SUSPENDED real Player (state 5) with a reason still set is left as it is for fewer
+    // director frames in a row than this. Ours, not a game value, and only an upper bound: the short suspend the
+    // owner's log shows (cd044db67 A 12129-12207) is recognised by NativeWaking, not by a count. About a third of a
+    // second at 30 frames a second.
+    static constexpr std::uint32_t kNativeSuspendFrames = 10;
+    // Frames with the game's own wake pending are not counted, up to this many frames off in all (ours: 2 s at 30),
+    // so a wake the game never serves still ends in the stand-in.
+    static constexpr std::uint32_t kNativeWakeFrames = 60;
+    static bool NativeWaking(std::uint32_t state, bool have_request, std::uint32_t request);
+    static bool NativeOffLong(std::uint32_t state, std::uint32_t counted, std::uint32_t all);
+    static constexpr std::uint32_t kCarrierReadyFrames = CoopLiftPlayer::third_hold::kCarrierReadyFrames;
     // A create the game refuses (it returns 0: the scene is still being
     // unloaded or loaded) made nothing; it is asked again after this, not
     // after the create timeout and the 5 s wait.
@@ -560,6 +829,41 @@ public:
     static constexpr int kBackstopMisses = 2;
     // A hidden puppet is moved this far down, under the floor.
     static constexpr float kHideDrop = 500.0f;
+    // Row 353 (root cause): a parked REAL Player (a native copy) goes this far UP instead, gravity 0. 500 m under
+    // its place it was below the scene's bottom: its own Player code took it for a void-out (the fall-out state
+    // main+0x27fe410 asked for DmF_SY_FallDown through its performer, main+0x4aa890) and the scene held both games'
+    // Links in a loop. Above its place it never descends (gravity 0), is in no pit's void volume or below any bottom
+    // plane, and its area, receipt and attack sensors are NoHit anyway (G2): no loading zone, water, lava or ledge
+    // reaches it. (A puppet or donor runs no Player code: it stays under the floor, kHideDrop.)
+    static constexpr float kNativeParkLift = 500.0f;
+    // Row 353: and not drawn while parked (NativeHide). The visible bits of actor+0x4ac it clears:
+    static constexpr std::uint32_t kNativeHideBits = 0x800000u | 0x10000u;
+    // And its shadow: alpha 0 as the game's own AI node OneShotGameModelControllerSetShadowAlpha does (execute
+    // main+0x28ddd10: the GameModelController [[actor+0x270]+0x260] (main+0xc71c20), then main+0x2e1d1e0(controller,
+    // s0 alpha), which, when the float at +kShadowAlpha differs, stores it and sets kShadowDirty in the u32 at
+    // +kModelDirty). The alpha it had is kept and given back on show (left alone if the game changed it meanwhile).
+    static constexpr std::uint64_t kModelController = 0x260;  // in the component table
+    static constexpr std::uint64_t kShadowAlpha = 0x84;       // float
+    static constexpr std::uint64_t kModelDirty = 0x120;       // u32
+    static constexpr std::uint32_t kShadowDirty = 0x2000;
+    // carry-body-0121-2: a copy with a body shown again after a park owes the game's setter this many frames on
+    // its place (one call a frame, each a teleport to where it already is), so a park teleport the game took
+    // late cannot leave the body and its model at the parked spot (rc3 A: weapons 'left behind 499 m').
+    static constexpr std::uint8_t kBodySettleFrames = 10;
+    // The setter's queue in the game: actor -> [+0x270] -> [+0x50] physics -> [+0x20] controller set; its word
+    // +0x228 & 3 is a teleport still waiting; a new call while it waits REPLACES its place with ours (row 398,
+    // main+0x4c6630 -> 0x4c6788; docs/native-puppets.md 'What the game's setter does').
+    static constexpr std::uint64_t kSetQueueWord = 0x228;
+    // sync-lag-0131-2 (row 380): Move no longer waits on that queue (carry-body-0121-3 waited up to 30 frames: the
+    // body, and with it the picture on frames we did not write, stood still up to 0.5 s, then jumped). A call the
+    // game drops is asked again the next frame: every frame the body is off its place owes one (Drive, body_settle).
+    // The 'queue busy' line is said once a busy run and then every kSayEvery frames of it.
+    static constexpr std::uint32_t kSayEvery = 300;
+    static constexpr std::uint32_t kClothProbeFrames = 60;  // LICHII_COOP_DEBUG_CLOTH: one cloth line a second per copy
+    // Row 375: a copy's cloth is checked every frame until 3 checks in a row found it running (the game's update
+    // writes the same word from its own thread, so one write may be lost), then once a second.
+    static constexpr std::uint8_t kClothSure = 3;
+    static constexpr std::uint32_t kClothCheckFrames = 60;
     // A worn piece this far from its shown puppet was left behind (made while
     // the puppet was parked under the floor, seen 2026-11-09): worn again.
     static constexpr float kGearFar = 5.0f;
@@ -600,6 +904,7 @@ private:
         std::string actor_name;     // what was created
         std::string scene;          // where it was created
         std::uint64_t since_ms = 0; // when the phase began
+        std::uint64_t since_frame = 0;  // Director frame then (kCreateTimeoutFrames)
         std::uint64_t retry_ms = 0; // no new malloc or create before this
         std::uint64_t missing_ms = 0; // when its player left the plan; 0 wanted
         std::uint64_t lost_ms = 0;    // when the engine deleted it (a load, often)
@@ -632,13 +937,74 @@ private:
         bool meter_skip = false;            // the next read is still the parked spot
         Show shown = Show::show;            // the last `show` acted on (log on change)
         bool model_checked = false;         // a tunic puppet's model (kTunicModelCheckMs)
-        bool native = false;                // a real Player_<Age> (coop_native_player.h): left alone
+        bool native = false;                // a real Player_<Age> (coop_native_player.h): run by the game
+        std::uint32_t native_far = 0;       // its frames in a row put back on its player's place (row 11)
+        std::uint64_t native_keep_ms = 0;   // row 405: the last frame CoopNativeKeep::Step ran (0: none yet)
+        CoopNativeKeep::Meter native_keep_meter;  // row 405: its proof line
+        // JUMP (CoopNativeKeep::InAir): it holds something and its player is in the air: put on their whole place
+        // each frame (NativeKeep), gravity 0 (NativeGravity).
+        bool native_air = false;
+        bool native_parked = false;         // row 11 animations: a real Player parked out of sight (NativeShown)
+        // Row 381 (owner rc17s: "Link puppet sometimes does a roll walking down stairs", "puppets roll randomly"):
+        // the real Player is run by the game, so it plays commands of its own. Parked 500 m up with gravity 0 it is
+        // in the game's fall; shown again only while its player moves (Planner::kNativeBackMs), it landed with the
+        // stick held: the game's landing roll, which their player never did. Settling: put on their place, its
+        // input live, gravity 1, but not drawn while their donor stands in (NativeShown), until its own AS command
+        // has been a stand-and-move one (Planner::kNativeMoveCommands) for kNativeSettleFrames (NativeSettle). Set
+        // at every park; also while shown, whenever its own command leaves that list (a fall and landing of its own
+        // on stairs or a ledge).
+        bool native_settling = false;
+        std::uint32_t native_settle_frames = 0;  // its frames in a row on a stand-and-move command while settling
+        bool native_hidden = false;              // NativeHide is in force (NativeUnhide not yet called)
+        // pickup-invis-fable: the game does not run this real Player (its actor state is not 'present', and not a
+        // delete's): never the body shown (NativeReady), their donor stands in.
+        bool native_asleep = false;
+        // pickup-invis-fable-2: its frames in a row not 'present'. A short suspend (Director::kNativeSuspendFrames)
+        // changes nothing: it stays the body shown and its Lifter keeps what it holds.
+        std::uint32_t native_off_frames = 0;
+        std::uint32_t native_off_all = 0;  // all its frames in a row not 'present' (those with its wake pending too)
+        std::uint32_t native_short_said = 0;  // short suspends logged so far (the first few, then one in 200)
+        std::string native_off_first;  // NativeOffWords on its first frame not 'present' (for the log)
+        std::vector<std::string> native_own_said;  // its own commands that made it settle, logged once each
+        // Row 11 animations: the gravity scale last given to the real Player's character controller (NativeGravity):
+        // 0 while parked (it stays where it is put), 1 shown (the value the game's own resets give it); a new actor
+        // starts at 1. `native_no_cct`: its controller was not found (said once; parked by re-pose only then).
+        float native_gravity = 1.0f;
+        static constexpr float kGravityUnknown = -1.0f;  // (no scale wanted is negative: given again)
+        bool native_no_cct = false;
+        bool native_drift_said = false;     // a parked real Player found off its spot (said once a park)
+        // sweep-fix-a A2: its speed is owed a clear (NativeStill) after a park or a put-back: the setter is a teleport
+        // that keeps the body's speed, and gravity scale 0 only stops it growing (rc0130: 20,100 put-backs).
+        bool native_still_owed = false;
+        bool native_still_no_said = false;  // its controller is not the proven class: said once
+        // sync-lag-0131-2: where the park last put it (Pose). Only a move off THAT spot is a drift that wants gravity 0
+        // again; their walking moves the park spot itself and is only followed (no gravity call, no line a frame).
+        std::optional<Vec3> native_park_at;
+        float native_gravity_said = kGravityUnknown;  // the scale last said (a repeat counts in native_gravity_again)
+        std::uint32_t native_gravity_again = 0;  // gravity calls with the scale already said (the line every kSayEvery)
+        std::uint32_t native_hid_bits = 0;  // row 353: the visible bits WE cleared on the parked real Player
+        std::vector<CoopCharColours::GearPiece> native_hid_gear;  // row 353: its gear pieces WE hid
+        bool native_hid_said = false;       // (said once a park)
+        std::optional<float> native_shadow;  // row 353: the shadow alpha it had before we set 0 (none: not ours)
         CoopNativePlayer::Probe probe;      // what the game does with it, for the log
         std::uint64_t frame_set_in = 0;     // the cave frame of the last frame set
         std::string play_name;              // the play being made
         float play_frame = 0.0f;
         std::uint32_t play_serial = 0;
         std::int32_t sync_next = 0;         // next slot to sync from slot 0; 0 none
+        bool carry_replay = false;          // row 399: a carry-over replay under the pose copy (UnderPose finish)
+        // Row 402: after a carry the AS follows its player's commands for good (until the slot is cleared); row 400's
+        // 6 s window left it on its last command after (rc7 A 9347 'stays on DamageS': frozen in that clip).
+        bool carry_follow = false;
+        // Row 408 (CoopLiftPlayer::AfterLift): a lift touched this copy (carried, held or let go by our Lifter, a
+        // carrier's copy holding someone); once it is over for kAfterLiftQuietMs the copy is made again fresh
+        // (`lift_fresh`: a hidden spare copy is made and swapped in on one frame, FreshCopies), its exact pre-lift
+        // state. `fresh_frames`: on the spare, its frames live and parked (CoopLiftPlayer::FreshSwapNow).
+        static constexpr std::uint64_t kAfterLiftQuietMs = 500;
+        CoopLiftPlayer::AfterLift after_lift{kAfterLiftQuietMs};
+        bool lift_fresh = false;
+        std::uint32_t fresh_frames = 0;
+        bool fresh_old = false;  // on a spare after the swap: the old actor, parked out of sight, then deleted (row 423)
         std::uint64_t pose_log_ms = 0;      // last read-back line (debug anim)
         std::array<std::string, kGearCount> worn;    // equipped on it, by gear index
         std::size_t equip_index = 0;        // the equip being made
@@ -658,8 +1024,20 @@ private:
         std::uint64_t rewear_ms = 0;        // no new "left behind" check before this
         std::array<std::uint64_t, kGearCount> far_since_ms{};  // first far reading of each piece; 0 near
         std::array<std::uint8_t, kGearCount> rewear_tries{};   // re-wears since the piece was last near
+        // design-look-mismatch (Undressed): re-wears of a piece the game took off since it last matched, and no
+        // new one before this time
+        std::array<std::uint8_t, kGearCount> undressed_tries{};
+        std::array<std::uint64_t, kGearCount> undressed_ms{};
         std::array<std::uint64_t, kGearCount> refused_since_ms{};  // first reading of a copy not made (CopyRefused)
+        std::array<std::string, kGearCount> refused_for{};          // the worn copy that reading was for
+        // gear-refused-0130: the piece worn again once for this actor because the game's own equip replaced it
+        std::array<std::string, kGearCount> replaced_rewear{};
+        // When each piece was last worn (Pending::equip): its slot still holds the old piece in that frame (the game
+        // makes the new one later), so row 198 / row 320 take no reading before the next frame.
+        std::array<std::uint64_t, kGearCount> worn_ms{};
         std::array<std::string, kGearCount> refused_said{};         // the copy whose refusal was said
+        // Row 320: first reading of a worn twin (TwinName) the game did not make (another actor or none in its slot)
+        std::array<std::uint64_t, kGearCount> twin_since_ms{};
         // A worn piece its player took off: armor (mask, tunic, boots,
         // gauntlets) with the game's own call (addr::kUnequipArmor); a sword
         // or a shield, for which no call is known, or armor the call
@@ -667,15 +1045,115 @@ private:
         bool remake = false;
         std::array<std::uint64_t, kGearCount> off_since_ms{};  // its player's slot empty since (0: not)
         std::array<bool, kGearCount> unequip_refused{};        // the take-off call returned 0
+        bool boots_held_said = false;   // looks G3: boots not worn while our addr::kBootsWriteFlag is not found
         // The head piece worn and not yet shown (addr::kShowHeadArmor, #91),
         // and the hair to put back after a head piece was taken off.
         bool head_show = false;
         bool head_shown = false;        // the show call was made for the head piece worn
         bool head_hair_back = false;
         std::uint64_t moved_frame = 0;      // the cave frame of the last matrix call
+        // An actor with a body (SetBodyActors; coop_puppet_body.h): the rule that moves this copy's body.
+        // All of it starts again with each new actor (ResetBody).
+        bool body = false;                  // this slot's actor has a body and is a player's copy
+        CoopPuppetBody::Drive body_drive;
+        // Row 312 round 4 (coop_lift_player.h LiftYield): the game's own lift of this copy is left to the game
+        // from its first frame, before the Lifter asks; lift_yield_said: the 'left to the game' line was written.
+        CoopLiftPlayer::LiftYield lift_yield;
+        bool lift_yield_said = false;
+        CoopLiftPlayer::HeldBy lift_held_said = CoopLiftPlayer::HeldBy::nothing;  // round 7: last logged
+        // carry-smooth-0121 (a): our Link threw this copy: left to the game's own throw until it lands and its samples
+        // catch up (CoopLiftPlayer::ThrowLeft), not put back into the hands by the late samples.
+        CoopLiftPlayer::ThrowLeft throw_left;
+        // lift-hot-model (CoopLiftPlayer::LetGo): our Link's Lifter holds this copy while we would place, park or
+        // delete it: the game's own let-go call is owed first (LetGoFirst, LetGoCall).
+        CoopLiftPlayer::LetGo let_go;
+        // lift-hot-model-b step 2 (a real Player only): its Lifter holds the donor of the player it carries on a third
+        // game (ThirdHoldCall); `third_carried`: that player's number while the hold is kept or let go (0 none).
+        CoopLiftPlayer::ThirdHold third_hold;
+        std::uint8_t third_carried = 0;
+        bool third_gate_said = false;
+        bool third_last_held = false;  // its Lifter held that player's donor when last read (CarrierHolds)
+        bool third_busy_said = false;  // carry-hold-rc13: its 'waits to take' line said this carry
+        std::uint32_t native_live_frames = 0;  // carry-hold-rc13: frames live on its place since the last park
+        std::uint32_t take_log_frames = 0;  // carry-held-grav: post-take lines still to say (TakeLog)
+        std::uint32_t take_log_number = 0;  // carry-held-grav: the frame number of the next post-take line
+        // Row 419: the game's throw of our real Link this carry (once); carry-fable-5: and its own steps after a no.
+        CoopLiftPlayer::third_hold::SelfThrow self_throw;
+        std::uint32_t self_throw_kind = 0;  // the Lifter's throw kind, as the game's reader answered (Pending::throw_kind)
+        bool self_velocity_owed = false;  // throw-fable: thrown; the carrier game's velocity is given at the release
+        // throw-up-fable-2 (third_hold::ThrownClear): this real Player threw our Link and is kept out from under it
+        // (parked, its donor stands in) until the throw is over; throw_trace: trace lines still to say (ThrowTrace).
+        bool throw_clear = false;
+        std::uint32_t throw_trace = 0;
+        std::uint32_t throw_trace_number = 0;
+        std::optional<Vec3> throw_trace_at;  // our Link's place on the trace's last frame (its step)
+        // throw-c (CoopLiftPlayer::thrown_fly): our Link thrown by this real Player flies by its own mover, given
+        // the game's throw velocity's flat part every frame of the game's thrown state (ThrowFlyCall).
+        CoopLiftPlayer::thrown_fly::Phase throw_fly = CoopLiftPlayer::thrown_fly::Phase::idle;
+        bool throw_fly_owed = false;          // this director frame's call is owed (set once a frame: ThrowClear)
+        std::uint32_t throw_fly_waited = 0;   // frames waited for the game's thrown state
+        std::uint32_t throw_fly_frames = 0;   // frames flown (the log)
+        float throw_fly_speed = 0;            // per frame, kept for the throw
+        bool throw_fly_moved = false;         // the move is taken (the block holds its direction)
+        std::uint64_t throw_fly_work = 0;     // our Link's work the mover was last given for
+        // carry-fable S2 (a copy only, CoopLiftPlayer::SeatRide): our real Link rides this copy's seat while its
+        // player carries us (SeatRideCall); seat_velocity_owed: thrown and off the seat, the velocity call is owed.
+        CoopLiftPlayer::SeatRide seat_ride;
+        bool seat_said = false;
+        bool seat_velocity_owed = false;
+        bool third_going = false;      // (a donor) to be deleted or parked while held: the carrier lets go first
+        // Row 414 (a real Player only, CoopLiftPlayer::object_hold): its Lifter holds our copy of what its player holds
+        // (ObjectHoldCall, the same steps as third_hold); `object_actor`: that actor while held or let go (0 none).
+        CoopLiftPlayer::ThirdHold object_hold;
+        std::uint64_t object_actor = 0;
+        bool object_gate_said = false;
+        bool object_last_held = false;  // its Lifter held object_actor when last read
+        bool let_go_owed = false;
+        std::uint64_t let_go_frame = 0;  // the director frame LetGoFirst last judged (once a frame) ...
+        bool let_go_now = false;         // ... and its word then
+        bool body_move = false;             // the game's setter is owed for the place last written
+        bool body_said = false;             // the copy's first 'body:' line (its class) was written
+        std::optional<Mat3> body_rotation;  // the rotation last handed to the physics
+        // sync-lag-0131-2 (row 380): the picture is their synced place every frame, as 0.12.0's body-less copy (a plain
+        // write in the frame hook, drawn this frame). Only the body gives way to our Link: the setter takes the
+        // give-way place from the transform, so it is written for the setter and the synced place written back
+        // right after the call (Finish, Pending::move). Unset: nothing to write back.
+        std::optional<Vec3> body_shown_at;
+        std::optional<Mat3> body_shown_rotation;
+        std::uint32_t body_shown_back = 0;  // frames the synced place was written back after the setter (body: line)
+        std::uint32_t cloth_frames = 0;     // frames since the last 'cloth:' line (LICHII_COOP_DEBUG_CLOTH)
+        // Row 375 (coop_cloth.h): the game's paused cloth of this slot's actor is let run.
+        std::uint64_t cloth_actor = 0;      // the actor the counts below are for (a new actor starts them again)
+        std::uint8_t cloth_runs = 0;        // checks in a row that found it running (kClothSure: then once a second)
+        std::uint32_t cloth_tick = 0;       // frames since the last check once it is sure
+        bool cloth_said = false;            // 'Pn cloth runs' written for this actor
+        // Row 403 (CoopCloth::KeepMotion): the place of this slot's last setter call (Move) and its actor; a
+        // call no further than a step from it keeps the cloth's motion (the setter's teleport reset undone).
+        std::optional<Vec3> cloth_moved_at;
+        std::uint64_t cloth_moved_actor = 0;
+        bool cloth_keep = false;            // the pending setter call is a step: KeepMotion after it
+        std::uint32_t cloth_kept = 0;       // calls whose reset was undone / kept since the last 'body:' line
+        std::uint32_t cloth_reset = 0;
+        std::uint32_t body_rest = 0;        // frames of each kind since the last 'body:' line
+        std::uint32_t body_warp = 0;        // frames a place was written and the setter owed
+        std::uint32_t body_set = 0;         // setter calls really made
+        std::uint32_t body_yield = 0;       // frames the place gave way to our own Link
+        std::uint8_t body_settle = 0;       // shown again after a park: setter calls still owed (kBodySettleFrames)
+        std::uint32_t body_queued = 0;      // frames in a row the game still had a teleport queued at our setter call
+        bool lift_carried = false;          // N5: last frame's place was carried by one of our lifts
+        float body_moved_max = 0.0f;        // the furthest the game had the body from our last place
+        std::optional<Vec3> body_last;      // the place last written
+        std::optional<Vec3> body_parked;    // where the body was last parked (hidden); unset: shown
         CoopPuppetSound::State sound;       // the player's Ocarina on it (issue 152)
         CoopLinkSound::Player link_sound;   // the player's own sounds on it (issues 131, 152)
+        // the player's own effects on it (row 310: spin charge, trail, Din's Fire), on its ELink user
+        CoopLinkSound::Player link_effect = CoopLinkSound::EffectPlayer();
+        CoopLinkSound::Player link_piece = CoopLinkSound::PieceEffectPlayer();  // its held pieces' (the sword trail)
+        CoopLinkSound::Player link_navi = CoopLinkSound::NaviEffectPlayer();  // row 316: their Navi's, on their fairy
+        CoopLinkSound::NaviRed navi_red;  // row 316: their Navi's red (Status_Red), on their fairy
         CoopPuppetFlame::State flame;       // their lit Deku stick's flame on it (issue 248)
+        CoopAsVars::Writer as_vars;         // row 307: the player's AS variables on a character's AS
+        coop::host::AsVarsMemo as_vars_memo;  // the probe's 'vars' line: its AS's handles (reads only)
         // Character Select: what the colour routine was last given for this actor (Target::custom), when,
         // and what the call under way gives it.
         std::optional<std::uint64_t> dressed;
@@ -691,15 +1169,59 @@ private:
             int deletes = 0;
         };
         std::vector<Stray> strays;
+        // A create that timed out before the game gave its actor (stall 352b): its handle slot still holds the request
+        // and the game may still make it. Watched until it is gone: taken when ready, then this slot's copy again when
+        // it is still the one wanted here (adopted), else a stray (deleted); dropped or failed: forgotten. Its handle
+        // slot is not used for a new create meanwhile. Never a second copy of one player, never one left in the game.
+        struct Late {
+            std::uint64_t handle = 0;
+            std::uint64_t request = 0;  // last seen in the handle slot; 0 none yet
+            std::string name;           // the actor asked for
+            std::string scene;          // where
+            std::uint64_t since_ms = 0;
+        };
+        std::vector<Late> late;
     };
+    // Row 11: a session player's real Player (not a local co-op player's: their numbers are past kMaxPlayers).
+    static bool RemoteNative(const Slot& slot);
+    // Row 11 animations: the call that gives a real Player's character controller the gravity scale it wants now
+    // (0 parked, 1 shown), when it differs from the one last given (Slot::native_gravity).
+    std::optional<Call> NativeGravity(Slot& slot, Guest& guest);
+    std::optional<Call> NativeStill(Slot& slot, Guest& guest);  // sweep-fix-a A2: a parked real Player's speed 0
+    // Row 11 animations: player `number`'s real Player is live and wears its player's look (NativeDressed), so it
+    // may be shown; until then their donor stands in, drawn as their puppet.
+    bool NativeReady(std::uint8_t number) const;
+    // Row 11 animations: whether a remote real Player is shown for `t` (else parked out of sight, no input, or
+    // settling on their place, not drawn: row 381, Slot::native_settling). Their donor stands in when it is not.
+    bool NativeShown(const Target& t) const;
+    // Row 11 animations: whether a remote real Player is parked out of sight for `t` (their action, not dressed yet).
+    bool NativeParked(const Target& t) const;
+    // Row 381: player `number`'s real Player settles (Slot::native_settling).
+    bool NativeSettling(std::uint8_t number) const;
+    // Row 353: a parked real Player is not drawn (500 m up it was a speck in the sky and its shadow on open
+    // ground), by the game's own visibility switch, as our Link under an enemy form (coop_enemy_forms.h BodyHide):
+    // ExecuteModelSetVisible (main+0x2737e50) sets/clears bit 0x800000 of actor+0x4ac, with the shown bit 0x10000
+    // (coop_char_colours.h), and its gear pieces by HideGear. Each parked frame (the game may show it again);
+    // NativeUnhide sets back only the bits and pieces WE turned off (one the game had off stays so).
+    void NativeHide(Slot& slot, Guest& guest);
+    void NativeUnhide(Slot& slot, Guest& guest);
     enum class Pending {
-        none, malloc, create, take, drop, remove, play, frame, sync, equip, unequip, hold,
-        hold_check, move, sound, link_sound, stray, own_state, head_show, head_hair, flame, dress
+        none, malloc, create, take, drop, remove, play, frame, sync, equip, unequip, hold, gravity,
+        hold_check, move, sound, link_sound, link_effect, link_piece, link_navi, navi_red, stray, own_state, head_show, head_hair, flame, dress, as_var,
+        late_take, late_drop, carrier_pose, throw_kind
     };
+    // A late create's next call (Slot::Late), if any is due; Finish of its take or drop.
+    std::optional<Call> LateStep(Slot& slot, Guest& guest);
+    void LateTaken(Slot& slot, Guest& guest, const Slot::Late& late, std::uint64_t actor, std::uint64_t now_ms);
+    // The one take of an actor as the slot's copy (a create that landed in time, or a late one adopted, LateTaken):
+    // the slot holds it, and the actor counts as made (lift_taken_: a later drop is a load's; carry_made_).
+    void TookActor(Slot& slot, std::uint64_t actor, std::uint64_t vtable);
     // sword-3: once a frame, the game's state of one of the local Link's own
     // slots (CoopPuppetOwn::kSlots, in turn), for the sender (coop_puppet_own.h).
     std::optional<Call> OwnState(Guest& guest);
     // The slot's taken actor becomes a stray (above); the slot then has none.
+    // rc14 B1: a create still pending when the scene changed: ended (the load ends it), made again at once.
+    void CreateEndedByLoad(Slot& slot, Guest& guest, std::uint64_t now_ms);
     void Abandon(Slot& slot, Guest& guest, std::uint64_t now_ms, const char* why);
     // Strays gone, reused or given up are dropped; the next delete call for one, if due.
     std::string StrayCheck(const Slot::Stray& s, Guest& guest) const;
@@ -708,14 +1230,19 @@ private:
 
     void NewFrame(Guest& guest, std::uint64_t now_ms);
     void PoseFrame(Guest& guest, std::uint64_t now_ms);
+    bool HolderTakesPose(const Slot& slot) const;  // rows 435/436: a real Player that holds takes its player's poses
+    void AsVarsProbeFrame(Guest& guest, std::uint64_t now_ms);
     void Finish(Guest& guest, std::uint64_t result, std::uint64_t now_ms);
     std::optional<Call> Next(Slot& slot, Guest& guest, std::uint64_t now_ms);
     std::optional<Call> Create(Slot& slot, const Target& target, Guest& guest);
     std::uint64_t Resolve(Slot& slot, Guest& guest);
     std::optional<Call> Animate(Slot& slot, const Target& target, Guest& guest,
                                 std::uint64_t now_ms);
-    // The command slot 0 of `controller` plays (slot +0x10), when readable.
-    static std::optional<std::string> Playing(Guest& guest, std::uint64_t controller);
+    // The command slot `index` of `controller` plays (slot +0x10), when readable (carry-fable-5: any slot).
+    static std::optional<std::string> Playing(Guest& guest, std::uint64_t controller, std::int32_t index = 0);
+    // carry-fable-5 (CoopCarriedPose::WalkLayer): the Player AS's upper-body slot, read from our own Link (0: not
+    // known yet).
+    std::int32_t UpperSlot(Guest& guest);
     std::optional<Call> Equip(Slot& slot, const Target& target, Guest& guest,
                               std::uint64_t now_ms);
     // Character Select: the player's Customize options on a character's puppet, by that mod's own routine
@@ -728,15 +1255,36 @@ private:
                              std::uint64_t now_ms);
     void LeftBehind(Slot& slot, Guest& guest, std::uint64_t now_ms);
     void RefusedCopy(Slot& slot, Guest& guest, std::size_t i, std::uint64_t piece, std::uint64_t now_ms);
+    // design-look-mismatch: a real Player (or its donor) whose look differs from the other at an equipment handle
+    // (native_undressed_) while its player wears a piece there, we believe it worn, and the game's slot is empty:
+    // the game took it off (another player's real Player is a second Player in OUR game and follows OUR save: our
+    // own held-item change emptied its held slot, owner rc0130 A 16767). The piece is worn again by Equip's own
+    // call: at most kRewearTries in a row, kRewearMs apart, counted anew once the handle matched again.
+    void Undressed(Slot& slot, const Target& target, Guest& guest, std::uint64_t now_ms);
+    // gear-refused-0130: the worn piece `i`, whose slot holds `made` instead, is worn again once per actor (true)
+    // before row 198 / row 320 judge it. A new actor's EquipmentUser setup (main+0x2df6290) wears OUR save's gear
+    // (main+0x2df6c80) once it is ready, 0..N frames after it is made: after our first equip, our save's piece
+    // replaced theirs. Patch 0058 skips that equip for our actors (DressedByUs); without it, this wears it again.
+    bool GameReplaced(Slot& slot, std::size_t i, const std::string& made);
+    // Row 320: a worn twin the game did not make for kRefusedForMs: every puppet wears its 0.12.0 copy instead.
+    void TwinCheck(Slot& slot, Guest& guest, std::uint64_t now_ms);
+    // The piece a puppet wears for `want`: the 0.12.0 copy for a twin the game refused (twin_refused_).
+    std::optional<std::string> Wearable(const std::optional<std::string>& want) const;
     std::optional<Call> Move(Slot& slot, Guest& guest);
+    // Whether the game still has a teleport queued for this actor (kSetQueueWord); false when not readable.
+    bool TeleportQueued(Guest& guest, std::uint64_t actor) const;
     std::optional<Call> SetFrame(Slot& slot, std::uint64_t controller, float frame);
     static std::uint64_t Controller(Guest& guest, std::uint64_t actor);
+    // Row 381: the AS command an actor plays in its slot 0 (its controller by kControllerPath, the chain
+    // PlayerReader::read_animation reads our own Link by); nothing when the chain or the name is not there.
+    static std::optional<std::string> OwnCommand(Guest& guest, std::uint64_t actor);
     static std::optional<float> Frame(Guest& guest, std::uint64_t controller);
     // The colour into the live puppet's model (coop_colors.h), every frame
     // it is not there yet (a new actor, or the game wrote its own).
     void Tint(Slot& slot, Guest& guest, std::uint32_t color);
+    // request false (sync-lag-0131-2): the drawn transform only (+0x31c/+0x328), not the engine's pending one.
     void Pose(Slot& slot, Guest& guest, const Vec3& position, const Mat3* rotation,
-              std::uint64_t now_ms);
+              std::uint64_t now_ms, bool request = true);
     // Park the puppet under the floor with everything it holds: a held piece is an
     // actor of its own (the Hookshot's claw is bound to a bone, a bottle to the hand),
     // and moving only the puppet leaves the pieces where they were. The game keeps
@@ -751,7 +1299,38 @@ private:
         std::uint32_t state = 0;
     };
     std::vector<PieceActor> Pieces(Slot& slot, Guest& guest) const;
+    // The present piece in equipment slot `s` (0 to 7), or 0.
+    std::uint64_t PieceIn(Slot& slot, Guest& guest, std::uint32_t s) const;
     void DrawAt(Slot& slot, Guest& guest, const Target& target, std::uint64_t now_ms);
+    // Native puppets phase 1 (coop_puppet_body.h).
+    static void ResetBody(Slot& slot);
+    std::optional<CoopPuppetBody::Capsule> OwnBody(Guest& guest);
+    // Row 312 round 5: our own Link's lift from its BSA action verbs (CoopLiftPlayer::LiftOfVerbs), read once a
+    // frame; nothing when its BSA could not be read. Published for the lift glue (OurLinkLift).
+    std::optional<CoopLiftPlayer::OurLift> OwnLift(Guest& guest);
+    // lift-hot-model: true when our Link's Lifter holds this copy and the lift does not keep it (`kept`): the game's
+    // own let-go is owed (LetGoCall) and the caller leaves the copy where the game has it this frame.
+    bool LetGoFirst(Slot& slot, Guest& guest, bool kept, const char* what);
+    // lift-hot-model-b step 2: the carrier's real Player's Lifter holds the carried player's donor (third games).
+    std::optional<Call> ThirdHoldCall(Slot& slot, Guest& guest, bool ending);
+    void ThrowTrace(Slot& slot, Guest& guest);  // throw-up-fable-2: log only
+    bool ThrowClear(Slot& slot, Guest& guest);  // throw-up-fable-2: kept out from under our thrown Link
+    std::optional<Call> ThrowFlyCall(Slot& slot, Guest& guest);  // throw-c: our thrown Link's mover, once a frame
+    // carry-fable S2: our real Link rides the seat on the copy of the player carrying it (CoopLiftPlayer::SeatRide).
+    std::optional<Call> SeatRideCall(Slot& slot, Guest& guest, bool ending);
+    std::optional<Call> ObjectHoldCall(Slot& slot, Guest& guest, const Target* target, bool ending);  // row 414
+    // lift-anim-0131 order 2 (CoopCarriedPose::Carriers): that carrier's real Player plays its player's sampled carry
+    // (Lift*) on slot 0 while its Lifter holds the donor; its AI's own slot-0 plays are skipped meanwhile.
+    std::optional<Call> CarrierPoseCall(Slot& slot, const Target* target, Guest& guest);
+    void AfterLiftFrame(Slot& slot, const Target* t, std::uint64_t now_ms);  // row 408: lift over -> lift_fresh
+    void FreshCopies();  // row 408: the spare copies' targets, and the one-frame swap (NewFrame)
+    bool ThirdHeld(const Slot& slot) const;  // a donor slot a carrier's Lifter holds (no place, park or setter of ours)
+    bool ThirdLetGoFirst(Slot& slot, const char* what);  // a held donor to be deleted or parked: let go first
+    std::optional<Call> LetGoCall(Slot& slot);
+    void BodyProbe(Guest& guest, std::uint64_t actor, const std::string& who) const;
+    static bool ClothProbeOn();  // LICHII_COOP_DEBUG_CLOTH=1, read once
+    void ClothProbe(Guest& guest, std::uint64_t actor, const std::string& who) const;
+    void ClothRun(Slot& slot, Guest& guest);  // row 375: let the copy's paused cloth run (coop_cloth.h)
     void Poll(Slot& slot, Guest& guest, std::uint64_t now_ms);
     const Target* Wanted(std::uint8_t number) const;
     bool Drawn(const Slot& slot, std::uint64_t now_ms) const;
@@ -763,7 +1342,18 @@ private:
     bool verbose_;
     bool anim_;
     bool pose_copy_ = false;
+    std::set<std::string> twin_refused_;   // row 320: twins the game did not make (TwinCheck), for the whole run
+    bool as_vars_probe_on_ = false;
+    CoopAsVars::Probe as_vars_probe_;
+    bool debug_voice_ = false;  // SetDebugVoice
+    // The probe's 'vars' line (AsVarsProbeFrame): our Link's handles, its pace and count.
+    static constexpr std::uint64_t kVarsEveryMs = 250;
+    static constexpr int kVarsMaxLines = 4000;
+    coop::host::AsVarsMemo as_vars_memo_ours_;
+    std::uint64_t as_vars_ms_ = 0;
+    int as_vars_lines_ = 0;
     std::uint64_t character_apply_ = 0;
+    std::map<std::string, std::string, std::less<>> sound_lists_;
     std::array<std::uint8_t, 16> character_apply_head_{};
     int character_apply_state_ = 0;   // 0 not checked, 1 the routine is there, 2 it is not (or cannot be called)
     // Its calls in a row that the runtime could not make (a routine that is not a game function the build knows):
@@ -771,6 +1361,21 @@ private:
     int dress_not_made_ = 0;
     static constexpr int kDressNotMade = 2;
     bool matrix_call_ = false;
+    bool after_lift_ = true;  // SetAfterLift
+    std::vector<std::string> body_actors_;  // SetBodyActors
+    // Our own Link this frame, for CoopPuppetBody::Yield: read once a frame, when a copy with a body is drawn.
+    std::uint64_t own_body_frame_ = 0;
+    std::optional<CoopPuppetBody::Capsule> own_body_;
+    std::uint64_t own_lift_frame_ = 0;  // OwnLift's frame and reading (0: never read)
+    std::optional<CoopLiftPlayer::OurLift> own_lift_;
+    std::optional<CoopLiftPlayer::OurLift> own_lift_before_;  // round 6: the reading of the director frame before
+    std::optional<CoopLiftPlayer::GameHeld> own_held_;  // round 7: what our Link's Lifter holds (nothing: not read)
+    std::uint64_t own_lifter_ = 0;  // lift-hot-model: our Link's Lifter as OwnLift read it on own_lift_frame_ (0 none)
+    bool own_held_read_said_ = false;
+    std::optional<CoopLiftPlayer::OurLift> own_lift_said_;  // the last one logged
+    bool own_lift_read_said_ = false;                       // 'verbs not read' logged
+    bool own_throw_said_ = false;  // lift-throw-0131: the Lifter's throw words logged for this throw
+    std::uint64_t own_throw_ms_ = 0;  // carry-smooth-0121: the steady ms our Link's main verb last said Throw; 0 never
     float tint_ = 0.0f;
     std::atomic<bool> null_reads_zero_{true};
     mutable std::mutex tunic_mutex_;
@@ -786,7 +1391,27 @@ private:
     bool MayFail(const std::string& name) const {
         return IsSkinActor(name) ? skin_proven_.count(name) == 0 : !tunic_proven_;
     }
+    // Per player number: their real Player's create timeouts in a row (reset when it spawns; kNativeTimeouts).
+    std::array<int, coop::protocol::kMaxPlayers + 1> native_timeouts_{};
+    std::atomic<std::uint32_t> native_reset_{0};   // ResetNativeTimeouts: taken by the next frame
+    bool stall_guard_ = true;                      // SetStallGuard
+    std::size_t late_index_ = 0;                   // the Slot::late entry a Pending::late_take/late_drop is for
+    static constexpr int kNativeTimeouts = 2;
     void TunicFails(const std::string& actor, const std::string& why);
+    // A remote real Player failed: a character's (CoopNative_<Age>_C<nnn>) only drops that copy, Link's ends them all.
+    void NativeFails(const Slot& slot, const std::string& why);
+    // Row 405: a live real Player kept on its player's place each frame (coop_native_keep.h).
+    void NativeKeep(Slot& slot, Guest& guest, const Vec3& at, const Target& t, std::uint64_t now_ms);
+    std::vector<std::string> no_lift_actors_;      // SetNoLiftActors (sorted)
+    std::set<std::string> lift_failed_;            // guarded by tunic_mutex_
+    std::map<std::string, int> lift_drops_;        // by actor name: state-4 drops before it was ever taken
+    std::set<std::string> lift_taken_;             // actors taken once: their drops are a load's, never the pack's
+    void LiftDropped(const std::string& actor, const std::string& who);
+    std::vector<std::string> carry_actors_;        // SetCarryActors (sorted)
+    std::atomic<bool> carry_off_{false};
+    bool carry_made_ = false;                      // a carry twin was taken once: the game makes them
+    std::map<std::string, int> carry_timeouts_;    // by actor name: create timeouts before one was made
+    void CarryFails(const std::string& actor, const std::string& who, const std::string& why);
 
     mutable std::mutex input_mutex_;
     Input next_input_;  // guarded
@@ -795,7 +1420,10 @@ private:
     Input input_;
     CoopFollow::Cadence cadence_;  // jitter-2: the game frames' time made even (coop_follow.h)
     std::vector<Slot> slots_;
+    std::string NativeOffWords(const Slot& slot, Guest& guest, std::uint32_t state) const;
     CoopLinkSound::Budget sound_budget_;  // every puppet's sound starts together
+    CoopLinkSound::Budget effect_budget_;  // every puppet's effect starts together (row 310)
+    std::uint64_t our_user_named_ = 0;    // debug: our Link's sound user last logged (row 319)
     Pending pending_ = Pending::none;
     std::uint8_t pending_slot_ = 0;
     std::uint64_t stray_actor_ = 0;  // the stray a Pending::stray call deletes
@@ -807,8 +1435,15 @@ private:
     std::size_t first_slot_ = 0;  // where this frame's Step starts (round robin)
     std::uint64_t frames_ = 0;
     std::atomic<std::uint32_t> live_mask_{0};  // LiveMask(); written by the calc thread
+    std::array<std::atomic<std::uint64_t>, coop::protocol::kMaxPlayers + 1> native_dressed_{};  // SetNativeDressed
+    std::array<std::atomic<std::uint32_t>, coop::protocol::kMaxPlayers + 1> native_undressed_{};  // SetNativeUndressed
     std::array<std::atomic<std::uint64_t>, coop::protocol::kMaxPlayers + 1> live_pvp_actor_{};  // LivePvpActor()
+    std::array<std::atomic<std::uint64_t>, coop::protocol::kMaxPlayers + 1> live_pvp_parked_{};  // LivePvpParkedActor()
+    std::array<std::atomic<std::uint64_t>, coop::protocol::kMaxPlayers + 1> live_pvp_aim_{};  // LivePvpAimActor()
+    std::array<std::array<std::atomic<std::uint64_t>, kPvpParkedMax>, coop::protocol::kMaxPlayers + 1>
+        live_pvp_parked_all_{};  // LivePvpParkedActors() (row 433)
     std::array<std::atomic<std::uint64_t>, coop::protocol::kMaxPlayers + 1> live_seen_actor_{};  // LiveSeenActor()
+    std::array<std::atomic<std::uint64_t>, kDressedMax> dressed_actor_{};  // DressedByUs()
     std::atomic<bool> perceived_{false};  // SetPerceived
     std::uint64_t frames_at_status_ = 0;
     std::uint64_t status_ms_ = 0;
@@ -833,6 +1468,7 @@ struct Remote {
     bool young = false;
     std::optional<Anim> anim;
     std::uint32_t anim_serial = 0;
+    std::optional<coop::protocol::AsVars> as_vars;  // as Target::as_vars
     Gear gear;  // as Target::gear
     std::optional<std::uint8_t> drawn;               // as Target::drawn
     std::optional<std::uint8_t> lit;                 // as Target::lit
@@ -884,6 +1520,8 @@ struct PlannerSettings {
     // player's age (LICHII_COOP_PUPPET_ACTOR overrides it).
     std::string actor;
     bool debug_anim = false;      // LICHII_COOP_DEBUG_ANIM
+    bool as_vars_probe = false;   // LICHII_COOP_AS_VARS_PROBE (row 307, reads only)
+    bool debug_voice = false;     // LICHII_COOP_DEBUG_VOICE (row 319, reads only)
     // Each player's tunic in their colour (docs/puppet.md, "Colour"): the
     // puppet pack's CoopPuppet_<Age>_<Colour>. LICHII_COOP_TUNICS=0: off.
     bool tunics = true;
@@ -892,7 +1530,7 @@ struct PlannerSettings {
     // you wear), so it would wear your tunic; a green player, and any puppet
     // whose colour is off or failed, gets CoopPuppet_<Age>_Green instead.
     bool green_puppet = false;
-    // LICHII_COOP_NATIVE_PLAYER (a test, coop_native_player.h): the other
+    // LICHII_COOP_NATIVE_PLAYER (off unless 1/on, native-off-0130; coop_native_player.h): the other
     // player is the game's own Player_<Age>, made and then left alone.
     bool native_player = false;
     bool debug = false;           // LICHII_COOP_TEST_PUPPET: one more, beside you,
@@ -917,6 +1555,11 @@ struct PlannerSettings {
     // player number. LICHII_COOP_BLADE_COPIES=0: none.
     std::vector<std::string> blade_items;
     std::size_t blade_copies = 0;
+    // Row 320 (coop_puppet.json look_items/blade_items "twins"): the items whose copies have a twin in the item's
+    // own model project (`<copy>_A`, tools/puppet_pack/look_items.py twin_name), so the game's clips move them (the
+    // child's Hylian Shield on the back). A puppet wears the twin; the Director falls back to the copy (TwinCheck).
+    std::vector<std::string> look_twins;
+    std::vector<std::string> blade_twins;
     // Scenes with stealth guards (coop_puppet.json "quiet_scenes",
     // tools/puppet_pack/build.py guard_scenes): there each puppet is its
     // quiet copy (QuietActor), which no perception sees, so a guard of this
@@ -944,12 +1587,23 @@ struct PlannerSettings {
     // The pack's map of the mod's stored character numbers to its model files
     // (PackCharacterNumbers): a number it does not list shows the colour puppet.
     std::map<std::uint16_t, std::uint16_t> character_files;
+    // G4: the characters' real Players the pack made (CoopNativePlayer::PackNativeCharacters, sorted): with the
+    // real Player on, a player who picked one is shown as NativeCharacterFor(their age, its file).
+    std::vector<std::string> native_characters;
+    // The sound list each puppet's ActorInfo row names (PackSoundLists): said when the puppet is made.
+    std::map<std::string, std::string, std::less<>> sound_lists;
     // That mod's colour routine for a puppet (PackCharacterColours): main's offset (0: none) and the
     // 16 bytes it begins with.
     std::uint64_t character_apply = 0;
     std::array<std::uint8_t, 16> character_apply_head{};
     // The pack was built with perception (PackPerception): its plain (not quiet) puppets are seen by enemies.
     bool perceived = false;
+    // The pack's actors with a body (CoopPuppetBody::PackBodyActors): native puppets phase 1.
+    std::vector<std::string> body_actors;
+    // The pack's no-lift twins (PackNoLiftActors, sorted): Director::SetNoLiftActors.
+    std::vector<std::string> no_lift_actors;
+    // The pack's carry twins (PackCarryActors, sorted): the Planner's carried pose, Director::SetCarryActors.
+    std::vector<std::string> carry_actors;
 };
 
 // Character Select (github.com/snaildev99/OoT-Character-Select): a player there
@@ -971,6 +1625,11 @@ std::map<std::uint16_t, std::uint16_t> PackCharacterNumbers(std::string_view man
 bool IsCharacterActor(std::string_view actor);
 // The character puppets a pack's coop_puppet.json lists, sorted.
 std::vector<std::string> PackCharacterActors(std::string_view manifest);
+// The sound list each puppet's ActorInfo row names, as a pack made with the Character Select mod's voices lists them
+// ("sound_lists": {"<puppet>": "<list>", ...}, tools/puppet_pack character_voices): a puppet with a voice names its
+// character's Player_<Age>_V<NN>, any other CoopPuppet_<Age>. Empty for a pack without them (every puppet names the
+// player's list, Player_<Age>, which that mod's hook gives the viewer's own pick).
+std::map<std::string, std::string, std::less<>> PackSoundLists(std::string_view manifest);
 // The mod's colour routine as a pack's coop_puppet.json names it ("colours": {"offset": n, "head": "32 hex
 // digits"}): main's offset and its first 16 bytes; nothing when the manifest has none or it does not read.
 std::optional<std::pair<std::uint64_t, std::array<std::uint8_t, 16>>> PackCharacterColours(std::string_view manifest);
@@ -984,6 +1643,8 @@ struct LookItems {
     // Row 198: the neutral copy's number ("neutral": the game's colours, marked, never painted), worn by a puppet with
     // no slot of its own; 0 for a pack made before it.
     std::size_t neutral = 0;
+    // Row 320: the items whose copies have twins ("twins"; none for a pack made before them).
+    std::vector<std::string> twins;
 };
 // `key`: "look_items", or "blade_items" (the same shape, "copies" per player number).
 LookItems PackLookItems(std::string_view manifest, std::string_view key = "look_items");
@@ -999,6 +1660,20 @@ bool SeenPuppetActor(std::string_view actor, bool perceived);
 // A puppet's quiet copy: CoopPuppet_Child -> CoopPuppet_ChildQuiet,
 // CoopPuppet_Adult_Red -> CoopPuppet_AdultQuiet_Red; any other name as it is.
 std::string QuietActor(std::string_view actor);
+// A lifting young copy's no-lift twin (build.py nolift_name, liftable=None): "_NoLift" before a trailing "_Pvp",
+// else at the end: CoopPuppet_Child_Red -> CoopPuppet_Child_Red_NoLift, CoopPuppet_Child_Pvp ->
+// CoopPuppet_Child_NoLift_Pvp. A twin's name as it is.
+std::string NoLiftActor(std::string_view actor);
+bool IsNoLiftActor(std::string_view actor);
+// The no-lift twins a manifest names (build.py "actors" entries), sorted.
+std::vector<std::string> PackNoLiftActors(std::string_view manifest);
+// Row 7: a lifting young copy's carry twin (build.py carry_name, Ruto's carried pose): "_Carry" before a trailing
+// "_Pvp", else at the end: CoopPuppet_Child_Red -> CoopPuppet_Child_Red_Carry, CoopPuppet_Child_Pvp ->
+// CoopPuppet_Child_Carry_Pvp. A twin's name as it is.
+std::string CarryActor(std::string_view actor);
+bool IsCarryActor(std::string_view actor);
+// The carry twins a manifest names (build.py "actors" entries), sorted.
+std::vector<std::string> PackCarryActors(std::string_view manifest);
 
 // A copy of an item: "Weapon_Shield_Hylian", 2 -> "..._Look2".
 std::string LookItemName(std::string_view item, std::size_t copy);
@@ -1009,6 +1684,13 @@ std::string BladeItemName(std::string_view item, std::size_t number);
 // Every piece of `gear` that is still one of `items` (a Look copy is left
 // as it is) becomes player `number`'s blade copy, if the pack has that many.
 void DressInBlades(Gear& gear, std::size_t number, const std::vector<std::string>& items, std::size_t copies);
+// Row 320: a copy's twin, "Weapon_Shield_Hylian_Look1" -> "Weapon_Shield_Hylian_Look1_A".
+inline constexpr std::string_view kTwinSuffix = "_A";
+std::string TwinName(std::string_view copy);
+// A twin's copy ("..._Look1_A" -> "..._Look1"); any other name: nothing.
+std::optional<std::string> TwinOf(std::string_view name);
+// Every piece of `gear` that is a Look copy of one of `look` or a blade copy of one of `blade` becomes its twin.
+void DressInTwins(Gear& gear, const std::vector<std::string>& look, const std::vector<std::string>& blade);
 
 // A puppet pack's coop_puppet.json lists both green puppets
 // (CoopPuppet_Child_Green, CoopPuppet_Adult_Green): only then may
@@ -1038,8 +1720,56 @@ public:
     // The actor for a player of that age and colour: CoopPuppet_<Age>, or
     // CoopPuppet_<Age>_<Colour> (CoopColors::TunicOf) while tunics are on.
     // `tunic`: the tunic copy given to the player (Remote::tunic_copy); none: the one nearest `color`.
+    // `native` false: never the real Player (the test puppet; a player the real Player cannot show).
+    // `pvp`: PvP on for that player: a character's real Player only when its _Pvp twin is listed and works (G4 + rc17).
     std::string ActorFor(bool adult, std::optional<std::uint32_t> color = {}, std::uint16_t character = 0,
-                         const std::optional<std::string>& tunic = std::nullopt) const;
+                         const std::optional<std::string>& tunic = std::nullopt, bool native = true,
+                         bool pvp = false) const;
+    // Row 11: whether player `r`'s copy may be the real Player_<Age> (with the switch on): NativeAllowed() says
+    // so for that number, and the real Player shows them as they are: Link (no character of their own: another
+    // mesh), standing in the world (shown, not riding), not in PvP on real bodies, not held by our Link, and their
+    // look not refused (NativeLookRefused: the real Player wears their colours, tunic and look copies by its
+    // donor's textures, Target::donor). Every other case is the plain puppet, as in 0.12.0.
+    static bool NativeShows(const Remote& r, Show show, const char* why);
+    // Row 312 (lift-child-312): whether young player `r` is near enough to our Link (`ours`) to be lifted, so their
+    // look donor (the young puppet with the Lift prompt) shows instead of the real Player, which the game never
+    // lifts. `lifting`: lifting is on (a connected session) and the pack lifts. In within kLiftNearM (flat) and
+    // kLiftNearUpM up or down, out past kLiftLeaveM (`was`: the last answer), so the copy does not flip at the edge.
+    // An adult is never lifted (owner rule 2026-11-19, coop_lift_player.h): never near.
+    static bool LiftNear(bool was, bool lifting, const Remote& r, const std::optional<Vec3>& ours);
+    static constexpr float kLiftNearM = 2.0f;    // the game's Lift prompt needs Link about 1 m away, facing
+    static constexpr float kLiftLeaveM = 2.6f;
+    static constexpr float kLiftNearUpM = 1.5f;
+    // rc4 tour: whether player `r` keeps its real Player at all (NativeShows without the show: a hold, our
+    // cutscene or a ride only parks it, their donor stands in; no delete and create for a short event).
+    static bool NativeKept(const Remote& r);
+    // Row 11 looks: what the real Player's look of `r` is made from (age, colour, tunic and look copy, gear); a
+    // refused look is tried again once this changes.
+    static std::uint64_t LookKey(const Remote& r);
+    // Row 11 animations: whether the real Player shows what player `r` does by itself. It is given only their move
+    // stick (docs/native-player.md "What a copy is given": no button), so only standing and moving: their AS
+    // command is one the game's Player plays by itself from the stick and the ground it stands on
+    // (kNativeMoveCommands). rc17 (native-pvp-0130, owner: the native Link is the headline, walking too): the list
+    // was "Wait", "Walk", "Run" (df80c980e, from coop/host/scene.hpp's note of 11-09), but the Player's AS has no
+    // "Walk" or "Run" command, so every walking player was handed to their look donor (row 376). The commands are
+    // read from the AS's command table (romfs AS/Player_Child and Player_Adult.root.asb: 471 commands, table at
+    // header word 4 = 0x80, 0x30 bytes each, the first word the name's offset in the string pool); walking, running
+    // and the dash are one blended command "Move" (seen on slot 0 in a game: reports/crawl-44-5.md, "the game played
+    // 'Move'"). MoveStart / MoveEd / MoveDash are node names in its pool, not commands. Any other command (a sword swing, a roll, an item, the Ocarina, Z-targeting, the shield,
+    // a crawl, an emote, an idle animation, carrying, swimming, climbing...) is shown by their puppet: the player is
+    // handed to it at once and back once they have been moving for kNativeBackMs (Plan; no flicker, Director's
+    // swap keeps the copy drawn). No animation known yet: moves.
+    static bool NativeMoves(const Remote& r);
+    // Whether AS command `name` is one of the Player's own stand-and-move commands (kNativeMoveCommands; "" = none
+    // playing counts as one). NativeMoves for the sender's command; Director::NativeSettle for the real Player's own.
+    static bool IsNativeMoveCommand(std::string_view name);
+    // The real Player's own stand-and-move commands (NativeMoves): its AS command table's standing ("Wait" and the
+    // ground's WaitAgainst / WaitUnbalanced / WaitUnsteady; the idle animations "Wait_..." stay the puppet's), moving
+    // ("Move": walk, run and dash in one blend; "Turn", "Brake", "MoveIceEd" on ice), and "Walk" / "Run", the
+    // emulator-era names of coop/host/scene.hpp (no such command in the Hookshot game's AS; harmless).
+    static constexpr std::string_view kNativeMoveCommands[] = {
+        "Wait", "WaitAgainst", "WaitUnbalanced", "WaitUnsteady", "Move", "Turn", "Brake", "MoveIceEd", "Walk", "Run"};
+    static constexpr std::uint64_t kNativeBackMs = 500;
     // (Navi) The player's custom model (Remote::skin, from the mod-data channel): its puppet when this game's pack
     // has that skin for this age with the same hash, the viewer does not see everyone as Link, and it has not
     // failed here; none otherwise (then ActorFor: Character Select's pick, the tunic colour).
@@ -1050,14 +1780,29 @@ public:
     // Tunic actors that do not work here (Director::FailedTunics): the plain
     // puppet for them.
     void SetFailedTunics(std::vector<std::string> names) { failed_tunics_ = std::move(names); }
+    // Lifting actors whose creates the game drops (Director::FailedLifts): their no-lift twin (NoLiftActor).
+    void SetFailedLifts(std::vector<std::string> names) { failed_lifts_ = std::move(names); }
+    // Row 7: the carry twins do not work here (Director::CarryOff): the plain copies.
+    void SetCarryOff(bool off) { carry_off_ = off; }
     const PlannerSettings& settings() const { return settings_; }
 
 private:
     PlannerSettings settings_;
     std::vector<std::string> failed_tunics_;
+    std::vector<std::string> failed_lifts_;
+    bool carry_off_ = false;
     std::string scene_;
     std::uint64_t scene_since_ms_ = 0;
     std::optional<Vec3> debug_spot_;
+    // Row 11 animations: per player, whether its real Player may show its moves now (NativeMoves, held), and since
+    // when that was last seen different (0: never).
+    struct MovesHold {
+        bool native = false;
+        bool seen = false;
+        std::uint64_t moving_since_ms = 0;
+        bool lift_near = false;  // row 312: LiftNear's last answer (its hysteresis)
+    };
+    std::map<std::uint8_t, MovesHold> moves_hold_;
 };
 
 // The process-wide pair the hook and the SVC handler share.
@@ -1068,7 +1813,7 @@ Director& TheDirector();
 void SetEveryoneLink(bool on);
 
 // Native puppets phase 3 (coop_lift_player.h): lifting another player. All of it does nothing until
-// WatchGamePlaces(true) (the switch LICHII_COOP_LIFT_PLAYER=1).
+// WatchGamePlaces(true) (the lift switch on and connected: coop_lift_player_game.cpp Frame).
 // - WatchGamePlaces: the director keeps, for each copy it draws, where it drew it last and where the game had it
 //   when the director came back to it (read before its write).
 // - SetGameHolds: the copy of player `number` is left to the game (our Link lifted it): the director neither
@@ -1078,18 +1823,132 @@ struct GamePlace {
     std::uint8_t number = 0;
     Vec3 drawn{};
     std::optional<Vec3> game;
+    bool left = false;  // row 312 round 6: the director left it to the game (LiftYield or the hold) on that frame
+    std::optional<bool> held;  // round 7: our Link's Lifter holds it (its actor id); nothing: not read
+    std::optional<Vec3> facing;  // lift-view-0131: where the game has it face (flat); nothing: not read
 };
 void WatchGamePlaces(bool on);
 void SetGameHolds(std::uint8_t number);
+// Row 430 (owner rc0130: "name tags also don't really match"): a name tag was placed from its player's network place,
+// never from where the copy is drawn here. A copy the director leaves to the game (carried in our Link's or another
+// copy's hands, let go, thrown) is drawn somewhere else, so the tag floated beside the pair, at a different spot on
+// each screen. ShownPlace: where the main director's drawn copy of `player` (its plain copy or its drawn look donor)
+// was on its last frame: the place it wrote, or, left to the game, the place the game had it. Nothing when that copy
+// was not drawn in the last kShownFreshMs (hidden, another scene, no copies): the tag keeps the network place. Any
+// thread; co-op idle: always nothing.
+struct ShownAt {
+    Vec3 place{};
+    std::uint64_t at_ms = 0;  // steady ms; 0 never
+};
+inline constexpr std::uint64_t kShownFreshMs = 250;  // (as GamePlaces)
+inline std::optional<Vec3> FreshShown(const ShownAt& shown, std::uint64_t now_ms) {
+    if (shown.at_ms == 0 || now_ms < shown.at_ms || now_ms - shown.at_ms > kShownFreshMs) return std::nullopt;
+    return shown.place;
+}
+std::optional<Vec3> ShownPlace(std::uint8_t player);
+// Row 312 round 4: whether our Link plays its own lift now (CoopLiftPlayer::OurLinkLifts of its main animation),
+// set each frame by the lift glue; the director leaves a copy the game raises in our Link's hands to the game from
+// the first frame (Slot::lift_yield), before the Lifter asks. Not said for kOurLiftStaleMs: no lift. Any thread.
+void SetOurLinkLifts(bool lifts);
+// Row 312 round 5: our Link's own lift as the game runs it (its action verbs: CoopLiftPlayer::OurLift), as the
+// director read it on its last frame; nothing when not read or older than kOurLiftStaleMs (no director frame: the
+// glue falls back to the animation gate). Any thread.
+std::optional<CoopLiftPlayer::OurLift> OurLinkLift();
+// Row 419: our Link's own main action verb as the director last read it (Fall 33 in the air, ...); nothing: not read
+// or stale (as OurLinkLift). Any thread.
+std::optional<std::int32_t> OurLinkMainVerb();
+// lift-throw-0131: our Link's main action verb is the throw (CoopLiftPlayer::verb::kThrow), as the director read it on
+// its last frame (not read or stale: no). Any thread.
+bool OurLinkThrows();
 std::uint8_t GameHolds();
+// lift-hot-model-b (third games, CoopLiftPlayer::Watcher): bit n of `lifters` = player n carries another player in our
+// scene, bit n of `lifted` = player n is carried there (set each frame by the lift glue; 0, 0: none). The planner keeps
+// a carried player on their liftable look donor (their real Player parked, as for our own lift) and a carrying one on
+// their real Player, for the whole carry. Any thread.
+void SetThirdCarries(std::uint32_t lifters, std::uint32_t lifted);
+std::uint32_t ThirdLifters();
+// lift-anim-0131 (CoopLiftPlayer::ShownOfLifts .our_carrier): the player carrying our Link, 0 none (set each frame by
+// the lift glue). The planner shows them by their look donor for the whole carry, never their real Player: the donor
+// takes their bones, the game's own Ruto carry their Link plays. Any thread.
+// Row 399: for the whole carry (held, dropped, put down or thrown, until his landing) their copy's body steps aside
+// and is never our Link's floor (CoopPuppetBody::FloorOk / Yield floor_ok).
+void SetOurCarrier(std::uint8_t number);
+// Row 419 (owner: "The character should be natively carried and thrown. No copies, no fake anything."): our Link's
+// carry as the lift glue has it each frame. held: our carrier's real Player copy (SetOurCarrier) lifts and holds our
+// REAL Link with its own Lifter (Director::ThirdHoldCall, the third_hold steps); thrown: that Lifter throws it by the
+// game's own throw (third_hold::kThrow); none: any other end, the game's own drop (release::kLetGo). Any thread.
+enum class OurCarry : std::uint8_t { none = 0, held = 1, thrown = 2 };
+void SetOurCarry(OurCarry carry);
+// carry-fable S3: the velocity of the throw of our Link (the carrier game's measure, LIFT_PLACE), set by the lift
+// glue while thrown; given once to our Link's controller when it is off the seat (Director::SeatRideCall). Any thread.
+void SetOurThrowVelocity(const std::array<float, 3>& velocity);
+// carry-fable S2: thrown, our Link is off the seat now (the game's get-off done). Any thread.
+bool OurLinkGotOff();
+// carry-fable S2 kill switch (CoopLiftPlayer::seat::SeatOfEnv): the seat our Link rides while carried; nothing (the
+// default): the seat ride is OFF, no ride call is made and a player lift is the row-419 hold. First read from
+// LICHII_COOP_CARRY_SEAT; SetCarrySeat is for the tests. Any thread.
+std::optional<std::int32_t> CarrySeat();
+void SetCarrySeat(std::optional<std::int32_t> seat);
+// Row 419: the carrier copy's Lifter held our real Link when last read (the game's own state; false once it let go).
+// Any thread.
+bool OurLinkLifterHeld();
+std::uint32_t ThirdLifted();
+// lift-hot-model-b step 2: `held_by[n]`: the number + 1 of the player carrying player n in our scene while that carry
+// is held (not thrown), 0 none (set each frame by the lift glue). Any thread.
+void SetThirdHolders(const std::array<std::uint8_t, 32>& held_by);
+// Row 414 (CoopLiftPlayer::object_hold): `held[n]`: our actor that player n holds on its own screen (a cucco or Ruto
+// copy, a pot or rock it carries; 0 none), set each pose round by the objects' pose paths. Any thread.
+void SetObjectHolders(const std::array<std::uint64_t, 32>& held);
+// Row 414: by player, the actor its real Player's Lifter holds for it as last read (0 none): the pose paths write
+// no place to these (object_hold::Skip). Any thread.
+std::array<std::uint64_t, 32> NativelyHeldObjects();
+// Row 414 step 2 (bombs): `held[n]`: our bomb copy (the game's own Item_Bomb) in player n's hands (0 none), set each
+// spawn director frame; an object of SetObjectHolders comes first. Any thread.
+void SetBombHolders(const std::array<std::uint64_t, 32>& held);
+// Row 414 step 2: player n's real Player is live here and not parked, so its Lifter can hold for it. Any thread.
+bool ObjectHoldReady(std::uint8_t player);
 std::vector<GamePlace> GamePlaces();
 // Native puppets phase 4 (coop_pvp_native.h, docs/native-puppets.md 5.0): bit n set = player n's copy is the
 // `_Pvp` actor (CoopPvpNative::PvpActor). Set each frame by coop_pvp_native_game.cpp; 0 (the default, and with
 // LICHII_COOP_PVP_NATIVE off) keeps every copy plain. Any thread.
 void SetPvpCopies(std::uint32_t mask);
 std::uint32_t PvpCopies();
+// Row 11 (coop_native_player_game.cpp): bit n set = player n's copy may be the real Player_<Age> now (the input
+// wraps there, no failure this session). Set each present; 0 (the default, the emulator) keeps every copy plain.
+// SetNativeFail: told the first time a real Player fails here (the Director's checks). Any thread.
+void SetNativeAllowed(std::uint32_t mask);
+std::uint32_t NativeAllowed();
+// rc17 (native-pvp-0130): the pack has CoopNative_<Age>_Pvp (CoopNativePlayer::PackNativePvpCopies), so a player
+// whose copy is a _Pvp one keeps the real Player (its _Pvp twin). False (the default, an older pack): such a player is
+// the puppet's _Pvp copy. Set once by CoopPuppetConfig::Configure. Any thread.
+void SetNativePvpCopies(bool on);
+bool NativePvpCopies();
+void SetNativeFail(void (*fail)(std::uint8_t number, const std::string& why));
+void NativeFailed(std::uint8_t number, const std::string& why);
+// Row 11 looks: player `number`'s real Player cannot wear their look (CoopNativeLook::Result::why: another body
+// layout, another item worn, no donor made): only that player is the plain copy again, until their look changes
+// (LookKey: age, colour, tunic and look copy, gear). The caller logs why (CoopNativeLook::Dresser). Key 0: none
+// refused. Any thread.
+// `transient` (a wait that ran out, CoopNativeLook::Dresser::Fail): refused only until the next scene load
+// (NativeLookSceneLoaded), not for the look.
+void NativeLookFailed(std::uint8_t number, std::uint64_t look_key, bool transient = false);
+bool NativeLookRefused(std::uint8_t number, std::uint64_t look_key);
+// Player `number` left, or a new session (welcomed: every number): no refusal of theirs is kept for whoever has the
+// number next. Any thread.
+void ForgetNative(std::uint8_t number);
+// Our scene loaded (Planner::Plan): every transient refusal is tried again.
+void NativeLookSceneLoaded();
+// The calc thread: TheDirector's NativeLooks(), none while the puppets are off.
+std::vector<Director::LookView> NativeLooks();
+// The calc thread: TheDirector's SetNativeDressed (nothing while the puppets are off).
+void NativeDressed(std::uint8_t number, std::uint64_t actor);
+// The calc thread: TheDirector's SetNativeUndressed (nothing while the puppets are off).
+void NativeUndressed(std::uint8_t number, std::uint32_t handles);
 // Any thread: TheDirector's LiveMask(), 0 while the puppets are off.
 std::uint32_t LivePuppets();
+// Any thread: whether this game makes copies of the other players at all (the puppets are configured): LivePuppets'
+// 0 then means 'no copy live', not 'no copies' (row 352: the name tags follow the live bits only then).
+bool PuppetsOn();
 // The calc thread: TheDirector's DressTargets() (co-op's own Customize colours), none while the puppets are off.
 std::vector<Director::DressView> DressTargets();
 
@@ -1125,6 +1984,9 @@ std::optional<std::uint32_t> PlayerColor(std::uint8_t number);
 // its copy, the one the worker repaints in their exact colour. Any thread.
 void SetTunicCopies(std::map<std::uint8_t, std::string> copies);
 std::optional<std::string> TunicCopyOf(std::uint8_t number);
+// Row 387: the armor piece (the tunic: kGearArmor) player `number` wears as their last PLAYER_EQUIP said; unset when
+// none or not known. Any thread.
+std::optional<std::string> ArmorOf(std::uint8_t number);
 void SetOwnColor(std::optional<std::uint32_t> rgb);
 std::optional<std::uint32_t> OwnColor();
 // The colour to show player `number` in (we are `self`): theirs (ours), else

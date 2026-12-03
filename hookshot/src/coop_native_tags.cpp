@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // The other players' name tags on the game's own balloons (coop_native_tags.h).
 #include "coop_native_tags.h"
+#include "coop_show_step.h"
+#include "coop_native_ui.h"   // ScreenLive: only a live screen handed out (party-hud-crash-c126)
 
 #include <algorithm>
 #include <cmath>
@@ -46,7 +48,7 @@ struct Ref {
 };
 static_assert(sizeof(Ref) == 24);
 
-constexpr std::uint64_t kColours = Balloons::kSlotBytes * addr::kParts;   // block+: the colour slots
+constexpr std::uint64_t kColours = Balloons::NameSlot(addr::kParts, 0);   // block+: the colour slots
 constexpr std::uint64_t kPaneName = kColours + 16 * addr::kParts;         // block+: "T_Text_00"
 constexpr char kTextPane[] = "T_Text_00";
 static_assert(sizeof kTextPane <= 16);
@@ -61,7 +63,64 @@ bool ShowPane(Game& game, std::uint64_t pane, bool shown) {
     return pane != 0 && game.Call(game.MainBase() + addr::kPaneShow, {pane, shown ? 1u : 0u, 0, 0, 0}).has_value();
 }
 
+bool PaneShown(Game& game, std::uint64_t pane) {
+    std::uint32_t flags = 0;
+    return pane != 0 && ReadValue(game, pane + addr::kPaneFlags, flags) && (flags & 1u) != 0;
+}
+
+bool HasAnims(Game& game, std::uint64_t part) {
+    std::uint64_t anims[2] = {};
+    return game.Read(part + addr::kLayoutAnims, anims, sizeof anims) && (anims[0] | anims[1]) != 0;
+}
+
+// As the balloon step shows one of its own: a closed part opened (its in animation, when it has one, brings it in),
+// the root pane shown when the part has no animations (row 379: through FadeShow, `fade` its root's).
+void OpenPart(Game& game, std::uint64_t part, std::uint64_t root, Fade& fade) {
+    std::uint8_t state = 0;
+    std::uint64_t open_arg = 0;
+    if (ReadValue(game, part + addr::kLayoutState, state) && state == 0) {
+        ReadValue(game, part + addr::kLayoutOpenArg, open_arg);
+        game.Call(game.MainBase() + addr::kLayoutOpen, {part, 0, 0, 1, open_arg != 0 ? 1u : 0u});
+    }
+    if (HasAnims(game, part)) return;
+    if (fade.shown == 1 && !PaneShown(game, root)) fade.shown = 0;   // (hidden since by someone else: shown again)
+    FadeShow(game, root, fade, true);
+}
+
+// As the balloon step lets one of its own go: an open part closed (not one already closing), the root pane hidden
+// when the part has no animations (row 379: faded first, hidden at the next step: FadeShow).
+void ClosePart(Game& game, std::uint64_t part, Fade& fade) {
+    std::uint8_t state = 0;
+    if (ReadValue(game, part + addr::kLayoutState, state) && state != 0 && state != 3) {
+        game.Call(game.MainBase() + addr::kLayoutClose, {part, 0, 0, 1, 0});
+    }
+    if (!HasAnims(game, part)) FadeShow(game, PartRoot(game, part), fade, false);
+}
+
+std::uint64_t ScreenRoot(Game& game, std::uint64_t screen) {
+    std::uint64_t layout = 0;
+    return screen != 0 && ReadValue(game, screen + addr::kScreenLayout, layout) && layout != 0
+               ? PartRoot(game, layout)
+               : 0;
+}
+
 }  // namespace
+
+void FadeShow(Game& game, std::uint64_t pane, Fade& fade, bool want) {
+    if (pane == 0) return;
+    struct Ops {
+        Game& game;
+        std::uint64_t pane;
+        bool shown() { return PaneShown(game, pane); }
+        std::optional<float> own() {
+            float a = 0.0f;
+            return ReadValue(game, pane + addr::kPaneOwnAlpha, a) ? std::optional<float>(a) : std::nullopt;
+        }
+        bool alpha(float a) { return game.CallFloat(game.MainBase() + addr::kPaneAlpha, pane, a).has_value(); }
+        bool show(bool on) { return ShowPane(game, pane, on); }
+    } ops{game, pane};
+    CoopShowStep::Step(ops, fade, want);
+}
 
 std::string Clean(std::string_view utf8, std::size_t max_bytes) {
     std::string out;
@@ -86,21 +145,116 @@ std::string Clean(std::string_view utf8, std::size_t max_bytes) {
     return out;
 }
 
-std::array<float, 2> LayoutPoint(float x, float y, float width, float height) {
-    if (!(width > 0.0f) || !(height > 0.0f)) return {0.0f, 0.0f};
-    return {(x / width * 2.0f - 1.0f) * addr::kHalfWidth, (1.0f - y / height * 2.0f) * addr::kHalfHeight};
+std::array<float, 2> PictureScale(float width, float height) {
+    // (host/hos_wide_ui.c: GAME 16:9, HUD_FULL 3:2, hos_hud_scale; the same 1.001 / 0.999 margins)
+    constexpr float kGame = 16.0f / 9.0f, kHudFull = 1.5f;
+    if (!(width > 0.0f) || !(height > 0.0f) || !std::isfinite(width) || !std::isfinite(height)) return {1.0f, 1.0f};
+    const float r = width / height;
+    if (r > kGame * 1.001f) return {kGame / r, 1.0f};
+    if (r < kGame * 0.999f) {
+        const float k = r < kHudFull ? r / kHudFull : 1.0f;
+        return {k * kGame / r, k};
+    }
+    return {1.0f, 1.0f};
 }
 
-std::vector<PartTag> PlanParts(const std::vector<Spot>& far_to_near, float width, float height) {
+std::array<float, 2> PictureHalf(float width, float height) {
+    const auto q = PictureScale(width, height);
+    return {addr::kHalfWidth / q[0], addr::kHalfHeight / q[1]};
+}
+
+std::array<float, 2> LayoutPoint(float x, float y, float width, float height) {
+    if (!(width > 0.0f) || !(height > 0.0f)) return {0.0f, 0.0f};
+    const auto half = PictureHalf(width, height);
+    return {(x / width * 2.0f - 1.0f) * half[0], (1.0f - y / height * 2.0f) * half[1]};
+}
+
+std::optional<Box> PaneBox(const float m[12], float w, float h) {
+    if (!std::isfinite(w) || !std::isfinite(h) || !(w > 0.0f) || !(h > 0.0f)) return std::nullopt;
+    for (int i = 0; i < 12; ++i) {
+        if (!std::isfinite(m[i])) return std::nullopt;
+    }
+    Box b{1e9f, -1e9f, 1e9f, -1e9f};
+    for (const float x : {-0.5f * w, 0.5f * w}) {
+        for (const float y : {-0.5f * h, 0.5f * h}) {
+            const float gx = m[0] * x + m[3] * y + m[9], gy = m[1] * x + m[4] * y + m[10];
+            b.left = std::min(b.left, gx), b.right = std::max(b.right, gx);
+            b.bottom = std::min(b.bottom, gy), b.top = std::max(b.top, gy);
+        }
+    }
+    if (!(b.right > b.left) || !(b.top > b.bottom) || b.right - b.left > 2.0f * addr::kHalfWidth ||
+        b.top - b.bottom > 2.0f * addr::kHalfHeight) {
+        return std::nullopt;
+    }
+    return b;
+}
+
+float TagWidth(const std::string& name) {
+    const float extra = static_cast<float>(CoopNativeUi::Width(name)) - static_cast<float>(CoopNativeUi::Width("B"));
+    return kTagWidthOne + std::max(extra, 0.0f) * kTagEm / 100.0f;   // (Width: hundredths of an em)
+}
+
+std::optional<std::array<float, 2>> Avoid(const std::string& name, const std::array<float, 2>& at,
+                                          const std::vector<Box>& keep_out, std::array<float, 2> half) {
+    const float w = TagWidth(name) / 2.0f + kTagMargin, h = kTagHeight + kTagMargin;
+    // (the point is clear of a box when it is outside the box grown by the balloon's reach)
+    const auto inside = [&](const Box& b, const std::array<float, 2>& p) {
+        return p[0] > b.left - w && p[0] < b.right + w && p[1] > b.bottom - h && p[1] < b.top + h;
+    };
+    const auto on_canvas = [&half](const std::array<float, 2>& p) {   // (on the picture: PictureHalf)
+        return std::fabs(p[0]) <= half[0] && std::fabs(p[1]) <= half[1];
+    };
+    std::array<float, 2> p = at;
+    for (std::size_t pass = 0; pass <= keep_out.size() + 1; ++pass) {
+        bool moved = false;
+        for (const Box& b : keep_out) {
+            if (!(b.right > b.left) || !(b.top > b.bottom) || !inside(b, p)) continue;
+            const float l = b.left - w, r = b.right + w, lo = b.bottom - h, hi = b.top + h;
+            struct Way {
+                float cost;
+                std::array<float, 2> to;
+            };
+            std::array<Way, 4> ways{{{p[0] - l, {l, p[1]}}, {r - p[0], {r, p[1]}}, {p[1] - lo, {p[0], lo}},
+                                     {hi - p[1], {p[0], hi}}}};
+            std::stable_sort(ways.begin(), ways.end(), [](const Way& a, const Way& c) { return a.cost < c.cost; });
+            // (the nearest way that is clear of the other boxes too; else the nearest on the canvas, for the next round)
+            auto way = std::find_if(ways.begin(), ways.end(), [&](const Way& x) {
+                return on_canvas(x.to) &&
+                       std::none_of(keep_out.begin(), keep_out.end(), [&](const Box& o) { return inside(o, x.to); });
+            });
+            if (way == ways.end()) way = std::find_if(ways.begin(), ways.end(), [&](const Way& x) { return on_canvas(x.to); });
+            if (way == ways.end()) return std::nullopt;
+            p = way->to, moved = true;
+        }
+        if (!moved) return p;
+    }
+    return std::nullopt;   // (still pushed back and forth between boxes: no place)
+}
+
+std::uint32_t TagColour(std::string_view armor, std::uint32_t kokiri, std::uint32_t goron, std::uint32_t zora) {
+    if (armor.starts_with("Armor_Adult_Goron")) return goron & 0xFFFFFFu;
+    if (armor.starts_with("Armor_Adult_Zora")) return zora & 0xFFFFFFu;
+    return kokiri & 0xFFFFFFu;
+}
+
+std::vector<PartTag> PlanParts(const std::vector<Spot>& far_to_near, float width, float height,
+                               const std::vector<Box>& keep_out) {
     std::vector<PartTag> out;
     if (!(width > 0.0f) || !(height > 0.0f)) return out;
+    const auto half = PictureHalf(width, height);
     for (auto it = far_to_near.rbegin(); it != far_to_near.rend() && out.size() < kMaxTags; ++it) {
         if (!(it->alpha > 0.0f) || !std::isfinite(it->x) || !std::isfinite(it->y)) continue;
         PartTag t;
         t.name = Clean(it->name, kNameBytes);
         if (t.name.empty()) continue;
+        t.name += it->mark;   // (after the cut: a long name never loses its mark; Name's slot has room for it)
         t.at = LayoutPoint(it->x, it->y, width, height);
-        if (std::fabs(t.at[0]) > addr::kHalfWidth || std::fabs(t.at[1]) > addr::kHalfHeight) continue;
+        if (std::fabs(t.at[0]) > half[0] || std::fabs(t.at[1]) > half[1]) continue;   // (off the picture)
+        if (!keep_out.empty()) {   // tag-hud-0130: never over a co-op HUD panel
+            const auto clear = Avoid(t.name, t.at, keep_out, half);
+            if (!clear) continue;
+            t.at = *clear;
+        }
         t.part = addr::kParts - 1 - out.size();
         t.rgb = it->rgb & 0xFFFFFFu;
         out.push_back(std::move(t));
@@ -109,6 +263,7 @@ std::vector<PartTag> PlanParts(const std::vector<Spot>& far_to_near, float width
 }
 
 std::uint64_t ScreenByVtable(Game& game, std::uint64_t vtable_offset) {
+    if (CoopNativeUi::PlayUiDown()) return 0;   // (nothing is live: CoopNativeUi::ScreenLive)
     const std::uint64_t base = game.MainBase();
     std::uint64_t got = 0, manager = 0, screens = 0;
     std::uint32_t count = 0;
@@ -120,7 +275,7 @@ std::uint64_t ScreenByVtable(Game& game, std::uint64_t vtable_offset) {
     for (std::uint32_t i = 0; i < count; ++i) {
         std::uint64_t screen = 0, vt = 0;
         if (ReadValue(game, screens + i * 8ull, screen) && screen != 0 && ReadValue(game, screen, vt) &&
-            vt == base + vtable_offset) {
+            vt == base + vtable_offset && CoopNativeUi::ScreenLive(screen)) {
             return screen;
         }
     }
@@ -138,6 +293,10 @@ bool MovePane(Game& game, std::uint64_t pane, const std::array<float, 2>& at) {
     if (game.Read(pane + addr::kPaneXY, now, sizeof now) && now[0] == at[0] && now[1] == at[1]) return true;
     if (!game.Write(pane + addr::kPaneXY, at.data(), sizeof(float) * 2)) return false;
     if ((flags & (1u << 20)) == 0) return true;
+    return MarkPaneMoved(game, pane);
+}
+
+bool MarkPaneMoved(Game& game, std::uint64_t pane) {
     std::uint32_t word[2] = {};
     if (!game.Read(pane, word, sizeof word)) return false;
     const std::uint32_t mark = word[1] & 0x40u;
@@ -189,11 +348,68 @@ bool Balloons::Block(Game& game) {
     return true;
 }
 
-// The part's T_Text_00 shows `name` (from the part's own slot: the text box keeps the pointer, so a slot is only
-// written again for a new name on that part).
+// The part's T_Text_00 shows `name` (from one of the part's own slots: the text box keeps the pointer, so a new name
+// goes into a slot the box has not shown for kNameReuseSteps steps and CoopTextSlots::kReuseMs (row 411); none free:
+// the old name stays a step longer).
+// The part's text box (kind 2 pane T_Text_00: *(*(pane+8)+8), as Colour), looked up once per part object; 0: none.
+std::uint64_t Balloons::TextBox(Game& game, std::size_t i, std::uint64_t part) {
+    if (box_on_[i] == part) return box_[i];
+    box_on_[i] = part;
+    box_[i] = 0;
+    const auto pane = game.Call(game.MainBase() + addr::kPaneByName, {part, block_ + kPaneName, 0, 0, 0});
+    std::uint32_t flags = 0;
+    std::uint64_t inner = 0, textbox = 0;
+    if (pane && *pane != 0 && ReadValue(game, *pane + addr::kPaneFlags, flags) && ((flags >> 22) & 0xF) == 2 &&
+        ReadValue(game, *pane + 8, inner) && inner != 0 && ReadValue(game, inner + 8, textbox)) {
+        box_[i] = textbox;
+    }
+    return box_[i];
+}
+
+// Row 430: part `i` is ours to show a tag on: not while one of the game's own balloons has it; marked taken in the
+// game's record while we hold it.
+bool Balloons::Take(Game& game, std::size_t i, std::uint64_t part) {
+    const std::uint64_t record = screen_ + addr::kPartTable + i * addr::kPartStride;
+    std::uint8_t taken = 0;
+    if (!ReadValue(game, record + addr::kPartTaken, taken)) return false;
+    if (taken != 0) return taken_[i] == part;   // (ours already, or the game's own balloon has it)
+    const std::uint8_t one = 1;
+    if (!game.Write(record + addr::kPartTaken, &one, sizeof one)) return false;
+    taken_[i] = part;
+    return true;
+}
+
+void Balloons::GiveBack(Game& game, std::size_t i) {
+    if (taken_[i] == 0) return;
+    if (screen_ == 0 || screen_ != taken_screen_) return;   // (its screen is not there now: kept, given back once it is)
+    const std::uint64_t record = screen_ + addr::kPartTable + i * addr::kPartStride;
+    std::uint64_t part = 0;
+    const std::uint8_t none = 0;
+    // (only the record still of that part object, on the screen we marked it on)
+    if (screen_ != 0 && ReadValue(game, record, part) && part == taken_[i]) {
+        game.Write(record + addr::kPartTaken, &none, sizeof none);
+    }
+    taken_[i] = 0;
+}
+
 bool Balloons::Name(Game& game, std::size_t i, std::uint64_t part, const std::string& name) {
+    if (named_on_[i] == part && box_text_[i] != 0) {
+        // Row 430: is the box still on the text we set? (the game's own balloon step sets its text on a closed part)
+        std::uint64_t now_text = 0;
+        const std::uint64_t box = TextBox(game, i, part);
+        if (box != 0 && ReadValue(game, box + addr::kTextBoxText, now_text) && now_text != box_text_[i]) {
+            slots_[i].Leave(steps_, now_ms_);
+            named_on_[i] = 0;
+            rgb_on_[i] = 0;
+            box_text_[i] = 0;
+            ++renamed_;
+        }
+    }
     if (named_on_[i] == part && named_[i] == name) return true;
-    const std::uint64_t slot = block_ + i * kSlotBytes;
+    const auto free = slots_[i].Free(steps_, now_ms_);
+    if (!free) return named_on_[i] == part;   // (shown with its old name, set again next step)
+    const std::size_t k = *free;
+    const std::uint64_t slot = block_ + NameSlot(i, k);
     std::string bytes = name.substr(0, kSlotBytes - sizeof(Ref) - 1);
     bytes.push_back('\0');
     Ref ref;
@@ -204,6 +420,9 @@ bool Balloons::Name(Game& game, std::size_t i, std::uint64_t part, const std::st
         named_on_[i] = 0;
         return false;
     }
+    slots_[i].Shows(k, steps_, now_ms_);   // (the slot the box showed till now waits)
+    box_text_[i] = 0;
+    if (const std::uint64_t box = TextBox(game, i, part)) ReadValue(game, box + addr::kTextBoxText, box_text_[i]);
     named_on_[i] = part;
     named_[i] = name;
     return true;
@@ -231,39 +450,130 @@ void Balloons::Colour(Game& game, std::size_t i, std::uint64_t part, std::uint32
     game.Call(game.MainBase() + addr::kTextColour1, {textbox, at, 0, 0, 0});
 }
 
-bool Balloons::Step(Game& game, const std::vector<Spot>& far_to_near, float width, float height) {
+bool Balloons::Step(Game& game, const std::vector<Spot>& far_to_near, float width, float height,
+                     const std::vector<Box>& keep_out) {
     const std::uint64_t screen = ScreenByVtable(game, addr::kBalloonVtable);
+    ++steps_;
+    now_ms_ = game.NowMs();
     if (screen != screen_) {
         screen_ = screen;
-        used_.clear();  // a new screen (a load): the old panes went with the old one
+        used_.clear();  // a new screen (a load): the old parts went with the old one
         named_on_ = {};
         rgb_on_ = {};
+        box_on_ = {}, box_ = {}, box_text_ = {};
+        // review-b212-2: the screen's root keeps its fade while no screen is found for a moment (a read, not
+        // live) and the same screen comes back: a root forgotten mid-fade stayed lit at own alpha 0, so no balloon
+        // (ours or the game's own) was ever seen again. The same screen = the same address in the same play-UI
+        // generation (CoopNativeUi::PlayUiGeneration): a load or the title frees every play screen, and one made
+        // again at the old address is a new screen whose root is not ours to fade or hide.
+        const std::uint64_t gen = CoopNativeUi::PlayUiGeneration();
+        if (screen != 0 && (screen != root_screen_ || gen != root_gen_)) {
+            root_forced_ = false;
+            root_fade_ = {};
+            root_screen_ = screen, root_gen_ = gen;
+        }
+        if (screen != 0 && (screen != taken_screen_ || gen != taken_gen_)) {
+            taken_ = {};   // row 430: another screen: the old one's records went with it
+            taken_screen_ = screen, taken_gen_ = gen;
+        }
+        part_fade_ = {};
+        part_of_ = {};
+        // Row 411: the boxes may still be drawn (the same screen found again a moment later, or the old one's last
+        // frames): the slots they showed wait as just left, never written at once (was: every slot free, slot 0
+        // written under a box still showing it).
+        for (auto& s : slots_) s.Leave(steps_, now_ms_);
     }
+    seen_ = {};
     if (screen == 0) return false;
-    const auto plan = PlanParts(far_to_near, width, height);
+    const auto plan = PlanParts(far_to_near, width, height, keep_out);
     std::vector<std::uint64_t> now;
     if (!plan.empty() && Block(game)) {
+        std::array<bool, addr::kParts> planned{}, got{};
+        for (const auto& tag : plan) planned[tag.part < addr::kParts ? tag.part : 0] = true;
         for (const auto& tag : plan) {
+            // Row 430: the planned part, or, while one of the game's own balloons has it, the last part that is
+            // neither planned for another tag nor the game's.
+            std::size_t index = addr::kParts;
             std::uint64_t part = 0;
-            if (!ReadValue(game, screen + addr::kPartTable + tag.part * addr::kPartStride, part) || part == 0 ||
-                !Name(game, tag.part, part, tag.name)) {
-                continue;
+            for (std::size_t n = 0; n < addr::kParts && index == addr::kParts; ++n) {
+                const std::size_t c = n == 0 ? tag.part : addr::kParts - n;
+                if (c == 0 || c >= addr::kParts || got[c] || (n != 0 && (planned[c] || c == tag.part))) continue;
+                std::uint64_t p = 0;
+                if (!ReadValue(game, screen + addr::kPartTable + c * addr::kPartStride, p) || p == 0) {
+                    if (n == 0) break;   // (no part object there: as before, no tag)
+                    continue;
+                }
+                if (Take(game, c, p)) index = c, part = p;
             }
-            Colour(game, tag.part, part, tag.rgb);
+            if (index == addr::kParts) continue;
+            got[index] = true;
+            moved_parts_ += index != tag.part;
+            if (!Name(game, index, part, tag.name)) continue;
+            Colour(game, index, part, tag.rgb);
             const std::uint64_t root = PartRoot(game, part);
-            if (root != 0 && MovePane(game, root, tag.at) && ShowPane(game, root, true)) now.push_back(root);
+            if (root == 0 || !MovePane(game, root, tag.at)) continue;
+            if (part_of_[index] != part) part_fade_[index] = {}, part_of_[index] = part;
+            OpenPart(game, part, root, part_fade_[index]);
+            now.push_back(part);
         }
     }
-    for (const std::uint64_t old : used_) {
-        if (std::find(now.begin(), now.end(), old) == now.end()) ShowPane(game, old, false);
+    // Row 430: parts we marked taken and show no tag on this step go back to the game.
+    for (std::size_t i = 0; i < addr::kParts; ++i) {
+        if (taken_[i] != 0 && std::find(now.begin(), now.end(), taken_[i]) == now.end()) GiveBack(game, i);
+    }
+    // Row 379: parts let go (closed, a root with no animations faded) and roots still fading hidden at this step.
+    for (std::size_t i = 0; i < addr::kParts; ++i) {
+        const std::uint64_t part = part_of_[i];
+        if (part == 0 || std::find(now.begin(), now.end(), part) != now.end()) continue;
+        if (std::find(used_.begin(), used_.end(), part) != used_.end()) ClosePart(game, part, part_fade_[i]);
+        else if (part_fade_[i].Fading()) FadeShow(game, PartRoot(game, part), part_fade_[i], false);
     }
     used_ = std::move(now);
+    // The screen's root pane: shown while we have tags (the game hides it when its own NPC balloon is behind the
+    // camera or none ran yet), given back hidden once ours are gone and we were the ones who showed it (row 379:
+    // faded first, its own alpha put back once hidden, so the game's own balloons keep theirs).
+    const std::uint64_t screen_root = ScreenRoot(game, screen);
+    const bool root_lit = PaneShown(game, screen_root);
+    if (!used_.empty() && screen_root != 0 && (!root_lit || root_fade_.Fading())) {
+        if (!root_lit && !root_fade_.Fading()) root_fade_.shown = 0;   // (hidden by the game: ours to show again)
+        FadeShow(game, screen_root, root_fade_, true);
+        root_forced_ = root_fade_.shown == 1 || root_forced_;
+    } else if (used_.empty() && root_forced_) {
+        FadeShow(game, screen_root, root_fade_, false);
+        root_forced_ = root_fade_.shown != 0;
+    }
+    seen_.shown = used_.size();
+    seen_.screen_root = PaneShown(game, screen_root);
+    for (const std::uint64_t part : used_) {
+        std::uint8_t state = 0;
+        seen_.open += ReadValue(game, part + addr::kLayoutState, state) && (state == 1 || state == 2);
+    }
     return block_ != 0 || plan.empty();
 }
 
+// Row 379: one fade step; call it again (or Step) until Settled() to have the faded panes hidden.
 void Balloons::HideAll(Game& game) {
-    for (const std::uint64_t pane : used_) ShowPane(game, pane, false);
+    for (std::size_t i = 0; i < addr::kParts; ++i) {
+        const std::uint64_t part = part_of_[i];
+        if (part == 0) continue;
+        if (std::find(used_.begin(), used_.end(), part) != used_.end()) ClosePart(game, part, part_fade_[i]);
+        else if (part_fade_[i].Fading()) FadeShow(game, PartRoot(game, part), part_fade_[i], false);
+    }
     used_.clear();
+    for (std::size_t i = 0; i < addr::kParts; ++i) GiveBack(game, i);   // row 430
+    if (root_forced_) {
+        FadeShow(game, ScreenRoot(game, screen_), root_fade_, false);
+        root_forced_ = root_fade_.shown != 0;
+    }
+    seen_ = {};
+}
+
+bool Balloons::Settled() const {
+    if (root_forced_ || root_fade_.Fading()) return false;
+    for (const Fade& f : part_fade_) {
+        if (f.Fading()) return false;
+    }
+    return true;
 }
 
 }  // namespace CoopNativeTags

@@ -252,3 +252,55 @@ TEST_CASE("voice in a talk: the talker's place keeps going out (fake clock), so 
   CHECK(last != 0);
   CHECK(longest <= 250'000);
 }
+
+TEST_CASE("row 352: a marker and name tag stand for a live copy when this game makes copies") {
+  using coop::host::Visibility;
+  using coop::host::marker_shown;
+  // The rc8 tour: B in our scene (show), their real Player's create still running (then timed out): no copy, no tag.
+  CHECK_FALSE(marker_shown(Visibility::show, true, false));
+  CHECK(marker_shown(Visibility::show, true, true));
+  // Their cutscene (hold) and riding keep a live copy: the tag stays with it.
+  CHECK(marker_shown(Visibility::hold, true, true));
+  CHECK(marker_shown(Visibility::ride, true, true));
+  CHECK_FALSE(marker_shown(Visibility::hold, true, false));
+  // Another scene or our cutscene: never, live bit or not.
+  CHECK_FALSE(marker_shown(Visibility::hide, true, true));
+  CHECK_FALSE(marker_shown(Visibility::hide, false, false));
+  // No copies in this game (no puppet pack): the marker is the only sign of them and stays.
+  CHECK(marker_shown(Visibility::show, false, false));
+  CHECK(marker_shown(Visibility::hold, false, false));
+}
+
+TEST_CASE("row 352: the marker rule on the visibility of another scene and of ours") {
+  // B fell into the well (BottomOfTheWell) while A stands in Kakariko: hide, whatever the live bit says (a copy
+  // still being deleted).
+  const auto v = coop::host::visibility(std::string_view("KakarikoVillage_Child"), false,
+                                        std::string_view("BottomOfTheWell"), 0);
+  CHECK(v == coop::host::Visibility::hide);
+  CHECK_FALSE(coop::host::marker_shown(v, true, true));
+  // Back in Kakariko: shown again once the copy is re-made (live).
+  const auto back = coop::host::visibility(std::string_view("KakarikoVillage_Child"), false,
+                                           std::string_view("KakarikoVillage_Child"), 0);
+  CHECK_FALSE(coop::host::marker_shown(back, true, false));
+  CHECK(coop::host::marker_shown(back, true, true));
+}
+
+TEST_CASE("row 352: one rule per hide reason = what the copy's body shows") {
+  using coop::host::Visibility;
+  using coop::host::marker_shown;
+  using coop::host::visibility;
+  const std::string_view here("KakarikoVillage_Child");
+  // Our cutscene/talk (local_hides): hide, though their real Player is live (parked under their place).
+  CHECK_FALSE(marker_shown(visibility(here, true, here, 0), true, true));
+  // Another scene / scene not known (a load): hide.
+  CHECK_FALSE(marker_shown(visibility(here, false, std::string_view("BottomOfTheWell"), 0), true, true));
+  CHECK_FALSE(marker_shown(visibility(here, false, std::nullopt, 0), true, true));
+  // Same place, but no drawn body (LivePuppets bit clear): a create pending or timed out (rc8 tour-2/3 end-A),
+  // a real Player parked with no donor shown, a copy being deleted: hide.
+  CHECK_FALSE(marker_shown(visibility(here, false, here, 0), true, false));
+  // Their cutscene (hold): the body is drawn, frozen, on their place: the tag stays with it while it is live.
+  const auto held = visibility(here, false, here, coop::protocol::status::in_cutscene);
+  CHECK(held == Visibility::hold);
+  CHECK(marker_shown(held, true, true));
+  CHECK_FALSE(marker_shown(held, true, false));
+}

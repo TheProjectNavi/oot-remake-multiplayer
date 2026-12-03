@@ -31,6 +31,7 @@ Local At(const char* scene, Vec p, bool event = false, std::uint8_t self = 1) {
     l.position = p;
     l.event = event;
     l.self = self;
+    l.boss_made = true;  // our game has made the boss (row 361's gate on the pull has its own cases)
     return l;
 }
 
@@ -256,6 +257,57 @@ TEST_CASE("boss: another player in the boss room pulls us in, five tries at most
         }
     }
     CHECK(pulls == Sync::kPullTries);
+}
+
+TEST_CASE("boss: row 361: no pull past the door of a boss our game has not made") {
+    // meeshmouse, 3 players: Barinade never appeared for player 3. Her placement (and every boss's but Gohma's)
+    // is IsIntendedForEventAppear: only the door's appear event makes her in a game, and a pull skips that door.
+    for (const char* scene : {"DodongoCavern", "InsideJabuJabuBelly", "ForestTemple", "FireTemple", "WaterTemple",
+                              "ShadowTemple", "SpiritTemple"}) {
+        CAPTURE(scene);
+        const CoopBoss::Room& room = *CoopBoss::RoomOfScene(scene);
+        CHECK_FALSE(CoopBoss::AppearBodies(room).empty());
+        CHECK_FALSE(CoopBoss::MayMoveIn(room, std::nullopt));
+        CHECK_FALSE(CoopBoss::MayMoveIn(room, false));
+        CHECK(CoopBoss::MayMoveIn(room, true));
+    }
+    // Twinrova's room: the sisters are the event's (the merged Twinrova is placed).
+    const auto sisters = CoopBoss::AppearBodies(*CoopBoss::RoomOfScene("SpiritTemple"));
+    CHECK(std::vector<std::string_view>(sisters.begin(), sisters.end()) ==
+          std::vector<std::string_view>{"Enemy_DungeonBoss_Koume", "Enemy_DungeonBoss_Kotake"});
+    // Gohma is placed: always.
+    const CoopBoss::Room& deku = *CoopBoss::RoomOfScene("InsideTheDekuTree");
+    CHECK(CoopBoss::AppearBodies(deku).empty());
+    CHECK(CoopBoss::MayMoveIn(deku, std::nullopt));
+
+    Sync s;
+    s.Receive(From(1, Forest(), proto::BossState::intro_end));
+    Local unmade = At("ForestTemple", kForestEntrance, false, 2);
+    unmade.boss_made.reset();  // not read: no walk, or no boss in our game
+    auto a = s.Tick(unmade, 1 * kS);
+    CHECK_FALSE(a.pull);
+    CHECK(std::count_if(a.log.begin(), a.log.end(), [](const std::string& l) {
+              return l.find("not moving in") != std::string::npos;
+          }) == 1);
+    unmade.boss_made = false;
+    for (std::uint64_t t = 2; t <= 20; ++t) {
+        s.Receive(From(1, Forest(), proto::BossState::intro_end));
+        a = s.Tick(unmade, t * kS);
+        CHECK_FALSE(a.pull);
+        CHECK(std::none_of(a.log.begin(), a.log.end(), [](const std::string& l) {
+            return l.find("not moving in") != std::string::npos;  // said once per fight
+        }));
+    }
+    // Once our game has the boss (walked in through the door, then out to the entrance), the pull is as before.
+    s.Receive(From(1, Forest(), proto::BossState::intro_end));
+    CHECK(s.Tick(At("ForestTemple", kForestEntrance, false, 2), 21 * kS).pull);
+
+    // The Deku Tree: Gohma is placed, a game without a reading is pulled.
+    Sync d;
+    d.Receive(From(1, deku, proto::BossState::intro_end));
+    Local dl = At("InsideTheDekuTree", Vec{7.5f + 80.0f, 50.0f, 67.2f}, false, 2);
+    dl.boss_made.reset();
+    CHECK(d.Tick(dl, 1 * kS).pull);
 }
 
 TEST_CASE("boss: an event of our own lets the scene change take the move") {

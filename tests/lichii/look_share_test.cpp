@@ -2,6 +2,8 @@
 // Each player's look of several parts over the network (lichii/hook/coop_look_share.h).
 #include <doctest/doctest.h>
 
+#include <set>
+
 #include "coop/net/client.hpp"
 #include "coop_look_share.h"
 #include "coop_puppet.h"
@@ -61,103 +63,208 @@ TEST_CASE("look share: the others' looks are kept by player and forgotten when t
     CHECK_FALSE(s.Of(2));
 }
 
-TEST_CASE("look share: every player gets the lowest free slot, gear colours or not, kept until they leave") {
+TEST_CASE("look share (G5): every player gets the lowest free copy of the pool, gear colours or not, kept until they leave") {
+    constexpr std::size_t kAll = CoopLookShare::kMaxCopies;
+    static_assert(kAll == coop::protocol::kMaxPlayers - 1);   // one per other player of a full game
     CoopLookShare::Share s;
     s.OnEvent(Look(2, {{3, 0xFF0000}}));
-    CHECK_FALSE(s.SlotOf(2));                 // slots off (no painter): none
-    s.EnableSlots(true);
-    CHECK(s.SlotOf(2) == 1u);                 // given once the painter is on
-    s.OnEvent(Look(5, {{0, 0x3070FF}}));      // the tunic alone: a slot too (held-sword: the puppet
-    CHECK(s.SlotOf(5) == 2u);                 // wears its own copy of the sword, in the game's colours)
+    CHECK_FALSE(s.CopyOf(2));                 // copies off (no painter): none
+    s.EnableCopies(kAll);
+    CHECK(s.Copies() == kAll);
+    CHECK(s.CopyOf(2) == 1u);                 // given once the painter is on
+    s.OnEvent(Look(5, {{0, 0x3070FF}}));      // the tunic alone: a copy too (held-sword: the puppet
+    CHECK(s.CopyOf(5) == 2u);                 // wears its own copy of the sword, in the game's colours)
     s.OnEvent(Look(5, {{0, 0x3070FF}, {11, 0x202020}}));
-    CHECK(s.SlotOf(5) == 2u);                 // a gear colour keeps it
-    s.OnEvent(Look(2, {{3, 0x00FF00}}));      // a new colour keeps the slot
-    CHECK(s.SlotOf(2) == 1u);
+    CHECK(s.CopyOf(5) == 2u);                 // a new look keeps the worn copy until its new one is painted
     s.OnEvent(Kind(EventKind::player_left, 2));
-    CHECK_FALSE(s.SlotOf(2));
+    CHECK_FALSE(s.CopyOf(2));
+    CHECK(s.CopiesOf(2).empty());
     s.OnEvent(Look(7, {{4, 1}}));
-    CHECK(s.SlotOf(7) == 1u);                 // the freed slot again
-    s.OnEvent(Look(7, {}));                   // back to the game's own colours: the slot is kept
-    CHECK(s.SlotOf(7) == 1u);
-    s.OnEvent(Kind(EventKind::player_left, 7));
-    for (std::uint8_t n = 8; n < 8 + CoopLookShare::kSlots; ++n) {
-        s.OnEvent(Look(n, {{4, 1}}));
+    CHECK(s.CopyOf(7) == 3u);                 // one out of its dwell first: copy 1 was worn a moment ago
+    s.OnEvent(Look(7, {}));                   // back to the game's own colours: the copy is kept
+    CHECK(s.CopyOf(7) == 3u);
+    CHECK_FALSE(s.CopyOf(0));
+    s.EnableCopies(kAll + 5);
+    CHECK(s.Copies() == kAll);                // never more than the protocol's players
+    s.EnableCopies(0);
+    CHECK_FALSE(s.CopyOf(5));
+
+    // A full game: the 15 other players all get a copy of their own.
+    CoopLookShare::Share full;
+    full.EnableCopies(kAll);
+    std::set<std::size_t> given;
+    for (std::uint8_t n = 2; n <= coop::protocol::kMaxPlayers; ++n) {
+        full.OnEvent(Look(n, {{4, n}}));
     }
-    CHECK_FALSE(s.SlotOf(8 + CoopLookShare::kSlots - 1));   // all taken: the game's items
-    CHECK_FALSE(s.SlotOf(0));
-    s.EnableSlots(false);
-    CHECK_FALSE(s.SlotOf(5));
+    for (std::uint8_t n = 2; n <= coop::protocol::kMaxPlayers; ++n) {
+        const auto c = full.CopyOf(n);
+        REQUIRE(c);
+        CHECK(*c >= 1u);
+        CHECK(*c <= kAll);
+        given.insert(*c);
+    }
+    CHECK(given.size() == kAll);
+    CHECK(full.Jobs(0).size() == kAll);       // each painted in its own look
+
+    // 6 and more players (the G5 gap: 0.12.x had 4 slots): each a copy.
+    CoopLookShare::Share six;
+    six.EnableCopies(kAll);
+    for (std::uint8_t n = 2; n <= 8; ++n) six.OnEvent(Look(n, {{11, 0x00FF00u + n}}));
+    for (std::uint8_t n = 2; n <= 8; ++n) CHECK(six.CopyOf(n) == std::size_t{n - 1u});
+
+    // An older pack's pool (8 copies, 0.12.x): the 9th player waits on the neutral copy until one is freed.
+    CoopLookShare::Share old;
+    old.EnableCopies(8);
+    for (std::uint8_t n = 2; n <= 10; ++n) old.OnEvent(Look(n, {{4, 1}}));
+    CHECK(old.CopyOf(9) == 8u);
+    CHECK_FALSE(old.CopyOf(10));
+    old.OnEvent(Kind(EventKind::player_left, 3));
+    CHECK(old.CopyOf(10) == 2u);              // P3's, at once (not painted before its dwell)
+    CHECK(old.Jobs(0).size() == 7u);          // (the others' first paints...)
+    bool ten = false;
+    for (const auto& j : old.Jobs(CoopLookShare::kCopyDwellMs)) ten = ten || (j.player == 10 && j.copy == 2u);
+    CHECK(ten);                               // ...and P10's after the dwell
 }
 
-TEST_CASE("look share: a new session forgets the last one's looks and slots") {
+TEST_CASE("look share: a new session forgets the last one's looks and copies") {
     CoopLookShare::Share s;
-    s.EnableSlots(true);
+    s.EnableCopies(CoopLookShare::kMaxCopies);
     s.OnEvent(Look(2, {{3, 0xFF0000}}));
-    REQUIRE(s.SlotOf(2));
+    REQUIRE(s.CopyOf(2) == 1u);
     CHECK(s.OnEvent(Kind(EventKind::welcomed)));
     CHECK_FALSE(s.Of(2));
-    CHECK_FALSE(s.SlotOf(2));
+    CHECK_FALSE(s.CopyOf(2));
     s.OnEvent(Look(2, {{3, 0xFF0000}}));
     s.OnEvent(Kind(EventKind::reconnected));   // the same session again: kept
-    CHECK(s.SlotOf(2) == 1u);
+    CHECK(s.CopyOf(2) == 2u);                  // (copy 1 was worn in the last session: not before its dwell)
 }
 
-TEST_CASE("look share: a puppet wears its slot's copy from the start (row 198), then the other copy for a new look") {
+TEST_CASE("look share: a puppet wears its copy from the start (row 198), then a second copy for a new look") {
     using Job = CoopLookShare::Share::Job;
     constexpr std::uint64_t later = CoopLookShare::kCopyDwellMs;
+    const CoopLookShare::Parts red{{11, 0xFF0000}}, green{{4, 0x00FF00}}, blue{{11, 0x0000FF}}, cyan{{11, 0x00FFFF}};
     CoopLookShare::Share s;
-    s.EnableSlots(true);
-    s.OnEvent(Look(3, {{11, 0xFF0000}}));
-    s.OnEvent(Look(4, {{4, 0x00FF00}}));
+    s.EnableCopies(CoopLookShare::kMaxCopies);
+    s.OnEvent(Look(3, red));
+    s.OnEvent(Look(4, green));
     // (row 198) Nothing painted yet: the copy the first job paints, marked; never the game's own items, whose
     // textures your own Link's colours are drawn over.
     CHECK(s.CopyOf(3) == 1u);
-    CHECK(s.CopyOf(4) == 3u);
+    CHECK(s.CopyOf(4) == 2u);
     auto jobs = s.Jobs(0);
     REQUIRE(jobs.size() == 2);
-    CHECK(jobs[0] == Job{1, 1, 3, {{11, 0xFF0000}}});   // slot 1: copies 1 and 2
-    CHECK(jobs[1] == Job{2, 3, 4, {{4, 0x00FF00}}});    // slot 2: copies 3 and 4
+    CHECK(jobs[0] == Job{1, 3, red});
+    CHECK(jobs[1] == Job{2, 4, green});
     s.Done(jobs[0], 1000);
     CHECK(s.CopyOf(3) == 1u);
-    CHECK(s.CopyOf(4) == 3u);                   // (still the copy its job paints)
-    CHECK(s.Jobs(1000).size() == 1);            // painted once
-    s.OnEvent(Look(3, {{11, 0x0000FF}}));       // a new colour: the other copy is painted...
-    CHECK(s.Jobs(1500).size() == 1);            // ...but not while the puppet may still be moving onto copy 1
-    jobs = s.Jobs(1000 + later);
-    REQUIRE(jobs.size() == 2);
-    CHECK(jobs[0] == Job{1, 2, 3, {{11, 0x0000FF}}});
-    CHECK(s.CopyOf(3) == 1u);                   // ...while the puppet keeps the one it wears
-    s.Done(jobs[0], 1000 + later);
-    CHECK(s.CopyOf(3) == 2u);
-    s.OnEvent(Look(3, {{11, 0x00FFFF}}));
-    CHECK(s.Jobs(1000 + 3 * later)[0].copy == 1u);   // and back
+    CHECK(s.Jobs(1000).size() == 1);            // painted once: P4's still to do
+    s.Done(jobs[1], 1000);
+    CHECK(s.Jobs(1000).empty());
+    s.OnEvent(Look(3, blue));                   // a new look: a free copy, at once (never worn: no dwell)...
+    jobs = s.Jobs(1500);
+    REQUIRE(jobs.size() == 1);
+    CHECK(jobs[0] == Job{3, 3, blue});
+    CHECK(s.CopyOf(3) == 1u);                   // ...while the puppet keeps the one it wears: never the neutral
+    CHECK(s.CopiesOf(3) == std::vector<std::size_t>{1, 3});
+    s.Done(jobs[0], 1500);
+    CHECK(s.CopyOf(3) == 3u);                   // moved onto it (its Navi too: coop_fairy follows CopyOf)
+    CHECK(s.CopiesOf(3) == std::vector<std::size_t>{3});
+    s.OnEvent(Look(3, cyan));
+    jobs = s.Jobs(1600);
+    REQUIRE(jobs.size() == 1);
+    CHECK(jobs[0].copy == 4u);                  // copy 1 is in its dwell (worn until 1500)
+    s.OnEvent(Look(3, blue));                   // back to the look it wears before the paint: nothing to do
+    CHECK(s.Jobs(1700).empty());
+    CHECK(s.CopiesOf(3) == std::vector<std::size_t>{3});
 
-    // Freed and given again: never the copy painted last (a puppet may still wear it).
-    s.OnEvent(Kind(EventKind::player_left, 3));   // (no colours keeps the slot since held-sword)
-    CHECK_FALSE(s.CopyOf(3));                     // (no slot: none)
-    s.OnEvent(Look(3, {{11, 0x101010}}));
-    CHECK(s.CopyOf(3) == 1u);                     // (row 198: back at once, on the copy its job paints)
-    CHECK(s.Jobs(1000 + 3 * later)[0] == Job{1, 1, 3, {{11, 0x101010}}});   // copy 2 was painted last
-    s.OnEvent(Kind(EventKind::welcomed));       // a new session: the same, for every slot
-    s.OnEvent(Look(6, {{3, 1}}));
-    CHECK(s.Jobs(1000 + 3 * later)[0].copy == 1u);
-
-    // A slot that changed hands while its copy was painted: not the new player's, and not painted again next.
+    // A copy whose player left while it was painted: not given to the next player as painted.
     s.OnEvent(Look(7, {{4, 1}}));
-    jobs = s.Jobs(1000 + 3 * later);
-    REQUIRE(jobs.size() == 2);
-    const Job late = jobs[1];
+    jobs = s.Jobs(1800);
+    REQUIRE(jobs.size() == 1);
+    const Job late = jobs[0];
     CHECK(late.player == 7);
     s.OnEvent(Kind(EventKind::player_left, 7));
-    s.OnEvent(Look(5, {{4, 1}}));
-    s.Done(late, 100);                          // P7's job, done late
-    CHECK(s.CopyOf(5) != late.copy);            // (not P7's colours)
+    s.OnEvent(Look(5, {{4, 2}}));
+    s.Done(late, 1900);                         // P7's job, done late
     CHECK_FALSE(s.CopyOf(7));
-    const auto next = s.Jobs(1000 + 5 * later);
-    REQUIRE(next.size() == 2);
-    CHECK(next[1].player == 5);
-    CHECK(next[1].copy != late.copy);
-    CHECK(s.CopyOf(5) == next[1].copy);         // (the copy P5 wears is the one painted for them)
+    const auto c5 = s.CopyOf(5);
+    REQUIRE(c5);
+    bool painted5 = false;
+    for (const auto& j : s.Jobs(1900 + later)) painted5 = painted5 || (j.player == 5 && j.copy == *c5);
+    CHECK(painted5);                            // P5's own copy is painted in P5's look, whatever it held
+}
+
+TEST_CASE("look share (G5): two players changing looks over and over never wear the neutral copy") {
+    CoopLookShare::Share s;
+    s.EnableCopies(CoopLookShare::kMaxCopies);
+    std::uint64_t now = 0;
+    for (int round = 0; round < 60; ++round) {
+        for (std::uint8_t p : {2, 3}) {
+            s.OnEvent(Look(p, {{11, static_cast<std::uint32_t>(round * 4 + p)}}));
+        }
+        for (int step = 0; step < 3; ++step, now += 400) {
+            for (const auto& j : s.Jobs(now)) s.Done(j, now);
+            CHECK(s.CopyOf(2));                 // a copy of their own all the time
+            CHECK(s.CopyOf(3));
+            CHECK(s.CopiesOf(2).size() <= 2u);
+            CHECK(s.CopiesOf(3).size() <= 2u);
+        }
+    }
+    now += CoopLookShare::kCopyDwellMs;
+    for (const auto& j : s.Jobs(now)) s.Done(j, now);
+    CHECK(s.Jobs(now).empty());                 // and in the end each wears its last look
+    CHECK(s.CopiesOf(2).size() == 1u);
+}
+
+TEST_CASE("look share (G5): with 8 players changing at once nobody waits on the neutral copy, a full pool does") {
+    using Job = CoopLookShare::Share::Job;
+    constexpr std::uint64_t later = CoopLookShare::kCopyDwellMs;
+    constexpr std::size_t kAll = CoopLookShare::kMaxCopies;
+    CoopLookShare::Share s;
+    s.EnableCopies(kAll);
+    for (std::uint8_t p = 2; p <= 9; ++p) s.OnEvent(Look(p, {{4, p}}));
+    for (const auto& j : s.Jobs(0)) s.Done(j, 0);
+    for (std::uint8_t p = 2; p <= 9; ++p) s.OnEvent(Look(p, {{4, 0x100u + p}}));   // all 8 at once
+    auto jobs = s.Jobs(100);
+    CHECK(jobs.size() == kAll - 8);             // the 7 free copies...
+    for (std::uint8_t p = 2; p <= 9; ++p) CHECK(s.CopyOf(p));   // ...and the 8th waits on its own painted copy
+    for (const auto& j : jobs) s.Done(j, 200);
+    CHECK(s.Jobs(300).empty());                 // (the freed copies are in their dwell)
+    jobs = s.Jobs(200 + later);
+    REQUIRE(jobs.size() == 1);
+    CHECK(jobs[0].player == 9);
+    s.Done(jobs[0], 200 + later);
+    for (std::uint8_t p = 2; p <= 9; ++p) {
+        CHECK(s.CopyOf(p));
+        CHECK(s.CopiesOf(p).size() == 1u);
+    }
+
+    // A full pool (15 other players): a new look goes through the neutral copy.
+    CoopLookShare::Share f;
+    f.EnableCopies(kAll);
+    for (std::uint8_t p = 2; p <= coop::protocol::kMaxPlayers; ++p) f.OnEvent(Look(p, {{4, p}}));
+    for (const auto& j : f.Jobs(0)) f.Done(j, 0);
+    const auto worn = f.CopyOf(2);
+    REQUIRE(worn);
+    f.OnEvent(Look(2, {{4, 0xABCDEF}}));
+    CHECK(f.Jobs(100).empty());                 // its copy waits its dwell...
+    CHECK_FALSE(f.CopyOf(2));                   // ...while the puppet (and its Navi) wears the neutral copy
+    CHECK(f.CopiesOf(2) == std::vector<std::size_t>{*worn});   // kept for it: nobody else takes it
+    for (std::uint8_t p = 3; p <= coop::protocol::kMaxPlayers; ++p) CHECK(f.CopyOf(p));   // the others keep theirs
+    jobs = f.Jobs(100 + later);
+    REQUIRE(jobs.size() == 1);
+    CHECK(jobs[0] == Job{*worn, 2, {{4, 0xABCDEF}}});
+    f.Done(jobs[0], 100 + later);
+    CHECK(f.CopyOf(2) == worn);                 // worn again, in the new look
+
+    // Leaving frees a player's copies, the one being painted too.
+    f.OnEvent(Look(3, {{4, 0x123456}}));
+    f.Jobs(200 + later);                        // (P3 to the neutral copy, its copy kept for it)
+    f.OnEvent(Kind(EventKind::player_left, 3));
+    CHECK(f.CopiesOf(3).empty());
+    f.OnEvent(Kind(EventKind::player_left, 4));
+    f.OnEvent(Look(4, {{4, 1}}));               // a newcomer under number 4 gets a freed copy
+    CHECK(f.CopyOf(4));
 }
 
 TEST_CASE("look items: the pack's item copies are read from its manifest") {
@@ -172,6 +279,59 @@ TEST_CASE("look items: the pack's item copies are read from its manifest") {
     CHECK(CoopPuppet::PackLookItems(R"({"actors": []})").copies == 0);
     CHECK(CoopPuppet::PackLookItems(R"({"look_items": {"copies": 2, "actors": []}})").copies == 0);
     CHECK(CoopPuppet::PackLookItems("").actors.empty());
+}
+
+TEST_CASE("look items (row 320): twins are read from the manifest, named and worn") {
+    const auto items = CoopPuppet::PackLookItems(
+        R"({"look_items": {"slots": 4, "copies": 8, "neutral": 9, "actors": ["Weapon_Shield_Hylian", "Weapon_Sword_Kokiri"], "twins": ["Weapon_Shield_Hylian", "Not_Ours"], "files": []}})");
+    CHECK(items.twins == std::vector<std::string>{"Weapon_Shield_Hylian"});   // (only items it has copies of)
+    CHECK(CoopPuppet::PackLookItems(R"({"look_items": {"copies": 8, "actors": ["A"], "files": []}})").twins.empty());
+    const auto blades = CoopPuppet::PackLookItems(
+        R"({"blade_items": {"copies": 16, "actors": ["Weapon_DekuStick", "Weapon_Sword_Kokiri"], "twins": ["Weapon_DekuStick"], "files": []}})",
+        "blade_items");
+    CHECK(blades.twins == std::vector<std::string>{"Weapon_DekuStick"});
+
+    CHECK(CoopPuppet::TwinName("Weapon_Shield_Hylian_Look1") == "Weapon_Shield_Hylian_Look1_A");
+    CHECK(CoopPuppet::TwinOf("Weapon_Shield_Hylian_Look1_A") == std::optional<std::string>("Weapon_Shield_Hylian_Look1"));
+    CHECK(CoopPuppet::TwinOf("Weapon_DekuStick_Blade12_A") == std::optional<std::string>("Weapon_DekuStick_Blade12"));
+    CHECK_FALSE(CoopPuppet::TwinOf("Weapon_Shield_Hylian_Look1"));
+    CHECK_FALSE(CoopPuppet::TwinOf("Armor_Child_Mask_A"));
+    CHECK_FALSE(CoopPuppet::TwinOf("_A"));
+
+    CoopPuppet::Gear gear;
+    gear[0] = "Weapon_Sword_Kokiri_Look2";   // no twins: as it is
+    gear[1] = "Weapon_Shield_Hylian_Look2";
+    gear[5] = "Weapon_DekuStick_Blade3";
+    gear[7] = "Weapon_Shield_Hylian";        // the game's item: as it is
+    CoopPuppet::DressInTwins(gear, {"Weapon_Shield_Hylian"}, {"Weapon_DekuStick"});
+    CHECK(gear[0] == std::string("Weapon_Sword_Kokiri_Look2"));
+    CHECK(gear[1] == std::string("Weapon_Shield_Hylian_Look2_A"));
+    CHECK(gear[5] == std::string("Weapon_DekuStick_Blade3_A"));
+    CHECK(gear[7] == std::string("Weapon_Shield_Hylian"));
+    CoopPuppet::DressInTwins(gear, {"Weapon_Shield_Hylian"}, {"Weapon_DekuStick"});
+    CHECK(gear[1] == std::string("Weapon_Shield_Hylian_Look2_A"));   // (once)
+
+    // The planner dresses a puppet's Look copy in its twin; a pack without twins: the 0.12.0 copy.
+    CoopPuppet::PlannerSettings settings;
+    settings.look_items = {"Weapon_Shield_Hylian", "Weapon_Sword_Kokiri"};
+    settings.look_copies = 2;
+    settings.look_twins = {"Weapon_Shield_Hylian"};
+    std::vector<CoopPuppet::Remote> remotes(1);
+    remotes[0].number = 2;
+    remotes[0].scene = "Kokiri";
+    remotes[0].gear[0] = "Weapon_Sword_Kokiri";
+    remotes[0].gear[1] = "Weapon_Shield_Hylian";
+    remotes[0].look_copy = 1;
+    CoopPuppet::Planner p(settings);
+    auto in = p.Plan(0x8000000, std::string("Kokiri"), CoopPuppet::Vec3{0, 0, 0}, false, remotes, 1000);
+    REQUIRE(in.targets.size() == 1);
+    CHECK(in.targets[0].gear[1] == std::string("Weapon_Shield_Hylian_Look1_A"));
+    CHECK(in.targets[0].gear[0] == std::string("Weapon_Sword_Kokiri_Look1"));
+    settings.look_twins.clear();
+    CoopPuppet::Planner old(settings);
+    in = old.Plan(0x8000000, std::string("Kokiri"), CoopPuppet::Vec3{0, 0, 0}, false, remotes, 1000);
+    REQUIRE(in.targets.size() == 1);
+    CHECK(in.targets[0].gear[1] == std::string("Weapon_Shield_Hylian_Look1"));
 }
 
 TEST_CASE("look items: a puppet wears its painted copy of the items the pack has") {
@@ -273,9 +433,8 @@ TEST_CASE("look share: a player with no gear colours wears their own copy, paint
     // held-sword: a puppet in the game's own Weapon_Sword_Kokiri shares that model's blade switch
     // with our own Link's sword and showed no blade while ours was put away; its own copy has its own.
     CoopLookShare::Share s;
-    s.EnableSlots(true);
+    s.EnableCopies(CoopLookShare::kMaxCopies);
     s.OnEvent(Look(4, {}));
-    CHECK(s.SlotOf(4) == 1u);
     CHECK(s.CopyOf(4) == 1u);                   // not painted yet: its copy all the same (row 198), the game's colours
     const auto jobs = s.Jobs(0);
     REQUIRE(jobs.size() == 1);
@@ -295,9 +454,9 @@ TEST_CASE("look share: a look with no gear set at start goes out, and the other 
     REQUIRE(sent);
     CHECK(sent->parts.empty());
     CoopLookShare::Share theirs;
-    theirs.EnableSlots(true);
+    theirs.EnableCopies(CoopLookShare::kMaxCopies);
     theirs.OnEvent(Look(2, sent->parts));      // as relayed, from player 2
-    CHECK(theirs.SlotOf(2) == 1u);
+    CHECK(theirs.CopyOf(2) == 1u);
     ours.OnEvent(Kind(EventKind::player_joined, 3));
     CHECK(ours.TakeSend());                    // and again for a late joiner
 }
@@ -339,13 +498,13 @@ TEST_CASE("look share: our picked character goes out as a part of its own, with 
 
 TEST_CASE("look share: a player's character is kept apart from the colours of their look") {
     CoopLookShare::Share s;
-    s.EnableSlots(true);
+    s.EnableCopies(CoopLookShare::kMaxCopies);
     CHECK(s.CharacterOf(2) == 0);
     const LookPart nine{CoopLookShare::kCharacterPart, CoopLookShare::kCharacterMark | 9u};
     CHECK(s.OnEvent(Look(2, {{11, 0xFF0000}, nine})));
     CHECK(s.CharacterOf(2) == 9);
     CHECK(s.Of(2) == CoopLookShare::Parts{{11, 0xFF0000}});   // what paints a look never sees the part
-    CHECK(s.SlotOf(2) == 1);
+    CHECK(s.CopyOf(2) == 1u);
     CHECK_FALSE(s.OnEvent(Look(2, {{11, 0xFF0000}, nine})));  // the same again
     CHECK(s.OnEvent(Look(2, {{11, 0xFF0000}, {CoopLookShare::kCharacterPart, CoopLookShare::kCharacterMark | 15u}})));
     CHECK(s.CharacterOf(2) == 15);                            // another pick is a change
@@ -369,7 +528,7 @@ TEST_CASE("look share: a player's character is kept apart from the colours of th
 TEST_CASE("look share: a new pick of character alone paints no copy again") {
     // Review of #299 (7): only the character changed, the colours did not: the slot's copy stays painted.
     CoopLookShare::Share s;
-    s.EnableSlots(true);
+    s.EnableCopies(CoopLookShare::kMaxCopies);
     const LookPart nine{CoopLookShare::kCharacterPart, CoopLookShare::kCharacterMark | 9u};
     const LookPart ten{CoopLookShare::kCharacterPart, CoopLookShare::kCharacterMark | 10u};
     s.OnEvent(Look(2, {{11, 0xFF0000}, nine}));
@@ -388,42 +547,39 @@ TEST_CASE("look share: a new pick of character alone paints no copy again") {
     CHECK(s.Jobs(CoopLookShare::kCopyDwellMs * 4).empty());
 }
 
-TEST_CASE("look share: a guest on the host's save sends its own pick, not the host's") {
-    // Review of #299 (5): the host's save carries the host's pick.
-    CoopLookShare::OwnPick p;
-    CHECK(p.Update(0, false, 0) == 0);
-    CHECK(p.Update(12, false, 0) == 12);       // our own save: what we picked
-    CHECK(p.TakeOwnChange() == std::optional<std::uint64_t>(12));
-    CHECK_FALSE(p.TakeOwnChange());            // once
-    CHECK(p.Update(30, true, 1) == 12);        // the host's save loads with the host's 30: ours goes out
-    CHECK(p.Update(30, true, 1) == 12);
-    CHECK_FALSE(p.TakeOwnChange());            // the host's pick is never kept as ours
-    CHECK(p.Update(44, true, 1) == 44);        // the guest picks on the host's save: that one
-    CHECK(p.Update(30, true, 1) == 30);        // even back to the host's number: it is the guest's pick now
-    CHECK(p.Update(30, true, 2) == 12);        // a new load of the host's save: its number is the host's again
-    CHECK(p.Update(0, true, 3) == 12);         // a host as Link: still ours
-    CHECK(p.Update(0, false, 3) == 0);         // back on our own save (as Link): that
-    CoopLookShare::OwnPick seeded;
-    seeded.Seed(7);                            // kept from the last start (coop-character.txt)
-    CHECK_FALSE(seeded.TakeOwnChange());
-    CHECK(seeded.Update(30, true, 0) == 7);    // a guest that joined before playing its own save
-    CoopLookShare::OwnPick fresh;
-    CHECK(fresh.Update(30, true, 0) == 0);     // nothing known: Link, never the host's
-    // The Customize options are in the save too: they go with the pick (OwnPick::Of), the guest's own until it
-    // changes either on the host's save (review of 07de2fe2, MUST 1).
-    using CoopLookShare::OwnPick;
-    CHECK(OwnPick::CharacterIn(OwnPick::Of(9, 0x123456)) == 9);
-    CHECK(OwnPick::CustomIn(OwnPick::Of(9, 0x123456)) == 0x123456u);
-    CHECK(OwnPick::CustomIn(OwnPick::Of(9, 0xFF123456u)) == 0x123456u);
-    OwnPick g;
-    CHECK(g.Update(OwnPick::Of(9, 0x000011), false, 0) == OwnPick::Of(9, 0x000011));
-    CHECK(g.Update(OwnPick::Of(30, 0x222222), true, 1) == OwnPick::Of(9, 0x000011));   // the host's pick and options
-    // The options are unsaved (0 after a load): one changed on the host's save is no pick of the guest's own.
-    CHECK(g.Update(OwnPick::Of(30, 0x222223), true, 1) == OwnPick::Of(9, 0x000011));
-    CHECK(g.Update(OwnPick::Of(44, 0x222223), true, 1) == OwnPick::Of(44, 0x222223));  // a pick: it and its options
-    CHECK(g.Update(OwnPick::Of(44, 0x000005), true, 1) == OwnPick::Of(44, 0x000005));  // then each option change
-    CHECK(g.Update(OwnPick::Of(30, 0x222222), true, 2) == OwnPick::Of(9, 0x000011));   // a new load: ours again
-    CHECK(g.TakeOwnChange() == std::optional<std::uint64_t>(OwnPick::Of(9, 0x000011)));
+TEST_CASE("look share: the pick sent is the one the game shows, on any save (row 327)") {
+    // Row 327 (0.12.0): a guest on the host's save showed the save's NPC while it sent its own-save pick (Link):
+    // after a join or any new load the others saw Link. The pick sent is the save's Int as it is now.
+    using CoopLookShare::PickShown;
+    CHECK(PickShown(std::nullopt) == 0);       // no Character Select: Link
+    CHECK(PickShown(0) == 0);
+    CHECK(PickShown(-1) == 0);
+    CHECK(PickShown(12) == 12);
+    CHECK(PickShown(CoopLookShare::kCharacterMax) == CoopLookShare::kCharacterMax);
+    CHECK(PickShown(CoopLookShare::kCharacterMax + 1) == 0);
+    // A save loaded as a character (the host's save too, a new load each time): that character goes out at once,
+    // with no gear look chosen, and again for a newcomer.
+    CoopLookShare::Share s;
+    s.SetCharacter(PickShown(30));
+    auto sent = s.TakeSend();
+    REQUIRE(sent);
+    REQUIRE(sent->parts.size() == 1);
+    CHECK(sent->parts[0].part == CoopLookShare::kCharacterPart);
+    CHECK(sent->parts[0].colour == (CoopLookShare::kCharacterMark | 30u));
+    CHECK_FALSE(s.TakeSend());
+    s.OnEvent(Kind(EventKind::player_joined, 2));
+    CHECK(s.TakeSend());                       // a newcomer gets it too
+    s.SetCharacter(PickShown(30));             // the same pick read again: nothing new
+    CHECK_FALSE(s.TakeSend());
+    s.SetCharacter(PickShown(44));             // another save loaded with another character: that one
+    sent = s.TakeSend();
+    REQUIRE(sent);
+    REQUIRE(sent->parts.size() == 1);
+    CHECK(sent->parts[0].colour == (CoopLookShare::kCharacterMark | 44u));
+    s.SetCharacter(PickShown(0));              // a save as Link: Link goes out (no character part)
+    sent = s.TakeSend();
+    REQUIRE(sent);
+    CHECK(sent->parts.empty());
 }
 
 TEST_CASE("look share: a character's Customize options ride along as a part of their own") {
@@ -447,7 +603,7 @@ TEST_CASE("look share: a character's Customize options ride along as a part of t
     CHECK(sent->parts == CoopLookShare::Parts{nine});
 
     CoopLookShare::Share r;
-    r.EnableSlots(true);
+    r.EnableCopies(CoopLookShare::kMaxCopies);
     CHECK(r.CustomOf(2) == 0);
     // (0.11.9, one customizer: the options a 0.11.8 game sends are taken out and never kept, so no puppet is
     // dressed by the mod's routine with them; the character itself still shows)
@@ -533,21 +689,21 @@ TEST_CASE("character puppets: the pack's are read from its manifest, and a playe
     CHECK(Planner(no_map).ActorFor(true, 0xFF3030u, 9) == "CoopPuppet_Adult_Red");   // puppets but no map: none
 }
 
-TEST_CASE("look share (row 198): a puppet never wears the game's own coloured items while it has a slot") {
+TEST_CASE("look share (row 198): a puppet never wears the game's own coloured items while it has a copy") {
     // A player who leaves and joins again (the owner's log: P2's puppet made again wore 'Weapon_Shield_Hylian',
     // the game's own, and showed the owner's shield colour): from its first look on, a copy.
     CoopLookShare::Share s;
-    s.EnableSlots(true);
+    s.EnableCopies(4);   // (a small pool: the fifth player waits on the neutral copy)
     for (std::uint8_t p = 2; p <= 5; ++p) s.OnEvent(Look(p, {{4, 0x0000FF}}));
     for (std::uint8_t p = 2; p <= 5; ++p) CHECK(s.CopyOf(p));
     s.OnEvent(Kind(EventKind::player_left, 2));
     s.OnEvent(Look(2, {{4, 0x0000FF}}));
     CHECK(s.CopyOf(2));
-    // More players than slots (kSlots): the fifth has none (the game's items; the module logs it).
+    // More players than copies: the fifth has none (the neutral copy, marked: never the game's items).
     s.OnEvent(Look(6, {{4, 0x0000FF}}));
     CHECK_FALSE(s.CopyOf(6));
-    // Slots off (no texture overrides in this Longshot: your own Link is not painted either): none.
-    s.EnableSlots(false);
+    // Copies off (no texture overrides in this Longshot: your own Link is not painted either): none.
+    s.EnableCopies(0);
     CHECK_FALSE(s.CopyOf(3));
 }
 
@@ -569,4 +725,25 @@ TEST_CASE("look share (row 198, 0.11.9): a coloured copy the game did not make i
     CHECK_FALSE(CopyRefused("Weapon_Shield_Hylian", "Weapon_Shield_Hylian"));              // no copy worn
     CHECK_FALSE(CopyRefused("Weapon_Shield_Hylian", "Weapon_Shield_Deku"));                // (not a copy: not ours)
     CHECK_FALSE(CopyRefused("Weapon_Shield_Hylian_Look1", ""));                            // name not read
+}
+
+TEST_CASE("character voices: each puppet's sound list is read from the pack's manifest") {
+    using namespace CoopPuppet;
+    // As build.py writes it (character_voices): a character with a voice names its own list, every other puppet
+    // CoopPuppet_<Age> (the Character Select mod's hook gives Player_<Age> the viewer's own pick).
+    const std::string manifest =
+        R"({"actors": [{"actor": "CoopPuppet_Adult_C005"}], "sound_user": null,)"
+        R"( "sound_lists": {"CoopPuppet_Adult_C005": "Player_Adult_V07", "CoopPuppet_Child": "CoopPuppet_Child",)"
+        R"( "CoopPuppet_Child_Red_Quiet": "CoopPuppet_Child"}, "xlink": "player"})";
+    const auto lists = PackSoundLists(manifest);
+    CHECK(lists.size() == 3);
+    CHECK(lists.at("CoopPuppet_Adult_C005") == "Player_Adult_V07");
+    CHECK(lists.at("CoopPuppet_Child_Red_Quiet") == "CoopPuppet_Child");
+    // A pack without the mod's voices: none (every puppet names Player_<Age>, as before).
+    CHECK(PackSoundLists(R"({"actors": [], "sound_user": null, "xlink": "player"})").empty());
+    CHECK(PackSoundLists(R"({"sound_lists": null})").empty());
+    CHECK(PackSoundLists(R"({"sound_lists": {}})").empty());
+    // Only our puppets, and a row it cannot finish is left out.
+    CHECK(PackSoundLists(R"({"sound_lists": {"Player_Child": "X", "CoopPuppet_Adult": ""}})").empty());
+    CHECK(PackSoundLists(R"({"sound_lists": {"CoopPuppet_Adult": "CoopPuppet_Adult", "CoopPuppet_Child")").size() == 0);
 }

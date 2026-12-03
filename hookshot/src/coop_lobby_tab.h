@@ -36,7 +36,8 @@ struct Player {
     std::string place;                  // where they are ("" not known)
     enum class Life : std::uint8_t { up, downed, out, dead };
     Life life = Life::up;
-    bool talking = false;               // their voice plays here now (ours: we talk)
+    bool talking = false;               // their voice plays here now (ours: we talk), held (coop_talk_marks.h)
+    std::string mark;                   // row 341: after the name, the game font's letters (" …", " ♪"); "" none
     std::uint8_t host_mutes = 0;        // proto::lobby_mute bits the host set
     std::uint8_t own_mutes = 0;         // ours of them
     bool operator==(const Player&) const = default;
@@ -72,6 +73,8 @@ struct Lobby {
     std::string host_place;             // the host's game: where its Link is
     std::optional<std::uint16_t> host_life, host_max;   // quarter hearts
     bool can_resync = false;            // a guest whose game can take the host's save again (CoopSave::CanResync)
+    // Row 415: the session is in race mode (CoopRaceMode::InForce): each player plays their own world (a ghost mode).
+    bool race = false;
     bool operator==(const Lobby&) const = default;
 };
 
@@ -110,6 +113,7 @@ public:
 
     View view() const;
     std::uint8_t shown_player() const { return player_; }   // 0: the list
+    bool BackTaken() const { return player_ != 0; }          // Press(kBack) would be taken: a player's page, to the list
 
 private:
     enum class Act : std::uint8_t {
@@ -161,9 +165,10 @@ inline constexpr std::uint64_t kNoAnswerMs = 10000;   // joining this long with 
 Waiting WaitingText(int state, const std::string& answer, bool held, std::uint64_t waited_ms);
 
 // The module's part (coop_lobby_tab_module.cpp, only in hookshot_coop.dll): the one Tab, handed to Hookshot
-// right after Multiplayer through coop_pause.cpp's exports (hos_coop_menu.h). Thread-safe.
+// right after Multiplayer through coop_pause.cpp's exports (hos_coop_menu.h). Thread-safe, but MenuView and MenuInput
+// take the network lock: the game's main thread only (coop_menu_handoff.h), never Hookshot's present thread.
 const char* TabName();
-bool Page(HosCoopMenuPage* out);
+bool MenuView(CoopPauseMenu::View* out, bool* back_taken);
 bool MenuInput(int event, int arg, int arg2);
 
 }  // namespace CoopLobbyTab

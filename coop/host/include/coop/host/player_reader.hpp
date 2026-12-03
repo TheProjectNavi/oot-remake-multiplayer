@@ -8,6 +8,7 @@
 #include <string>
 #include <string_view>
 
+#include "coop/host/as_vars.hpp"
 #include "coop/host/event_owner.hpp"
 #include "coop/host/game_memory.hpp"
 #include "coop/protocol/messages.hpp"
@@ -45,18 +46,29 @@ struct PlayerReading {
   // frame); the hook's EventOwnerTracker sets it. `ours` by default: what event_running meant before.
   EventWhose event_whose = EventWhose::ours;
   std::optional<protocol::Animation> animation;  // AS command in the main slot
+  // Row 307: the AS variables the 'Move' blend reads (coop/host/as_vars.hpp). Read only by a reader given an
+  // AsVarsMemo (the sampler's); nothing otherwise or when a read failed.
+  std::optional<protocol::AsVars> as_vars;
   std::optional<protocol::Equipment> equipment;  // what the player wears
   // PLAYER_STATUS's away bits (docs/protocol.md), which the reader cannot see in one frame of memory: the hook sets
   // them from the game's own state (docs/puppet.md, "Away"). Nothing: not known in this build (kept as 0, never sent).
   // A game menu is in front: one of the game's menu screens (its update f_802f1380) has a focused button: the pause
   // menu, the Key Items / Threads of Time / Map panel, a dialog (Longshot's patch 0018, hos_coop_menu_state).
   std::optional<bool> in_menu;
+  // Row 299: that menu is in front while the world runs under it (the host's "World runs in menus": the menu's own
+  // pause let go, nothing else holds the world). This game's own checks still see in_menu; PLAYER_STATUS sends
+  // neither in_menu nor paused, so the others keep this player's enemies, counters, switches and bosses with them.
+  bool menu_world_runs = false;
   // Our world stands still while no menu says so (WorldStill, sampler.hpp): the quick-switch item menu, a menu
   // patch 0018 does not track, a stall. The hook sets it; false: running, or not judged.
   bool world_still = false;
   // The player actor's own Life component at 0 (read_life): Game Over. Down but not out keeps a downed Link at a
   // quarter heart, so not then. Nothing: not read (the last value sent is kept).
   std::optional<bool> dead;
+  // Issue #341: the player actor was found this frame (find_player_actor). False when the position is only the GameUI
+  // copy's, which stays readable after the game destroyed Link (the title reached by Quit Game): no live Link. A
+  // reading built by hand (tests, a carried pose) is live.
+  bool link_actor = true;
   bool operator==(const PlayerReading&) const = default;
 };
 
@@ -71,8 +83,8 @@ class PlayerReader {
   };
   using DrawnState = std::array<DrawnMemo, 8>;
 
-  explicit PlayerReader(GameMemory& memory, DrawnState* drawn_state = nullptr)
-      : memory_(memory), drawn_memo_(drawn_state != nullptr ? *drawn_state : own_drawn_) {}
+  explicit PlayerReader(GameMemory& memory, DrawnState* drawn_state = nullptr, AsVarsMemo* as_vars = nullptr)
+      : memory_(memory), drawn_memo_(drawn_state != nullptr ? *drawn_state : own_drawn_), as_vars_memo_(as_vars) {}
 
   // This frame's reading, or nothing when the player cannot be read.
   std::optional<PlayerReading> read();
@@ -99,6 +111,8 @@ class PlayerReader {
   // protocol::kMaxAnimationChars printable ASCII characters, or the frame or
   // rate is not finite or out of range.
   std::optional<protocol::Animation> read_animation();
+  // Row 307: the player's AS variables (coop/host/as_vars.hpp read_as_vars), with the given memo's handles.
+  std::optional<protocol::AsVars> read_as_vars(AsVarsMemo& memo);
   // What the player has equipped (PlayerStatus.Equip* flags) and which
   // equipment slots are drawn, and the item in the hand slot. Nothing when neither could be read; a field
   // is nothing when its own read failed.
@@ -135,6 +149,7 @@ class PlayerReader {
   GameMemory& memory_;
   DrawnState own_drawn_{};
   DrawnState& drawn_memo_;
+  AsVarsMemo* as_vars_memo_ = nullptr;  // nothing: as_vars is not read
   std::uint64_t actor_ = 0;  // set_actor's
 };
 

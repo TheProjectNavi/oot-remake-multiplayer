@@ -78,8 +78,31 @@ OPTIONAL = (
     # The boots in the player models (look_items.BODY_BOOTS): a copy per tunic colour.
     "Tex/Mt_Boots_Player_Adult_Alb.bntx.zs",
     "Tex/Mt_Leather_Player_Child_Alb.bntx.zs",
+    "Tex/Mt_Glove_Player_Adult_Alb.bntx.zs",
+    "Tex/Mt_Leater_Upper_Player_Adult_Alb.bntx.zs",
+    "Tex/Mt_Hairs_Player_Adult_Alb.bntx.zs",   # (and Link's hair, hair-link)
     "Model/Player_Child.Player_Child.bfres.zs",
     "Model/Player_Adult.Player_Adult.bfres.zs",
+    # The native puppets' sources (build.py): perception (PERCEPTION_SOURCE, on by default), Ruto's LiftableRef
+    # and the carried pose's AS (--puppet-liftable: LIFTABLE_SOURCE, asb_carry's AS/Player_Child), the lock-on
+    # clients (--puppet-pvp: ATTENTION_SOURCE). Missing here, a .nup build had none of them: 'missing
+    # Pack/Actor/Npc_Zora_Ruto_Child_001.pack.zs' / 'Enemy_Amos.pack.zs' (proof-0116 lift and pvp PACK FAILs).
+    "Pack/Actor/InterestSpotActor.pack.zs",
+    "Pack/Actor/Npc_Zora_Ruto_Child_001.pack.zs",
+    "AS/Player_Child.root.asb.zs",
+    "Model/Npc_Zora_ZU_Ruto_Child.Npc_Zora_ZU_Ruto_Child.bfres.zs",   # (--puppet-carry: asb_carry.RUTO_SKELETON)
+    "Pack/Actor/Enemy_Amos.pack.zs",
+    # 0.13.0 release gate (testkit-0130 test_native_player, every kit's pack is made from the player's .nup): files
+    # the build reads straight from the romfs that no list here named, so a .nup build left them out while a RomFS
+    # folder (the test lanes) had them. tests/test_puppet_pack.py checks each against its source constant.
+    #  - native_copy.PLAYER_DEATH_TABLE: without it 'native copies left out' -> no CoopNative_<Age> copies at all,
+    #    every other player stayed the puppet (no native player for any kit player).
+    "System/CombinationDataTableData/Player_game__death__DeathReasonProcedures.pp__CombinationDataTableData.bgyml",
+    #  - build.FIELD_STAND_INS (row 343): another player's Din's Fire dome ('CoopFx_DinFire: no ExpandFireField').
+    "Pack/Actor/ExpandFireField.pack.zs",
+    #  - tag_table.GLOB (row 383): the _Pvp players' tags, so the lock-on cursor over a player is the red enemy
+    #    arrow ('0 files for RSDB/Tag...: the _Pvp players keep the normal lock-on cursor').
+    "RSDB/Tag.Product.*.rstbl.byml.zs",
 )
 
 REDUMP = ("Delete the folder {romfs} and dump again: Join.bat, right-click the game, "

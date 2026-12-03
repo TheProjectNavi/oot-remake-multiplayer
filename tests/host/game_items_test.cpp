@@ -203,7 +203,7 @@ TEST_CASE("game items: Alex's rule, item by item") {
            Want{kPocketEgg, ItemRule::mirror, true},    // trade item
            // Issue 171: Zelda's Letter on the max rule: showing it takes it
            // from the shower only (a max-rule drop is kept, never sent).
-           Want{0x6be5c3b0, ItemRule::max, true},
+           Want{0x6be5c3b0, ItemRule::any, true},
            Want{kRupees, ItemRule::per_player, true},   // rupees stay with the player
            Want{0xdb1bcd4f, ItemRule::per_player, true},  // bombs (ammo)
            Want{0xbd3ca2c6, ItemRule::max, true},       // the bomb bag tier is shared
@@ -252,6 +252,13 @@ TEST_CASE("game items: merge rules") {
   CHECK(merge_item(ItemRule::mirror, K::int32, 1, 0) == 0);  // the egg was handed over
   CHECK(merge_item(ItemRule::max, K::int32, 1, 0) == 1);     // the letter shown elsewhere: ours stays
   CHECK(merge_item(ItemRule::mirror, K::int32, 0, 1) == 1);
+  // OOTRR 0.9.0 parks a held trade item at -1: which held one is out stays each game's own; 0 and new still cross.
+  CHECK(merge_item(ItemRule::mirror, K::int32, 1, bits(-1)) == 1);         // a child parked it: ours stays out
+  CHECK(merge_item(ItemRule::mirror, K::int32, bits(-1), 1) == bits(-1));  // the other has it out: ours stays parked
+  CHECK(merge_item(ItemRule::mirror, K::int32, bits(-1), 0) == 0);         // handed over elsewhere
+  CHECK(merge_item(ItemRule::mirror, K::int32, 0, bits(-1)) == bits(-1));  // a new item, parked as it was got
+  CHECK(merge_item(ItemRule::any, K::int32, bits(-1), 1) == bits(-1));     // Zelda's Letter parked here: kept
+  CHECK(merge_item(ItemRule::any, K::int32, 0, 1) == 1);
   CHECK(merge_item(ItemRule::per_player, K::int32, 50, 99) == 50);
   // Count: the sender went from 2 to 3 keys (+1) while this game spent one (2 -> 1).
   CHECK(merge_item(ItemRule::count, K::int32, 1, 3, 2u) == 2);
@@ -1029,6 +1036,60 @@ TEST_CASE("item grants: a pending item's grant leaves a bigger bag and more ammo
   CHECK(game.value(kArrows) == 45);
 }
 
+TEST_CASE("item grants: a save loaded after the title keeps its own ammo (rc17e smoke, game B 43 -> 50 seeds)") {
+  // The group's flags came while this game sat at the title (every item read 0 there, so each looked new); then
+  // the player's own save loaded, holding the Slingshot with a big bag and 43 seeds. Its ammo stays.
+  MapStore game = game_with_grant_flags();
+  coop::host::LoadMend load;
+  CHECK_FALSE(load.frame(false));
+  {
+    ItemFlagStore store(game, &load);
+    CHECK(store.write(owned(kSlingshot)));
+  }
+  CHECK(load.pending(kSlingshot));
+  load.save_load_started();
+  CHECK_FALSE(load.pending(kSlingshot));
+  game.hold(kSeedCap, K::int32, 50);  // the save's own values
+  game.hold(kSeeds, K::int32, 43);
+  CHECK_FALSE(load.frame(false));
+  CHECK(load.frame(true));
+  {
+    ItemFlagStore store(game, &load);
+    store.mend();
+  }
+  CHECK(game.value(kSeedCap) == 50);
+  CHECK(game.value(kSeeds) == 43);
+}
+
+TEST_CASE("item grants: an item the loaded save lacks still gets its whole grant (issue 138 kept)") {
+  // As above, but the save has no Slingshot: the load's revert writes the group's back with no Link yet, which
+  // notes it again, and the mend gives it its bag and 30 seeds.
+  MapStore game = game_with_grant_flags();
+  coop::host::LoadMend load;
+  CHECK_FALSE(load.frame(false));
+  {
+    ItemFlagStore store(game, &load);
+    CHECK(store.write(owned(kSlingshot)));
+  }
+  load.save_load_started();
+  game.hold(kSlingshot, K::int32, 0);  // the save's own values: no Slingshot
+  game.hold(kSeedCap, K::int32, 0);
+  game.hold(kSeeds, K::int32, 0);
+  CHECK_FALSE(load.frame(false));
+  {
+    ItemFlagStore store(game, &load);
+    CHECK(store.write(owned(kSlingshot)));  // the load's revert
+  }
+  CHECK(load.pending(kSlingshot));
+  CHECK(load.frame(true));
+  {
+    ItemFlagStore store(game, &load);
+    store.mend();
+  }
+  CHECK(game.value(kSeedCap) == 30);
+  CHECK(game.value(kSeeds) == 30);
+}
+
 TEST_CASE("item grants: a mend leaves a bigger bag and items not held alone") {
   MapStore game = game_with_grant_flags();
   game.hold(kSlingshot, K::int32, 1);
@@ -1459,6 +1520,7 @@ TEST_CASE("items: Zelda's Letter is spent for everyone once the Kakariko gate's 
   CHECK_FALSE(zelda_letter_spent(1, false));
   CHECK_FALSE(zelda_letter_spent(1, std::nullopt));  // unread: kept
   CHECK_FALSE(zelda_letter_spent(0, true));           // nothing to take
+  CHECK(zelda_letter_spent(-1, true));                 // parked by OOTRR 0.9.0: still held
   CHECK(coop::host::flag_hash("PouchData.Item_ZeldaLetter.StockNum") == coop::host::letters::kZelda);
   CHECK(coop::host::flag_hash("Npc_Hylia_Soldier_003_GateOpen") == coop::host::letters::kGateOpen);
 }
@@ -1797,6 +1859,10 @@ TEST_CASE("items: the trade step only goes forward, from Ready, never to Complet
   two.hold("Item_PoacherSaw");
   two.hold("Item_BrokenSword");
   CHECK(two.raise("Ready") == step_hash("Step07"));
+  // OOTRR 0.9.0 parks a held trade item at -1 (held is any count but 0): it still counts.
+  TradeGame parked;
+  parked.hold("Item_PoacherSaw", -1);
+  CHECK(parked.raise("Ready") == step_hash("Step06"));
 }
 
 TEST_CASE("items: the egg and its hatch follow the item too (row 117)") {
@@ -1838,4 +1904,99 @@ TEST_CASE("items: a spoiled trade item's retry and the timers follow the item (r
   claim.hold("Item_ClaimCheck");
   CHECK(claim.raise("Step10") == step_hash("Step11"));
   CHECK(claim.raise("Step09_01") == step_hash("Step11"));
+}
+
+namespace rewards = coop::host::rewards;
+namespace letters = coop::host::letters;
+
+TEST_CASE("rewards: each once-per-save reward's Bool is its name's hash (row 272)") {
+  const auto check = [](const auto& sources) {
+    for (const rewards::Source& s : sources) {
+      INFO(s.name);
+      CHECK(coop::protocol::flag_hash(s.name) == s.hash);
+    }
+  };
+  check(rewards::kGuarded);
+  check(rewards::kOther);
+  check(rewards::kSales);  // C2-5
+  for (const rewards::Source& s : rewards::kSales) CHECK(s.family != rewards::Family::none);
+  for (const rewards::Source& s : rewards::kGuarded) CHECK(s.family != rewards::Family::none);
+  for (const rewards::Source& s : rewards::kOther) CHECK(s.family == rewards::Family::none);
+}
+
+TEST_CASE("gold race flags: every Skulltula House reward and what only they give, each a known flag (review-01112-h)") {
+  const auto race = coop::host::gold_race_flags();
+  const std::set<std::uint32_t> flags(race.begin(), race.end());
+  CHECK(flags.size() == race.size());
+  // Every reward of the Skulltula House (its Bools are named KakarikoVillage_GatheringTokenGold_GetReward<N>).
+  std::size_t house = 0;
+  const auto each = [&](const auto& sources) {
+    for (const rewards::Source& s : sources) {
+      if (s.name.find("GatheringTokenGold_GetReward") == std::string_view::npos) continue;
+      INFO(s.name);
+      CHECK(flags.contains(s.hash));
+      ++house;
+    }
+  };
+  each(rewards::kGuarded);
+  each(rewards::kOther);
+  CHECK(house == 5);
+  // The wallet tiers: given only by the House (the wallet family's Bools are the House's).
+  for (const FlagKey s : rewards::sources(rewards::Family::wallet)) {
+    bool is_house = false;
+    for (const rewards::Source& g : rewards::kGuarded) {
+      is_house = is_house || (g.hash == s.hash && g.name.find("GatheringTokenGold") != std::string_view::npos);
+    }
+    CHECK(is_house);
+  }
+  for (const auto& unit : rewards::units(rewards::Family::wallet)) {
+    for (const FlagKey key : unit) CHECK(flags.contains(key.hash));
+  }
+  // The Stone of Agony (reward 20), by name.
+  CHECK(flags.contains(coop::protocol::flag_hash("IsGet.Item_AgonyStone")));
+  CHECK(flags.contains(coop::protocol::flag_hash("PouchData.Item_AgonyStone.StockNum")));
+  // Each one a flag of the game's item list or a reward Bool; never the count or IsGet the race keeps already.
+  for (const std::uint32_t h : race) {
+    INFO(h);
+    CHECK(h != coop::host::kGoldTokenCount);
+    CHECK(h != coop::host::kGoldTokenGet);
+  }
+  CHECK(race.size() == 5 + 6 + 2);
+}
+
+TEST_CASE("rewards: every family has its units and its Bools, each key in one unit (row 272)") {
+  std::set<std::uint32_t> seen;
+  std::size_t bools = 0;
+  for (const rewards::Family family : rewards::kFamilies) {
+    const auto units = rewards::units(family);
+    CHECK(units.size() == (family == rewards::Family::bottle ? 5U : 3U));
+    for (const auto& unit : units) {
+      CHECK(unit.size() == 2);
+      for (const FlagKey key : unit) {
+        INFO(key.hash);
+        CHECK(find_item(key.hash) != nullptr);
+        CHECK(seen.insert(key.hash).second);
+      }
+    }
+    const auto sources = rewards::sources(family);
+    CHECK_FALSE(sources.empty());
+    bools += sources.size();
+  }
+  CHECK(bools == rewards::kGuarded.size());
+  CHECK(rewards::units(rewards::Family::none).empty());
+  // A bottle slot is its StockNum and its IsValid, A to E; a tier its StockNum and its IsGet.
+  const auto bottles = rewards::units(rewards::Family::bottle);
+  for (std::size_t i = 0; i < letters::kBottles.size(); ++i) {
+    CHECK(bottles[i][1].hash == letters::kBottles[i].valid);
+    CHECK(find_item(bottles[i][0].hash)->name.starts_with("PouchData.Bottle"));
+  }
+  for (const auto family : {rewards::Family::wallet, rewards::Family::quiver, rewards::Family::bomb_bag}) {
+    for (const auto& unit : rewards::units(family)) {
+      const std::string_view stock = find_item(unit[0].hash)->name;
+      const std::string_view got = find_item(unit[1].hash)->name;
+      CHECK(stock.starts_with("PouchData."));
+      CHECK(got.starts_with("IsGet."));
+      CHECK(stock.substr(10, stock.size() - 19) == got.substr(6));  // PouchData.<tier>.StockNum / IsGet.<tier>
+    }
+  }
 }

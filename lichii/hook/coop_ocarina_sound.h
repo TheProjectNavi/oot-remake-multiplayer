@@ -7,9 +7,11 @@
 // the note's SLink asset Ocarina_<note> on our puppet (coop_puppet_sound.h).
 //
 // The note comes from the button, not from game memory: where the game keeps
-// the note was not found (reports/ocarina-probe.md), but its prompt while the
-// Ocarina is out reads "Play a note: L R Y X A", the five notes from low to
-// high as in Ocarina of Time 3D: L the low D, R F, Y A, X B, A the high D.
+// the note was not found (reports/ocarina-probe.md). Which note each key plays
+// was read from the game's own sound emits (run epona-seen-keys-fec750ad,
+// 2026-11-26; tools/autotest/ocarina_notes.py): L the low D, R F, Y B, X the
+// high D, A A (the N64 layout: A, C-down, C-left, C-up, C-right). The prompt's
+// "Play a note: L R Y X A" is not low to high.
 // No pitch bend is sent.
 #pragma once
 
@@ -57,12 +59,16 @@ public:
     // the note sounding is let go (or playing stops) with no other note held.
     std::optional<std::uint8_t> Update(bool playing, std::uint64_t buttons);
     std::uint8_t sounding() const { return sounding_; }
+    // (Navi) The last Update's note was a button pressed now (not a note sounding again when another is let go).
+    bool pressed() const { return pressed_; }
 
 private:
     std::uint64_t held_ = 0;     // note buttons held last frame
     std::uint8_t sounding_ = 0;  // the note last sent; 0 none
     std::uint64_t button_ = 0;   // the button of that note
+    bool pressed_ = false;       // (Navi) the last Update's note was a fresh press
 };
+
 
 // The emulator side (present thread): reads player 1's pad and our Link's
 // command, sends what NoteSender gives. `command`: our own reading's

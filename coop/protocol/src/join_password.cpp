@@ -201,14 +201,37 @@ std::string public_join_password(std::string_view room) {
   return out;
 }
 
-bool is_public_join_password(std::string_view password) {
-  if (password.size() < kPublicPasswordTag.size()) return false;
-  for (std::size_t i = 0; i < kPublicPasswordTag.size(); ++i) {
+namespace {
+// `password` starts with `tag` (any case).
+bool tagged(std::string_view password, std::string_view tag) {
+  if (password.size() < tag.size()) return false;
+  for (std::size_t i = 0; i < tag.size(); ++i) {
     const char c = password[i];
     const char lower = c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
-    if (lower != kPublicPasswordTag[i]) return false;
+    if (lower != tag[i]) return false;
   }
   return true;
 }
+std::string tag_room(std::string_view tag, std::string_view room) {
+  std::string out(tag);
+  for (const char c : room) {
+    out.push_back(c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c);
+  }
+  return out;
+}
+}  // namespace
+
+bool is_public_join_password(std::string_view password) { return tagged(password, kPublicPasswordTag); }
+
+std::string invader_join_password(std::string_view room) { return tag_room(kInvaderPasswordTag, room); }
+
+bool is_invader_join_password(std::string_view password) { return tagged(password, kInvaderPasswordTag); }
+
+std::string invaders_listing(std::string_view shown) {
+  if (is_invaders_listing(shown)) return std::string(shown);
+  return std::string(kInvadersListingPrefix) + std::string(shown);
+}
+
+bool is_invaders_listing(std::string_view shown) { return shown.substr(0, kInvadersListingPrefix.size()) == kInvadersListingPrefix; }
 
 }  // namespace coop::protocol

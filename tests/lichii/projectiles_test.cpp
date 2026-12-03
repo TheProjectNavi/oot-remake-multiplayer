@@ -533,10 +533,15 @@ TEST_CASE("shots: an arrow copy flies the owner's arc on the server clock") {
     CHECK(copies[0].act == Act::show);
     // Issue 166: at the spot the copy itself plays the arrow's own hit effect (the director emits it once).
     CHECK(copies[0].effect == "Hit_AdditionalAttacker");
+    // ... and the wall-hit sound on its own sound user (the stand-in's ReactionHit).
+    CHECK(copies[0].sound == "Hit_Bow_Arrow");
     CHECK_FALSE(copies[0].real);
     CHECK(sync.HitEffects() == 1);
     CHECK(shots::HitEffect(shots::Kind::seed) == "Hit_AdditionalAttacker");
     CHECK(shots::HitEffect(shots::Kind::bomb).empty());
+    CHECK(shots::HitSound(shots::Kind::seed) == "Hit_SlingShot_Bullet");
+    CHECK(shots::HitSound(shots::Kind::arrow) == "Hit_Bow_Arrow");
+    CHECK(shots::HitSound(shots::Kind::bomb).empty());
     copies.clear();
     sync.Tick(kScene, 2, got + hold, {}, live, send, copies);
     REQUIRE(copies.size() == 1);
@@ -582,6 +587,7 @@ TEST_CASE("shots: a nut copy bursts where the owner's nut burst (#248)") {
     CHECK(copies[0].act == Act::show);
     CHECK(copies[0].position[0] == doctest::Approx(2.0f));
     CHECK(copies[0].effect == "Chemical_Light");
+    CHECK(copies[0].sound == "Chemical_Light");  // (its AI plays the key on both users)
     CHECK(sync.HitEffects() == 1);
     // Then gone, as on the owner's screen.
     copies.clear();
@@ -595,6 +601,10 @@ TEST_CASE("shots: a nut copy bursts where the owner's nut burst (#248)") {
     CHECK(shots::HitEffect(shots::Kind::boomerang).empty());
     CHECK(shots::HitEffect(shots::Kind::hook).empty());
     CHECK(shots::HitEffect(shots::Kind::hook_long).empty());
+    CHECK(shots::HitSound(shots::Kind::nut) == "Chemical_Light");
+    CHECK(shots::HitSound(shots::Kind::boomerang).empty());
+    CHECK(shots::HitSound(shots::Kind::hook).empty());
+    CHECK(shots::HitSound(shots::Kind::hook_long).empty());
 }
 
 TEST_CASE("shots: a bounce is a turn of over 45 degrees at speed") {
@@ -975,6 +985,7 @@ TEST_CASE("shots: a nut copy that hit something reaches the spot before it goes"
     std::vector<proto::Message> send;
     std::vector<Copy> copies;
     const std::map<std::uint64_t, std::uint64_t> live;
+    shots::TheShotHits().Reset();
     const std::uint64_t t0 = 10'000'000;
     sync.Tick(kScene, 2, t0, {}, live, send, copies);
     proto::ObjectSpawn spawn;
@@ -1011,11 +1022,16 @@ TEST_CASE("shots: a nut copy that hit something reaches the spot before it goes"
     CHECK(copies[0].act == Act::show);  // reached the spot: it bursts there
     CHECK(copies[0].position[0] == doctest::Approx(2.0f));
     CHECK(copies[0].effect == "Chemical_Light");
+    // ai-stuns: where another player's shot hit here is kept: a stun beside it is that player's, not ours.
+    CHECK(shots::TheShotHits().Size() == 1);
+    CHECK(shots::TheShotHits().Near({2.0f, 1.0f, 0.0f}, got + shots::Track::kBehindUs + 100 * kMs));
     copies.clear();
     sync.Tick(kScene, 2, got + shots::Track::kBehindUs + shots::LandHoldUs(shots::Kind::nut), {}, live, send,
               copies);
     REQUIRE(copies.size() == 1);
     CHECK(copies[0].act == Act::remove);
+    CHECK(shots::TheShotHits().Size() == 1);  // once
+    shots::TheShotHits().Reset();
 }
 
 TEST_CASE("shots: a bomb copy that went off by itself is noted as a blast") {
@@ -1317,7 +1333,7 @@ TEST_CASE("shots: a held bomb's path is read between two samples, never carried 
     CHECK(path.At(900'000)[0] == doctest::Approx(0.0f));
     CHECK(path.At(1'050'000)[0] == doctest::Approx(0.5f));
     CHECK(path.At(1'500'000)[0] == doctest::Approx(1.0f));
-    for (std::uint64_t t = 2'000'000; t < 2'000'000 + 20 * 33'000; t += 33'000) {
+    for (std::uint64_t t = 2'000'000; t < 2'000'000 + (shots::HeldPath::kKeep + 4) * 33'000; t += 33'000) {
         path.Add({t, {float(t) / 1e6f, 1.0f, 0.0f}, {}});
     }
     CHECK(path.At(0)[0] > 2.0f);  // only the newest kKeep are kept
@@ -1377,6 +1393,37 @@ TEST_CASE("shots: issue 133, a hit counts as ours from our Link or our own proje
     CHECK_FALSE(own.Was(0x7000, 6'000'000));  // the oldest went first
     own.Reset();
     CHECK_FALSE(own.Was(0x9001 + 1, 6'000'000));
+}
+
+TEST_CASE("shots: PvP gap 8, our shot's address names its made object, a blast, or our cast") {
+    shots::OwnShots own;
+    const proto::ObjectId arrow{proto::ObjectKind::made, 1, 41};
+    own.Note(0x7000, 1'000'000, shots::OwnShots::Shot{arrow, false, false, 2});
+    own.Note(0x7100, 1'000'000, shots::OwnShots::Shot{proto::ObjectId{proto::ObjectKind::made, 1, 42}, true, false, 7});
+    own.Note(0x7200, 1'000'000, shots::OwnShots::Shot{std::nullopt, false, true, 0});  // Din's Fire's dome
+    const auto a = own.Find(0x7000, 1'500'000);
+    REQUIRE(a);
+    CHECK(a->made == arrow);
+    CHECK_FALSE(a->blast);
+    CHECK(a->cause == static_cast<std::uint8_t>(proto::DamageCause::arrow));
+    const auto b = own.Find(0x7100, 1'500'000);
+    REQUIRE(b);
+    CHECK(b->blast);
+    const auto c = own.Find(0x7200, 1'500'000);
+    REQUIRE(c);
+    CHECK(c->cast);
+    CHECK_FALSE(c->made);
+    // A cast is no projectile: issue 133's whose-hit for enemies is as before.
+    CHECK_FALSE(own.Was(0x7200, 1'500'000));
+    CHECK(own.Was(0x7000, 1'500'000));
+    CHECK_FALSE(own.Find(0x7000, 1'000'001 + shots::OwnShots::kKeepUs));
+    CHECK_FALSE(own.Find(0x7300, 1'500'000));
+    CHECK_FALSE(own.Find(0, 1'500'000));
+    own.Note(0x7400, 2'000'000);  // the old call: a projectile with no id
+    const auto d = own.Find(0x7400, 2'000'000);
+    REQUIRE(d);
+    CHECK_FALSE(d->made);
+    CHECK_FALSE(d->cast);
 }
 
 TEST_CASE("objects: issue 133, a lifeless enemy's death here is a kill only when it is ours") {
@@ -1603,7 +1650,7 @@ TEST_CASE("objects: row 175, the Mover's report of a painting's own death marks 
     REQUIRE(plays.size() == 1);
     CHECK(plays[0].name == "Pct_Wait");
     CHECK(plays[0].keep_own_death);  // the owner's idle never covers its own death
-    CHECK_FALSE(plays[0].keep_own_stun);
+    CHECK(plays[0].stun_plain);  // ai-stuns: a plain enemy keeps only its own plain stun (no Down, no Fall)
     send.clear();
 
     // The Mover saw its own 'Pct_Die' in slot 0 and did not cover it; the walk has not seen it yet.
@@ -1633,4 +1680,16 @@ TEST_CASE("objects: row 175, the Mover's report of a painting's own death marks 
     own.Tick(kScene, 1, 40 * kMs, {painting("Pct_Die")}, send, writes);
     CHECK(Of<proto::Damage>(send).empty());
     own.NoteOwnDeath(0x999, 50 * kMs, "Pct_Die");  // not in the walk: ignored
+}
+
+TEST_CASE("shots: pvp-attacker-handle, a hit whose attacker is our Link's sword piece is ours") {
+    // The game's attacker of a sword hit (CoopHitReplay::ResolveAttacker) may be the sword actor, not its wielder.
+    shots::OwnShots own;
+    const std::uint64_t link = 0x5000;
+    const std::uint64_t sword = 0x5800;
+    CHECK(shots::HitIsOurs(sword, link, own, 0, sword));
+    CHECK(shots::HitIsOurs(link, link, own, 0, sword));
+    CHECK_FALSE(shots::HitIsOurs(sword, link, own, 0));         // no sword known: not ours
+    CHECK_FALSE(shots::HitIsOurs(0x7100, link, own, 0, sword));  // a copy's sword
+    CHECK_FALSE(shots::HitIsOurs(0, link, own, 0, 0));           // no attacker, no sword: never ours
 }

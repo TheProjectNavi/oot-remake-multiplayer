@@ -189,7 +189,7 @@ std::vector<Tab::Line> Tab::Lines() const {
                     ? "Players  " + std::to_string(count) + " / " + std::to_string(lobby_.max_players)
                     : "Players  " + std::to_string(count));
         for (const auto& pl : lobby_.players) {
-            std::string name = pl.host ? CoopI18n::Tr("Host: ") + pl.name : pl.name;
+            std::string name = (pl.host ? CoopI18n::Tr("Host: ") + pl.name : pl.name) + pl.mark;
             if (pl.self) {
                 name += CoopI18n::Tr(" (you)");
             }
@@ -236,6 +236,10 @@ std::vector<Tab::Line> Tab::Lines() const {
                     CoopI18n::Tr(Hearts(*lobby_.host_life) + " / " + Hearts(*lobby_.host_max) + " hearts");
         }
         note(std::move(game), true);   // (the place and the counts: already in the table's words)
+        // Row 415: a race (the host's Race mode) shares nothing of the world, so everyone can see why (own seeds).
+        if (lobby_.race) {
+            note("Race mode: everyone plays their own world; nothing of it is shared.");
+        }
         if (!lobby_.hosting && lobby_.can_resync) {
             action("Resync from host", "", Act::kResync,
                    "Gets the host's save again. Back on the title, it is switched to once the chat says Success; "

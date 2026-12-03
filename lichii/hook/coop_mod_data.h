@@ -1,21 +1,23 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// The mod-data channel's client side (MOD_DATA, 492; docs/protocol.md "Mod data", issue 250 (1)): small
-// values a mod gives the other players' copies of the same mod, under keys of its own. Our own values are
-// kept here and sent when they change (at most every kSendEveryMs) and again after a reconnect; the server
-// keeps everyone's newest, gives them to a joiner and drops a player's when it leaves. The others' values
-// are kept by player, mod and key.
 //
-// Co-op itself uses the mod id "coop": key "skin" is the custom model a player wears (SkinValue).
+// The mods' data channel (issue 250; docs/protocol.md "Mods", MOD_DATA; docs/mods.md "Talking to the other players"):
+// each player's mods give small values of their own (at most kMaxModDataBytes) by key, and every game in the session
+// gets them. A value is set only for this game's own player and only under the mod's own id; a game hands a value only
+// to the mod of the same id. Co-op's own keys go under the mod id "coop" (no mod has that id).
+//
+// Store is the pure part (no network, no clock of its own: the tests drive it). The functions below it are the glue a
+// game uses: OnEvent on the network thread, Frame on the present thread, and the mods' calls (Set, Get, Players,
+// MyNumber, TakeChanges) from any thread.
 #pragma once
-
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <optional>
+#include <span>
 #include <string>
-#include <tuple>
+#include <string_view>
 #include <utility>
 #include <vector>
-
 #include "coop/protocol/messages.hpp"
 
 namespace coop::host {
@@ -28,76 +30,102 @@ struct Event;
 
 namespace CoopModData {
 
-using Bytes = std::vector<std::uint8_t>;
-inline constexpr std::uint64_t kSendEveryMs = 250;
-// (Navi) The server takes at most kModDataPerSecond (4) MOD_DATA a second from a player, all mods together, and drops
-// the rest without a word (server/session.cpp on_mod_data), so a value sent over that budget never reached the others
-// and was not sent again until it changed. We send at most kSendBudget in any kBudgetWindowMs (one under the server's,
-// for a window the server opens a little late and for messages that arrive closer together than they left); a value
-// over the budget stays due and goes in the next window. And every kRefreshMs all our values go out again, so one the
-// server dropped anyway (a burst after a reconnect, an older server's other limits) is right again within that time.
-inline constexpr std::size_t kSendBudget = 3;
-inline constexpr std::uint64_t kBudgetWindowMs = 1000;
-inline constexpr std::uint64_t kRefreshMs = 10000;
+// Co-op's own values (mod id "coop"). `skin`: the puppet skin a player shows (issue 250 part 2: its id and hash).
+inline constexpr std::string_view kCoopModId = "coop";
+inline constexpr std::string_view kSkinKey = "skin";
 
-// (Navi) Who is in the session, as this game's client knows it (mod API v4's players(), coop_mod_api.h).
-struct SessionView {
-    bool in_session = false;            // welcomed, not disconnected
-    std::uint8_t me = 0;                // our number; 0 when not in a session
-    std::uint8_t host = 0;              // the host's number; 0 when none is known
-    std::vector<std::pair<std::uint8_t, std::string>> players;   // number and nickname, ours included, ascending
-    bool operator==(const SessionView&) const = default;
+using Bytes = std::vector<std::uint8_t>;
+
+// A value of another player that changed: `value` empty when it was cleared (also when that player left or this game
+// left the session).
+struct Change {
+    std::uint8_t player = 0;
+    std::string mod_id;
+    std::string key;
+    Bytes value;
+    bool operator==(const Change&) const = default;
 };
 
-// The logic, without a network (tests).
+enum class SetResult {
+    done,           // kept (and sent when in a session)
+    bad_id,         // the mod id is not one (coop::protocol ModEntry::id's rule)
+    bad_key,        // 1 to 32 of a-z 0-9 _
+    too_long,       // more than kMaxModDataBytes
+    too_many_keys,  // a 9th key of that mod (clear one first)
+    too_many_mods,  // a 17th mod with values
+};
+const char* Words(SetResult result);
+
+// The most changes kept for the mods to take; older ones are dropped past it (counted in Store::dropped).
+inline constexpr std::size_t kMaxChanges = 512;
+
 class Store {
 public:
-    // Our value for mod and key ({} clears it); false when the id, key or size is not allowed, or (Navi) when it would
-    // be a key or mod over the server's limits (kMaxModDataKeys keys a mod, kMaxModDataMods mods): the server would drop
-    // it without a word.
-    bool Set(const std::string& mod_id, const std::string& key, Bytes value);
-    // A received message or a session event; true when another player's value changed.
-    bool OnEvent(const coop::net::Event& event);
-    // Our values to send now (each changed one; all of them after a new session and every kRefreshMs), at most
-    // kSendBudget in any kBudgetWindowMs, the longest-waiting first; the rest stay due.
-    std::vector<coop::protocol::ModData> TakeSend(std::uint64_t now_ms);
-    std::optional<Bytes> Of(std::uint8_t player, const std::string& mod_id, const std::string& key) const;
-    // (Navi) Our own value for mod and key, as Set left it.
-    std::optional<Bytes> Ours(const std::string& mod_id, const std::string& key) const;
-    // (Navi) Values waiting to be sent (tests, and the log).
-    std::size_t Due() const { return due_.size(); }
+    // This game's own value; an empty value clears the key.
+    SetResult Set(std::string_view mod_id, std::string_view key, std::span<const std::uint8_t> value);
+    // A value: player 0 (or this game's own number) is this game's own. nullopt when none.
+    std::optional<Bytes> Get(std::uint8_t player, std::string_view mod_id, std::string_view key) const;
+
+    // A MOD_DATA the server relayed (another player's): kept, and a Change when it differs.
+    void Received(const coop::protocol::ModData& data);
+    // That player left: its values are forgotten (a Change each).
+    void PlayerLeft(std::uint8_t player);
+    // A new connection was welcomed as `number`: the server knows none of ours, so all are due again; the others'
+    // values of before are forgotten (a Change each; the server sends what it keeps now).
+    void Welcomed(std::uint8_t number);
+    // Out of the session: the others' values are forgotten (a Change each); ours stay for the next session.
+    void Left();
+
+    // The next MOD_DATA to send at `now_ms`, at most one each kModDataSendGapMs: a key whose value is not the one the
+    // server has (a cleared key first, so a new key never comes before the clear that makes room for it; then the next
+    // one after the last sent, round and round, so a key that changes all the time keeps no other back). nullopt
+    // when nothing is due, the gap has not passed or this game is not in a session. MarkSent once it went out, with
+    // the connection() read with Next: a send of a connection that has been replaced since (a reconnect between the
+    // send and MarkSent) is not marked, so the new connection sends the value again.
+    std::optional<coop::protocol::ModData> Next(std::uint64_t now_ms) const;
+    void MarkSent(const coop::protocol::ModData& data, std::uint64_t now_ms, std::uint64_t connection);
+    // Counts the connections (each Welcomed and Left).
+    std::uint64_t connection() const { return connection_; }
+
+    std::vector<Change> TakeChanges();
+    // The players with values now, and this game's number (0: not in a session).
+    std::uint8_t number() const { return number_; }
+    std::uint64_t dropped() const { return dropped_; }
 
 private:
-    using Key = std::tuple<std::string, std::string>;
-    std::map<Key, Bytes> ours_;
-    std::map<Key, bool> due_;   // ours to send (a cleared one sends an empty value)
-    std::map<std::uint8_t, std::map<Key, Bytes>> theirs_;
-    std::map<Key, std::uint64_t> sent_ms_;   // (Navi) when each key last went out: the longest-waiting goes first
-    std::vector<std::uint64_t> window_;      // (Navi) when the sends of the last kBudgetWindowMs went out
-    std::map<Key, bool> cleared_;            // (Navi) keys we cleared this session (true: sent again at a refresh)
-    std::uint64_t last_send_ms_ = 0;
-    std::uint64_t last_refresh_ms_ = 0;
-    bool sent_once_ = false;
+    using Values = std::map<std::string, std::map<std::string, Bytes, std::less<>>, std::less<>>;
+    void Note(std::uint8_t player, const std::string& mod_id, const std::string& key, const Bytes& value);
+    void ForgetOthers();
+
+    Values mine_;
+    Values sent_;  // what the server has of ours on this connection
+    std::pair<std::string, std::string> last_sent_;  // the last key sent with a value
+    std::map<std::uint8_t, Values> others_;
+    std::vector<Change> changes_;
+    std::uint8_t number_ = 0;
+    std::optional<std::uint64_t> last_send_ms_;
+    std::uint64_t connection_ = 0;
+    std::uint64_t dropped_ = 0;
 };
 
-// The process-wide store, any thread.
-bool Set(const std::string& mod_id, const std::string& key, Bytes value);
-std::optional<Bytes> Of(std::uint8_t player, const std::string& mod_id, const std::string& key);
-// (Navi) Our own value (as Of for the others).
-std::optional<Bytes> Ours(const std::string& mod_id, const std::string& key);
-// (Navi) Who is in the session now (kept from the client at each event); any thread.
-SessionView Session();
-// (Navi) The view from a client's state: what OnEvent keeps (tests give it numbers of their own).
-SessionView ViewOf(bool in_session, std::uint8_t me, std::uint8_t host,
-                   std::vector<std::pair<std::uint8_t, std::string>> players);
-// The network thread: each event (coop_hook.cpp's event loop).
+// ---- the game's glue (one Store for the game) ----
+
+// Network thread, from the session's on_event (the network lock is held).
 void OnEvent(const coop::net::Event& event, coop::net::Client& client);
-// Each frame: our changed values out.
+// Present thread, once per frame: sends what is due. `session` null when not connected.
 void Frame(coop::host::Session* session, std::uint64_t now_ms);
 
-// "coop" / "skin": the skin's id, a 0 byte, and the 32 bytes of its SHA-256 (the pack's hex sha256). An empty
-// id: no skin (Link). Decode gives the id and the hash as lowercase hex; nothing for a broken value.
+SetResult Set(std::string_view mod_id, std::string_view key, std::span<const std::uint8_t> value);
+std::optional<Bytes> Get(std::uint8_t player, std::string_view mod_id, std::string_view key);
+// The players in the session now (this game's own too), by number, with their names; empty when alone.
+std::vector<std::pair<std::uint8_t, std::string>> Players();
+std::uint8_t MyNumber();
+std::vector<Change> TakeChanges();
+// (Navi) kCoopModId / kSkinKey: the skin's id, a 0 byte, and the 32 bytes of its SHA-256 (the pack's hex sha256).
+// An empty id: no skin (Link). SkinOf gives the id and the hash as lowercase hex; nothing for a broken value.
 Bytes SkinValue(const std::string& id, const std::string& sha256_hex);
 std::optional<std::pair<std::string, std::string>> SkinOf(const Bytes& value);
+// (Navi) The host's number (it can change during a game: HOST_CHANGED); 0 when alone or not known.
+std::uint8_t HostNumber();
 
 }  // namespace CoopModData

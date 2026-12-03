@@ -20,6 +20,7 @@
 #include "common/logging.h"
 #include "coop/host/session.hpp"
 #include "coop/net/client.hpp"
+#include "coop_dbno_game.h"
 #include "coop_objects.h"
 #include "coop_puppet.h"
 #include "coop_pvp.h"
@@ -74,6 +75,54 @@ std::string NameOf(const coop::net::Client& client, std::uint8_t number) {
 
 bool On() {
     return TheGlue().on.load();
+}
+
+namespace {
+std::atomic<std::uint64_t>& SharedLastHurt() {
+    static std::atomic<std::uint64_t> last{0};
+    return last;
+}
+} // namespace
+
+void NoteHurt(std::uint64_t server_us) {
+    if (server_us != 0) SharedLastHurt().store(server_us, std::memory_order_relaxed);
+}
+
+
+std::uint64_t LastHurt() {
+    return SharedLastHurt().load(std::memory_order_relaxed);
+}
+
+namespace {
+struct SharedUp {
+    std::mutex mutex;
+    UpWatch watch;
+    bool out = false;  // as last seen (for the log)
+};
+SharedUp& TheUp() {
+    static SharedUp up;
+    return up;
+}
+} // namespace
+
+void SeeOurLink(std::uint8_t status, std::uint64_t server_us) {
+    const auto dbno = CoopDbno::Shown();
+    const bool dbno_out = dbno && (dbno->kind == CoopDbno::View::Kind::downed ||
+                                   dbno->kind == CoopDbno::View::Kind::spectating);
+    const bool out = OurLinkOut(dbno_out, CoopObjects::OurLinkLife(), status);
+    SharedUp& up = TheUp();
+    std::lock_guard lock(up.mutex);
+    up.watch.See(out, server_us);
+    if (server_us != 0 && out != std::exchange(up.out, out)) {
+        LOG_INFO(Core, "coop: pvp: our Link {}", out ? "is down or dead: no PvP hit"
+                                                     : "got up: hittable again at once (row 388: no grace)");
+    }
+}
+
+bool Rising(std::uint64_t server_us) {
+    SharedUp& up = TheUp();
+    std::lock_guard lock(up.mutex);
+    return up.watch.Rising(server_us);
 }
 
 bool OnChat(std::string_view text, coop::host::Session& session) {
@@ -217,6 +266,7 @@ void Frame(const std::optional<std::string>& scene, const std::optional<coop::ho
             status = me->status.value_or(0);
         }
     });
+    SeeOurLink(status, server_now_us);  // every frame (gap 10: since when we are up again)
 
     std::vector<Target> targets;
     for (const auto& r : CoopPuppet::Collect(session, server_now_us)) {
@@ -228,6 +278,7 @@ void Frame(const std::optional<std::string>& scene, const std::optional<coop::ho
     if (reading && scene && self != 0) {
         for (const auto& cut : swings) {
             for (auto& h : g.attacker.Swing(cut, reading->position, *scene, self, targets, now_us)) {
+                if (!CoopPvpNativeGame::SendsLegacy(h.victim, h.cause)) continue;  // it judges our strikes (gap 8)
                 LOG_INFO(Core, "coop: pvp: our sword reached P{} at {:.2f} {:.2f} {:.2f}", h.victim, h.at[0],
                          h.at[1], h.at[2]);
                 send.emplace_back(h);
@@ -235,6 +286,7 @@ void Frame(const std::optional<std::string>& scene, const std::optional<coop::ho
         }
         for (const auto& s : shots) {
             for (auto& h : g.attacker.Shot(s.cause, s.at, reading->position, *scene, self, targets, now_us)) {
+                if (!CoopPvpNativeGame::SendsLegacy(h.victim, h.cause)) continue;  // it judges our strikes (gap 8)
                 LOG_INFO(Core, "coop: pvp: our shot (cause {}) reached P{}", static_cast<int>(s.cause),
                          h.victim);
                 send.emplace_back(h);
@@ -254,14 +306,22 @@ void Frame(const std::optional<std::string>& scene, const std::optional<coop::ho
         local.event = reading && coop::host::our_link_in_event(reading->event_running.value_or(false),
                                                                reading->event_whose);
         local.life = CoopObjects::OurLinkLife();
+        local.rising = Rising(server_now_us);
         if (!reading) {
             local.status |= proto::status::loading;  // no Link to read: a load
         }
-        for (const auto& h : hits) {
-            if (CoopPvpNativeGame::TakesStrikesFrom(h.player_number)) {
-                // PvP on real bodies judges this player's hits (PVP_STRIKE): this one would count twice.
-                LOG_INFO(Core, "coop: pvp: hit from P{} dropped: its strikes are judged natively", h.player_number);
+        for (auto h : hits) {
+            if (CoopPvpNativeGame::DropsLegacy(h.player_number, h.cause)) {
+                // PvP on real bodies judges this player's hits (PVP_STRIKE: every weapon, shot, blast and magic,
+                // gap 8): this one would count twice.
+                LOG_INFO(Core, "coop: pvp: hit from P{} (cause {}) dropped: its strikes are judged natively",
+                         h.player_number, static_cast<int>(h.cause));
                 continue;
+            }
+            // sweep-fix-b1: a native attacker's melee 242 takes its weapon's own count, as its strikes do (the 242's
+            // fixed sword 2 was double the Kokiri Sword's 1).
+            if (const auto own = CoopPvpNativeGame::MeleeAmount(h.player_number, h.cause); own && *own > 0) {
+                h.amount = *own;
             }
             Hitter who;
             for (const auto& t : targets) {
@@ -269,16 +329,19 @@ void Frame(const std::optional<std::string>& scene, const std::optional<coop::ho
                     who = Hitter{t.scene, t.status, true};
                 }
             }
-            const auto d = g.victim.Hit(h, true, local, who, now_us);
+            const auto d = g.victim.Hit(h, true, local, who);
             if (!d) {
                 continue;
             }
             if (d->take > 0) {
+                NoteHurt(server_now_us);  // closes the native gate for this swing (row 309)
+                // Row 388: the same swing's strike settles this take instead of taking again (no mercy).
+                CoopPvpNativeGame::NoteLegacyTaken(h.player_number, h.cause, d->take, server_now_us);
                 CoopObjects::HurtOurLink(d->take, h.at, h.from);
                 local.life = d->hurt.life;
             }
             LOG_INFO(Core, "coop: pvp: hit from P{} ({} quarter hearts): {}", h.player_number, h.amount,
-                     d->take > 0 ? "taken" : "kept off (cutscene, menu, load, or just hit)");
+                     d->take > 0 ? "taken" : "kept off (cutscene, menu, load, down or dead)");
             send.emplace_back(d->hurt);
         }
     }

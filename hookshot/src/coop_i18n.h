@@ -32,6 +32,10 @@ struct Lang {
 extern const Lang kLangs[];
 extern const int kLangCount;
 
+// The game's own language code (HOS_LANGUAGE, else language.txt, else "en"; read once, as the game reads it at its
+// start): the language of the game's own texts and the font set its panes draw with.
+const std::string& GameLanguage();
+
 // The table the menu's language picks now, or nullptr for English (asked
 // each time: a change of the Menu language row shows at once).
 const Lang* Current();

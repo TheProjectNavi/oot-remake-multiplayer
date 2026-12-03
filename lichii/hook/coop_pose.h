@@ -162,6 +162,21 @@ Quat Nlerp(const Quat& a, const Quat& b, float t);
 // puppet applies only a pose of its own model.
 std::uint32_t SkeletonId(std::uint32_t bone_count, std::string_view model_name);
 std::uint32_t BoneCountOf(std::uint32_t skeleton);
+// Row 316 (navi-316-gap): our own Navi (the actor Npc_Navi) goes as one more pose (after Link's body, in what it leaves), with the id
+// NaviSkeletonId(her bone count), so each other game writes her pose on our fairy (WriteNavi): their copy of our
+// Navi plays our Navi's own animation (wait, talk, attention, lock-on, worry, ocarina), not their own Navi's. The id
+// hashes the actor name, not the model read: the fairy's model (Dm_Npc_Navi, a look copy) has another name and the
+// same skeleton. A build without it never writes such a pose (no held piece has that id). LICHII_COOP_NAVI_POSE=0: off.
+inline constexpr std::string_view kNaviActor = "Npc_Navi";
+// navi-pose-budget: her pose goes in what Link's moving bones leave; when that left her out this long, one
+// slot of at most 1 / kNaviSlotDiv of the send before his moving bones (well inside kFreshMs: her stream never
+// stops while she is out; about 1/4 of one send in ~4 at kSendHz).
+inline constexpr std::uint64_t kNaviMinGapMs = 250;
+inline constexpr std::size_t kNaviSlotDiv = 4;
+std::uint32_t NaviSkeletonId(std::uint32_t bone_count);
+// Our own Navi (kNaviActor) while she is out, as OnCalcFrame last found her; 0 none (put away, no Link, a load).
+// Any thread. Her ELink user's effects go to the others as LINK_EFFECT piece kLinkEffectNavi (coop_objects.cpp).
+std::uint64_t OurNavi();
 // The name of the actor's model ("Player_Child", "Player_Adult") when it has
 // a skeleton and an FMDL model resource; nothing when not (yet).
 std::optional<std::string> ModelNameOf(CoopPuppet::Guest& guest, std::uint64_t actor);
@@ -269,6 +284,7 @@ inline constexpr int kJumpHeldFrames = 3;  // ~50 ms: longer than one 30/s inter
 inline constexpr float kHeldChord = 2e-6f;  // |a - b| of a held copy blended (float rounding)
 inline constexpr std::uint64_t kEvenReportMs = 5000;
 inline constexpr float kEvenMovingRad = 0.02f;  // summed over the bones
+inline constexpr std::uint64_t kEvenGapMs = 250;  // carry-smooth-0121: a longer gap between Steps starts again
 
 // Still bones (held-piece, issue 152). Only bones (and parts of bones) that
 // moved since the first read go in the moving pose above; a bone our game
@@ -342,6 +358,11 @@ std::uint64_t FindPlayer(CoopPuppet::Guest& guest, std::uint64_t main_base);
 bool CopySkeleton(CoopPuppet::Guest& guest, std::uint64_t from, std::uint64_t to,
                   std::string* note);
 
+// Calc thread (the fairies' wing beat): write player `number`'s own Navi pose (row 316, kNaviActor) on `fairy`
+// when a fresh one of her bone count has come (kFreshMs); false when none (an older build, no Navi out there,
+// another bone count): the caller copies the local Navi's beat as before.
+bool WriteNavi(CoopPuppet::Guest& guest, std::uint8_t number, std::uint64_t fairy, std::uint64_t now_ms);
+
 // Calc thread, once a frame: read the local player's skeleton and write the
 // shown pose onto each live puppet. puppets: (player number, actor); the
 // debug puppet (number 0) copies the local player's own pose.
@@ -351,7 +372,8 @@ void OnCalcFrame(CoopPuppet::Guest& guest, std::uint64_t main_base,
 // Network thread: send the newest local pose when it is time.
 void Send(coop::net::Client& client, std::uint64_t now_ms);
 // What Send sends now: Link's pose, then each held piece that changed (or
-// every kPieceRefreshMs while it holds still). Empty when it is not time.
+// every kPieceRefreshMs while it holds still), then our Navi's pose in the bytes
+// Link's moving bones left, or a small slot every kNaviMinGapMs (navi-pose-budget). Empty when it is not time.
 std::vector<coop::protocol::PlayerPose> TakeOutgoing(std::uint64_t server_now_us,
                                                      std::uint64_t now_ms);
 // Network thread: keep a received PLAYER_POSE.
@@ -368,6 +390,10 @@ void SetLog(std::function<void(const std::string&)> log, bool debug, bool as_too
 // Calc thread: whether the pose copy drives this player's puppet now (poses
 // arrived in the last kFreshMs), so the director plays no AS command on it.
 bool Drives(std::uint8_t number, std::uint64_t now_ms);
+// Row 431: whether player `number`'s body poses come now (one arrived in the last kFreshMs), whatever plays the AS
+// commands and whoever is shown by them (Drives without those two): the planner's question, "is there a pose for a
+// body that takes bones to show". Any thread.
+bool Comes(std::uint8_t number, std::uint64_t now_ms);
 inline constexpr std::uint64_t kFreshMs = 1000;
 // Calc thread, after OnCalcFrame: whether a body pose of this player was
 // written on its puppet in the last kFreshMs (puppet-anim, issue #36/#41).
@@ -375,5 +401,22 @@ inline constexpr std::uint64_t kFreshMs = 1000;
 // stream that stopped leave the puppet to its AS commands, never frozen in
 // the last pose written. The director goes by Drives && Writes.
 bool Writes(std::uint8_t number, std::uint64_t now_ms);
+// lift-anim-0131: players shown by their AS commands, never their bones (bit n: player n; CoopLiftPlayer::ShownOfLifts
+// .carried, a carried player). Their puppets take no body pose (written or not) and Drives says no at once, so
+// the director plays the carried pose their samples name the same frame. Any thread.
+void SetAsShown(std::uint32_t players);
+// carry-fable-5 (owner rc0130 0931c9bff: "Carry animation still sliding"): what OnCalcFrame did on ONE watched actor
+// since the last call (a real Player that takes its player's poses while its Lifter holds, Director::PoseFrame):
+// frames a body pose was written, frames none came (no fresh pose of its skeleton), frames refused, and whether the
+// game kept the bone written the frame before or put its own over it. Calc thread. Another actor than the one
+// watched: watched from now on, zeros returned.
+struct ActorWrites {
+    unsigned written = 0, none = 0, refused = 0, kept = 0, overwritten = 0;
+};
+ActorWrites TakeWritesOf(std::uint64_t actor);
+// Tests only: every received track, our outbox, plan, log and SetAsShown back to a fresh start. The state is one
+// per process, so without it a test's poses (their times, their players) leak into the next test.
+void ResetForTests();
+bool AsShown(std::uint8_t number);
 
 }  // namespace CoopPose

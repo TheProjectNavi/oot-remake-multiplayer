@@ -43,6 +43,16 @@ Coop_Minus_20 = ................................................................
 # The selected row's help (pause_menu.py's Pa_CoopHelp_00, the game's caption text): 512 dots, room for a
 # few lines in any language (MinusWords, kHelpPlaceholder).
 Coop_Minus_21 = ................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................
+# Row 339b: an empty list's note in the game's message box over the list (coop_menu.py's NOTE, MinusWords'
+# kMinusNoteSlot): 64 dots, a list line's words.
+Coop_Minus_22 = ................................................................
+# Row 339b: the page's title (pause_menu.py's Pa_CoopTitle_00, the game's item-name heading; MinusWords'
+# kMinusTitleSlot): 64 dots, a tab's name and a view's.
+Coop_Minus_23 = ................................................................
+# Row 339b: the footer's A key on our - pages (pause_menu.py GUIDE_KEY): the A button's letter, U+E040 of the
+# game's button font, as the game's own System page has it (PlusMenu_00's Pa_BtnA_00-T_IconR_00; checked by
+# test_coop_menu's real-romfs test). Its words are the game's own label Guide_Select.
+Pa_CoopGuide_00-T_Icon_00 = 
 
 [LayoutMsg/PlusMenu_00.msbt]
 # System's button of ours (pause_menu.py's Pa_Button_05): Longshot Settings. (0.11.9: co-op's pages are the - menu's.)

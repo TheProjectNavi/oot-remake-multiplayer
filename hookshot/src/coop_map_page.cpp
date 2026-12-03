@@ -22,6 +22,7 @@
 
 #include "common/logging.h"
 #include "coop_hud_layout.h"
+#include "coop_native_ui.h"   // SceneLoading: no screen's layout called into while a scene loads
 #include "coop_pause_files.h"
 #include "coop_runtime.h"
 #include "coop_screen_panes.h"
@@ -295,7 +296,8 @@ void SearchStatus(void* ctx, const HosCoopApi* api, const Menu& menu) {
         ForgetStatus();   // (another screen made at its address: its panes are not the ones found)
         LOG_INFO(Core, "coop: hud: the player status screen {:#x} has another layout now: forgotten", had);
     }
-    if (g_status_screen.load() != 0 || menu.hud_screen == 0 || menu.screen_count == 0) {
+    // (the HUD's layout is read only while the HUD runs: issue 340)
+    if (g_status_screen.load() != 0 || !menu.HudRuns() || menu.screen_count == 0) {
         return;
     }
     const std::uint64_t hud_layout = Read64(menu.hud_screen + kScreenLayout);
@@ -382,6 +384,33 @@ void Frame(void* ctx, const HosCoopApi* api) {
     if (ctx == nullptr || !CanCall(api)) {
         return;
     }
+    // party-hud-crash-c126: while no play scene runs (CoopNativeUi::PlayUiDown: the game's Sequence_IsLoadingBanc, or
+    // the title's menu up, both set at the frame site before this) no FindPane into any screen (Search, SearchStatus,
+    // the anew walk), and every pane found before is forgotten, so nothing reads one; after it each screen is a new one
+    // (trackers reset). Nothing of the maps shows at the title or during a load.
+    // party-hud-crash-c126-6: the title reached from play (the pause menu's Title Screen) has no scene load, and patch
+    // 0018 keeps handing out the HUD and panel screens it last saw (forgotten only when their tracker slot is reused):
+    // freed there, their layout word changed, the anew walk took that for a new screen and SearchMinimap called the
+    // game's FindPane into a freed layout (both games crashed at the title). So the title counts too, and a screen is
+    // looked in only while it runs (patch 0018's running screens / HUD ran time): a freed screen never runs.
+    static bool load_said = false;   // (Frame's thread: said once per load or title)
+    if (CoopNativeUi::PlayUiDown()) {
+        for (Found* f : {&g_field, &g_dungeon, &g_mini_dungeon, &g_mini_field, &g_mini_window, &g_mini_field_window,
+                         &g_mini_root}) {
+            f->pane = 0, f->from = 0;
+        }
+        g_searched_hud = 0, g_searched_panel = 0;
+        g_hud_at = {}, g_panel_at = {};
+        ForgetStatus();
+        g_status_panes = CoopScreen::ScreenPanes{};
+        if (!load_said) {
+            LOG_INFO(Core, "coop: map: {}: the panes found are forgotten, looked for again after it",
+                     CoopNativeUi::SceneLoading() ? "a scene loads" : "the title is up");
+        }
+        load_said = true;
+        return;
+    }
+    load_said = false;
     const auto menu = MenuState();
     if (!menu) {
         return;
@@ -393,16 +422,18 @@ void Frame(void* ctx, const HosCoopApi* api) {
         LOG_INFO(Core, "coop: map refresh: run at the HUD screen's update; its copy now {}", HudCopy(menu->hud_screen));
     }
     const std::uint64_t now = NowMs();
-    const auto anew = [&](CoopScreen::ScreenInstance& at, std::uint64_t screen) {
-        return screen != 0 && at.Next(screen, Read64(screen + kScreenLayout), true, now);
-    };
-    if (anew(g_hud_at, menu->hud_screen)) {
+    // (only a screen that runs now and still is that class is called into: the HUD screen ran in the last 100 ms, the
+    // panel's is one of the running screens; a gap while it does not run makes its next run a new one, looked in again.
+    // GitHub #340: patch 0018 knows a screen by its address alone, so another screen made at a freed HUD's address ran
+    // as 'the HUD' and FindPane was handed what is not a map layout)
+    const std::uint64_t main = CoopRuntime::MainBase();
+    if (HudSearchDue(g_hud_at, *menu, main, now, Read64)) {
         const std::uint64_t old = g_searched_hud.exchange(menu->hud_screen);
         Forget(g_field, old), Forget(g_dungeon, old);
         for (Found* f : {&g_mini_dungeon, &g_mini_field, &g_mini_window, &g_mini_field_window, &g_mini_root}) Forget(*f, old);
         Search(ctx, api, menu->hud_screen, "HUD");
     }
-    if (anew(g_panel_at, menu->panel_screen)) {
+    if (PanelSearchDue(g_panel_at, *menu, main, now, Read64)) {
         const std::uint64_t old = g_searched_panel.exchange(menu->panel_screen);
         Forget(g_field, old), Forget(g_dungeon, old);
         Search(ctx, api, menu->panel_screen, "panel's");
@@ -504,7 +535,7 @@ void Diagnose(const Menu& menu, bool dungeon, bool placed) {
 
 }  // namespace
 
-std::optional<map::MinimapPanes> Minimap(bool dungeon) {
+std::optional<map::MinimapPanes> Minimap(bool dungeon, bool diagnose) {
     const auto menu = MenuState();
     if (!menu || menu->hud_screen == 0) {
         return std::nullopt;
@@ -520,7 +551,7 @@ std::optional<map::MinimapPanes> Minimap(bool dungeon) {
     }
     const bool placed = picture && window && map::pane_usable(*picture) && map::pane_usable(*window) && alpha > 0.0f &&
                         picture->alpha > 0.0f && window->alpha > 0.0f;  // (the frame alone over no picture: none)
-    Diagnose(*menu, dungeon, placed);
+    if (diagnose) Diagnose(*menu, dungeon, placed);
     if (!placed) {
         return std::nullopt;
     }

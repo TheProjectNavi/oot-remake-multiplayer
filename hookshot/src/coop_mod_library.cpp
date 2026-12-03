@@ -561,6 +561,22 @@ std::optional<Manifest> ParseManifest(std::string_view text, std::string_view fo
     return m;
 }
 
+// (Navi) A mod built for Navi's mod API 4 of before co-op 0.13.0 (see where it is used): Navi RPG below 0.3.0.
+static bool NaviOldApiMod(const Manifest& m) {
+    if (m.id != "navi-rpg" || m.code.empty()) return false;
+    unsigned major = 0, minor = 0;
+    std::size_t at = 0;
+    while (at < m.version.size() && m.version[at] >= '0' && m.version[at] <= '9') {
+        major = major * 10 + static_cast<unsigned>(m.version[at++] - '0');
+    }
+    if (at < m.version.size() && m.version[at] == '.') ++at;
+    while (at < m.version.size() && m.version[at] >= '0' && m.version[at] <= '9') {
+        minor = minor * 10 + static_cast<unsigned>(m.version[at++] - '0');
+    }
+    return major == 0 && minor < 3;
+}
+
+
 namespace {
 
 void Found(const fs::path& dir, const std::string& name, bool off, std::vector<Mod>& out) {
@@ -597,6 +613,10 @@ void Found(const fs::path& dir, const std::string& name, bool off, std::vector<M
         if (mod.manifest.api > kApiVersion) {
             mod.problem = "its code needs a newer co-op (plugin interface " + std::to_string(mod.manifest.api) +
                           ", this one has " + std::to_string(kApiVersion) + ")";
+        } else if (NaviOldApiMod(mod.manifest)) {
+            // (Navi) Navi RPG before 0.3.0 was built for Navi's own mod API 4 (players, player_name, share, shared),
+            // whose slots co-op 0.13.0's API 4 took: its code would call the wrong functions. Never loaded.
+            mod.problem = "it was built for Navi's old mod interface: install Navi RPG 0.3.0 or newer";
         } else if (rel.empty() || *rel.begin() == ".." || !fs::is_regular_file(file, ec)) {
             mod.problem = "its code file " + mod.manifest.code + " is missing (or leaves the mod's folder)";
         } else {
@@ -932,7 +952,7 @@ void ClearStarting(const fs::path& mods_root) {
     fs::remove(mods_root / kStartingFile, ec);
 }
 
-std::optional<Hashes> HashMod(const Mod& mod, const std::function<bool()>* stop) {
+std::optional<Hashes> HashMod(const Mod& mod, const std::function<bool()>* stop, const StandIn* stand_in) {
     Hashes h;
     std::error_code ec;
     const fs::path romfs = mod.folder / "romfs";
@@ -946,7 +966,15 @@ std::optional<Hashes> HashMod(const Mod& mod, const std::function<bool()>* stop)
             }
             std::string key = ToUtf8(it->path().lexically_relative(romfs));
             std::transform(key.begin(), key.end(), key.begin(), Fold);
-            files.emplace_back(std::move(key), it->path());
+            fs::path from = it->path();
+            if (stand_in != nullptr && *stand_in) {
+                std::optional<fs::path> picked = (*stand_in)(from, key);
+                if (!picked) {
+                    continue;
+                }
+                from = std::move(*picked);
+            }
+            files.emplace_back(std::move(key), std::move(from));
         }
         if (ec) {
             return std::nullopt;

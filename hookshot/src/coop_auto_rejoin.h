@@ -1,12 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Auto-rejoin (the pause menu's Multiplayer page, "Auto-rejoin"): with it on, this game joins the last friend's game
 // again by itself (coop.ini's last_invite, the page's "Join <host> again"): once a few seconds after the game starts,
-// and when the connection to that game drops without the player leaving it (a few tries, further apart). Never when
+// and when the connection to that game drops without the player leaving it (a few tries, further apart). The drop's
+// tries are on by default even with Auto-rejoin off (defaults-0130, OWNER 2026-11-29 "everything should be on by
+// default"; coop-options.ini reconnect = off turns them off): they follow a game the player joined, so a solo game
+// never joins anything; the start's join stays the setting's alone (a solo start must never join by itself). Never when
 // co-op came with the game's start (Host.bat, Join.bat, coop.ini), and every Host, Join or Leave of the player's own
-// stops what is planned. The logic only: CoopPause feeds it co-op's state every update and joins when it says so.
+// stops what is planned. Row 281: a restart the randomizer asked for to play the host's seed (a guest held out of the
+// host's world) joins that game again once at the next start, with the setting on or off (Facts::once, kept in
+// coop.ini by RestartMark). The logic only: CoopPause feeds it co-op's state every update and joins when it says so.
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <string>
 
 namespace CoopAutoRejoin {
@@ -18,7 +24,8 @@ inline constexpr int kTries = 5;
 
 // What co-op is doing now, as the planner needs it.
 struct Facts {
-    bool enabled = false;       // the setting (coop-options.ini auto_rejoin)
+    bool enabled = false;       // the setting (coop-options.ini auto_rejoin): the start's join, and the drop's tries
+    bool reconnect = true;      // the drop's tries alone (coop-options.ini reconnect; on unless off: defaults-0130)
     bool code = false;          // a last game is kept to join again
     bool launcher = false;      // co-op came with the game's start: never
     bool idle = false;          // co-op neither hosts nor joins nor is in a session (a failed try counts as idle)
@@ -27,6 +34,8 @@ struct Facts {
     bool player_acted = false;  // the player hosted or joined since the last update
     bool turned_away = false;   // the session turned this game away since the last update (the host's Kick or ban,
                                 // a full server, a wrong password): the host's choice, not a drop to undo
+    bool once = false;          // this start follows a restart the randomizer asked for to play the host's seed (row
+                                // 281, coop.ini rejoin_once): the start's join is made even with the setting off
 };
 
 class Planner {
@@ -46,5 +55,31 @@ private:
     bool turned_away_ = false;  // the session turned this game away; until the player's own Host or Join
     std::string why_;
 };
+
+// Row 281: coop.ini rejoin_once, as it is to be kept: on while a restart for the host's seed is due in a friend's game
+// this game joined; off again when it is due no more (the host changed its settings, the connection ended: the seed is
+// off again too) and at the player's own Leave, Host or Join, or the host's turning it away.
+class RestartMark {
+public:
+    // What to write now; nullopt: as it is. `due`: the randomizer's word (Rando::Hooks::restart_for_host).
+    std::optional<bool> Tick(bool due, const Facts& f);
+
+private:
+    bool kept_ = false;   // (a start finds it off: it is read and cleared first)
+};
+
+// What a join does once it is in (CoopPause::Joined, from a later update than the Join itself: row 385).
+enum class AfterJoin {
+    own_save,     // race mode: this game's own save, at the title or played on
+    title_load,   // at the title: the host's save loads there
+    to_title,     // a file is loaded: back to the title, where the host's save loads
+    stay,         // the game being played goes on; the host's save is used from the title on
+};
+// `keeps_game`: a join made again after a drop (the planner's tries, a name taken on the way back in), not a new one.
+constexpr AfterJoin AfterJoined(bool race, bool title_up, bool keeps_game) {
+    if (race) return AfterJoin::own_save;
+    if (title_up) return AfterJoin::title_load;
+    return keeps_game ? AfterJoin::stay : AfterJoin::to_title;
+}
 
 }  // namespace CoopAutoRejoin

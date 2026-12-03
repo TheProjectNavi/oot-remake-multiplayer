@@ -14,6 +14,7 @@
 #include <map>
 #include <optional>
 #include <stdexcept>
+#include <utility>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -67,6 +68,12 @@ int StartA(const CoopModApi* api) {
     api->on_setting(api, [](void*, const char* k, const char* v) {
         g.calls.push_back(std::string("setting a ") + k + "=" + v);
     }, nullptr);
+    if (api->version >= 4) {  // (API v4) the data channel: alpha hears the others' values of its own id
+        api->on_data(api, [](void*, std::uint8_t player, const char* key, const void* value, std::size_t len) {
+            g.calls.push_back("data a " + std::to_string(player) + " " + key + "=" +
+                              std::string(static_cast<const char*>(value), len));
+        }, nullptr);
+    }
     api->hook(api, 3, [](void*, std::uint32_t, int phase, std::uint64_t* x) {
         g.calls.push_back("hook a " + std::to_string(phase) + " " + std::to_string(x[0]));
         x[0] += 1;
@@ -544,7 +551,7 @@ TEST_CASE("mod plugins: the sample mod (hookshot/samples/hello-mod) through the 
 
 TEST_CASE("mod plugins v2: each menu screen reaches the mods that asked, with its kind, focus and save list") {
     Run r;
-    CHECK(g.api[1]->version >= 3);   // (3 brought focused_ready; Navi's 4 keeps it)
+    CHECK(g.api[1]->version == COOP_MOD_API_VERSION);
     CHECK(g.api[1]->size >= offsetof(CoopModApi, hold_input) + sizeof(void*));
     CHECK(r.host->WantsScreens());
     g.calls.clear();
@@ -776,189 +783,94 @@ TEST_CASE("mod plugins v2: a hold made again on the next screen moves with it") 
     CHECK(r.host->HeldButtons() == COOP_MOD_HOLD_ALL);
 }
 
-// ---- (API v4, Navi) players and shared values ----
-
-namespace {
-
-// The fake game's session and store, for the v4 tests.
-struct Shared {
-    CoopModPlugins::Game::Players players;
-    std::map<std::tuple<std::uint8_t, std::string, std::string>, std::vector<std::uint8_t>> values;  // player, mod, key
-    std::vector<std::string> sets;   // "mod/key=size" each share the game took
-    bool take = true;                // the store takes a share (false: over its limits)
-};
-Shared sh;
-
-void V4(Run& run) {
-    sh = Shared{};
-    run.game.players = [] { return sh.players; };
-    run.game.share = [](const std::string& mod, const std::string& key, std::vector<std::uint8_t> value) {
-        if (!sh.take) return false;
-        sh.sets.push_back(mod + "/" + key + "=" + std::to_string(value.size()));
-        const auto k = std::make_tuple(sh.players.me, mod, key);
-        if (value.empty()) {
-            sh.values.erase(k);
-        } else {
-            sh.values[k] = std::move(value);
-        }
-        return true;
-    };
-    run.game.shared = [](std::uint8_t player, const std::string& mod,
-                         const std::string& key) -> std::optional<std::vector<std::uint8_t>> {
-        const auto it = sh.values.find(std::make_tuple(player, mod, key));
-        if (it == sh.values.end()) return std::nullopt;
-        return it->second;
-    };
-}
-
-void InSession() {
-    sh.players.in_session = true;
-    sh.players.me = 2;
-    sh.players.host = 1;
-    sh.players.players = {{1, "Host"}, {2, "Taz"}, {5, "Zelda fan"}};
-}
-
-}  // namespace
-
-TEST_CASE("mod plugins v4: the table says version 4 and has the new calls") {
-    Run r(V4);
-    const CoopModApi* a = g.api[0];
-    CHECK(a->version >= 4u);
-    CHECK(a->size >= offsetof(CoopModApi, shared) + sizeof(a->shared));
-    CHECK(a->players != nullptr);
-    CHECK(a->player_name != nullptr);
-    CHECK(a->share != nullptr);
-    CHECK(a->shared != nullptr);
-}
-
-TEST_CASE("mod plugins v4: players alone, in a session, and a struct too small or missing") {
-    Run r(V4);
-    const CoopModApi* a = g.api[0];
-    CoopModPlayers p{};
-    p.size = sizeof p;
-    p.me = 9;   // (filled over: nothing of the mod's is left)
-    CHECK(a->players(a, &p) == 1);
-    CHECK(p.size == sizeof p);
-    CHECK(p.in_session == 0);
-    CHECK(p.me == 0);
-    CHECK(p.count == 0);
-
-    InSession();
-    CHECK(a->players(a, &p) == 1);
-    CHECK(p.in_session == 1);
-    CHECK(p.me == 2);
-    CHECK(p.host == 1);
-    REQUIRE(p.count == 3);
-    CHECK(p.numbers[0] == 1);
-    CHECK(p.numbers[1] == 2);
-    CHECK(p.numbers[2] == 5);
-
-    CoopModPlayers small{};
-    small.size = sizeof small - 1;
-    CHECK(a->players(a, &small) == 0);
-    CHECK(a->players(a, nullptr) == 0);
-    CHECK(a->players(nullptr, &p) == 0);
-
-    sh.players.me = 0;   // (a client not welcomed yet: no session, whatever else it says)
-    CHECK(a->players(a, &p) == 1);
-    CHECK(p.in_session == 0);
-    CHECK(p.count == 0);
-}
-
-TEST_CASE("mod plugins v4: players never writes past 16 numbers") {
-    Run r(V4);
-    InSession();
-    sh.players.players.clear();
-    for (int n = 1; n <= 20; ++n) sh.players.players.emplace_back(static_cast<std::uint8_t>(n), "p");
-    CoopModPlayers p{};
-    p.size = sizeof p;
-    CHECK(g.api[0]->players(g.api[0], &p) == 1);
-    CHECK(p.count == COOP_MOD_MAX_PLAYERS);
-    CHECK(p.numbers[15] == 16);
-}
-
-TEST_CASE("mod plugins v4: player_name gives the nickname, cut to the room given, and -1 for no such player") {
-    Run r(V4);
-    const CoopModApi* a = g.api[0];
-    char name[32];
-    CHECK(a->player_name(a, 2, name, sizeof name) == -1);   // (alone)
-    InSession();
-    CHECK(a->player_name(a, 2, name, sizeof name) == 3);
-    CHECK(std::string(name) == "Taz");
-    CHECK(a->player_name(a, 5, name, 5) == 9);   // its whole length, and what fits with the 0
-    CHECK(std::string(name) == "Zeld");
-    CHECK(a->player_name(a, 5, nullptr, 0) == 9);
-    CHECK(a->player_name(a, 3, name, sizeof name) == -1);
-    CHECK(a->player_name(a, 0, name, sizeof name) == -1);
-}
-
-TEST_CASE("mod plugins v4: share takes a good key and value under the mod's own id, and refuses the rest") {
-    Run r(V4);
-    InSession();
-    const CoopModApi* a = g.api[0];
-    const std::uint8_t v[3] = {1, 2, 3};
-    CHECK(a->share(a, "inv_1", v, 3) == 1);
-    CHECK(sh.sets == std::vector<std::string>{"alpha/inv_1=3"});
-    CHECK(a->share(a, "Inv", v, 3) == 0);        // (capitals)
-    CHECK(a->share(a, "in-v", v, 3) == 0);       // (a dash)
-    CHECK(a->share(a, "", v, 3) == 0);
-    CHECK(a->share(a, nullptr, v, 3) == 0);
-    CHECK(a->share(a, std::string(33, 'k').c_str(), v, 3) == 0);
-    CHECK(a->share(a, std::string(32, 'k').c_str(), v, 3) == 1);
-    std::uint8_t big[65] = {};
-    CHECK(a->share(a, "big", big, 65) == 0);
-    CHECK(a->share(a, "big", big, 64) == 1);
-    CHECK(a->share(a, "nul", nullptr, 2) == 0);   // (a size with no bytes)
-    CHECK(a->share(a, "inv_1", nullptr, 0) == 1); // (clears it)
-    CHECK(sh.values.count(std::make_tuple(std::uint8_t{2}, std::string("alpha"), std::string("inv_1"))) == 0);
-    sh.take = false;   // (the store is full: its limits)
-    CHECK(a->share(a, "more", v, 3) == 0);
-    CHECK(a->share(nullptr, "inv_1", v, 3) == 0);
-}
-
-TEST_CASE("mod plugins v4: shared reads a player's value of this same mod only, with its length") {
-    Run r(V4);
-    InSession();
+// (API v4) The data channel (issue 250): a fake game side stands in for lichii/hook/coop_mod_data.
+TEST_CASE("mod plugins v4: data_set and data_get go under the mod's own id, on_data hears only its own id") {
+    std::map<std::string, std::string> kept;  // "player/mod/key" -> value
+    std::vector<Game::DataChange> changes;
+    Run r([&](Run& run) {
+        run.game.data_set = [&](const std::string& id, const std::string& key, const std::vector<std::uint8_t>& v) {
+            if (key == "bad.key") return std::string("not a key");
+            kept["0/" + id + "/" + key] = std::string(v.begin(), v.end());
+            return std::string();
+        };
+        run.game.data_get = [&](std::uint8_t player, const std::string& id, const std::string& key)
+            -> std::optional<std::vector<std::uint8_t>> {
+            const auto it = kept.find(std::to_string(player) + "/" + id + "/" + key);
+            if (it == kept.end()) return std::nullopt;
+            return std::vector<std::uint8_t>(it->second.begin(), it->second.end());
+        };
+        run.game.players = [] {
+            return std::vector<Game::PlayerInfo>{{1, false, "Zelda"}, {2, true, std::string(80, 'L')}};
+        };
+        run.game.my_number = [] { return std::uint8_t{2}; };
+        run.game.take_data = [&] { return std::exchange(changes, {}); };
+    });
     const CoopModApi* a = g.api[0];
     const CoopModApi* b = g.api[1];
-    sh.values[std::make_tuple(std::uint8_t{5}, std::string("alpha"), std::string("offer"))] = {9, 8, 7, 6};
-    sh.values[std::make_tuple(std::uint8_t{5}, std::string("bee"), std::string("offer"))] = {1};
-    std::uint8_t out[8] = {};
-    CHECK(a->shared(a, 5, "offer", out, sizeof out) == 4);
-    CHECK(out[0] == 9);
-    CHECK(out[3] == 6);
-    CHECK(b->shared(b, 5, "offer", out, sizeof out) == 1);   // (bee's own, never alpha's)
-    CHECK(out[0] == 1);
-    std::uint8_t two[2] = {};
-    CHECK(a->shared(a, 5, "offer", two, 2) == 4);   // (the whole length; what fits is copied)
-    CHECK(two[0] == 9);
-    CHECK(two[1] == 8);
-    CHECK(a->shared(a, 5, "offer", nullptr, 0) == 4);
-    CHECK(a->shared(a, 3, "offer", out, sizeof out) == -1);
-    CHECK(a->shared(a, 0, "offer", out, sizeof out) == -1);   // (0: our own, and we have none yet)
-    CHECK(a->shared(a, 5, "Offer", out, sizeof out) == -1);
-    CHECK(a->shared(a, 5, "none", out, sizeof out) == -1);
-    // Our own, as share left it.
-    const std::uint8_t mine[2] = {4, 2};
-    CHECK(a->share(a, "offer", mine, 2) == 1);
-    CHECK(a->shared(a, 2, "offer", out, sizeof out) == 2);
-    CHECK(out[0] == 4);
+    REQUIRE(a->version >= 4);
+    CHECK(a->data_set(a, "skin", "malon", 5) == 1);
+    CHECK(kept["0/alpha/skin"] == "malon");
+    CHECK(b->data_set_text(b, "skin", "ruto") == 1);  // bee's own, apart from alpha's
+    CHECK(kept["0/bee/skin"] == "ruto");
+    char buf[8] = {};
+    CHECK(a->data_get(a, 0, "skin", buf, sizeof buf) == 5);
+    CHECK(std::string(buf, 5) == "malon");
+    CHECK(a->data_get(a, 0, "skin", nullptr, 0) == 5);   // the length only
+    CHECK(a->data_get_text(a, 0, "skin", buf, 4) == 5);  // cut, with its 0
+    CHECK(std::string(buf) == "mal");
+    CHECK(a->data_get(a, 1, "skin", buf, sizeof buf) == -1);
+    CHECK(a->data_get_text(a, 1, "skin", buf, sizeof buf) == -1);
+    CHECK(buf[0] == 0);
+
+    // Refusals answer 0 with one line each, said once.
+    const std::string long_value(COOP_MOD_DATA_MAX_BYTES + 1, 'x');
+    CHECK(a->data_set(a, "big", long_value.data(), long_value.size()) == 0);
+    CHECK(a->data_set_text(a, "big", long_value.c_str()) == 0);
+    CHECK(r.Count("mod alpha: data_set(\"big\") refused: longer than 64 bytes") == 1);
+    CHECK(a->data_set(a, "bad.key", "1", 1) == 0);
+    CHECK(r.Logged("refused: not a key"));
+    CHECK(a->data_set(a, "skin", nullptr, 3) == 0);
+    CHECK(a->data_set(a, "skin", nullptr, 0) == 1);  // a clear
+    CHECK(kept["0/alpha/skin"].empty());
+
+    CoopModPlayer players[1];
+    CHECK(a->players(a, players, 1) == 2);  // two in the session, one asked for
+    CHECK(players[0].number == 1);
+    CHECK(players[0].self == 0);
+    CHECK(std::string(players[0].name) == "Zelda");
+    CoopModPlayer all[2];
+    CHECK(a->players(a, all, 2) == 2);
+    CHECK(all[1].self == 1);
+    CHECK(std::string(all[1].name).size() == sizeof all[1].name - 1);  // cut to fit, with its 0
+    CHECK(a->my_number(a) == 2);
+
+    // The others' changes reach only the mod of their id, at the frame, before its frame callback.
+    changes = {{1, "alpha", "skin", {'z', 'e'}}, {1, "nobody", "skin", {'q'}}, {3, "alpha", "wave", {}}};
+    g.calls.clear();
+    r.host->Frame();
+    CHECK(g.calls == std::vector<std::string>{"data a 1 skin=ze", "data a 3 wave=", "frame a", "frame b", "frame crash"});
 }
 
-TEST_CASE("mod plugins v4: a runtime without sessions answers alone and refuses shares") {
-    Run r;   // (no players, share or shared given)
+TEST_CASE("mod plugins v4: without the game's data channel the calls answer as alone") {
+    Run r;
     const CoopModApi* a = g.api[0];
-    CoopModPlayers p{};
-    p.size = sizeof p;
-    CHECK(a->players(a, &p) == 1);
-    CHECK(p.in_session == 0);
-    char name[8];
-    CHECK(a->player_name(a, 1, name, sizeof name) == -1);
-    const std::uint8_t v = 1;
-    CHECK(a->share(a, "k", &v, 1) == 0);
-    CHECK(a->shared(a, 1, "k", name, sizeof name) == -1);
+    CHECK(a->data_set(a, "skin", "x", 1) == 0);
+    CHECK(r.Logged("refused: this runtime has no data channel"));
+    CHECK(a->data_get(a, 0, "skin", nullptr, 0) == -1);
+    CHECK(a->players(a, nullptr, 0) == 0);
+    CHECK(a->my_number(a) == 0);
 }
 
+// (API v5, Navi) host_number: the game's answer, 0 when the runtime has none.
+TEST_CASE("mod plugins v5: host_number") {
+    {
+        Run r([](Run& run) { run.game.host_number = [] { return std::uint8_t{3}; }; });
+        REQUIRE(g.api[0]->version >= 5u);
+        CHECK(g.api[0]->host_number(g.api[0]) == 3);
+    }
+    Run r;
+    CHECK(g.api[0]->host_number(g.api[0]) == 0);
+}
 
 // ---- (API v5, Navi) a mod's menu tab ----
 

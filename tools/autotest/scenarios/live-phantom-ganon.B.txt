@@ -1,0 +1,24 @@
+# live-phantom-ganon B (see the A file). Its own '#!' header, as hs-phantom-ganon-down.B.txt has (the old row's B
+# boot that warped): without it B's pre-title warp may not take (test-bridge-c127-3 11:58, pilot game-out-B: B stayed
+# in its save's place).
+#! noload
+#! start coop: test warp done
+#! switches LICHII_COOP_DEBUG_BOSS=1,LICHII_COOP_DEBUG_OBJECTS=1,LICHII_COOP_CHEATS=1,LICHII_COOP_MOVE_PROBE=1
+#! timeout 1500
+mark start
+nofairy
+warp PhantomGanonStage PhantomGanonStage
+wait 1200
+mark title
+press A
+wait 180
+press A
+wait 180
+press A
+wait 300
+press A
+loadsave 5400   # smoke-b-in-load: the save load checked (A every 2 s until this game's own load line, else SETUP-FAIL)
+wait 2400
+mark b-in
+wait 3900
+mark fight

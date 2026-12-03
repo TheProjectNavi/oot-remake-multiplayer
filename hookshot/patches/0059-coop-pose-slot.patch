@@ -1,0 +1,77 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: coop-fetch <coop-fetch@localhost>
+Date: Mon, 30 Nov 2026 15:00:00 +0000
+Subject: [PATCH] Co-op pose slot: the game's AS slot play to the module
+
+One more wrapped game function in patch 0005's table
+(nx2/coop_world_wraps.py WRAPS; its id in host/hos_coop_pose_slot.h),
+for oot-remake-multiplayer's row 44 (a downed Link held lying stays
+lying):
+- 40: main+0x2028f0, the game's AS slot play (x0 the AS controller,
+  x1 points at the command's char*, w2 the slot; returns 1 when
+  played). 0049's and 0057's requests both end here, and the Player's
+  own state steps call it straight (main+0x2681830, main+0x2681970,
+  main+0x2681a20, main+0x267fb60), so their plays passed neither wrap
+  and a downed Link held lying was drawn upright every frame (rc17f).
+The module answers 1 (as played) for its own downed Link held in a
+lying pose (its controller), slot 0, any command but the pose (and a
+horse's), as for 0049; every other call runs the game's play. The row
+goes after 0051's (not at the table's end), so it applies with or
+without later rows. Nothing else changes: the wrap machinery, the
+checks (build id, first words) and the hello's bits are 0005's.
+---
+ host/hos_coop_pose_slot.h | 25 ++++++++++++++++++++++
+ nx2/coop_world_wraps.py   |  4 ++++
+ 2 files changed, 29 insertions(+)
+ create mode 100644 host/hos_coop_pose_slot.h
+
+diff --git a/host/hos_coop_pose_slot.h b/host/hos_coop_pose_slot.h
+new file mode 100644
+index 0000000..0000000
+--- /dev/null
++++ b/host/hos_coop_pose_slot.h
+@@ -0,0 +1,25 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later
++   The game's AS slot play, on Hookshot (oot-remake-multiplayer, docs/play-online.md "Down but not out", row 44: a
++   downed Link held lying stays lying).
++
++   One wrapped game function more in the one wrap table (patch 0005's nx2/coop_world_wraps.py WRAPS; the id is in the
++   one wrap space of hos_coop_world.h). Patch 0059 adds its row and this file (Hookshot's host/hos_coop_pose_slot.h is
++   the same file). The module's hos_coop_wrap gets it; Hookshot announces it in HOS_COOP_WORLD_HELLO's bits. The row:
++     (40, 0x2028f0, (0xd503237f, 0xd102c3ff, 0x6d0523e9, 0xa9067bfd, 0xa90767fa, 0xa9085ff8)),
++   Plain C. */
++#ifndef HOS_COOP_POSE_SLOT_H
++#define HOS_COOP_POSE_SLOT_H
++
++/* main+0x2028f0: play an AS command on one slot of an AS controller (x0 the controller, [[[actor+0x270]+0x40]+0x18]
++   +0x18; x1 points at the command's char*; w2 the slot, checked against [x0+0x18], the slot count; s0 / s1 and
++   w3..x7 the rest). Returns a bool (w0 = w24 & 1): 1 when played. Every AS play ends here: patch 0049's request
++   main+0x2022a0 (at +0x2f4, and through main+0x202610 for all slots), 0057's main+0xace1b0 (at +0x320), and the
++   Player's own state steps, which call it straight with the Player's controller and their own slot
++   (main+0x2681830, main+0x2681970, main+0x2681a20, main+0x267fb60 end in `b main+0x2028f0`). Those never pass
++   0049's or 0057's request, so a downed Link held lying was drawn upright every frame and the module's skip never
++   ran (rc17f: 0 skips; 'LockOnWait' on a child, 'DamageS' on an adult). The module answers 1 (as played) for its
++   own downed Link held in a lying pose (its controller), slot 0, any command but the pose (and a horse's), as for
++   0049. Every other call runs the game's play. */
++#define HOS_COOP_WRAP_POSE_SLOT 40u
++
++#endif
+diff --git a/nx2/coop_world_wraps.py b/nx2/coop_world_wraps.py
+index 0000000..0000000 100644
+--- a/nx2/coop_world_wraps.py
++++ b/nx2/coop_world_wraps.py
+@@ -85,6 +85,10 @@ WRAPS = (
+     # The module answers its list's Crawl record (the CrawlAnchor's) for its own downed child's receiver, arguments
+     # (0, -1, -1) only, so a target sorted before it no longer hides the game's own crawl offer
+     (33, 0x206d80, (0xd503237f, 0xd10203ff, 0xa9027bfd, 0xa9036ffc, 0xa90467fa, 0xa9055ff8)),  # pacibsp; sub sp, sp, #0x80; stp x29, x30, [sp, #0x20]; stp x28, x27, [sp, #0x30]; stp x26, x25, [sp, #0x40]; stp x24, x23, [sp, #0x50]
++    # HOS_COOP_WRAP_POSE_SLOT (patch 0059): the game's slot play (x0 the AS controller, x1 the command's char*, w2 the
++    # slot; returns a bool). Every play ends here, the Player's own state steps' too. The module answers 1 (as played)
++    # for its own downed Link held in a lying pose (its controller), slot 0, any command but the pose, as for 0049
++    (40, 0x2028f0, (0xd503237f, 0xd102c3ff, 0x6d0523e9, 0xa9067bfd, 0xa90767fa, 0xa9085ff8)),  # pacibsp; sub sp, sp, #0xb0; stp d9, d8, [sp, #0x50]; stp x29, x30, [sp, #0x60]; stp x26, x25, [sp, #0x70]; stp x24, x23, [sp, #0x80]
+     # HOS_COOP_WRAP_LOCAL_LAYERS (patch 0052): a scene's ModelScene set-up (x1 the descriptor: +0x8 the layers, +0xc
+     # the scene, +0xd8 the list). For a split-screen start only, the module adds the other players' world layers to
+     # Main's list at phase 0 (and may call() the game's layer maker there), so the game makes one view per player
+
+
+--
+2.56.0.windows.4

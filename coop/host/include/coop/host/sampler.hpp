@@ -11,6 +11,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "coop/host/outgoing.hpp"
@@ -49,6 +50,16 @@ struct SamplerSettings {
 // (how long ago that frame ran; 0 not known). An age past kFrameAgeMaxUs (a pause, a load) is
 // not that frame: now.
 inline constexpr std::uint64_t kFrameAgeMaxUs = 250'000;  // a 4 fps frame (review-jitter)
+// Row 391: a game frame older than this at least (and twice the mean frame time) is a stall.
+inline constexpr std::uint64_t kStallMinUs = 50'000;
+// puppet-smooth-405-2 (owner rc7 field run: B 'P65 steps ... uneven 0.35 (worst 20.52)', one near-zero drawn step
+// next to a normal one about every 5 s while A had ~1 present over 40 ms per 5 s): a still sample (velocity 0) for
+// every stall over stall_after_us() (2 frames, ~66 ms) put a stop into a run on the others' screens: presence eased
+// the puppet to rest at the stall's time, its Follower rested it, then the next frame's sample rushed it on. The
+// others draw kFloorUs (100 ms) late, so a game frame that comes within kStillStallUs is still in time to be
+// joined to the one before (no stop, no carrying on past the last sample): only a stall longer than that is a
+// standstill worth saying. Below the 100 ms show delay floor (coop_show_delay.h kFloorUs) by a 10 ms margin.
+inline constexpr std::uint64_t kStillStallUs = 90'000;
 inline std::uint64_t frame_aligned_us(std::uint64_t server_now_us, std::uint64_t age_us) {
   if (age_us == 0 || age_us > kFrameAgeMaxUs || age_us > server_now_us) return server_now_us;
   return server_now_us - age_us;
@@ -107,9 +118,36 @@ class Sampler {
   // One emulated frame. `server_now_us` is coop::net::Client::server_now_us();
   // call only once the client is welcomed (it has a clock offset). The
   // status, if any, comes first in the result. No reading (no Link) sends no
-  // sample, only the status `loading`; so does `title_up` (status_bits).
+  // sample, only the status `loading`; so does the title stay (issue #341):
+  // from the frame `title_up` comes until a reading of a live Link
+  // (PlayerReading::link_actor) with the title's menu down. The game's
+  // GameUI copy of Link's pose stays readable after Link is destroyed, so a
+  // reading alone does not end it: the others would keep a frozen Link where
+  // this player quit, kept alive by every keep-alive, or see it pop back at
+  // the old spot while the save loads.
+  // Row 391: `present_us` is the present's own server time (0: not known), when
+  // `server_now_us` is the stamp of the game frame it reads (frame_aligned_us).
+  // A game frame older than stall_after_us() is a stall: the player has not
+  // moved since it, so the reading is stamped with the present's time and goes
+  // out as a still sample (velocity 0). The others then interpolate to a stop
+  // at the frame's place instead of carrying the puppet on by its last velocity
+  // for up to Settings::extrapolate_us and pulling it back when the next frame
+  // comes (owner rc4: 'target jump 1.0-1.4 m' at 7 m/s = 150 ms of a run).
   std::vector<Outgoing> frame(const std::optional<PlayerReading>& reading,
-                              std::uint64_t server_now_us, bool title_up = false);
+                              std::uint64_t server_now_us, bool title_up = false,
+                              std::uint64_t present_us = 0);
+  // How old a game frame may get before it counts as a stall: twice the mean
+  // game frame time (a frame's normal jitter stays under it), at least
+  // kStallMinUs, at most kFrameAgeMaxUs.
+  std::uint64_t stall_after_us() const;
+  // puppet-smooth-405-2: stalls over since the last take: `joined` over stall_after_us() but within
+  // kStillStallUs (no still sample: the next frame is joined to the last), `stopped` longer (a still sample).
+  struct StallCounts {
+    std::uint32_t joined = 0;
+    std::uint32_t stopped = 0;
+    std::uint64_t longest_us = 0;
+  };
+  StallCounts take_stall_counts() { return std::exchange(stall_counts_, StallCounts{}); }
   std::vector<Outgoing> frame(PlayerReader& reader, std::uint64_t server_now_us) {
     return frame(reader.read(), server_now_us);
   }
@@ -117,6 +155,22 @@ class Sampler {
   // After a reconnect: send the status and equipment again and start
   // velocity afresh. The sequence keeps counting.
   void reset();
+
+  // The game is held and runs no frame() (the play-test bridge's hold,
+  // docs/playtest.md "Frame control"): the last sample sent again with this
+  // time and no velocity, once the keep-alive time has passed since it. The
+  // others then see a player standing still, not one whose samples stopped:
+  // presence fades those out after extrapolate_us + fade_us, and a faded
+  // player has no puppet (docs/puppet.md). Nothing while not in play (the
+  // last frame() had no reading) or before any sample.
+  // frame() after a hold stamps no sample at or before the last held one: its
+  // time is the game frame's (now less the frame's age), which can be older
+  // than the held sample's, and presence would drop it as too old.
+  std::optional<Outgoing> hold(std::uint64_t server_now_us);
+  // A reconnect while held (no frame() comes to send them): the status, the
+  // equipment and the last sample, as the first frame after a WELCOME sends
+  // them. Empty while not in play or before any sample.
+  std::vector<Outgoing> hold_reconnected(std::uint64_t server_now_us);
 
   // The player changed their colour while the game runs (docs/puppet.md,
   // "Changing your colour in the game"): the next frame() sends it in
@@ -129,9 +183,16 @@ class Sampler {
     if (color) by_number_ = false;
     settings_.color = color;
   }
+  // Row 341: the chat box is open with text in it (protocol::status::typing). The next frame() sends the status
+  // when this changes it.
+  void set_typing(bool typing) { typing_ = typing; }
+
   // This player's number from the last WELCOME (0 before): the slot colour
   // sent after set_color went back to unset.
   void set_player_number(std::uint8_t number) { player_number_ = number; }
+
+  // Issue #341: the title stay is on (frame()): no samples go out.
+  bool title_stay() const { return title_stay_; }
 
   // The last messages built, for tests and the debug overlay.
   const std::optional<protocol::PlayerSample>& last_sample() const { return last_sent_; }
@@ -145,14 +206,22 @@ class Sampler {
 
   SamplerSettings settings_;
   bool by_number_ = false;           // set_color went back to unset after a colour
+  bool typing_ = false;              // set_typing's
   std::uint8_t player_number_ = 0;   // set_player_number's
   std::uint32_t sequence_ = 0;
   std::uint8_t flags_ = 0;
   bool status_sent_ = false;
+  bool title_stay_ = false;          // issue #341: frame()'s title stay (kept over reset(): the game's, not the link's)
   std::optional<PlayerReading> previous_;   // last frame's reading
   std::uint64_t previous_time_us_ = 0;
   std::optional<protocol::PlayerSample> last_sent_;
   std::optional<protocol::Equipment> equipment_sent_;
+  std::uint64_t hold_floor_us_ = 0;  // the last held sample's time: frame() stamps after it
+  std::uint64_t last_frame_us_ = 0;  // row 391: the newest game frame's stamp seen
+  double frame_period_us_ = 0.0;     // row 391: the mean game frame time
+  StallCounts stall_counts_;          // puppet-smooth-405-2
+  std::uint64_t stall_frame_us_ = 0;  // the stalled frame (0: none), counted when a newer one comes
+  std::uint64_t stall_age_us_ = 0;    // how old it got
 };
 
 }  // namespace coop::host

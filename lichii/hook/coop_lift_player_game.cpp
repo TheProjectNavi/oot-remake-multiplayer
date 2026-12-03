@@ -4,18 +4,20 @@
 //
 // Lifter: the director keeps where the game had each copy (CoopPuppet::WatchGamePlaces); Lifter sees the game's
 // own lift on a copy and asks; from then on the director leaves that copy to the game (CoopPuppet::SetGameHolds)
-// and its places go to the lifted game. Lifted: Victim decides; while lifted our Link is put on the lifter's
-// places by the object walk with the game's own setter (CoopObjects::PlaceOurLink) and its input check answers
-// "off" (OurInputOff, the input-off wrap).
+// and its places go to the lifted game. Lifted: Victim decides; row 419: while lifted our REAL Link is held and
+// thrown by the carrier's real Player copy's own Lifter (CoopPuppet::SetOurCarry), never put by us, and its input
+// check answers "off" (OurInputOff, the input-off wrap).
 
 #include "coop_lift_player_game.h"
 
 #include "coop/protocol/scene_place.hpp"
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <map>
 #include <mutex>
 #include <string_view>
 #include <utility>
@@ -26,9 +28,13 @@
 #include "coop/host/event_owner.hpp"
 #include "coop/host/session.hpp"
 #include "coop/net/client.hpp"
+#include "coop_dbno_game.h"
+#include "coop_lift_prompt.h"
 #include "coop_lift_player.h"
 #include "coop_objects.h"
+#include "coop_pose.h"
 #include "coop_puppet.h"
+#include "coop_race_mode.h"
 
 namespace CoopLiftPlayerGame {
 namespace {
@@ -76,12 +82,25 @@ struct Glue {
     // Our Link's input is off while this stamp (SteadyUs, 0 none) is fresh (InputOffFresh): the frame renews it
     // each frame while lifted, so a frame that stops being called gives the input back by itself.
     std::atomic<std::uint64_t> input_off_us{0};
+    std::atomic<std::uint64_t> buttons_us{0};  // throw-fable-2: flying, our Link's buttons reach it (Step::buttons)
+    bool attacking = false;                    // (the calc thread: the log's change line)
     // Our Link is lifted (Victim::Carried): Read() gives its samples the carried pose (CarriedPose).
     std::atomic<bool> carried{false};
+    // Break free: the pad reads' struggle bits (NotePad, the pad thread) and the new presses not yet taken.
+    std::atomic<std::uint64_t> pad_bits{0};
+    std::atomic<int> presses{0};
     Lifter lifter;                          // present thread
     Victim victim;                          // present thread
+    Watcher watcher;                        // present thread: lift-hot-model-b, other pairs' lifts in our scene
+    std::optional<std::string> watch_scene; // present thread: the scene the watcher's lifts are in
+    std::size_t watch_count = 0;            // present thread: the carries last said
     std::uint64_t share_at_us = 0;          // present thread
     proto::LiftPhase last_phase = proto::LiftPhase::landed;
+    bool none_said = false;                 // present thread: row 312 r8, 'no copy kept' said in this lift
+    bool flying = false;                    // present thread: row 402, our Link is on a throw's arc (said once)
+    // Row 408 (CoopLiftPlayer::AfterLift): our Link was in a lift (held, thrown, its input off or put); the frame all of
+    // that is over, EndOurLift puts back everything the lift set, whatever ended it (present thread).
+    CoopLiftPlayer::AfterLift after_lift;
 };
 
 Glue& TheGlue() {
@@ -92,9 +111,11 @@ Glue& TheGlue() {
 } // namespace
 
 bool On() {
+    // Row 317 (0.13.0): on by default (lifting a young player as Ruto); LICHII_COOP_LIFT_PLAYER=0 turns it off.
+    // Solo and co-op idle: no session, so Frame only resets (nothing is watched, asked or sent).
     static const bool on = [] {
         const char* v = std::getenv("LICHII_COOP_LIFT_PLAYER");
-        return v != nullptr && std::strcmp(v, "1") == 0;
+        return v == nullptr || std::strcmp(v, "0") != 0;
     }();
     return on;
 }
@@ -112,7 +133,7 @@ void CarriedPose(std::optional<coop::host::PlayerReading>& reading) {
     }
     const std::string own = reading->animation ? reading->animation->name : std::string("(not read)");
     if (own != own_logged) {
-        LOG_INFO(Core, "coop: lift: carried: our own Link plays '{}' (its copies play '{}')", own, kCarriedPose);
+        LOG_INFO(Core, "coop: lift: carried: our own Link plays '{}' (it sends '{}', the carried mark: its copies stand)", own, kCarriedPose);
         own_logged = own;
     }
     reading->animation = CarriedAnimation();
@@ -125,6 +146,26 @@ bool Carried() {
 bool OurInputOff() {
     return On() && InputOffFresh(TheGlue().input_off_us.load(std::memory_order_relaxed), SteadyUs());
 }
+
+bool OurFlightButtons() {
+    return On() && InputOffFresh(TheGlue().buttons_us.load(std::memory_order_relaxed), SteadyUs());
+}
+
+namespace {
+// Row 408 (owner: "after a player is dropped or thrown there should be no lasting effects lingering"): the ONE
+// end-of-lift reset of our Link's own state, run by every end path (set down, a throw's landing or block, a drop on a
+// hit, freed or struggled free, the carrier gone or warped, a disconnect): its input back (input_off: the
+// Liftable gate closes with it, row 419), not carried (the carried pose and the prompt guard), and the carrier
+// copy's Lifter lets go (OurCarry none). Nothing of ours ever moved our Link.
+void EndOurLift(Glue& g) {
+    g.input_off_us.store(0);
+    g.buttons_us.store(0);
+    g.carried.store(false);
+    CoopLiftPrompt::Set(CoopLiftPrompt::Mode::none);
+    g.flying = false;
+    CoopPuppet::SetOurCarry(CoopPuppet::OurCarry::none);  // row 419: the carrier copy's Lifter lets go (the game's drop)
+}
+}  // namespace
 
 void OnEvent(const coop::net::Event& event, coop::net::Client& /*client*/) {
     if (!On()) {
@@ -153,13 +194,47 @@ void OnEvent(const coop::net::Event& event, coop::net::Client& /*client*/) {
     }
 }
 
+namespace {
+
+// lift-anim-0131 (CoopLiftPlayer::ShownOfLifts): every lift in our game shown natively. A carried player's copies play
+// the carried pose their samples name (not their bones); the player carrying our Link is shown by their look donor
+// (their bones: the game's own Ruto carry). Said once per change. Present thread (Frame only).
+void ShowLifts(const Lifter& lifter, std::uint8_t carried_by, const std::vector<Watcher::Carry>& watched) {
+    static LiftShown said;
+    const Lifter::State st = lifter.Now();
+    const std::uint8_t we_hold =
+        st == Lifter::State::holding || st == Lifter::State::flying ? lifter.Held() : std::uint8_t{0};
+    const LiftShown now = ShownOfLifts(we_hold, carried_by, watched);
+    CoopPose::SetAsShown(now.carried);
+    CoopPuppet::SetOurCarrier(now.our_carrier);  // row 399: held or thrown, their copy's body is never his floor
+    if (now != said) {
+        said = now;
+        LOG_INFO(Core, "coop: lift: shown: carried players (their carried pose, not their bones) mask {:#x}; our carrier "
+                       "P{} (their look donor, their own carry)", now.carried, now.our_carrier);
+    }
+}
+
+}  // namespace
+
 void Frame(const std::optional<std::string>& scene, const std::optional<coop::host::PlayerReading>& reading,
            coop::host::Session* session, std::uint64_t server_now_us) {
     if (!On()) {
         return;
     }
     Glue& g = TheGlue();
-    CoopPuppet::WatchGamePlaces(true);
+    // carry-edge-0121 (CoopLiftPlayer::LiftsShared): in Race mode the lift messages are race_private, so no player is
+    // lifted: run as not connected (said once per change).
+    {
+        static bool race_said = false;
+        const bool race = session != nullptr && CoopRaceMode::InForce();
+        if (race != race_said) {
+            race_said = race;
+            if (race) LOG_INFO(Core, "coop: lift: Race mode: lifting players is off (lift messages are not shared)");
+        }
+        if (!LiftsShared(session != nullptr, race)) session = nullptr;
+    }
+    // (only while connected: solo and co-op idle keep the director's place watch off)
+    CoopPuppet::WatchGamePlaces(session != nullptr);
     std::deque<proto::LiftAsk> asks;
     std::deque<proto::LiftAnswer> answers;
     std::deque<proto::LiftPlace> places;
@@ -177,9 +252,15 @@ void Frame(const std::optional<std::string>& scene, const std::optional<coop::ho
         }
         g.lifter.Reset();
         g.victim.Reset();
+        g.watcher.Reset();
+        g.watch_count = 0;
         CoopPuppet::SetGameHolds(0);
-        g.input_off_us.store(0);
-        g.carried.store(false);
+        CoopPuppet::SetThirdCarries(0, 0);
+        CoopPuppet::SetThirdHolders({});
+        CoopPuppet::SetOurLinkLifts(false);
+        ShowLifts(g.lifter, 0, {});
+        EndOurLift(g);  // row 408: the same reset as every other end path
+        g.after_lift.Reset();
         return;
     }
     const std::uint64_t now_us = SteadyUs();
@@ -193,6 +274,14 @@ void Frame(const std::optional<std::string>& scene, const std::optional<coop::ho
         }
     });
 
+    // Our own Link down (row 317: downed, out, dead, spectating; a life the game left at 0): a carrier who goes down
+    // lets go (carry-edge-0121, Lifter::EndOurDown below); a lifted Link that is dead, out or watching is freed (Victim).
+    const auto life = CoopObjects::OurLinkLife();
+    const auto dbno = CoopDbno::StateOfPlayer(self);
+    const bool our_downed = dbno == CoopDbno::State::downed;
+    const bool our_down = dbno == CoopDbno::State::out || dbno == CoopDbno::State::spectating ||
+                          (!our_downed && ((status & proto::status::dead) != 0 || (life && *life <= 0)));
+
     std::vector<proto::Message> send;
     if (share_now || now_us - g.share_at_us >= kShareEveryUs) {
         g.share_at_us = now_us;
@@ -201,10 +290,18 @@ void Frame(const std::optional<std::string>& scene, const std::optional<coop::ho
 
     // Lifter: our Link and the copies the director drew.
     for (const auto& a : answers) {
+        if (a.lifter != self) {
+            g.watcher.Answer(a);  // lift-hot-model-b: the server's copy of another pair's end
+            continue;
+        }
         const std::uint8_t was = g.lifter.Held();
-        g.lifter.Answer(a, now_us);
-        if (was == a.player_number) {
-            LOG_INFO(Core, "coop: lift: P{} answered our lift: {}", a.player_number, RefusalText(a.refusal));
+        const std::uint16_t lift = g.lifter.Lift();
+        if (g.lifter.Answer(a, now_us)) {
+            LOG_INFO(Core, "coop: lift: P{} answered our lift {}: {}", a.player_number, lift, RefusalText(a.refusal));
+        } else if (was == a.player_number) {
+            // lift-hot-model: the answer to an older lift (its late 'freed'): it does not end this one.
+            LOG_INFO(Core, "coop: lift: P{}'s answer ({}) is for our lift {}, not for lift {}: ignored",
+                     a.player_number, RefusalText(a.refusal), a.lift, lift);
         }
     }
     // Each remote player's presence (age, scene, place): only a young Link's copy is liftable, re-read every frame
@@ -220,28 +317,94 @@ void Frame(const std::optional<std::string>& scene, const std::optional<coop::ho
     };
     {
         std::vector<CopyView> copies;
+        std::map<std::uint8_t, Vec3> copy_facings;  // lift-view-0131: the game's facing of each copy (HoldOf)
         if (reading && scene) {
             for (const auto& p : CoopPuppet::GamePlaces()) {
+                if (p.facing) copy_facings[p.number] = *p.facing;
                 bool young = false;
                 for (const auto& r : Remotes()) {
                     if (r.number == p.number) young = r.young;
                 }
-                copies.push_back(CopyView{p.number, p.drawn, p.game, young});
+                copies.push_back(CopyView{p.number, p.drawn, p.game, young, p.left, p.held});
             }
         }
         const Vec3 our_link = reading ? Vec3{reading->position[0], reading->position[1], reading->position[2]}
                                       : Vec3{};
         const std::optional<std::string_view> our_animation =
             reading && reading->animation ? std::optional<std::string_view>(reading->animation->name) : std::nullopt;
-        g.lifter.SetOurLinkLifts(OurLinkLifts(our_animation));
-        const auto out = g.lifter.Frame(our_link, copies, now_us);
+        // Row 312 round 5: our Link's own lift is the game's state, its action verbs (coop_lift_player.h OurLift),
+        // as the director read them on its frame. The main animation stays 'Wait' while Link lifts (the lift is the
+        // sub action slot's: rc17o), so the animation-name gate is only the fallback when the verbs are not read.
+        const bool anim_lifts = OurLinkLifts(our_animation);
+        const auto our_lift = CoopPuppet::OurLinkLift();
+        if (our_lift) {
+            g.lifter.SetOurLift(our_lift);
+        } else {
+            g.lifter.SetOurLinkLifts(anim_lifts);
+        }
+        CoopPuppet::SetOurLinkLifts(anim_lifts);  // the director's fallback when it cannot read the verbs
+        // lift-throw-0131-2 / row 419: a throw is said by one flying place (no velocity: the thrown game's own throw).
+        g.lifter.SetOurThrow(CoopPuppet::OurLinkThrows());
+        // carry-edge-0121: we went down (any DBNO state but up, or dead) while lifting: the lift ends here, and the
+        // director lets the game drop the copy by its own let-go if our Lifter still holds it (no half state: the
+        // carried player is never left held by a downed or dead carrier).
+        if (our_down || our_downed) {
+            const std::uint8_t was = g.lifter.Held();
+            if (auto end = g.lifter.EndOurDown()) {
+                send.emplace_back(*end);
+                g.last_phase = proto::LiftPhase::landed;
+            }
+            if (was != 0) LOG_INFO(Core, "coop: lift: our Link is down: P{}'s lift ends (the game's own drop)", was);
+        }
+        auto out = g.lifter.Frame(our_link, copies, now_us);
+        if ((our_down || our_downed) && out.ask) {
+            // (down: a new lift is never asked; the game's let-go follows as above)
+            LOG_INFO(Core, "coop: lift: our Link is down: P{}'s copy is not asked for", out.ask->lifted);
+            out.ask.reset();
+            out.place.reset();
+            g.lifter.EndOurDown();
+        }
+        // lift-view-0131 (row 382): a held place also goes in our Link's own frame, so the carried game puts its Link
+        // in the hands of our copy as it draws it (row 419: the hold is data only; nothing of ours puts our Link).
+        if (out.place && out.place->phase == proto::LiftPhase::held && reading && reading->rotation) {
+            const auto f = copy_facings.find(out.place->lifted);
+            out.place->hold = HoldOf(out.place->position,
+                                     f != copy_facings.end() ? std::optional<Vec3>(f->second) : std::nullopt, our_link,
+                                     FlatFacing(*reading->rotation));
+        }
+        if (out.thrown && out.place) {  // lift-throw-0131-2 / row 419: one flying place (the hands), then let go
+            LOG_INFO(Core, "coop: lift: P{} thrown from {:.2f} {:.2f} {:.2f} (its game's own throw flies its real "
+                           "Link; our copy follows its samples)",
+                     out.place->lifted, out.place->position[0], out.place->position[1], out.place->position[2]);
+        }
+        // Row 312 round 8: no copy to look at while our Link lifts (each skip is said, none silent).
+        if (!g.lifter.OurLinkLiftsNow() || !copies.empty()) {
+            g.none_said = false;
+        } else if (!g.none_said && g.lifter.Held() == 0) {
+            g.none_said = true;
+            LOG_INFO(Core, "coop: lift: our Link lifts ({}), but no copy is watched: {}",
+                     our_lift ? LiftText(*our_lift) : "verbs not read",
+                     !reading ? "our Link not read" : !scene ? "the scene not read"
+                                                            : "none drawn in the last 250 ms");
+        }
+        if (out.skipped != 0 && out.skip_why != nullptr) {
+            LOG_INFO(Core, "coop: lift: P{}'s copy is left to our Link's lift ({}), not asked: {}", out.skipped,
+                     our_lift ? LiftText(*our_lift) : "verbs not read", out.skip_why);
+        }
         if (out.rose_alone != 0) {
-            // The probe for the lift animation's names (docs/native-puppets.md): what our Link played then.
-            LOG_INFO(Core, "coop: lift: P{}'s copy rose but our Link's animation '{}' is no lift: not asked",
-                     out.rose_alone, our_animation ? std::string(*our_animation) : std::string("(not read)"));
+            // A copy moved beside our Link while our Link's own lift was not going on (a push, a platform).
+            LOG_INFO(Core, "coop: lift: P{}'s copy moved but our Link does not lift ({}; animation '{}'): not asked",
+                     out.rose_alone, our_lift ? LiftText(*our_lift) : "verbs not read",
+                     our_animation ? std::string(*our_animation) : std::string("(not read)"));
+        }
+        if (out.not_this != 0) {
+            // Row 312 round 6: moved while our Link lifts, but the director did not leave it to the game (our Link
+            // already carried something the frame before, another copy is nearer, or it moved away from him).
+            LOG_INFO(Core, "coop: lift: P{}'s copy moved while our Link lifts ({}), but not as its thing: not asked",
+                     out.not_this, our_lift ? LiftText(*our_lift) : "verbs not read");
         }
         if (out.ask) {
-            LOG_INFO(Core, "coop: lift: our Link lifted P{}'s copy: asking", out.ask->lifted);
+            LOG_INFO(Core, "coop: lift: our Link lifted P{}'s copy: asking (lift {})", out.ask->lifted, out.ask->lift);
             send.emplace_back(*out.ask);
         }
         if (out.place) {
@@ -267,10 +430,16 @@ void Frame(const std::optional<std::string>& scene, const std::optional<coop::ho
     local.event = (reading && coop::host::our_link_in_event(reading->event_running.value_or(false),
                                                              reading->event_whose)) ||
                   (status & (proto::status::away & ~proto::status::dead)) != 0;
-    const auto life = CoopObjects::OurLinkLife();
-    local.down = (status & proto::status::dead) != 0 || (life && *life <= 0);
-    local.lifting = g.lifter.Held() != 0;
+    // Row 317: a Link down but not out may be lifted (carried to safety); dead, out or watching may not. Downed, the
+    // dead status bit or a life the game left at 0 is the down itself (the guard holds it), not a death.
+    local.downed = our_downed;
+    local.down = our_down;
+    // carry-edge-0121: lifting a player, or our Link's own lift going on (a pot, a rock, a cucco: picking, carrying or
+    // letting go by its verbs): busy. A Liftable held while it holds something is no state the game has.
+    local.lifting = g.lifter.Held() != 0 || g.lifter.LiftGoesOn();
+    local.lifter_holds = CoopPuppet::OurLinkLifterHeld();  // carry-edge-0121: the carrier copy's Lifter holds us
     local.young = reading && reading->age == proto::Age::child;
+    local.main_verb = CoopPuppet::OurLinkMainVerb();  // row 419: the game's own landing ends a throw (Victim)
     if (reading) {
         local.our_link = Vec3{reading->position[0], reading->position[1], reading->position[2]};
     }
@@ -284,28 +453,133 @@ void Frame(const std::optional<std::string>& scene, const std::optional<coop::ho
                 }
             }
             const auto answer = g.victim.Ask(a, local, lifter_at, now_us);
-            LOG_INFO(Core, "coop: lift: P{} lifts our Link: {}", a.player_number, RefusalText(answer.refusal));
+            LOG_INFO(Core, "coop: lift: P{} lifts our Link (lift {}): {}", a.player_number, a.lift,
+                     RefusalText(answer.refusal));
             send.emplace_back(answer);
         }
     }
     for (const auto& p : places) {
-        g.victim.Place(p, now_us);
+        g.victim.Place(p, now_us);           // (only ours: it checks lifter and lifted)
+        g.watcher.Place(p, self, now_us);    // (only other pairs': it skips every lift our Link is in)
+    }
+    // lift-hot-model-b (third games): every end path of another pair's lift. Our scene changed: all end. Either player
+    // gone, in another place, or not a young Link now (the lifted): that lift ends. No place for kPlaceWaitUs: ends.
+    if (scene != g.watch_scene) {
+        g.watcher.Reset();
+        g.watch_scene = scene;
+    }
+    if (!g.watcher.Carries().empty()) {
+        std::vector<std::uint8_t> gone;
+        for (const auto& c : g.watcher.Carries()) {
+            bool lifter_here = false, lifted_here = false;
+            for (const auto& r : Remotes()) {
+                const bool here = scene && r.scene && coop::protocol::same_place(*r.scene, *scene);
+                if (r.number == c.lifter) lifter_here = here;
+                if (r.number == c.lifted) lifted_here = here && r.young;
+            }
+            if (!lifter_here) gone.push_back(c.lifter);
+            if (!lifted_here) gone.push_back(c.lifted);
+        }
+        for (const auto n : gone) g.watcher.Forget(n);
+        g.watcher.Frame(now_us);
+    }
+    {
+        std::uint32_t lifters = 0, lifted = 0;
+        std::array<std::uint8_t, 32> held_by{};  // step 2: the carrier's Lifter holds the donor while held (not thrown)
+        for (const auto& c : g.watcher.Carries()) {
+            if (c.lifter < 32) lifters |= 1u << c.lifter;
+            if (c.lifted < 32) lifted |= 1u << c.lifted;
+            if (c.lifted < 32 && c.lifter < 31 && c.phase == proto::LiftPhase::held) {
+                held_by[c.lifted] = static_cast<std::uint8_t>(c.lifter + 1);
+            }
+        }
+        CoopPuppet::SetThirdCarries(lifters, lifted);
+        CoopPuppet::SetThirdHolders(held_by);
+        if (g.watcher.Carries().size() != g.watch_count) {
+            g.watch_count = g.watcher.Carries().size();
+            for (const auto& c : g.watcher.Carries()) {
+                LOG_INFO(Core, "coop: lift: watching P{} carry P{} (lift {})", c.lifter, c.lifted, c.lift);
+            }
+            if (g.watch_count == 0) LOG_INFO(Core, "coop: lift: no other lift watched in our scene");
+        }
     }
     const std::uint8_t by = g.victim.By();
+    // Row 312: every lifted Link struggles free, downed (row 317) too: it falls, still downed, and crawls again.
+    g.victim.Struggle(g.presses.exchange(0), now_us);
+    g.victim.SetGotOff(CoopPuppet::OurLinkGotOff());  // carry-fable S2: thrown and off the seat (the game's get-off)
     const auto step = g.victim.Frame(local, now_us);
-    if (step.put) {
-        CoopObjects::PlaceOurLink(*step.put);
+    // carry-fable S3: the throw's measured velocity, for the director's one call once our Link is off the seat.
+    // throw-fable-2 (carry-design-a's note): held and not thrown (every pick-up) the stored vector is cleared, so a
+    // throw before this one can never be given (0 is no throw: ThrowVelocityUsable).
+    if (const auto v = g.victim.ThrowVelocity()) {
+        CoopPuppet::SetOurThrowVelocity(*v);
+    } else if (g.victim.Carried()) {
+        CoopPuppet::SetOurThrowVelocity(Vec3{});
+    }
+    // Row 419 (owner: "The character should be natively carried and thrown. No copies, no fake anything. The player
+    // should literally be lifted and thrown."): our Link is never put, given a speed or an arc by us. The carrier's
+    // real Player copy on this game lifts and holds our REAL Link with its own Lifter while held, and throws it by the
+    // game's own throw (CoopPuppet::SetOurCarry -> Director::ThirdHoldCall); every other end is the game's own drop.
+    const CoopPuppet::OurCarry carry = step.flying                        ? CoopPuppet::OurCarry::thrown
+                                       : g.victim.Carried() && by != 0 ? CoopPuppet::OurCarry::held
+                                                                         : CoopPuppet::OurCarry::none;
+    CoopPuppet::SetOurCarry(carry);
+    static Vec3 s_thrown_from{};  // throw-dist-fable: the hands of this throw, for the landing line (this thread only)
+    if (step.flying != g.flying) {
+        g.flying = step.flying;
+        if (step.flying && local.our_link) {
+            s_thrown_from = *local.our_link;
+            LOG_INFO(Core, "coop: lift: P{} threw our Link from {:.2f} {:.2f} {:.2f}: its Lifter's own throw (the "
+                           "game's arc)", by, (*local.our_link)[0], (*local.our_link)[1], (*local.our_link)[2]);
+        }
+    }
+    if (step.not_held && !step.freed) {
+        LOG_INFO(Core, "coop: lift: P{} threw our Link, but its copy here did not hold it: no throw here, our Link is "
+                       "its own at once (carry-hold-rc13)", by);
+    }
+    if (step.released) {
+        if (local.our_link) {
+            const float dx = (*local.our_link)[0] - s_thrown_from[0], dz = (*local.our_link)[2] - s_thrown_from[2];
+            LOG_INFO(Core, "coop: lift: our thrown Link landed (the game's own fall ended) at {:.2f} {:.2f} {:.2f}, "
+                           "{:.2f} m flat from the hands, thrown by P{}: its own again",
+                     (*local.our_link)[0], (*local.our_link)[1], (*local.our_link)[2], std::sqrt(dx * dx + dz * dz), by);
+        }
     }
     const bool was_off = g.input_off_us.exchange(step.input_off ? now_us : 0) != 0;
     if (was_off != step.input_off) {
         LOG_INFO(Core, "coop: lift: our Link's input {} (held by P{})", step.input_off ? "off" : "back", by);
     }
+    // throw-fable-2: flying and out of the hands, our Link's buttons reach it (hookshot's pad site keeps the sticks
+    // off): its attack starts the game's own jump attack out of Fall (verb::kJumpAttack), on its own Link; its copies
+    // play the commands its samples name (CutJumpSt / CutJumpEd / CutJumpLand: CoopCarriedPose::ShownCommand).
+    if ((g.buttons_us.exchange(step.buttons ? now_us : 0) != 0) != step.buttons) {
+        LOG_INFO(Core, "coop: lift: our thrown Link's buttons {} (the sticks stay off until it lands)",
+                 step.buttons ? "on: its attack is the game's own jump attack out of the fall" : "as its input again");
+    }
+    if (step.attacking != g.attacking) {
+        g.attacking = step.attacking;
+        if (step.attacking) {
+            LOG_INFO(Core, "coop: lift: our thrown Link attacks in the air: the game's own JumpAttack (verb 114), "
+                           "still flying until its own landing");
+        }
+    }
     g.carried.store(g.victim.Carried());
+    // Row 312 (patch 0062, coop_lift_prompt.h): no action prompt while our Link is carried (Hookshot's guard).
+    CoopLiftPrompt::Set(CoopLiftPrompt::ModeOf(g.victim.Carried()));
     if (step.freed) {
         LOG_INFO(Core, "coop: lift: our Link freed itself from P{}{}", step.freed->lifter,
-                 step.freed->refusal == proto::LiftRefusal::not_young ? " (not a young Link now)" : "");
+                 step.freed->refusal == proto::LiftRefusal::not_young ? " (not a young Link now)"
+                 : step.struggled                                     ? " (struggled free)"
+                 : step.not_held ? " (the carrier's copy here does not hold our Link: no half carry)"
+                                 : "");
         send.emplace_back(*step.freed);
     }
+    // Row 408: the frame our Link's lift is over (any end path), the one end-of-lift reset.
+    if (g.after_lift.Frame(OurLinkInLift(g.victim, step), now_us)) {
+        EndOurLift(g);
+        LOG_INFO(Core, "coop: lift: our Link's lift is over: input, gravity, speed, hands and pose all its own again");
+    }
+    ShowLifts(g.lifter, g.victim.By(), g.watcher.Carries());
 
     if (send.empty()) {
         return;
@@ -315,6 +589,14 @@ void Frame(const std::optional<std::string>& scene, const std::optional<coop::ho
             client.send(m);
         }
     });
+}
+
+void NotePad(std::uint64_t struggle_bits) {
+    Glue& g = TheGlue();
+    const std::uint64_t before = g.pad_bits.exchange(struggle_bits, std::memory_order_relaxed);
+    if (g.carried.load(std::memory_order_relaxed)) {
+        g.presses.fetch_add(NewPresses(before, struggle_bits), std::memory_order_relaxed);
+    }
 }
 
 } // namespace CoopLiftPlayerGame

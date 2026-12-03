@@ -1,5 +1,6 @@
 # Zips what is needed to see what went wrong: the emulator logs, coop.ini, the server
-# logs, VERSION.txt and a short note about this PC. Crash dumps only with -WithCrashDumps
+# logs, VERSION.txt, each game's crash records (bug-reports) and a short note about this PC.
+# Crash dumps (the emulator's, Longshot's bug-reports\local-only\*.dmp) only with -WithCrashDumps
 # (they are memory images and cannot be masked).
 # Every text file is masked in the copy (log-mask.ps1): IP addresses become their kind
 # (<lan-1>, <public-1>, ...), MAC addresses <mac>, the Windows user name <user>, the PC
@@ -46,6 +47,13 @@ function Copy-Shared([string]$From, [string]$To, [bool]$Binary) {
 }
 
 $picked = @()
+# A game folder's crash records, crash window reports, stuck records and driver faults (kit-paths.ps1
+# Get-KitGameCrashFiles), under the zip folder $To; Longshot's minidumps too with -WithCrashDumps.
+function Get-GameCrashPicks([string]$Dir, [string]$To) {
+    foreach ($c in @(Get-KitGameCrashFiles $Dir -WithDumps:$WithCrashDumps)) {
+        @($c.File.FullName, $(if ($c.Sub) { "$To\$($c.Sub)\$($c.File.Name)" } else { "$To\$($c.File.Name)" }))
+    }
+}
 $hasEmulator = Test-Path -LiteralPath $user   # (a Longshot-only kit has none: its files are not "missing")
 if ($hasEmulator) {
     $picked += Get-ChildItem (Join-Path $user 'log') -File -ErrorAction SilentlyContinue | ForEach-Object { @($_.FullName, "emulator\log\$($_.Name)") }
@@ -97,6 +105,7 @@ if ($hsExe) {
             $p = Join-Path $hsDir $f
             if (Test-Path -LiteralPath $p) { $picked += @($p, "$to\$(Split-Path -Leaf $p)") }
         }
+        $picked += @(Get-GameCrashPicks $hsDir $to)
     }
 }
 # Split screen with Nucleus Co-op (tools\nucleus\OoTCoop.js): each player's game runs from its own instance folder in
@@ -123,8 +132,25 @@ foreach ($inst in @($nucInst | Where-Object { $_ -and (Test-Path -LiteralPath $_
     }
     $gameLogs += $logs.Count
     $picked += $logs | ForEach-Object { @($_.File.FullName, $(if ($_.Sub) { "$to\$($_.Sub)\$($_.File.Name)" } else { "$to\$($_.File.Name)" })) }
-    foreach ($f in 'coop.ini', 'coop-options.ini') {
+    foreach ($f in 'coop.ini', 'coop-options.ini', 'coop-player.ini') {
         $picked += @((Join-Path $inst $f), "$to\$f")
+    }
+    $picked += @(Get-GameCrashPicks $inst $to)
+}
+# Local co-op (Start Squadala with 2 to 4 players on this PC, scripts\local-coop.ps1): games 2 to 4 run from
+# <game>\local-players\playerN, each with its own logs and coop.ini / coop-player.ini (game 1 is the kit's own game, above).
+foreach ($hsExe2 in $hsExes) {
+    foreach ($d in (Get-KitHookshotLogDirs $hsExe2)) {
+        foreach ($inst in @(Get-ChildItem (Join-Path $d 'local-players') -Directory -Filter 'player*' -ErrorAction SilentlyContinue)) {
+            $to = "local-players\$($inst.Name)"
+            $logs = @(Get-KitHookshotLogFiles $inst.FullName)
+            $gameLogs += $logs.Count
+            $picked += $logs | ForEach-Object { @($_.File.FullName, $(if ($_.Sub) { "$to\$($_.Sub)\$($_.File.Name)" } else { "$to\$($_.File.Name)" })) }
+            foreach ($f in 'coop.ini', 'coop-player.ini') {
+                $picked += @((Join-Path $inst.FullName $f), "$to\$f")
+            }
+            $picked += @(Get-GameCrashPicks $inst.FullName $to)
+        }
     }
 }
 $logHelp = @()
@@ -149,7 +175,7 @@ for ($i = 0; $i -lt $picked.Count; $i += 2) {
     if (Test-Path -LiteralPath $picked[$i]) {
         $size = try { (Get-Item -LiteralPath $picked[$i] -Force).Length } catch { 0 }
         Write-Host "  $($picked[$i + 1]) ($(Format-KitSize $size))"
-        Copy-Shared $picked[$i] (Join-Path $stage $picked[$i + 1]) ($picked[$i + 1] -like 'emulator\crash_dumps\*')
+        Copy-Shared $picked[$i] (Join-Path $stage $picked[$i + 1]) ($picked[$i + 1] -like 'emulator\crash_dumps\*' -or $picked[$i + 1] -like '*.dmp')
         $found++
     } else {
         Write-Host "Missing: $(Protect-LogText $picked[$i] $mask)"

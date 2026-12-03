@@ -234,6 +234,8 @@ int main(int argc, char** argv) {
       // firewall ask). --server-only is for other PCs to join: all addresses.
       if (!options->server_only) server_options.bind = 0x7F000001u;
       server_options.session.join_password = options->password;
+      // (its probes send no MOD_LIST: the seed gate, docs/seed-gate.md, would hold the second one for the host's)
+      server_options.session.seed_gate = false;
       server_options.session.log = [](const std::string& text) {
         std::printf("server: %s\n", text.c_str());
         std::fflush(stdout);

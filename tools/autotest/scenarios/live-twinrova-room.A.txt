@@ -1,0 +1,21 @@
+# live-twinrova-room A (boot for live.py start): the lane's child save (the baseline restored at start; no adult profile in ingame/saves) into the Twinrova room of the boss rush, past the title, the session starts at the intro (same boot as hs-twinrova-orders2).
+#! noload
+#! start coop: test warp done
+#! switches LICHII_COOP_CHEATS=1
+#! timeout 900
+mark start
+warp TwinrovaStage TwinrovaStage
+wait 1200
+mark title
+press A
+wait 180
+press A
+wait 180
+press A
+wait 300
+press A
+loadsave 5400   # smoke-b-in-load: the save load checked (A every 2 s until this game's own load line, else SETUP-FAIL)
+wait 2400
+mark a-in
+# smoke-pause-b-0130: the host's title presses wait for B's own save load (live-kakariko-child.A.txt, the same line).
+#! after title B 7200 coop: save: the game (starts loading a save|loaded a save)

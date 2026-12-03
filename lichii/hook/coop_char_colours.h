@@ -146,6 +146,25 @@ inline constexpr std::uint64_t kActorEquipment = 0x200, kGearFirst = 0x20, kGear
 inline constexpr std::uint32_t kGearHandles = 0x11F0FD, kGearCount = 21, kShownBit = 0x10000;
 // Shows (shown) or hides the actor's equipment pieces; the count of pieces changed.
 std::size_t SetGearShown(const Game& game, std::uint64_t actor, bool shown);
+// gear-link (one owner per bit): a piece Equipment Hidden hid, by its actor and its handle's id, so only the pieces WE
+// hid are shown again (one the game hid itself, in an event or a pose, stays as the game left it).
+struct GearPiece {
+    std::uint64_t piece = 0;
+    std::uint32_t id = 0;
+    bool operator==(const GearPiece&) const = default;
+};
+// Hides the actor's pieces (as SetGearShown(false)) and keeps in `ours` every piece we hid that the actor still wears
+// (one it no longer wears, or one being made or deleted, is dropped); the count hidden this call.
+std::size_t HideGear(const Game& game, std::uint64_t actor, std::vector<GearPiece>& ours);
+// Shows again only the pieces in `ours` the actor still wears (the same id) and empties `ours`; the count shown.
+std::size_t ShowOurGear(const Game& game, std::uint64_t actor, std::vector<GearPiece>& ours);
+// Row 11 looks (coop_native_look.h): the pieces the actor wears in kGearHandles, each with its handle (0..20), in
+// handle order; the same pieces SetGearShown changes.
+struct WornPiece {
+    std::uint32_t handle = 0;
+    GearPiece piece;
+};
+std::vector<WornPiece> Worn(const Game& game, std::uint64_t actor);
 
 // Puts `custom`'s colours on the actor's model. put_back: an option at 0 sets the file's own values again (after
 // another hand changed them: the mod's own per-frame code with the viewer's options). `iris_shift` as EyeColour.
@@ -172,12 +191,17 @@ Result Dress(const Game& game, State& state, const Options& options, bool put_ba
 // for every character): ForModel is the one rule at every site that dresses a model.
 inline constexpr std::uint8_t kLinkEyesPart = 18, kLinkHairPart = 19, kCharHairPart = 20, kCharEyesPart = 21,
                               kCharCloth1Part = 22, kCharGearPart = 25;
+// look-link-cs (report 293): Character Select's options on a Link model, CoopLook's parts 27 to 29 (the vest, the
+// leather and boots, the equipment). On Link only the equipment is the wardrobe's (Hidden, nibble 2): his hair, vest
+// and leather are painted on his own textures by co-op's texture overrides (C #132), never the mod's palette.
+inline constexpr std::uint8_t kLinkVestPart = 27, kLinkLeatherPart = 28, kLinkGearPart = 29;
 struct ModelColours {
     std::uint32_t custom = 0;                 // Options' nibbles: hair palette, gear, the three clothing palettes
     std::optional<std::uint32_t> eyes{}, hair{};  // exact colours (EyeParam / HairParam)
     bool operator==(const ModelColours&) const = default;
 };
-// `part(number)`: the look's colour of that part, if set. A Link model: Link's eyes and hair only. A character's: its
+// `part(number)`: the look's colour of that part, if set. A Link model: Link's eyes and hair, and his equipment
+// (look-link-cs). A character's: its
 // character parts; with none of them set, `legacy_custom` (a 0.11.8 peer's Character Select options, part 62).
 ModelColours ForModel(bool link_model, const std::function<std::optional<std::uint32_t>(std::uint8_t)>& part,
                       std::uint32_t legacy_custom = 0);
@@ -290,7 +314,10 @@ private:
         std::uint64_t retry_ms = 0;            // after a failed call: not before then (kAgainMs)
         bool said_failed = false;              // a failure is said once per puppet
         bool seen = false;
-        bool gear_hidden = false;              // its equipment hidden by us (shown again when that ends)
+        // its equipment pieces hidden by us (HideGear; shown again when Hidden ends, also after a model-key reset:
+        // the actor and its pieces are the same, gear-link)
+        std::vector<GearPiece> gear_hidden;
+        bool gear_said = false;                // "equipment hidden" said for this spell of Hidden
     };
     std::vector<Kept> kept_;
     std::size_t first_ = 0;                    // the target dressed first: one further each frame (the budget)
@@ -314,5 +341,47 @@ std::uint16_t NoteOwnPick(std::optional<std::int32_t> pick, std::uint16_t max);
 
 // The one wardrobe of the game (the runtime's frame and coop_hook's reading of the six Ints).
 Wardrobe& TheWardrobe();
+
+// Row 358: your own Navi's body colour (co-op's look part navi_body) on her model. Her actor (Npc_Navi, model
+// Npc_Navi.Npc_Navi) draws her body with the materials Mt_Body and Mt_Body_AlphaMask, whose ns_param_color1 is the
+// body's colour: the file's 0.731 0.677 0.595 (a cream) is why a painted body texture still showed WHITE with only a
+// rim in its colour (rc13/rc14 hand shots). Proven on lane 1 (navi-dark-0130-4, 2026-11-29): that parameter alone at
+// green turned only our Navi's body green, at the Dark preset's 2A1050 (/255) violet with the wings pale; every other
+// parameter of the two materials at 0 changed nothing. Row 358 round 4 (rc17o: the other player's Dark Navi still
+// WHITE up close on our game): the puppets' fairy (Dm_Npc_Navi and its copies Dm_Npc_Navi_Look<k>, model
+// Npc_Navi.Dm_Npc_Navi) draws her body with Mt_Body_Dm and Mt_Hair_Dm, the same shader layout, and their
+// ns_param_color1 holds the same cream (romfs: 0.720 0.670 0.590 at the parameter block's +0x1c0, where Mt_Body has
+// 0.731 0.677 0.595). Her painted texture never showed because of it. So each fairy gets one NaviBody too, on
+// kFairyBodyMaterials, in her player's navi_body (coop_hookshot DressCharacters). No colour chosen (Default): nothing is done, the game's own values stay; a colour
+// taken off puts the file's values back (read before our first set). The same model calls as the hair's (+0xd0,
+// +0xe0, +0x158); a call only when the value in the material differs from the one wanted, so a reload (a new Navi, the
+// file's values again) gets it again at once and a steady frame costs reads only.
+inline constexpr std::array<const char*, 2> kNaviBodyMaterials = {"Mt_Body", "Mt_Body_AlphaMask"};
+inline constexpr std::array<const char*, 2> kFairyBodyMaterials = {"Mt_Body_Dm", "Mt_Hair_Dm"};   // the puppets' fairy
+inline constexpr const char* kNaviBodyParam = "ns_param_color1";
+inline constexpr std::uint64_t kNaviNameSlot = 0x20;   // the names in the cell: 32 bytes each (Mt_Body_AlphaMask: 17)
+std::array<float, 3> NaviBodyParam(std::uint32_t rgb);   // 0xRRGGBB -> each channel / 255
+
+class NaviBody {
+public:
+    NaviBody() = default;   // our own Navi (Npc_Navi): kNaviBodyMaterials
+    explicit NaviBody(const std::array<const char*, 2>& materials) : materials_(materials) {}
+    // One frame for our own Navi `actor` (0: none now) with `cell` (kCellBytes of guest memory, 0: none) and the body
+    // colour chosen (nothing: the game's). Returns the calls made. The calc thread.
+    std::size_t Frame(const Game& game, std::uint64_t actor, std::uint64_t cell, std::optional<std::uint32_t> rgb);
+    bool Active() const { return ours_; }   // a colour of ours is (or may be) on her: keep calling Frame without one
+
+private:
+    std::array<const char*, 2> materials_ = kNaviBodyMaterials;
+    std::uint64_t unit_ = 0;
+    bool looked_up_ = false;
+    std::array<std::int16_t, 2> mat_{-1, -1};
+    std::array<std::int16_t, 2> param_{-1, -1};
+    std::array<std::optional<std::array<float, 4>>, 2> file_{};   // the file's own values, read before our first set
+    bool names_written_ = false;
+    std::uint64_t cell_ = 0;
+    bool ours_ = false;
+};
+NaviBody& TheNaviBody();
 
 }  // namespace CoopCharColours

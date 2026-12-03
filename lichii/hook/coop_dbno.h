@@ -202,6 +202,14 @@ inline constexpr float kReviveHighM = 2.0f;   // height apart at most
 // The downed game sees the reviver through its puppet, a little late: it
 // takes a hold from this much further than the reviver's own game asks.
 inline constexpr float kReviveSlack = 1.3f;
+// Row 389: whoever revives us now stays ours this much further, as the
+// reviver's own game keeps its target a little past the reach (Reviver::Frame):
+// both games judge the reach from the other one's late position, so at the
+// edge the downed game dropped the reviver for a frame now and then while the
+// reviver held on; each drop emptied the ring and the line flashed between
+// "Saria is reviving you" and "You are down". The reviver's game lets go
+// itself (a DBNO_REVIVE not holding) once it is out of its own reach.
+inline constexpr float kReviveKeepSlack = 1.6f;
 inline constexpr std::uint64_t kHoldSendUs = 200'000;   // a held revive is sent this often
 inline constexpr std::uint64_t kHoldLiveUs = 700'000;   // and counts this long after its last message
 inline constexpr std::uint64_t kWipeGraceUs = 3'000'000;  // nobody up this long: out
@@ -225,10 +233,31 @@ inline constexpr std::int32_t kRespawnLife = 12;
 // gone (the Game Over screen, a reload) or the life stays 0 this long: a
 // fallback only (the Game Over screen is the game's own sign); the bottle
 // fairy's revive is to be measured in the research run (must be shorter).
+// Row 350: a frame with no life to read (an event such as the bottle fairy's
+// revive, a load, a teleport that makes the Link again) is never a death: the
+// Link is out only on the game's Game Over (Input::game_over), on a life read
+// at 0 kDyingUs after the first, or once no life has been read for
+// kGoneDeadUs after the life read 0 (every game: a Game Over that is never
+// saved, or saved only on a button press, still ends in out).
 inline constexpr std::uint64_t kDyingUs = 8'000'000;
+// Row 350 fallback: the bottle fairy's whole revive, life 0 to full hearts,
+// took 6.03 s (reports/down-crawl-b.md, fairy-revive-3: life 0 at
+// 15:30:20.323, 16 of 16 at 15:30:26.348); its no-life gap is inside that.
+// About twice that, so the fairy never ends in out.
+inline constexpr std::uint64_t kGoneDeadUs = 12'000'000;
 // The respawn's move (the /teleport trip, then the entrance) that has not
 // answered in this long counts as failed.
 inline constexpr std::uint64_t kRespawnWaitUs = 20'000'000;
+// Rows 318 + 334: a teammate who stops being nearby (Teammate::here) still
+// counts this long, and while their scene loads (a door, a loading zone), so
+// a door's load does not flap between nearby and not.
+inline constexpr std::uint64_t kNearbyGraceUs = 1'000'000;
+// Row 330: a downed player who holds A this long gives up (row 317 c): the
+// co-op death at once (as a bleed-out: watch the one nearby, back beside them
+// once no enemy is near), never the game's Game Over and its Try Again at the
+// last save while a teammate stands. A fresh press: A held as he went down
+// (an attack) does not count until it is let go.
+inline constexpr std::uint64_t kGiveUpUs = 2'000'000;
 
 // How the respawn's move went (coop_teleport_game.h Beside / ToEntrance).
 enum class Moved : std::uint8_t { none, done, failed };
@@ -247,6 +276,12 @@ struct Teammate {
     std::optional<std::string> scene;
     std::optional<Vec3> position;     // at the feet, as our game shows them
     Threat threat = Threat::unknown;  // their DBNO_THREAT
+    // The game can show them from where we are (the spectating camera's
+    // rule, coop_dbno_game.cpp ShownHere): in the game, our scene and, in a
+    // dungeon, a room CoopTeleport::CheckMove says ok. Rows 318 + 334: only
+    // a nearby teammate (up, here, or here within kNearbyGraceUs) keeps a
+    // downed or spectating player waiting.
+    bool here = false;
 };
 
 // Whether `them` at `at` is near enough to `self` to revive, `slack` times
@@ -271,6 +306,12 @@ struct Input {
     // life lets it revive us, as in the solo game, so a lethal hit is not held
     // back (the guard is off while we hold one) and we are not downed.
     bool bottled_fairy = false;
+    // Row 330: downed, A held this frame (our own pad, before DownedPad takes it).
+    bool give_up = false;
+    // Row 350: the game's Game Over saved its last state this frame (CoopSave::GameOverSaves went up): the
+    // game's own sign that our Link's death was real (out at once). Without it (the emulator, a Game Over
+    // left on its screen) no life read for kGoneDeadUs after a death stands in.
+    bool game_over = false;
 };
 
 enum class Event : std::uint8_t {
@@ -281,7 +322,13 @@ enum class Event : std::uint8_t {
     died,        // the game took the life anyway (a pit, a script)
     got_up,      // the host turned the mode off
     back,        // alive again after out (a fairy, a continue)
-    respawned,   // spectating over: up again beside `Output::watching`
+    respawned,   // spectating over: up again beside `Output::watching` (0: at the entrance)
+    // Rows 318 + 334: a lethal hit or a bleed-out with no teammate nearby: no
+    // downed wait, no spectating; straight to the entrance, then respawned.
+    alone,
+    // Row 330: we held A to give up while downed: spectating at once, as a
+    // bleed-out (Output::by: whom we watch); with nobody up, the wipe.
+    gave_up,
 };
 
 struct Output {
@@ -303,6 +350,10 @@ struct Output {
     // scene start). The respawn follows once Input::moved says done.
     std::uint8_t move_beside = 0;
     bool move_entrance = false;
+    // Row 330, downed: a teammate is up, so holding A gives up; how far the
+    // hold is (0 to 1).
+    bool can_give_up = false;
+    float give_up = 0.0f;
 };
 
 class Machine {
@@ -310,14 +361,34 @@ public:
     Output Frame(const Input& in);
     // A DBNO_REVIVE that reached us.
     void Hold(std::uint8_t from, bool holding, std::uint64_t now_us);
+    // Row 317: our downed Link is carried by another player: every hold is let go (no getting up in someone's
+    // hands); a reviver holds again once we are down on the ground.
+    void DropHolds() { hold_us_.fill(0); }
     // Someone joined, or we are connected again: our state is told once more
     // (only a state other than up is news to them).
     void TellAgain() { tell_again_ = true; }
     State Now() const { return state_; }
+    // Row 404: the revive's share as last told the others (DBNO_STATE: at once when the reviver changes, then at most
+    // every kStateSendRevivingUs), the value the reviver's own line shows. The downed player's line shows this one,
+    // not Output::progress: that changes every frame, and a banner text set every frame blinked for the player being
+    // revived while the reviver's line, set ten times a second, stayed steady. Empty while nothing is told (offline).
+    std::optional<float> ToldProgress() const {
+        if (!sent_) return std::nullopt;
+        return sent_->state == State::downed ? static_cast<float>(sent_->progress) / 255.0f : 0.0f;
+    }
 
 private:
     std::uint8_t PickReviver(const Input& in) const;
     std::uint8_t PickWatch(const Input& in) const;
+    // Row 330: any teammate up and in the game to be moved beside (the
+    // nearest in our scene, else the lowest number); 0 none.
+    std::uint8_t PickBeside(const Input& in) const;
+    // Rows 318 + 334: who is nearby now (Teammate::here, kNearbyGraceUs).
+    void Notice(const Input& in);
+    bool Nearby(const Teammate& t, std::uint64_t now_us) const;
+    bool AnyNearby(const Input& in) const;
+    // Nobody nearby: our Link to the entrance at once, then up (row 318).
+    void ToEntranceAlone(Output& out, std::uint64_t now_us);
     bool Quiet(const Input& in) const;
     proto::DbnoStatus Status() const;
     void Enter(State state, std::uint64_t now_us);
@@ -340,6 +411,14 @@ private:
     std::uint8_t move_to_ = 0;
     std::uint64_t move_since_us_ = 0;
     std::uint64_t dying_since_us_ = 0;  // up at no life: since when; 0 not
+    std::uint64_t alone_retry_us_ = 0;  // spectating alone: the entrance not before this
+    std::uint64_t give_up_us_ = 0;      // downed: how long A has been held to give up
+    bool give_up_armed_ = false;        // downed: A was let go since we went down
+    // Row 330: out by the game's own death while a teammate stood (not the
+    // wipe): its Game Over's Try Again loads the last save, maybe far away;
+    // once back, our Link is moved beside a teammate.
+    bool out_alone_ = false;
+    std::array<std::uint64_t, proto::kMaxPlayers + 1> near_us_{};  // last time each was nearby; 0 never
     std::array<std::uint64_t, proto::kMaxPlayers + 1> hold_us_{};  // last hold per player; 0 none
     std::optional<proto::DbnoStatus> sent_;
     std::uint64_t sent_us_ = 0;
@@ -426,6 +505,12 @@ private:
 // Switch pad bits (nn::hid::NpadButton) the rules name.
 namespace pad {
 inline constexpr std::uint64_t a = 1ull << 0;
+inline constexpr std::uint64_t b = 1ull << 1;
+// Row 317 (0.13.0): the revive button, ONE source (OnPad, ReviverPad, the screen's words kReviveButtonName; the
+// bridge tests' playtest_client.REVIVE_BUTTON is checked against it). B, so A stays the game's: its Lift at a
+// downed young teammate. (Y is the sword; B beside a downed teammate is ours, the game never sees it then.)
+inline constexpr std::uint64_t revive = b;
+inline constexpr const char* kReviveButtonName = "B";
 inline constexpr std::uint64_t plus = 1ull << 10;
 inline constexpr std::uint64_t minus = 1ull << 11;
 inline constexpr std::uint64_t stick_l_dirs = 0xFull << 16;  // the left stick as four buttons
@@ -438,16 +523,21 @@ struct Pad {
     bool operator==(const Pad&) const = default;
 };
 
-// How far a downed Link's stick reaches: a slow walk under the crawl.
+// How far a downed Link's stick reaches while the game is not crawling him
+// (an adult in the lying pose, a child before the game's crawl runs): a slow
+// walk. Issue 337: in the game's own crawl the stick is whole: the crawl's
+// speed is the game's (PlayerCrawlMoveRate).
 inline constexpr std::int32_t kCrawlStickPercent = 30;
 
 // What the game gets from a downed player: the pause buttons, the camera,
-// and the left stick held to a slow walk. No items, no sword, no roll.
-Pad DownedPad(const Pad& in);
+// and the left stick (held to a slow walk unless `game_crawl`). No items, no
+// sword, no roll.
+Pad DownedPad(const Pad& in, bool game_crawl = false);
 // What it gets from a spectating player: the pause buttons and the camera
 // stick; Link does not move (A, the switch button, is ours).
 Pad SpectatorPad(const Pad& in);
-// What it gets from a player beside a downed one: everything but A.
+// What it gets from a player beside a downed one: everything but the revive button (pad::revive); A goes to the
+// game (its Lift of a downed young teammate, row 317).
 Pad ReviverPad(const Pad& in);
 
 // --- What the screen shows ---

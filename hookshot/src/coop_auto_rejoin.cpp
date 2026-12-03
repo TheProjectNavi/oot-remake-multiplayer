@@ -3,6 +3,18 @@
 
 namespace CoopAutoRejoin {
 
+std::optional<bool> RestartMark::Tick(bool due, const Facts& f) {
+    bool want = kept_;
+    if (!due || f.launcher || f.player_left || f.player_acted || f.turned_away) {
+        want = false;
+    } else if (f.guest_in && f.code) {
+        want = true;
+    }
+    if (want == kept_) return std::nullopt;
+    kept_ = want;
+    return want;
+}
+
 bool Planner::Tick(const Facts& f, std::uint64_t now_ms) {
     if (first_ms_ == 0) {
         first_ms_ = now_ms == 0 ? 1 : now_ms;
@@ -23,19 +35,23 @@ bool Planner::Tick(const Facts& f, std::uint64_t now_ms) {
         tries_ = 0, next_ms_ = 0;
         return false;
     }
-    const bool wanted = f.enabled && f.code && !f.launcher;
+    const bool wanted = f.enabled && f.code && !f.launcher;   // (the start's join)
+    // (the drop's tries: with the setting, or with reconnect alone, on by default: defaults-0130)
+    const bool drop_wanted = (f.enabled || f.reconnect) && f.code && !f.launcher;
+    // (row 281: the start's join only, once; a drop later is tried again as drop_wanted says)
+    const bool start_once = !start_done_ && f.once && f.code && !f.launcher;
     if (was_in_ && f.idle) {   // (out again, and not by the player's Leave: the connection dropped)
         was_in_ = false;
-        if (wanted && !f.player_left && !turned_away_) {
+        if (drop_wanted && !f.player_left && !turned_away_) {
             tries_ = 0;
             next_ms_ = now_ms + kFirstRetryMs;
         }
     }
-    if (!wanted) {
-        next_ms_ = 0;
+    if (!drop_wanted) next_ms_ = 0;   // (turned off while a drop is tried: no more tries)
+    if (!start_done_ && !wanted && !start_once) {
         // (off at the start's moment: that join is spent. Turned on later in the game, it waits for a drop: a run
         // showed the switch joining the last game at once otherwise)
-        if (!start_done_ && now_ms - first_ms_ >= kStartDelayMs) start_done_ = true;
+        if (now_ms - first_ms_ >= kStartDelayMs) start_done_ = true;
         return false;
     }
     if (!start_done_) {
@@ -45,7 +61,7 @@ bool Planner::Tick(const Facts& f, std::uint64_t now_ms) {
         }
         if (now_ms - first_ms_ < kStartDelayMs) return false;
         start_done_ = true;
-        why_ = "at the game's start";
+        why_ = wanted ? "at the game's start" : "after the restart for the host's randomizer seed";
         return true;
     }
     if (next_ms_ != 0 && f.idle && now_ms >= next_ms_) {

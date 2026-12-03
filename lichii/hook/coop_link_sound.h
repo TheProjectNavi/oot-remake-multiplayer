@@ -21,6 +21,13 @@
 // puppet, so the game itself makes it positional and fades it with distance.
 // A name the puppet already plays (its own animation made it) is not started
 // again. A Budget caps the starts per second for the whole game (16 players).
+//
+// Effects (row 310, docs/puppet.md "Link effects"): the same path for our
+// Link's ELink user ([[[link + 0x270] + 0x68] + 0x70], SetOurEffectUser): each
+// key the game starts there goes out as LINK_EFFECT (501), and a sent key the
+// user no longer plays (TrackOurEffects, every kTrackEveryMs) goes out again as
+// an end. The receiver plays it on the puppet's own ELink user through a second
+// Player with the effect cells (EffectCells), and kills it on the end.
 #pragma once
 
 #include <cstddef>
@@ -56,6 +63,28 @@ inline constexpr std::uint64_t kResourceAccessor = 0x18;
 namespace block {
 inline constexpr std::uint64_t kHandle = 0x6f8;  // kHandleSlots handles of 8 bytes, after the notes' text
 inline constexpr std::size_t kHandleSlots = 8;   // sounds that may still play per puppet
+// The sound cells (= CoopPuppetSound::block::kAsset / kText, checked in the .cpp).
+inline constexpr std::uint64_t kSoundAsset = 0x6b8;
+inline constexpr std::uint64_t kSoundText = 0x6c0;
+// The effects' own cells (row 310), after CoopPuppet::block::kDress's 0x100.
+inline constexpr std::uint64_t kEffectAsset = 0x880;   // 8 bytes
+inline constexpr std::uint64_t kEffectText = 0x888;    // kNameMax + 1 bytes
+inline constexpr std::uint64_t kEffectHandle = 0x8c0;  // kHandleSlots handles of 8 bytes
+inline constexpr std::uint64_t kEffectEnd = 0x900;
+// The held pieces' effect cells (the sword trail on the puppet's sword), the same layout after them.
+inline constexpr std::uint64_t kPieceAsset = 0x900;   // 8 bytes
+inline constexpr std::uint64_t kPieceText = 0x908;    // kNameMax + 1 bytes
+inline constexpr std::uint64_t kPieceHandle = 0x940;  // kHandleSlots handles of 8 bytes
+inline constexpr std::uint64_t kPieceEnd = 0x980;
+// Row 316: her Navi's effects (LINK_EFFECT piece kNaviPiece) on her player's fairy, after CoopPuppet::block::kNativeLook.
+inline constexpr std::uint64_t kNaviAsset = 0x990;   // 8 bytes
+inline constexpr std::uint64_t kNaviText = 0x998;    // kNameMax + 1 bytes
+inline constexpr std::uint64_t kNaviHandle = 0x9d0;  // kHandleSlots handles of 8 bytes
+inline constexpr std::uint64_t kNaviEnd = 0xa10;
+// Row 316 (Status_Red): the command name the fairy's red is played with, and its play request, after the Navi's cells.
+inline constexpr std::uint64_t kNaviRedText = 0xa10;     // 0x20 bytes ("Mat_Status_Red" and the 0)
+inline constexpr std::uint64_t kNaviRedRequest = 0xa30;  // 0x30 bytes (CoopPuppet::block::kPlayRequest's layout)
+inline constexpr std::uint64_t kNaviRedEnd = 0xa60;
 }  // namespace block
 
 // Limits (one place, so the tests and docs/puppet.md say the same).
@@ -68,6 +97,11 @@ inline constexpr std::size_t kHeardMax = 6;            // waiting per player; th
 inline constexpr std::uint64_t kHeardStaleMs = 400;    // older than this when it could play: dropped
 inline constexpr std::uint64_t kLongestMs = 3000;      // a started sound is stopped after this (loops)
 inline constexpr std::uint32_t kPlayPerSecond = 24;    // started per second, all puppets together
+inline constexpr std::uint64_t kEffectLongestMs = 30000;  // an effect whose end never came is stopped after this
+inline constexpr std::uint64_t kTrackEveryMs = 100;       // our effects user's playing list read this often
+inline constexpr std::uint64_t kEndAfterMs = 300;         // a sent key is ended only once it was started this long ago
+inline constexpr std::size_t kTrackedMax = 32;            // sent keys watched for their end
+inline constexpr std::size_t kEndedMax = 8;               // ends waiting per player
 
 // --- Sending ------------------------------------------------------------------
 
@@ -86,6 +120,21 @@ bool OwnOnly(std::string_view name);
 // Our Link's sound user (0: none, nothing is caught). The calc thread, each walk.
 void SetOurUser(std::uint64_t user);
 std::uint64_t OurUser();
+// Our Link's effect (ELink) user, the same way (row 310).
+void SetOurEffectUser(std::uint64_t user);
+std::uint64_t OurEffectUser();
+// The ELink users of the pieces our Link holds, by equipment slot (0: none): a held piece's own keys (the sword
+// trail `Blur_Default` is the sword's user's, not the Link's: romfs ELink2 table) go out as LINK_EFFECT piece
+// slot + 1, and the receiver plays them on the same slot's piece of the puppet.
+inline constexpr std::size_t kPieces = 8;  // = coop::protocol::kLinkEffectPieces
+void SetOurPieceEffectUsers(const std::array<std::uint64_t, kPieces>& users);
+std::uint64_t OurPieceEffectUser(std::size_t slot);
+// Row 316: our own Navi's ELink user (CoopPose::OurNavi, [[[navi + 0x270] + 0x68] + 0x70]; 0: she is not out). Her
+// keys (LockOn_St / LockOn_Ed, Talk, Wait, Trail: the romfs ELink2 Npc_Navi user; the fairy's Dm_Npc_Navi user has
+// the same table) go out as LINK_EFFECT piece kNaviPiece, and each other game plays them on our fairy's own user.
+inline constexpr std::uint8_t kNaviPiece = static_cast<std::uint8_t>(kPieces + 1);  // = coop::protocol::kLinkEffectNavi
+void SetOurNaviEffectUser(std::uint64_t user);
+std::uint64_t OurNaviEffectUser();
 
 // Reads guest memory; false when it cannot.
 using Read = std::function<bool(std::uint64_t address, void* out, std::size_t size)>;
@@ -96,6 +145,35 @@ using Read = std::function<bool(std::uint64_t address, void* out, std::size_t si
 bool OnEmit(std::uint64_t user, std::uint64_t asset_cell, const Read& read);
 // The names kept since the last call, oldest first.
 std::vector<std::string> TakeCaught();
+// An effect key to send: a start, or with `end` the end of one sent before.
+struct EffectOut {
+    std::string name;
+    bool end = false;
+    std::uint8_t piece = 0;  // 0 our Link's user; slot + 1 a held piece's; kNaviPiece our Navi's
+    bool operator==(const EffectOut&) const = default;
+};
+// The effect keys kept (and the ends found) since the last call, oldest first.
+std::vector<EffectOut> TakeCaughtEffects();
+// Row 343: a key of an actor our Link's cast made (CoopSpawn::CastFieldKey: Din's Fire's dome), sent as our
+// Link's effect: its start when the actor appears, `end` when it goes (the spawn walk sees both; not the tracker
+// below, which reads only our Link's own user). False when the frame's list is full.
+bool NoteOurCastField(std::string name, bool end);
+// The calc thread, every kTrackEveryMs while our Link is known: `playing` is
+// what our effect user plays now (CoopPuppetSound::Playing). A key caught and
+// sent at least kEndAfterMs ago that is no longer in it gets an end.
+// `piece` (slot + 1): the same for that held piece's user, each with its own tracker; kNaviPiece our Navi's.
+void TrackOurEffects(std::string_view playing, std::uint64_t now_ms, std::uint8_t piece = 0);
+// The tracker itself (one per sender; TrackOurEffects uses the module's).
+class EffectEnds {
+public:
+    void Started(std::string_view name, std::uint64_t now_ms);
+    // The keys that ended (each once), given what the user plays now.
+    std::vector<std::string> Check(std::string_view playing, std::uint64_t now_ms);
+    std::size_t Size() const { return started_.size(); }
+
+private:
+    std::map<std::string, std::uint64_t, std::less<>> started_;
+};
 // Debug (LICHII_COOP_DEBUG_SOUND=1): every emit is counted by user and name,
 // ours or not, and the first sighting of each pair is logged by the frame.
 void SetProbe(bool on);
@@ -130,6 +208,9 @@ bool InHearing(const std::optional<std::array<float, 3>>& at, const std::array<f
 struct Sound {
     std::string name;
     std::uint64_t at_ms = 0;  // received (steady ms)
+    bool effect = false;      // a LINK_EFFECT key (row 310), not a sound
+    bool end = false;         // with effect: its end
+    std::uint8_t piece = 0;   // with effect: 0 the Link's user, slot + 1 a held piece's
 };
 
 // One player's sounds waiting to be played on their puppet.
@@ -139,6 +220,7 @@ public:
     void PushFront(Sound sound);  // one taken out that must wait (its age kept)
     // The next one still fresh, dropping stale ones.
     std::optional<Sound> Pop(std::uint64_t now_ms);
+    void Remove(std::string_view name);  // every waiting one of that name
     bool Empty() const { return queue_.empty(); }
     void Clear() { queue_.clear(); }
     std::size_t Size() const { return queue_.size(); }
@@ -159,6 +241,20 @@ private:
 // One puppet's player: the search/emit steps and the assets found so far.
 struct Player {
     enum class Step : std::uint8_t { none, search, emit, kill };
+    // Where in the puppet's block this player's calls keep their asset, the
+    // name's text and the handles; how long a start may play before it is stopped.
+    struct Cells {
+        std::uint64_t asset = block::kSoundAsset;
+        std::uint64_t text = block::kSoundText;
+        std::uint64_t handle = block::kHandle;
+        std::uint64_t longest_ms = kLongestMs;
+        const char* what = "sound";
+    };
+    Cells cells;
+    std::uint8_t piece = 0;  // the piece Player: the held slot + 1 it plays on now (0: none yet)
+    std::uint8_t want = 0;   // the slot + 1 the newest key is for; moved to by Leave once the old piece plays nothing
+    // Ends received (effects): the slot still playing that name is stopped first.
+    std::deque<std::string> ended;
     // A sound started on the puppet: its handle cell is block::kHandle + 8 * slot.
     // The sender's loop end is not sent, so a looped asset (spin charge, swim)
     // is stopped by the game's own handle kill after kLongestMs, or when the
@@ -181,6 +277,34 @@ struct Player {
 
 using Say = std::function<void(const std::string&)>;
 
+// What each player's game plays on its Link now, from the LINK_EFFECTs received
+// (row 310; the hand-over to puppet-pvp: its fallback area test reads it). Any
+// thread. A key without an end is dropped after kEffectLongestMs.
+struct Cast {
+    std::string name;
+    std::uint64_t at_ms = 0;  // its start was received (steady ms)
+};
+void NoteEffect(std::uint8_t player, std::string_view name, bool end, std::uint64_t now_ms);
+std::vector<Cast> Casting(std::uint8_t player, std::uint64_t now_ms);
+
+// The effect Player's cells (row 310).
+Player::Cells EffectCells();
+// A Player with them.
+Player EffectPlayer();
+// Row 316: her Navi's effect Player (one per puppet slot, its own cells block::kNavi*), played on her player's fairy.
+Player NaviEffectPlayer();
+// The held pieces' effect Player (one per puppet, on the piece in `slot`: a key for another slot moves it there).
+Player PieceEffectPlayer();
+// The piece Player's move to `want` (review-c123-22): while the old piece (still on the puppet) has a key started,
+// the kill call for it (one a call, the game's handle kill); then `piece` = `want`, no call. Nothing while a call waits.
+std::optional<CoopPuppet::Call> Leave(Player& player, std::uint64_t main_base, std::uint64_t block);
+// An end for `name` (effects): stops it if it still plays, and drops it from the queue. A name already waiting
+// to end is not added twice; with kEndedMax waiting, an end for a key not started goes first (it stops nothing).
+void End(Player& player, std::string name);
+// Room for one more in a received queue of `max`: drops the OLDEST entry that is not an effect's end (an end
+// lost leaves a held effect, the spin charge, on the puppet until kEffectLongestMs); only ends: the oldest.
+void MakeRoom(std::vector<Sound>& queue, std::size_t max);
+
 // The next call for this puppet's sounds, if any (one at a time). `playing`
 // is what the puppet's user plays now (CoopPuppetSound::Playing), read only
 // when a sound is about to start. `debug` logs each start.
@@ -191,10 +315,81 @@ std::optional<CoopPuppet::Call> Next(Player& player, Budget& budget, CoopPuppet:
                                      const std::string& who, const Say& say, bool debug);
 // The call Next gave was not made (the cave's limit): the sound is lost, the next one goes.
 void Dropped(Player& player);
+// The puppet is made again (row 319 review): the next Next forgets the old user's assets even when the new actor
+// and user reuse the old addresses.
+void MadeAgain(Player& player);
 // The result (x0) of the call Next gave.
 void Finish(Player& player, std::uint64_t result, CoopPuppet::Guest& guest, std::uint64_t block,
             const std::string& who, const Say& say, bool debug);
 // Whether `name` is one of the names in a ", "-joined Playing list.
 bool AlreadyPlaying(std::string_view playing, std::string_view name);
+
+// --- Row 316: her Navi's red (Status_Red) ----------------------------------------------------------------------
+// The game's own Navi turns red at low life (AI/Navi.utility.root.ainb in Pack/Actor/Npc_Navi: OneShotASPlay of the
+// AS command Mat_Status_Red on the partial MaterialAnim; else OneShotASRemove of that partial's slot). It is a
+// material animation (Npc_Navi_Color, the clip Status_Red), not an ELink key, so the Navi keys (piece kNaviPiece)
+// never carried it. Sender: while one of our Navi's AS slots plays it, the key kNaviRedKey goes as piece kNaviPiece
+// (no protocol change), again every kNaviRedRepeatMs (a late joiner, a reconnect), and an end when it stops or she
+// is put away. Receiver: the key is not given to ELink; it turns the red on her player's fairy on (the game's own
+// play of Mat_Status_Red, kPlayAs, on the partial MaterialAnim found the game's way) and off (the game's own remove,
+// kRemoveAs). The fairy copies carry Navi's own AS file for it (tools/puppet_pack look_items.NAVI_COPY_AS).
+// A build before this one plays the key through ELink: its search finds no such key, nothing is shown.
+inline constexpr std::string_view kNaviRedKey = "Status_Red";
+inline constexpr std::string_view kNaviRedCommand = "Mat_Status_Red";
+inline constexpr std::string_view kNaviRedPartial = "MaterialAnim";
+inline constexpr std::uint64_t kNaviRedRepeatMs = 2000;
+inline constexpr std::uint64_t kNaviRedHoldMs = 5000;  // no start heard this long: the red goes (a lost end)
+namespace addr {
+// OneShotASRemove's call (its execute, vtable 0x84a0d4b0 slot 39 = main+0x7390c0): (controller, slot,
+// w2 = b == 1 ? 3 : (s8)b with b = u8 [controller + kAsBlendKind], s0 = blend frames, < 0 the controller's own).
+// It refuses a slot < 0 or >= the slot count. reports/navi-red-316.md (Session 2, item 6).
+inline constexpr std::uint64_t kRemoveAs = 0x739630;
+inline constexpr std::uint64_t kAsBlendKind = 0x131;
+// The game's partial lookup (OneShotASPlay's execute, main+0x201f80): r = [[controller + 0x48] + 0x10], the ASB
+// file [r + 8], its partial count s32 [file + 0x24], its string pool file + u32 [file + 0x3c], partial i's name
+// at pool + s32 [[r + 0x30] + 16 i]; its command count u32 [file + 0x0c] (the game's Dm_Npc_Navi file: 0).
+inline constexpr std::uint64_t kAsResource = 0x48;
+inline constexpr std::uint64_t kAsResourceInner = 0x10;
+inline constexpr std::uint64_t kAsFile = 0x8;
+inline constexpr std::uint64_t kAsPartials = 0x30;
+inline constexpr std::uint64_t kAsbCommandCount = 0x0c;
+inline constexpr std::uint64_t kAsbPartialCount = 0x24;
+inline constexpr std::uint64_t kAsbPool = 0x3c;
+}  // namespace addr
+
+// A slot command of our Navi's that is her red.
+bool IsNaviRed(std::string_view slot_command);
+// The sender's rule: what to send, given whether our Navi is red now (each kTrackEveryMs).
+class NaviRedSender {
+public:
+    std::optional<EffectOut> Step(bool red, std::uint64_t now_ms);
+
+private:
+    bool sent_ = false;
+    std::uint64_t sent_ms_ = 0;
+};
+// The calc thread, every kTrackEveryMs: our Navi red now (false: not red, or not out). Puts what Step gives with
+// the caught effects (sent next frame).
+void NoteOurNaviRed(bool red, std::uint64_t now_ms);
+
+// The receiver's state (one per puppet slot).
+struct NaviRed {
+    std::uint64_t until_ms = 0;  // red wanted until then (each start heard: now + kNaviRedHoldMs; an end: 0)
+    std::uint64_t fairy = 0;     // the fairy the last call was for (a new fairy: her AS starts with no red)
+    bool shown = false;          // the fairy plays it (the last call made)
+    bool asked = false;          // what the waiting call does
+    std::uint64_t unable = 0;    // a fairy with no command or no MaterialAnim partial (the game's file): not asked again
+};
+void HeardNaviRed(NaviRed& red, bool end, std::uint64_t now_ms);
+// The AS controller of an actor (CoopPuppet::addr::kControllerPath), 0 none.
+std::uint64_t AsController(CoopPuppet::Guest& guest, std::uint64_t actor);
+// The partial's slot as the game finds it; -1 not found or unreadable; -2 the file has no commands.
+std::int32_t PartialSlot(CoopPuppet::Guest& guest, std::uint64_t controller, std::string_view partial);
+// The next call for the fairy's red, if any: its play or its remove.
+std::optional<CoopPuppet::Call> NaviRedNext(NaviRed& red, CoopPuppet::Guest& guest, std::uint64_t main_base,
+                                            std::uint64_t fairy, std::uint64_t block, std::uint64_t now_ms);
+// The call was made (Finish) or not (Dropped: asked again later).
+void NaviRedFinish(NaviRed& red);
+void NaviRedDropped(NaviRed& red);
 
 } // namespace CoopLinkSound

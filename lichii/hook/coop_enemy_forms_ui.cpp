@@ -1,0 +1,335 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Enemy forms' strip, the pure part (coop_enemy_forms_ui.h).
+#include "coop_enemy_forms_ui.h"
+
+#include <algorithm>
+#include <cmath>
+
+namespace CoopEnemyFormsUi {
+
+std::vector<Entry> StripEntries(const std::vector<Entry>& kinds, const std::set<std::string>& pack_forms,
+                                const UnlockedFn& unlocked) {
+    std::vector<Entry> out{Entry{}};
+    for (const Entry& k : kinds) {
+        if (k.IsLink() || k.actor.empty() || pack_forms.count(std::string(k.actor)) == 0) {
+            continue;
+        }
+        if (!unlocked || !unlocked(k.enemy)) {
+            continue;
+        }
+        if (std::find_if(out.begin(), out.end(), [&](const Entry& e) { return e.enemy == k.enemy; }) != out.end()) {
+            continue;
+        }
+        out.push_back(k);
+    }
+    return out;
+}
+
+std::string NameLabel(const Entry& e) {
+    return e.IsLink() ? std::string() : std::string(e.enemy) + "_Name";
+}
+
+std::string ShownName(const Entry& e) {
+    if (e.IsLink()) {
+        return "Link";
+    }
+    constexpr std::string_view kPrefix = "CoopForm_";
+    std::string_view a = e.actor.empty() ? e.enemy : e.actor;
+    if (a.substr(0, kPrefix.size()) == kPrefix) {
+        a.remove_prefix(kPrefix.size());
+    } else if (a.substr(0, 6) == "Enemy_") {
+        a.remove_prefix(6);
+    }
+    return std::string(a);
+}
+
+std::string BannerLine(const std::vector<Entry>& entries, std::size_t cursor) {
+    return BannerLine(entries, cursor, nullptr);
+}
+
+std::string BannerLine(const std::vector<Entry>& entries, std::size_t cursor,
+                       const std::function<std::string(std::string_view)>& word) {
+    return BannerLine(entries, cursor, word, FormNames{}, {});
+}
+
+FormNames ParseFormNames(std::string_view text) {
+    FormNames out;
+    while (!text.empty()) {
+        const std::size_t end = text.find('\n');
+        std::string_view line = text.substr(0, end);
+        text = end == std::string_view::npos ? std::string_view{} : text.substr(end + 1);
+        if (!line.empty() && line.back() == '\r') {
+            line.remove_suffix(1);
+        }
+        const std::size_t a = line.find('\t');
+        const std::size_t b = a == std::string_view::npos ? a : line.find('\t', a + 1);
+        if (b == std::string_view::npos || a == 0 || b == a + 1 || b + 1 >= line.size() ||
+            line.find('\t', b + 1) != std::string_view::npos) {
+            continue;
+        }
+        out[std::string(line.substr(0, a))][std::string(line.substr(a + 1, b - a - 1))] =
+            std::string(line.substr(b + 1));
+    }
+    return out;
+}
+
+namespace {
+
+std::string Lower(std::string_view s) {
+    std::string out(s);
+    for (char& c : out) {
+        if (c >= 'A' && c <= 'Z') {
+            c = static_cast<char>(c - 'A' + 'a');
+        }
+    }
+    return out;
+}
+
+std::string_view MalsExact(std::string_view code) {
+    struct Row {
+        std::string_view code;
+        std::string_view mals;
+    };
+    static constexpr Row kRows[] = {
+        {"en", "USen"},    {"en-us", "USen"},   {"en-gb", "EUen"},   {"ja", "JPja"},      {"fr", "EUfr"},
+        {"fr-ca", "USfr"}, {"de", "EUde"},      {"it", "EUit"},      {"es", "EUes"},      {"es-419", "USes"},
+        {"nl", "EUnl"},    {"ru", "EUru"},      {"pl", "EUpl"},      {"pt", "USpt"},      {"pt-br", "USpt"},
+        {"ko", "KRko"},    {"zh", "CNzh"},      {"zh-cn", "CNzh"},   {"zh-hans", "CNzh"}, {"zh-tw", "TWzh"},
+        {"zh-hk", "TWzh"}, {"zh-hant", "TWzh"},
+    };
+    for (const Row& r : kRows) {
+        if (r.code == code) {
+            return r.mals;
+        }
+    }
+    return {};
+}
+
+}  // namespace
+
+std::string_view MalsFor(std::string_view game_code) {
+    std::string code = Lower(game_code);
+    std::replace(code.begin(), code.end(), '_', '-');
+    if (const auto m = MalsExact(code); !m.empty()) {
+        return m;
+    }
+    const std::size_t first = code.find('-');
+    if (first == std::string::npos) {
+        return {};
+    }
+    if (const std::size_t second = code.find('-', first + 1); second != std::string::npos) {
+        if (const auto m = MalsExact(std::string_view(code).substr(0, second)); !m.empty()) {
+            return m;
+        }
+    }
+    return MalsExact(std::string_view(code).substr(0, first));
+}
+
+std::string GameName(const FormNames& names, std::string_view actor, std::string_view game_code) {
+    const auto it = names.find(actor);
+    if (it == names.end()) {
+        return {};
+    }
+    for (const std::string_view code : {MalsFor(game_code), std::string_view("USen"), std::string_view("EUen")}) {
+        if (code.empty()) {
+            continue;
+        }
+        if (const auto n = it->second.find(code); n != it->second.end() && !n->second.empty()) {
+            return n->second;
+        }
+    }
+    return {};
+}
+
+std::string BannerLine(const std::vector<Entry>& entries, std::size_t cursor,
+                       const std::function<std::string(std::string_view)>& word, const FormNames& names,
+                       std::string_view game_code, const std::function<bool(std::string_view)>& fits) {
+    if (cursor >= entries.size()) {
+        return {};
+    }
+    const auto shown = [&](const Entry& e) {
+        if (!e.IsLink()) {
+            if (std::string game = GameName(names, e.actor, game_code); !game.empty()) {
+                return game;  // (the game's own text, already in its language: never through `word`)
+            }
+        }
+        const std::string en = ShownName(e);
+        return word ? word(en) : en;
+    };
+    const std::string left = cursor > 0 ? shown(entries[cursor - 1]) + "  " : std::string();
+    const std::string mid = "[ " + shown(entries[cursor]) + " ]";
+    const std::string right = cursor + 1 < entries.size() ? "  " + shown(entries[cursor + 1]) : std::string();
+    const std::string where = "  " + std::to_string(cursor + 1) + "/" + std::to_string(entries.size());
+    // Too wide for the banner (a long name in a long language): the left neighbour goes first, then the right one;
+    // the slot under the cursor and where it is stay.
+    for (const std::string& line : {left + mid + right + where, mid + right + where}) {
+        if (!fits || fits(line)) {
+            return line;
+        }
+    }
+    return mid + where;
+}
+
+std::size_t IndexOf(const std::vector<Entry>& entries, std::string_view enemy) {
+    if (enemy.empty()) {
+        return 0;
+    }
+    for (std::size_t i = 0; i < entries.size(); ++i) {
+        if (entries[i].enemy == enemy) {
+            return i;
+        }
+    }
+    return 0;
+}
+
+bool Strip::Move(int step, std::size_t count) {
+    const std::size_t was = cursor_;
+    if (step < 0 && cursor_ > 0) {
+        --cursor_;
+    } else if (step > 0 && cursor_ + 1 < count) {
+        ++cursor_;
+    }
+    return cursor_ != was;
+}
+
+void Strip::Close() {
+    open_ = false;
+    held_dir_ = Dir::none;
+    stick_out_ = false;
+}
+
+Strip::Out Strip::Step(const StripPad& p, std::uint64_t now_ms, bool armed, std::size_t count, bool in_form,
+                       std::size_t current) {
+    Out o = Decide(p, now_ms, armed, count, in_form, current);
+    if (o.eat) {
+        o.eat_mask |= pad::kEatenWhileOpen;
+    }
+    // A held-back tap: the game gets D-pad Down from the let go for as long as it was held, at least kTapMs (a new press
+    // ends it: held back again).
+    if (p.down) {
+        tap_until_ms_ = 0;
+    } else if (tap_until_ms_ != 0) {
+        if (now_ms < tap_until_ms_) {
+            o.down_to_game = true;
+        } else {
+            tap_until_ms_ = 0;
+        }
+    }
+    // What was kept from the game stays kept while it is held (never a new press for the game at the let go).
+    const std::uint64_t held = (p.cancel ? pad::b : 0) | (p.left ? pad::left : 0) | (p.up ? pad::up : 0) |
+                               (p.right ? pad::right : 0);
+    kept_ = (kept_ | (o.eat_mask & pad::kKeptUntilLetGo)) & held;
+    o.eat_mask |= kept_;
+    return o;
+}
+
+Strip::Out Strip::Decide(const StripPad& p, std::uint64_t now_ms, bool armed, std::size_t count, bool in_form,
+                         std::size_t current) {
+    Out o;
+    count = std::max<std::size_t>(count, 1);  // (Link is always there)
+    if (!in_form || current >= count) {
+        current = 0;
+    }
+    // Whether slot c is what the player is now (no pick for it).
+    const auto is_now = [&](std::size_t c) { return in_form ? c != 0 && c == current : c == 0; };
+    if (cursor_ >= count) {
+        cursor_ = count - 1;
+    }
+    if (!armed) {
+        if (open_) {
+            Close();
+            o.closed = true;
+        }
+        since_ms_.reset();
+        spent_ = p.down;  // a hold that began (or went on) unarmed is never counted
+        ours_ = false;
+        o.down_to_game = p.down;
+        return o;
+    }
+    if (!p.down) {
+        if (open_) {
+            o.closed = true;
+            if (!is_now(cursor_)) {
+                o.pick = cursor_;
+            }
+            Close();
+        } else if (since_ms_ && !spent_ && in_form) {
+            o.pick = 0;  // a tap in a form: back to Link
+        } else if (since_ms_ && !spent_ && !ours_) {
+            // A tap held back from the game: the game's from now (Step), as long as the player held it (give-revive-0130:
+            // a fixed kTapMs cut a longer press the game's D-pad Down item reads while held), never under kTapMs.
+            tap_until_ms_ = now_ms + std::max(kTapMs, now_ms - *since_ms_);
+        }
+        since_ms_.reset();
+        spent_ = false;
+        ours_ = false;
+        return o;
+    }
+    if (!since_ms_) {
+        since_ms_ = now_ms;
+        if (!in_form && count < 2) {
+            spent_ = true;  // nothing to take: the whole hold is the game's from its first read
+        }
+    }
+    if (!open_ && !spent_ && now_ms - *since_ms_ >= kOpenMs) {
+        spent_ = true;
+        if (count >= 2) {
+            open_ = true;
+            ours_ = true;
+            o.opened = true;
+            cursor_ = current;
+            // What is already held when it opens does not step: a new press does.
+            held_dir_ = p.left != p.right ? (p.left ? Dir::left : Dir::right) : Dir::none;
+            next_repeat_ms_ = now_ms + kRepeatFirstMs;
+            stick_out_ = std::fabs(p.stick_x) >= kStickOn;
+            cancel_held_ = p.cancel;
+        } else if (in_form) {
+            o.pick = 0;  // in a form with nothing else to take: the hold is back to Link
+            ours_ = true;
+        }
+    }
+    const bool cancel_press = p.cancel && !cancel_held_;
+    cancel_held_ = p.cancel;
+    if (open_ && cancel_press) {
+        Close();
+        o.closed = true;
+    } else if (open_) {
+        int step = 0;
+        const Dir d = p.left != p.right ? (p.left ? Dir::left : Dir::right) : Dir::none;
+        if (d != held_dir_) {
+            held_dir_ = d;
+            if (d != Dir::none) {
+                step = d == Dir::left ? -1 : 1;
+                next_repeat_ms_ = now_ms + kRepeatFirstMs;
+            }
+        } else if (d != Dir::none && now_ms >= next_repeat_ms_) {
+            step = d == Dir::left ? -1 : 1;
+            next_repeat_ms_ = now_ms + kRepeatMs;
+        }
+        const float x = std::fabs(p.stick_x);
+        if (!stick_out_ && x >= kStickOn) {
+            stick_out_ = true;
+            if (step == 0) {
+                step = p.stick_x < 0 ? -1 : 1;
+            }
+        } else if (stick_out_ && x < kStickOff) {
+            stick_out_ = false;
+        }
+        if (step != 0) {
+            o.moved = Move(step, count);
+        }
+    }
+    o.open = open_;
+    o.cursor = cursor_;
+    o.eat = ours_;
+    // Plain Link: held back while the hold may become the strip's (not yet kOpenMs), with the rest of the D-pad;
+    // the game's only for a hold that cannot be ours (nothing to take, begun unarmed). In a form the pad is the form's.
+    const bool may_be_ours = !spent_ && !ours_;
+    if (may_be_ours) {
+        o.eat_mask |= pad::kDpad;
+    }
+    o.down_to_game = !in_form && !ours_ && !may_be_ours;
+    return o;
+}
+
+}  // namespace CoopEnemyFormsUi

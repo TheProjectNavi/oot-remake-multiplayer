@@ -1,200 +1,191 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// (Navi) The mod-data channel's client side (lichii/hook/coop_mod_data.*): values sent within the server's budget and
-// never lost over it, the longest-waiting first, all of them again at a refresh, clears sent again once, the server's
-// key and mod limits kept, and the session view mod API v4's players() reads.
+// The mods' data channel (lichii/hook/coop_mod_data.*, issue 250): this game's values and the others', what is sent
+// when, and the changes the mods hear.
 #include <doctest/doctest.h>
 
-#include <algorithm>
-#include <cstdint>
-#include <set>
 #include <string>
 #include <vector>
 
-#include "coop/net/client.hpp"
 #include "coop_mod_data.h"
 
-using CoopModData::Bytes;
-using CoopModData::Store;
-using coop::protocol::ModData;
+using namespace CoopModData;
+namespace proto = coop::protocol;
 
 namespace {
-
-coop::net::Event Welcomed() {
-    coop::net::Event e;
-    e.kind = coop::net::EventKind::welcomed;
-    return e;
-}
-
-coop::net::Event From(std::uint8_t player, const std::string& mod, const std::string& key, Bytes value) {
-    coop::net::Event e;
-    e.kind = coop::net::EventKind::message;
-    ModData d;
-    d.player_number = player;
-    d.mod_id = mod;
-    d.key = key;
-    d.value = std::move(value);
-    e.message = d;
-    return e;
-}
-
-std::set<std::string> Keys(const std::vector<ModData>& sent) {
-    std::set<std::string> out;
-    for (const auto& d : sent) out.insert(d.mod_id + "/" + d.key);
-    return out;
-}
-
+Bytes B(const std::string& s) { return Bytes(s.begin(), s.end()); }
 }  // namespace
 
-TEST_CASE("mod data: a value goes out once, and not again until it changes or a refresh") {
+TEST_CASE("mod data store: own values within the limits, alone too") {
     Store s;
-    CHECK(s.Set("rpg", "a", {1}));
-    auto sent = s.TakeSend(1000);
-    REQUIRE(sent.size() == 1);
-    CHECK(sent[0].mod_id == "rpg");
-    CHECK(sent[0].key == "a");
-    CHECK(sent[0].value == Bytes{1});
-    CHECK(s.TakeSend(1300).empty());
-    CHECK(s.Set("rpg", "a", {1}));   // (the same value: nothing new)
-    CHECK(s.TakeSend(1600).empty());
-    CHECK(s.Set("rpg", "a", {2}));
-    sent = s.TakeSend(1900);
-    REQUIRE(sent.size() == 1);
-    CHECK(sent[0].value == Bytes{2});
-}
-
-TEST_CASE("mod data: never more than 3 sends in a second, the rest wait, none is lost") {
-    Store s;
-    for (const char* k : {"a", "b", "c", "d", "e"}) CHECK(s.Set("rpg", k, {7}));
-    auto first = s.TakeSend(1000);
-    CHECK(first.size() == CoopModData::kSendBudget);
-    CHECK(s.Due() == 2);
-    CHECK(s.TakeSend(1250).empty());   // (the budget is spent for this second)
-    CHECK(s.TakeSend(1999).empty());
-    auto second = s.TakeSend(2000);
-    CHECK(second.size() == 2);
-    CHECK(s.Due() == 0);
-    auto all = Keys(first);
-    for (const auto& k : Keys(second)) all.insert(k);
-    CHECK(all == std::set<std::string>{"rpg/a", "rpg/b", "rpg/c", "rpg/d", "rpg/e"});
-}
-
-TEST_CASE("mod data: in any second at most 3 go out, whatever the ticks") {
-    Store s;
-    std::vector<std::uint64_t> times;
-    for (std::uint64_t t = 1000; t < 30000; t += 50) {
-        // a value that changes all the time, and another every tick
-        s.Set("rpg", "fast", {static_cast<std::uint8_t>(t / 50 % 256)});
-        s.Set("rpg", "faster", {static_cast<std::uint8_t>(t / 50 % 251)});
-        for (const auto& d : s.TakeSend(t)) {
-            (void)d;
-            times.push_back(t);
-        }
+    CHECK(s.Set("my-mod", "score", B("12")) == SetResult::done);
+    CHECK(s.Get(0, "my-mod", "score") == B("12"));
+    CHECK(s.Set("My Mod", "score", B("1")) == SetResult::bad_id);
+    CHECK(s.Set("my-mod", "Score", B("1")) == SetResult::bad_key);
+    CHECK(s.Set("my-mod", "k", Bytes(proto::kMaxModDataBytes + 1, 1)) == SetResult::too_long);
+    CHECK(s.Set("my-mod", "k", Bytes(proto::kMaxModDataBytes, 1)) == SetResult::done);
+    for (std::size_t k = 2; k < proto::kMaxModDataKeysPerMod; ++k) {
+        CHECK(s.Set("my-mod", "k" + std::to_string(k), B("x")) == SetResult::done);
     }
-    for (std::size_t i = 0; i < times.size(); ++i) {
-        std::size_t in_second = 0;
-        for (std::size_t j = i; j < times.size() && times[j] - times[i] < 1000; ++j) ++in_second;
-        CHECK(in_second <= CoopModData::kSendBudget);
+    CHECK(s.Set("my-mod", "one_more", B("x")) == SetResult::too_many_keys);
+    CHECK(s.Set("my-mod", "score", B("13")) == SetResult::done);  // a kept key still changes
+    CHECK(s.Set("my-mod", "score", {}) == SetResult::done);       // a clear makes room
+    CHECK_FALSE(s.Get(0, "my-mod", "score"));
+    CHECK(s.Set("my-mod", "one_more", B("x")) == SetResult::done);
+    for (std::size_t m = 1; m < proto::kMaxModDataMods; ++m) {
+        CHECK(s.Set("mod" + std::to_string(m), "k", B("x")) == SetResult::done);
     }
-    CHECK(times.size() > 50);   // (and they do keep going out)
+    CHECK(s.Set("mod99", "k", B("x")) == SetResult::too_many_mods);
+    CHECK(s.Set("mod99", "k", {}) == SetResult::done);  // clearing what is not there is fine
+    // Alone nothing is sent.
+    CHECK_FALSE(s.Next(0));
 }
 
-TEST_CASE("mod data: a value that changes all the time cannot keep another waiting") {
+TEST_CASE("mod data store: sends each change once, a clear first, one each quarter second, all again on a new connection") {
     Store s;
-    for (const char* k : {"a", "b", "c"}) s.Set("rpg", k, {1});
-    s.TakeSend(1000);   // (a, b and c out)
-    s.Set("rpg", "z", {1});
-    bool z_out = false;
-    for (std::uint64_t t = 1250; t < 4000 && !z_out; t += 250) {
-        for (const char* k : {"a", "b", "c"}) s.Set("rpg", k, {static_cast<std::uint8_t>(t / 250)});
-        for (const auto& d : s.TakeSend(t)) z_out = z_out || d.key == "z";
+    CHECK(s.Set("a", "x", B("1")) == SetResult::done);
+    s.Welcomed(2);
+    std::uint64_t now = 10'000;
+    auto next = s.Next(now);
+    REQUIRE(next);
+    CHECK(*next == proto::ModData{proto::kPlayerSelf, "a", "x", B("1")});
+    s.MarkSent(*next, now, s.connection());
+    CHECK_FALSE(s.Next(now + 100));  // nothing due
+    s.Set("a", "x", B("2"));
+    s.Set("a", "y", B("3"));
+    CHECK_FALSE(s.Next(now + proto::kModDataSendGapMs - 1));  // the gap
+    now += proto::kModDataSendGapMs;
+    next = s.Next(now);
+    REQUIRE(next);
+    // The turn goes on after the last key sent (x): y first, then x again.
+    CHECK(*next == proto::ModData{proto::kPlayerSelf, "a", "y", B("3")});
+    // Not sent (the client refused it): still due.
+    CHECK(s.Next(now) == next);
+    s.MarkSent(*next, now, s.connection());
+    now += proto::kModDataSendGapMs;
+    next = s.Next(now);
+    REQUIRE(next);
+    CHECK(*next == proto::ModData{proto::kPlayerSelf, "a", "x", B("2")});
+    s.MarkSent(*next, now, s.connection());
+    // A clear goes before a key the server has not got yet.
+    s.Set("a", "x", {});
+    s.Set("a", "y", B("3"));  // the same value: the server has it, not sent again
+    s.Set("a", "z", B("4"));
+    now += proto::kModDataSendGapMs;
+    next = s.Next(now);
+    REQUIRE(next);
+    CHECK(*next == proto::ModData{proto::kPlayerSelf, "a", "x", {}});
+    s.MarkSent(*next, now, s.connection());
+    now += proto::kModDataSendGapMs;
+    next = s.Next(now);
+    REQUIRE(next);
+    CHECK(*next == proto::ModData{proto::kPlayerSelf, "a", "z", B("4")});
+    s.MarkSent(*next, now, s.connection());
+    now += proto::kModDataSendGapMs;
+    CHECK_FALSE(s.Next(now));
+    // A new connection: the server knows none of ours.
+    s.Left();
+    CHECK_FALSE(s.Next(now));
+    CHECK(s.Get(0, "a", "y") == B("3"));  // kept for the next session
+    s.Welcomed(1);
+    next = s.Next(now);
+    REQUIRE(next);
+    CHECK(*next == proto::ModData{proto::kPlayerSelf, "a", "y", B("3")});
+    s.MarkSent(*next, now, s.connection());
+    now += proto::kModDataSendGapMs;
+    next = s.Next(now);
+    REQUIRE(next);
+    CHECK(*next == proto::ModData{proto::kPlayerSelf, "a", "z", B("4")});
+    s.MarkSent(*next, now, s.connection());
+    now += proto::kModDataSendGapMs;
+    CHECK_FALSE(s.Next(now));
+}
+
+TEST_CASE("mod data store: a key that changes all the time keeps no other back") {
+    Store s;
+    s.Welcomed(2);
+    s.Set("z", "late", B("1"));
+    std::uint64_t now = 10'000;
+    bool late = false;
+    for (int i = 0; i < 4; ++i) {
+        s.Set("a", "score", B(std::to_string(i)));
+        const auto next = s.Next(now);
+        REQUIRE(next);
+        late |= next->mod_id == "z";
+        s.MarkSent(*next, now, s.connection());
+        now += proto::kModDataSendGapMs;
     }
-    CHECK(z_out);
+    CHECK(late);
 }
 
-TEST_CASE("mod data: at a refresh every value goes out again, within the budget") {
+TEST_CASE("mod data store: the others' values, their changes, and forgetting them") {
     Store s;
-    for (const char* k : {"a", "b", "c", "d"}) s.Set("rpg", k, {3});
-    std::uint64_t t = 1000;
-    std::size_t sent = 0;
-    for (; t < 5000; t += 250) sent += s.TakeSend(t).size();
-    CHECK(sent == 4);
-    CHECK(s.Due() == 0);
-    for (; t < 1000 + CoopModData::kRefreshMs; t += 250) CHECK(s.TakeSend(t).empty());
-    std::set<std::string> again;
-    for (; t < 1000 + CoopModData::kRefreshMs + 3000; t += 250) {
-        const auto out = s.TakeSend(t);
-        CHECK(out.size() <= CoopModData::kSendBudget);
-        for (const auto& k : Keys(out)) again.insert(k);
+    s.Welcomed(1);
+    s.Received(proto::ModData{2, "coop", "skin", B("malon")});
+    s.Received(proto::ModData{2, "coop", "skin", B("malon")});  // the same: no change
+    s.Received(proto::ModData{3, "hello-mod", "wave", B("1")});
+    s.Received(proto::ModData{1, "hello-mod", "wave", B("9")});  // our own number: never ours from the wire
+    s.Received(proto::ModData{3, "hello-mod", "gone", {}});      // a clear of nothing
+    CHECK(s.Get(2, "coop", "skin") == B("malon"));
+    CHECK_FALSE(s.Get(1, "hello-mod", "wave"));
+    CHECK(s.TakeChanges() == std::vector<Change>{{2, "coop", "skin", B("malon")}, {3, "hello-mod", "wave", B("1")}});
+    CHECK(s.TakeChanges().empty());
+    s.Received(proto::ModData{3, "hello-mod", "wave", {}});
+    CHECK_FALSE(s.Get(3, "hello-mod", "wave"));
+    s.Received(proto::ModData{3, "hello-mod", "wave", B("2")});
+    s.PlayerLeft(3);
+    CHECK_FALSE(s.Get(3, "hello-mod", "wave"));
+    CHECK(s.TakeChanges() == std::vector<Change>{{3, "hello-mod", "wave", {}},
+                                                 {3, "hello-mod", "wave", B("2")},
+                                                 {3, "hello-mod", "wave", {}}});
+    // Leaving the session forgets the others (a clear each), so a mod never keeps a stale value.
+    s.Left();
+    CHECK_FALSE(s.Get(2, "coop", "skin"));
+    CHECK(s.TakeChanges() == std::vector<Change>{{2, "coop", "skin", {}}});
+    CHECK(s.number() == 0);
+}
+
+TEST_CASE("mod data store: changes nobody takes are capped, the oldest dropped") {
+    Store s;
+    s.Welcomed(1);
+    for (std::size_t i = 0; i < kMaxChanges + 3; ++i) {
+        s.Received(proto::ModData{2, "m", "k", B(std::to_string(i))});
     }
-    CHECK(again == std::set<std::string>{"rpg/a", "rpg/b", "rpg/c", "rpg/d"});
+    const auto changes = s.TakeChanges();
+    CHECK(changes.size() == kMaxChanges);
+    CHECK(changes.back().value == B(std::to_string(kMaxChanges + 2)));
+    CHECK(s.dropped() == 3);
 }
 
-TEST_CASE("mod data: a clear sends an empty value, once more at the next refresh, then never") {
+TEST_CASE("mod data store: a send of a connection replaced before MarkSent is sent again on the new one") {
     Store s;
-    s.Set("rpg", "a", {1});
-    s.TakeSend(1000);
-    CHECK(s.Set("rpg", "a", {}));
-    auto out = s.TakeSend(1300);
-    REQUIRE(out.size() == 1);
-    CHECK(out[0].value.empty());
-    CHECK_FALSE(s.Ours("rpg", "a"));
-    int empties = 0;
-    for (std::uint64_t t = 1600; t < 1000 + 3 * CoopModData::kRefreshMs + 1000; t += 250) {
-        for (const auto& d : s.TakeSend(t)) {
-            CHECK(d.value.empty());
-            ++empties;
-        }
-    }
-    CHECK(empties == 1);
-    CHECK(s.Set("rpg", "b", {}));   // (clearing one never set: nothing to send)
-    CHECK(s.TakeSend(1000 + 4 * CoopModData::kRefreshMs).empty());
+    s.Set("a", "x", B("1"));
+    s.Welcomed(2);
+    const auto next = s.Next(10'000);
+    REQUIRE(next);
+    const std::uint64_t old_connection = s.connection();
+    s.Welcomed(2);  // a reconnect between the send and MarkSent
+    s.MarkSent(*next, 10'000, old_connection);
+    CHECK(s.Next(10'000) == next);  // still due on the new connection
+    s.MarkSent(*next, 10'000, s.connection());
+    CHECK_FALSE(s.Next(20'000));
 }
 
-TEST_CASE("mod data: the server's limits: 8 keys a mod, 16 mods, a clear frees room") {
-    Store s;
-    for (int i = 0; i < 8; ++i) CHECK(s.Set("rpg", "k" + std::to_string(i), {1}));
-    CHECK_FALSE(s.Set("rpg", "k8", {1}));
-    CHECK(s.Set("rpg", "k3", {2}));    // (a key it has: a new value is fine)
-    CHECK(s.Set("rpg", "k3", {}));
-    CHECK(s.Set("rpg", "k8", {1}));    // (room again)
-    for (int i = 1; i < 16; ++i) CHECK(s.Set("mod" + std::to_string(i), "k", {1}));
-    CHECK_FALSE(s.Set("mod16", "k", {1}));   // (a 17th mod)
-    CHECK(s.Set("mod1", "k2", {1}));         // (a mod it has: a new key is fine)
-    CHECK_FALSE(s.Set("RPG", "k", {1}));     // (not a mod id)
-    CHECK_FALSE(s.Set("rpg", "", {1}));
-    CHECK_FALSE(s.Set("rpg", "k", Bytes(65, 1)));
-    CHECK(s.Set("rpg", "k0", Bytes(64, 1)));
-}
-
-TEST_CASE("mod data: our own values read back, the others' come by player and leave with a new session") {
-    Store s;
-    s.Set("rpg", "inv", {4, 5});
-    CHECK(s.Ours("rpg", "inv") == Bytes{4, 5});
-    CHECK_FALSE(s.Ours("rpg", "none"));
-    CHECK(s.OnEvent(From(3, "rpg", "inv", {9})));
-    CHECK_FALSE(s.OnEvent(From(3, "rpg", "inv", {9})));   // (the same again: no change)
-    CHECK(s.Of(3, "rpg", "inv") == Bytes{9});
-    CHECK_FALSE(s.Of(4, "rpg", "inv"));
-    CHECK(s.OnEvent(From(3, "rpg", "inv", {})));          // (cleared)
-    CHECK_FALSE(s.Of(3, "rpg", "inv"));
-    s.OnEvent(From(3, "rpg", "inv", {9}));
-    s.TakeSend(1000);
-    CHECK(s.Due() == 0);
-    CHECK(s.OnEvent(Welcomed()));                         // (a new session: theirs gone, ours due again)
-    CHECK_FALSE(s.Of(3, "rpg", "inv"));
-    CHECK(s.Due() == 1);
-}
-
-TEST_CASE("mod data: the session view: sorted, one entry a number, nothing outside a session") {
-    using CoopModData::ViewOf;
-    const auto v = ViewOf(true, 2, 1, {{5, "c"}, {1, "a"}, {2, "b"}, {5, "c again"}, {0, "bad"}, {17, "bad"}});
-    CHECK(v.in_session);
-    CHECK(v.me == 2);
-    CHECK(v.host == 1);
-    REQUIRE(v.players.size() == 3);
-    CHECK(v.players[0].first == 1);
-    CHECK(v.players[1].first == 2);
-    CHECK(v.players[2].first == 5);
-    CHECK(ViewOf(false, 2, 1, {{1, "a"}}) == CoopModData::SessionView{});
-    CHECK(ViewOf(true, 0, 1, {{1, "a"}}) == CoopModData::SessionView{});
+// (Navi) "coop" / "skin": the custom model a player wears, its id and its pack's SHA-256.
+TEST_CASE("mod data: the skin value, Navi's custom models") {
+    const std::string sha(64, 'a');
+    const Bytes v = SkinValue("Malon2", sha);
+    CHECK(v.size() == 6 + 1 + 32);
+    const auto back = SkinOf(v);
+    REQUIRE(back);
+    CHECK(back->first == "Malon2");
+    CHECK(back->second == sha);
+    CHECK(SkinValue("", sha).empty());                    // no skin: Link
+    CHECK(SkinValue("bad id", sha).size() == 6 + 1 + 32);  // (the id is read back strictly)
+    CHECK_FALSE(SkinOf(SkinValue("bad id", sha)));
+    CHECK(SkinValue("x", "nothex").empty());
+    const auto none = SkinOf({});
+    REQUIRE(none);
+    CHECK(none->first.empty());
+    CHECK_FALSE(SkinOf(B("abc")));
+    CHECK(HostNumber() == 0);   // (alone)
 }

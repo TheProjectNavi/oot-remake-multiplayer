@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "coop/protocol/codec.hpp"
+#include "coop_actor_events.h"
 #include "coop_bomb_share.h"
 #include "coop_boss_native.h"  // (row 178: Table::kFallBelowStart)
 #include "coop_guard.h"
@@ -644,6 +645,67 @@ TEST_CASE("objects: the owner writes DAMAGE into its enemy, never below 0") {
     CHECK(Tick(sync, 100 * kMs, {Enemy(0x100, 0x11, 0)}).writes.empty());
 }
 
+TEST_CASE("objects: no KILL_CREDIT while enemy forms are out of the build (forms-off-0131)") {
+    Sync sync;
+    CHECK(sync.credit_kills == CoopEnemyForms::kBuilt);
+    CHECK_FALSE(sync.credit_kills);  // 0.13.0: forms are out, nothing of them goes on the wire
+    Tick(sync, 0, {Enemy(0x100, 0x11, 3, 0.0f, "Enemy_Stalchild_Big")});
+    const proto::ObjectId id = *sync.IdOf(0x100);
+    Own(sync, id, 1);
+    proto::Damage d;
+    d.player_number = 2;
+    d.id = id;
+    d.amount = 5;
+    sync.Receive(d);
+    CHECK(All<proto::KillCredit>(Tick(sync, 10 * kMs, {Enemy(0x100, 0x11, 2, 0.0f, "Enemy_Stalchild_Big")})).empty());
+}
+
+TEST_CASE("objects: another player's DAMAGE that kills our enemy sends them KILL_CREDIT, once (row 342 P3)") {
+    Sync sync;
+    sync.credit_kills = true;  // (the rule, for when forms are built again)
+    Tick(sync, 0, {Enemy(0x100, 0x11, 3, 0.0f, "Enemy_Stalchild_Big")});
+    const proto::ObjectId id = *sync.IdOf(0x100);
+    Own(sync, id, 1);
+    proto::Damage d;
+    d.player_number = 2;
+    d.id = id;
+    d.amount = 1;
+    sync.Receive(d);
+    auto step = Tick(sync, 10 * kMs, {Enemy(0x100, 0x11, 3, 0.0f, "Enemy_Stalchild_Big")});
+    CHECK(All<proto::KillCredit>(step).empty());  // not dead: no credit
+    d.amount = 5;
+    sync.Receive(d);
+    step = Tick(sync, 20 * kMs, {Enemy(0x100, 0x11, 2, 0.0f, "Enemy_Stalchild_Big")});
+    auto credit = All<proto::KillCredit>(step);
+    REQUIRE(credit.size() == 1);
+    CHECK(credit[0] == proto::KillCredit{proto::kPlayerSelf, 2, "Enemy_Stalchild_Big"});  // the killer's game folds it
+    CHECK(proto::encode(proto::Message{credit[0]}).has_value());
+    // Another hit on the dead one (or the same DAMAGE again): counted once.
+    sync.Receive(d);
+    step = Tick(sync, 30 * kMs, {Enemy(0x100, 0x11, 0, 0.0f, "Enemy_Stalchild_Big")});
+    CHECK(All<proto::KillCredit>(step).empty());
+}
+
+TEST_CASE("objects: our own kill, or a kill of a non-enemy, sends no KILL_CREDIT") {
+    Sync sync;
+    sync.credit_kills = true;
+    Tick(sync, 0, {Enemy(0x100, 0x11, 1), Enemy(0x200, 0x12, 1, 5.0f, "Obj_Pot")});
+    const proto::ObjectId id = *sync.IdOf(0x100);
+    Own(sync, id, 1);
+    // Our own life drop (our hit): the game counts it itself.
+    auto step = Tick(sync, 10 * kMs, {Enemy(0x100, 0x11, 0), Enemy(0x200, 0x12, 1, 5.0f, "Obj_Pot")});
+    CHECK(All<proto::KillCredit>(step).empty());
+    if (const auto pot = sync.IdOf(0x200)) {
+        Own(sync, *pot, 1);
+        proto::Damage d;
+        d.player_number = 2;
+        d.id = *pot;
+        d.amount = 5;
+        sync.Receive(d);
+        CHECK(All<proto::KillCredit>(Tick(sync, 20 * kMs, {Enemy(0x200, 0x12, 1, 5.0f, "Obj_Pot")})).empty());
+    }
+}
+
 TEST_CASE("objects: a copy takes the owner's life, but is never healed back up to it (native rule)") {
     Sync sync;
     Tick(sync, 0, {Enemy(0x100, 0x11, 4)});
@@ -728,9 +790,10 @@ TEST_CASE("objects: animals and townspeople are shared too (hits on a cucco)") {
     CHECK_FALSE(CoopObjects::IsShared("Npc_Invisible_Hylia_Dampe_001"));
 }
 
-TEST_CASE("objects: the enemies' brain path is opt-in: unset, empty or 0 is off (g4-enemies)") {
-    // The first g4-enemies probe ran the path in its switch-off runs too: the switch read as on-unless-0.
-    CHECK_FALSE(CoopObjects::EnemyBrainSwitch(""));
+TEST_CASE("objects: the enemies' brain path is on unless 0 or off (defaults-sweep-0121)") {
+    CHECK(CoopObjects::EnemyBrainSwitch(""));   // unset: on (OWNER 2026-11-29)
+    CHECK_FALSE(CoopObjects::EnemyBrainSwitch("off"));
+    CHECK_FALSE(CoopObjects::EnemyBrainSwitch("Off"));
     CHECK_FALSE(CoopObjects::EnemyBrainSwitch("0"));
     CHECK(CoopObjects::EnemyBrainSwitch("1"));
 }
@@ -760,6 +823,15 @@ TEST_CASE("objects: townspeople and every enemy copy are followed each game fram
     CHECK_FALSE(CoopObjects::FollowedEachFrame(""));
 }
 
+TEST_CASE("objects: animal copies are followed each game frame too (row 392)") {
+    // Owner rc4: cuccos and cows jittered on the other screen: they never had the Follower.
+    CHECK(CoopObjects::FollowedEachFrame("Animal_Cucco_CatchCucco"));
+    CHECK(CoopObjects::FollowedEachFrame("Animal_Cow"));
+    // Pots, crates and rocks are placed by coop_world (world: "... moves place our copy ... with their speed").
+    CHECK_FALSE(CoopObjects::FollowedEachFrame("Obj_Pot_A_01"));
+    CHECK_FALSE(CoopObjects::FollowedEachFrame("Obj_Plant_Grass_A_01"));
+}
+
 TEST_CASE("objects: order-puzzle scrubs are each game's own (issue 149)") {
     CHECK_FALSE(CoopObjects::IsShared("Enemy_Scrub_Deku_Brothers"));
     CHECK(CoopObjects::IsOwnPuzzle("Enemy_Scrub_Deku_Brothers"));
@@ -780,10 +852,12 @@ TEST_CASE("objects: Business Scrubs are each game's own shop (GitHub 253)") {
     CHECK(CoopObjects::IsShared("Enemy_Scrub_Deku"));
 }
 
-TEST_CASE("objects: Jabu-Jabu's child Ruto is each game's own, so a carried Ruto is never put down by a copy (#64)") {
+TEST_CASE("objects: Jabu-Jabu's child Ruto is one shared Ruto, her carry the carry claim's (row 304, #64)") {
+    // Row 304: each game's own (#64) left a carried Ruto on no other screen. Shared again; #64's drop (the owner's
+    // Crouch over our carried copy) is the carry claim's case ("carry claim: ... child Ruto" below).
     for (const char* ruto : {"Npc_Zora_Ruto_Child_001", "Npc_Zora_Ruto_Child_002"}) {
-        CHECK_MESSAGE(CoopObjects::IsOwnFollower(ruto), ruto);
-        CHECK_FALSE_MESSAGE(CoopObjects::IsShared(ruto), ruto);
+        CHECK_FALSE_MESSAGE(CoopObjects::IsOwnFollower(ruto), ruto);
+        CHECK_MESSAGE(CoopObjects::IsShared(ruto), ruto);
     }
     // Other Zoras, and adult Ruto, stay shared NPCs.
     CHECK(CoopObjects::IsShared("Npc_Zora_ZU_001"));
@@ -806,7 +880,8 @@ TEST_CASE("objects: every actor whose AI goes with the local Link is each game's
     for (const char* shared : {"Npc_Hylia_Zelda_Child", "Npc_Hylia_Sheik_Adult", "Animal_Horse_Wagon",
                                "Animal_Horse_Archery", "Animal_Cucco", "Npc_Pierre_CallOcarina",
                                "Npc_Goron_011_Shop_Child", "Npc_Hylia_051", "Npc_Kaepora",
-                               "Npc_Kaepora_LakeHylia", "Npc_Kaepora_DeathMountainTrail", "Npc_Hylia_Dampe_001"}) {
+                               "Npc_Kaepora_LakeHylia", "Npc_Kaepora_DeathMountainTrail", "Npc_Hylia_Dampe_001",
+                               "Npc_Zora_Ruto_Child_001"}) {  // row 304: carried, by the carry claim
         CHECK_FALSE_MESSAGE(CoopObjects::IsOwnFollower(shared), shared);
         CHECK_MESSAGE(CoopObjects::IsShared(shared), shared);
     }
@@ -909,6 +984,65 @@ TEST_CASE("objects: the owner's samples carry rotation and velocity") {
     CHECK(All<proto::ObjectSample>(Tick(sync, 170 * kMs, {e})).size() == 1);
 }
 
+TEST_CASE("objects: row 344: the owner's samples carry its model's stun look, and copies show it") {
+    // Ours: a look read in the walk goes out in the sample, none when it is over.
+    Sync sync;
+    Seen e = Enemy(0x100, 0x11, 2, 0.0f);
+    Tick(sync, 0, {e});
+    Own(sync, *sync.IdOf(0x100), 1);
+    Tick(sync, 10 * kMs, {e});
+    e.look = proto::ObjectLook{1.0f, 1.0f, {}, 0.0f, 0.0f};
+    auto samples = All<proto::ObjectSample>(Tick(sync, 110 * kMs, {e}));
+    REQUIRE(samples.size() == 1);
+    REQUIRE(samples[0].state.look);
+    CHECK(*samples[0].state.look == proto::ObjectLook{1.0f, 1.0f, {}, 0.0f, 0.0f});
+    std::vector<Sync::LookWant> looks;
+    sync.Looks(120 * kMs, looks);
+    REQUIRE(looks.size() == 1);
+    CHECK_FALSE(looks[0].look);  // ours: our game draws it
+    e.look.reset();
+    samples = All<proto::ObjectSample>(Tick(sync, 220 * kMs, {e}));
+    REQUIRE(samples.size() == 1);
+    CHECK_FALSE(samples[0].state.look);
+
+    // A copy: the look of the sample shown now (100 ms late, as its pose), 0 once its samples have none.
+    Sync other;
+    Tick(other, 0, {Enemy(0x200, 0x11, 2, 50.0f)});
+    const proto::ObjectId id = *other.IdOf(0x200);
+    looks.clear();
+    other.Looks(10 * kMs, looks);
+    REQUIRE(looks.size() == 1);
+    CHECK_FALSE(looks[0].look);  // no owner
+    Own(other, id, 2);
+    const auto sample = [&](std::uint64_t t, std::optional<proto::ObjectLook> look) {
+        proto::ObjectSample s;
+        s.player_number = 2;
+        s.id = id;
+        s.state.time = {t, 0};
+        s.state.position = proto::Vec3{0.0f, 0.0f, 0.0f};
+        s.state.look = look;
+        other.Receive(s);
+    };
+    sample(1000 * kMs, proto::ObjectLook{0.8f, 0.6f, {}, 0.0f, 0.0f});
+    sample(1050 * kMs, std::nullopt);
+    Tick(other, 1060 * kMs, {Enemy(0x200, 0x11, 2, 50.0f)});
+    looks.clear();
+    other.Looks(1125 * kMs, looks);  // shows 1025: the stunned sample
+    REQUIRE(looks.size() == 1);
+    CHECK(looks[0].address == 0x200);
+    REQUIRE(looks[0].look);
+    CHECK(*looks[0].look == proto::ObjectLook{0.8f, 0.6f, {}, 0.0f, 0.0f});
+    looks.clear();
+    other.Looks(1160 * kMs, looks);  // shows 1060: its stun is over
+    REQUIRE(looks.size() == 1);
+    REQUIRE(looks[0].look);
+    CHECK(*looks[0].look == proto::ObjectLook{});
+    looks.clear();
+    other.Looks(5000 * kMs, looks);  // long silence: left to itself
+    REQUIRE(looks.size() == 1);
+    CHECK_FALSE(looks[0].look);
+}
+
 TEST_CASE("objects: a copy is placed where the owner's enemy was 100 ms ago") {
     Sync sync;
     Tick(sync, 0, {Enemy(0x100, 0x11, 2, 50.0f)});
@@ -961,6 +1095,89 @@ TEST_CASE("objects: a copy is placed where the owner's enemy was 100 ms ago") {
     poses.clear();
     sync.Poses(4100 * kMs, poses);
     CHECK(poses.empty());
+}
+
+TEST_CASE("objects: a copy that changes hands stays where it stands until the new owner's samples move it (row 392)") {
+    Sync sync;
+    const auto walk = [&](std::uint64_t t, float x) { Tick(sync, t, {Enemy(0x100, 0x11, 2, x)}); };
+    walk(0, 0.0f);
+    const proto::ObjectId id = *sync.IdOf(0x100);
+    Own(sync, id, 2);
+    const auto sample = [&](std::uint8_t player, std::uint16_t epoch, std::uint64_t t, float x, float vx) {
+        proto::ObjectSample s;
+        s.player_number = player;
+        s.id = id;
+        s.epoch = epoch;
+        s.state.time = {t, 0};
+        s.state.position = proto::Vec3{x, 0.0f, 0.0f};
+        s.state.velocity = proto::Vec3{vx, 0.0f, 0.0f};
+        s.state.rotation = proto::Quat{0, 0, 0, 1};
+        sync.Receive(s);
+    };
+    sample(2, 0, 1000 * kMs, 0.0f, 2.0f);
+    sample(2, 0, 1100 * kMs, 0.2f, 2.0f);
+    // Our game drew it at 0.3 (the walk reads it there), then player 3 takes it over.
+    walk(1200 * kMs, 0.3f);
+    Own(sync, id, 3, 1);
+    walk(1210 * kMs, 0.3f);  // (messages are taken in the walk)
+    std::vector<CoopObjects::PoseWrite> poses;
+    sync.Poses(1210 * kMs, poses);
+    // Still placed (not left to its own AI with nothing to place it) and where it stands: no jump back to the
+    // old owner's 0.2, none to wherever its own AI would walk it before the new owner's first sample.
+    REQUIRE(poses.size() == 1);
+    CHECK(poses[0].position[0] == doctest::Approx(0.3f));
+    // The old owner's late sample (epoch 0) is not blended in.
+    sample(2, 0, 1205 * kMs, 5.0f, 2.0f);
+    walk(1240 * kMs, 0.3f);
+    poses.clear();
+    sync.Poses(1250 * kMs, poses);
+    REQUIRE(poses.size() == 1);
+    CHECK(poses[0].position[0] == doctest::Approx(0.3f));
+    // The new owner's first sample: the copy moves on from where it stood, in steps, not in one jump.
+    sample(3, 1, 1230 * kMs, 0.5f, 2.0f);
+    walk(1255 * kMs, 0.3f);
+    poses.clear();
+    sync.Poses(1260 * kMs, poses);  // shows 1160: between the seed (1110) and the first sample (1230)
+    REQUIRE(poses.size() == 1);
+    CHECK(poses[0].position[0] > 0.3f);
+    CHECK(poses[0].position[0] < 0.5f);
+    REQUIRE(poses[0].velocity);
+    // To ourselves: nothing is kept to pull it.
+    Own(sync, id, 1, 2);
+    walk(1290 * kMs, 0.38f);
+    poses.clear();
+    sync.Poses(1300 * kMs, poses);
+    CHECK(poses.empty());
+}
+
+TEST_CASE("objects: a hand-over's stand-in gives way to the new owner's samples made before it (row 392)") {
+    Sync sync;
+    const auto walk = [&](std::uint64_t t, float x) { Tick(sync, t, {Enemy(0x100, 0x11, 2, x)}); };
+    walk(0, 0.0f);
+    const proto::ObjectId id = *sync.IdOf(0x100);
+    Own(sync, id, 2);
+    const auto sample = [&](std::uint8_t player, std::uint16_t epoch, std::uint64_t t, float x) {
+        proto::ObjectSample s;
+        s.player_number = player;
+        s.id = id;
+        s.epoch = epoch;
+        s.state.time = {t, 0};
+        s.state.position = proto::Vec3{x, 0.0f, 0.0f};
+        s.state.rotation = proto::Quat{0, 0, 0, 1};
+        sync.Receive(s);
+    };
+    sample(2, 0, 1000 * kMs, 0.0f);
+    walk(1050 * kMs, 0.3f);
+    // Player 3's owner news comes in the same walk as its first samples, which it made before the moment our
+    // stand-in is stamped at (1300 - 100 ms): they are not dropped as older than it; the owner's place wins.
+    Own(sync, id, 3, 1);
+    sample(3, 1, 1150 * kMs, 4.0f);
+    sample(3, 1, 1250 * kMs, 5.0f);
+    walk(1300 * kMs, 0.3f);
+    std::vector<CoopObjects::PoseWrite> poses;
+    sync.Poses(1300 * kMs, poses);  // shows 1200: between player 3's two samples
+    REQUIRE(poses.size() == 1);
+    CHECK(poses[0].position[0] == doctest::Approx(4.5f));
 }
 
 TEST_CASE("objects: with hurt on, a copy loses life through the game and it is no hit of ours") {
@@ -1637,10 +1854,28 @@ TEST_CASE("objects: RouteLife: an enemy goes only through its game's own steps, 
     r = RouteLife(a);
     CHECK(r.route == LifeRoute::step);
     CHECK(r.amount == 2);
-    // Our replay not seen yet by its damage step: nothing more.
+    CHECK_FALSE(r.tied);
+    // enemy-late-kill: our replay not taken by its damage step (a Deku Baba's copy kept its hit id at 0xffffffff
+    // through four replays and the owner's death): the fall still goes to its Life step at once, tied to the
+    // replay (dropped there if the replay lands after all), never a wait with no end.
     a.stale = 0;
     a.replay_seen = false;
-    CHECK(RouteLife(a).route == LifeRoute::wait_replay);
+    r = RouteLife(a);
+    CHECK(r.route == LifeRoute::step);
+    CHECK(r.amount == 2);
+    CHECK(r.tied);
+    a.stale = 2;  // (a tied give taken back as stale: the fall holds it)
+    r = RouteLife(a);
+    CHECK(r.route == LifeRoute::step);
+    CHECK(r.amount == 2);
+    CHECK(r.tied);
+    a.stale = 0;
+    a.life = 0;  // the owner's death
+    r = RouteLife(a);
+    CHECK(r.route == LifeRoute::step);
+    CHECK(r.amount == 3);
+    CHECK(r.tied);
+    a.life = 1;
     a.replay_seen = true;
     // No Life step (emulator), no component, nothing to lower, or unread: lost, never a write.
     a.step_seen = false;
@@ -1662,6 +1897,7 @@ TEST_CASE("objects: RouteLife: an enemy goes only through its game's own steps, 
     r = RouteLife(a);
     CHECK(r.route == LifeRoute::step);
     CHECK(r.amount == 4);
+    CHECK_FALSE(r.tied);  // (a hurt is not the replay's fall)
     // Not native (a pot): a stale give means the old direct write, as before.
     LifeAsk pot = a;
     pot.native = false;
@@ -1673,6 +1909,144 @@ TEST_CASE("objects: RouteLife: an enemy goes only through its game's own steps, 
     CHECK(RouteLife(pot).route == LifeRoute::step);
     pot.step_seen = false;
     CHECK(RouteLife(pot).route == LifeRoute::write);
+}
+
+TEST_CASE("objects: a sleeping enemy copy keeps its owner's hit and kill for its Life step when it wakes (lane NEXT5b)") {
+    using CoopActorEvents::kNoHitId;
+    using CoopObjects::GivenAsk;
+    using CoopObjects::GivenFate;
+    using CoopObjects::LifeAsk;
+    using CoopObjects::LifeRoute;
+    using CoopObjects::RouteLife;
+    using CoopObjects::StaleGivenFate;
+    static CoopActorEvents::Ring ring;
+    static CoopActorEvents::LifeTable table;
+    constexpr std::uint64_t kLife = 0x900;
+    // What becomes of a give no Life step took in its wait.
+    GivenAsk g;
+    CHECK(StaleGivenFate(g) == GivenFate::wait);
+    g.due = true;
+    CHECK(StaleGivenFate(g) == GivenFate::gone);  // (off the walk)
+    g.on_walk = true;
+    CHECK(StaleGivenFate(g) == GivenFate::gone);  // (another actor there now, or none)
+    g.same_component = true;
+    CHECK(StaleGivenFate(g) == GivenFate::taken);
+    g.pending = 1;
+    CHECK(StaleGivenFate(g) == GivenFate::write);  // a pot: written, as before
+    g.native = true;
+    CHECK(StaleGivenFate(g) == GivenFate::keep);  // an enemy: kept (1dc967e0 took it back: lost for good)
+    // reviewer-12: a kept give outlives its actor (A's remove while B's copy sleeps). Off the walk the actor's
+    // name is unknown (native reads false) and its freed memory can still hold the old Life component: gone, never
+    // written into the freed actor (or another actor that took its memory).
+    g.on_walk = false;
+    g.native = false;
+    CHECK(StaleGivenFate(g) == GivenFate::gone);
+    g.pending = 2;
+    CHECK(StaleGivenFate(g) == GivenFate::gone);
+    g.native = true;
+    CHECK(StaleGivenFate(g) == GivenFate::gone);
+    // A pot removed within the wait: not written either (the same hole, before the keep).
+    g = {true, false, true, 1, false};
+    CHECK(StaleGivenFate(g) == GivenFate::gone);
+
+    // Lane NEXT5b: B's copy of A's Deku Baba, B's Link far away, so the copy sleeps: no damage step, no Life step.
+    // Each owner's change is refused as a replay (its hit id stays 0xffffffff), and the 400 ms fallback gives the
+    // fall to the Life step tied to that replay, taking back what still waits (WriteLife).
+    const auto give = [&](std::int32_t old, std::int32_t life, std::uint32_t replay) {
+        LifeAsk a;
+        a.native = true;
+        a.replay_on = true;
+        a.has_player = true;
+        a.life = life;
+        a.old = old;
+        a.step_seen = true;
+        a.has_component = true;
+        a.replay_seen = false;
+        a.stale = table.Take(kLife);
+        const auto r = RouteLife(a);
+        REQUIRE(r.route == LifeRoute::step);
+        REQUIRE(r.tied);
+        CHECK(table.Give(kLife, r.amount, true, replay));
+    };
+    // Its wait ends with no step: as StaleGiven, taken back unless kept. on_walk: the copy is still on the walk.
+    bool on_walk = true;
+    const auto fate = [&] {
+        const GivenFate f = StaleGivenFate({true, on_walk, true, table.Pending(kLife), on_walk});
+        if (f == GivenFate::gone || f == GivenFate::write) {
+            table.Take(kLife);
+        }
+        return f;
+    };
+    // A's hit (2 -> 1). No step runs; its wait ends: kept, not taken back.
+    give(2, 1, 0x1000);
+    CHECK(fate() == GivenFate::keep);
+    CHECK(table.Pending(kLife) == 1);
+    // A's kill (1 -> 0) while it still sleeps: the copy is still at 2, so the fall is the whole 2, once.
+    give(2, 0, 0x1002);
+    CHECK(table.Pending(kLife) == 2);
+    CHECK(fate() == GivenFate::keep);
+    // B's Link comes back: it wakes. Its damage step does not take the replay: its Life step takes the whole fall,
+    // judged (its own death, past its life stops), and the newest replay is withdrawn.
+    bool judged = false;
+    std::uint32_t withdraw = kNoHitId;
+    CHECK(CoopActorEvents::Step(ring, table, kLife, 0, &judged, kNoHitId, &withdraw) == 2);
+    CHECK(judged);
+    CHECK(withdraw == 0x1002);
+    CHECK(CoopActorEvents::Step(ring, table, kLife, 0, &judged, kNoHitId, &withdraw) == 0);  // (once)
+    CHECK(fate() == GivenFate::taken);
+    // Or it wakes and its damage step takes the waiting replay that frame (the id reached it): the kept fall is
+    // dropped, so the hit is dealt once (the step's own sum).
+    give(2, 1, 0x1004);
+    CHECK(fate() == GivenFate::keep);
+    CHECK(CoopActorEvents::Step(ring, table, kLife, 1, &judged, 0x1004, &withdraw) == 1);
+    CHECK(withdraw == kNoHitId);
+    CHECK(fate() == GivenFate::taken);
+    // Kill while asleep, then A's remove deletes the copy before it wakes (lane NEXT5b: +60 to +90 frames): the
+    // kept fall is gone with it, taken back, and nothing waits for a Life step any more.
+    give(2, 0, 0x1006);
+    CHECK(fate() == GivenFate::keep);
+    on_walk = false;
+    CHECK(fate() == GivenFate::gone);
+    CHECK(table.Pending(kLife) == 0);
+    on_walk = true;
+    ring.Drain();
+}
+
+TEST_CASE("objects: a fall kept for a sleeping copy's Life step is no hit of ours when it lands late (lane NEXT5b)") {
+    // The owner's hit (4 -> 3) on our copy; the copy sleeps, so neither the replay nor the 400 ms fallback is
+    // taken. The kept fall lands when it wakes, seconds later: without KeepGiven that drop went to the owner as
+    // our hit (a second hit there).
+    const auto run = [](bool keep) {
+        Sync sync;
+        sync.SetHurt(true);
+        Tick(sync, 0, {Enemy(0x100, 0x11, 4)}, 2);
+        const proto::ObjectId id = *sync.IdOf(0x100);
+        Own(sync, id, 1);
+        proto::ObjectSample s;
+        s.player_number = 1;
+        s.id = id;
+        s.state.life = proto::ObjectLife{3, 4};
+        sync.Receive(s);
+        Tick(sync, 10 * kMs, {Enemy(0x100, 0x11, 4)}, 2);
+        for (std::uint64_t t = 50; t < 3000; t += 50) {
+            if (keep && t >= 700) {
+                sync.KeepGiven(0x100, 1, t * kMs);  // (StaleGiven, each walk while it waits)
+            }
+            CHECK(All<proto::Damage>(Tick(sync, t * kMs, {Enemy(0x100, 0x11, 4)}, 2)).empty());
+        }
+        std::size_t damage = 0;
+        for (std::uint64_t t = 3000; t < 3300; t += 50) {
+            damage += All<proto::Damage>(Tick(sync, t * kMs, {Enemy(0x100, 0x11, 3)}, 2)).size();
+        }
+        // A real hit of ours after it still goes to the owner.
+        std::size_t ours = 0;
+        Tick(sync, 3300 * kMs, {Enemy(0x100, 0x11, 2)}, 2);
+        ours += All<proto::Damage>(Tick(sync, 3600 * kMs, {Enemy(0x100, 0x11, 2)}, 2)).size();
+        return std::make_pair(damage, ours);
+    };
+    CHECK(run(true).first == 0);
+    CHECK(run(true).second == 1);
+    CHECK(run(false).first >= 1);  // (the double the keep would make without it)
 }
 
 TEST_CASE("objects: NativeOnlyName: enemies, bosses and unknown names are never written") {
@@ -2311,6 +2685,7 @@ TEST_CASE("objects: enemies and townspeople go by the playing frame, bosses do n
     CHECK_FALSE(PlaysByFrame("Enemy_DungeonBoss_Gohma"));
     CHECK_FALSE(PlaysByFrame("Enemy_MiddleBoss_Dodongo"));
     CHECK_FALSE(PlaysByFrame("Obj_Plant_Grass_A_01"));
+    CHECK(PlaysByFrame("Animal_Cucco_CatchCucco"));  // row 386
 }
 
 namespace {
@@ -2379,6 +2754,55 @@ TEST_CASE("objects: an enemy copy gets the owner's new animation once, near its 
     CHECK(plays[0].name == "Wait");
     CHECK(plays[0].loop == doctest::Approx(20.0f));
     CHECK(plays[0].frame < 20.0f);
+}
+
+TEST_CASE("objects: a Cucco copy plays its owner's Lifted aliased, from its start, never a LOD stand-in (row 386)") {
+    CHECK(CoopObjects::IsLodAnimation("Wait_ModelOnlyLOD"));
+    CHECK(CoopObjects::IsLodAnimation("Walk_LOD"));
+    CHECK_FALSE(CoopObjects::IsLodAnimation("Lifted"));
+    CHECK_FALSE(CoopObjects::IsLodAnimation("_LOD"));
+
+    const std::string name = "Animal_Cucco_CatchCucco";
+    Sync owner;
+    Tick(owner, 0, {Enemy(0x100, 0x11, 2, 0.0f, name)});
+    const proto::ObjectId id = *owner.IdOf(0x100);
+    Sync copy;
+    Seen c = Enemy(0x200, 0x11, 2, 0.0f, name);
+    c.animation = proto::Animation{"Walk", 3.0f, 1.0f};
+    Tick(copy, 0, {c}, 2);
+    Own(copy, id, 1);
+
+    // The owner's Link lifts it: its playing frame 1, shown 100 ms late at its start.
+    copy.Receive(EnemySample(id, 1000 * kMs, "Lifted", 1.0f));
+    auto plays = EnemyPlays(copy, 1000 * kMs, name);
+    REQUIRE(plays.size() == 1);
+    CHECK(plays[0].name == "Lifted");
+    CHECK(plays[0].play_frame);  // not 8 to 15 frames in (rc4 game-out-A)
+    // Aliased: the copy's own AI asking for 'Walk' every frame no longer plays over the owner's 'Lifted'.
+    CHECK(plays[0].alias);
+    CHECK(plays[0].frame == doctest::Approx(0.0f));
+
+    // Far from its owner's Link the owner's game plays 'Wait_ModelOnlyLOD' as it walks: not put on the copy
+    // (its own AI animates it), and the owner's next real animation is played again.
+    copy.Receive(EnemySample(id, 1100 * kMs, "Wait_ModelOnlyLOD", 0.0f));
+    CHECK(EnemyPlays(copy, 1150 * kMs, name).empty());
+    copy.Receive(EnemySample(id, 1200 * kMs, "Walk", 2.0f));
+    plays = EnemyPlays(copy, 1250 * kMs, name);
+    REQUIRE(plays.size() == 1);
+    CHECK(plays[0].name == "Walk");
+}
+
+TEST_CASE("objects: no enemy, townsperson or animal copy is given its owner's LOD stand-in (row 386)") {
+    for (const std::string name : {"Enemy_Skulltula", "Npc_Hylia_013_Child", "Animal_Butterfly"}) {
+        Sync owner;
+        Tick(owner, 0, {Enemy(0x100, 0x11, 2, 0.0f, name)});
+        const proto::ObjectId id = *owner.IdOf(0x100);
+        Sync copy;
+        Tick(copy, 0, {Enemy(0x200, 0x11, 2, 0.0f, name)}, 2);
+        Own(copy, id, 1);
+        copy.Receive(EnemySample(id, 1000 * kMs, "Walk_ModelOnlyLOD", 4.0f));
+        CHECK_MESSAGE(EnemyPlays(copy, 1100 * kMs, name).empty(), name);
+    }
 }
 
 TEST_CASE("objects: a boss copy keeps the slot frame it had (issue 150)") {
@@ -3328,13 +3752,18 @@ TEST_CASE("objects: an enemy that stops being ours follows the new owner at once
 
     // Player 3 takes it over 30 m away: its first sample places the copy
     // there, with nothing of player 2's blended in, and a late sample of
-    // player 2 (the older epoch) is dropped.
+    // player 2 (the older epoch) is dropped. Row 392: until the shown time
+    // reaches that sample the copy is held where it stands here (50).
     Own(sync, id, 3, 1);
     sample(3, 1, 1150 * kMs, 30.0f);
     sample(2, 0, 1160 * kMs, 2.0f);
     Tick(sync, 1200 * kMs, {Enemy(0x100, 0x11, 4, 50.0f)});
     std::vector<CoopObjects::PoseWrite> poses;
-    sync.Poses(1200 * kMs, poses);
+    sync.Poses(1200 * kMs, poses);  // shows 1100: the hand-over's stand-in
+    REQUIRE(poses.size() == 1);
+    CHECK(poses[0].position[0] == doctest::Approx(50.0f));
+    poses.clear();
+    sync.Poses(1250 * kMs, poses);  // shows 1150: player 3's first sample
     REQUIRE(poses.size() == 1);
     CHECK(poses[0].position[0] == doctest::Approx(30.0f));
 
@@ -3347,7 +3776,7 @@ TEST_CASE("objects: an enemy that stops being ours follows the new owner at once
     step = Tick(sync, 1400 * kMs, {Enemy(0x100, 0x11, 4, 51.0f)});
     CHECK(All<proto::ObjectSample>(step).empty());
     poses.clear();
-    sync.Poses(1400 * kMs, poses);
+    sync.Poses(1450 * kMs, poses);  // shows 1350 (row 392: held at 51, where it stood, until then)
     REQUIRE(poses.size() == 1);
     CHECK(poses[0].position[0] == doctest::Approx(7.0f));
     // An owner change that arrives late (an older epoch) changes nothing.
@@ -3497,9 +3926,27 @@ TEST_CASE("objects: group rules for parts and bosses") {
     CHECK_FALSE(IsBoss("Enemy_Dodongo"));
 }
 
+TEST_CASE("ai-turns: TurnsAsEnemy lists the big melee kinds only, never a boss or part") {
+    // Every variant of these kinds the game has (romfs Pack/Actor, 2026-11-24).
+    for (const char* name : {"Enemy_Moblin", "Enemy_Moblin_Club", "Enemy_Lizalfos", "Enemy_Dinolfos", "Enemy_Stalfos",
+                             "Enemy_Stalfos_Weak", "Enemy_Stalfos_ForChild", "Enemy_Stalfos_AlwaysRespawn",
+                             "Enemy_LikeLike", "Enemy_IronKnuckle_Black", "Enemy_IronKnuckle_White",
+                             "Enemy_IronKnuckle_Silver"}) {
+        CAPTURE(name);
+        CHECK(CoopObjects::TurnsAsEnemy(name));
+        CHECK_FALSE(CoopObjects::IsBossOrPart(name));
+    }
+    for (const char* name : {"Enemy_Keese", "Enemy_Tektite", "Enemy_Poe_Amy", "Enemy_Dodongo", "Enemy_Ganondorf",
+                             "Enemy_Wolfos_White", "Enemy_Anubis", "Enemy_Stalfos_Haribote", "Enemy_Dinolfos_Haribote",
+                             "Enemy_MoblinClub_ShockWave", "Enemy_Moblin_Dictionary", "Enemy_IronKnuckle", ""}) {
+        CAPTURE(name);
+        CHECK_FALSE(CoopObjects::TurnsAsEnemy(name));
+    }
+}
+
 TEST_CASE("objects: one-on-one fighters stay plain enemies (no boss group), Anubis keeps its target (enemy survey)") {
     // Their AI chases only its owner's Link: the boss bit (server boss rules, turns at 40 m) would pass them between
-    // players, the mob shuttle the owner settled off (enemy_turns off, review-geno-0119-4). Not a boss group.
+    // players, the mob shuttle of review-geno-0119-4 (plain turns are limited to TurnsAsEnemy kinds). Not a boss group.
     using CoopObjects::GroupInput;
     const auto id = [](std::uint64_t v) { return proto::ObjectId{proto::ObjectKind::placed, 0, v}; };
     for (const char* name : {"Enemy_IronKnuckle_Black", "Enemy_IronKnuckle_Silver", "Enemy_Poe_Amy", "Enemy_Poe_Beth",
@@ -3514,6 +3961,16 @@ TEST_CASE("objects: one-on-one fighters stay plain enemies (no boss group), Anub
     CHECK(CoopObjects::KeepsTarget("Enemy_Anubis"));
     CHECK(CoopObjects::KeepsTarget("Enemy_Anubis_MagicField"));
     CHECK_FALSE(CoopObjects::KeepsTarget("Enemy_Stalfos"));
+    // Row 287: Phantom Ganon takes no turns while he rides the paintings (phase 1), only after.
+    for (const char* a : {"Appear", "Run", "RideJumpAttack_Start", "RideJumpAttack_Loop", "RideJumpAttack_Attack",
+                          "RideJumpAttack_End"}) {
+        CAPTURE(a);
+        CHECK(CoopObjects::RidesThePaintings("Enemy_DungeonBoss_PhantomGanon", a));
+        CHECK_FALSE(CoopObjects::RidesThePaintings("Enemy_DungeonBoss_Ganondorf", a));
+    }
+    CHECK_FALSE(CoopObjects::RidesThePaintings("Enemy_DungeonBoss_PhantomGanon", "Fly"));
+    CHECK_FALSE(CoopObjects::RidesThePaintings("Enemy_DungeonBoss_PhantomGanon", "SmallDamage"));
+    CHECK_FALSE(CoopObjects::RidesThePaintings("Enemy_PhantomGanonHorse", "Run"));
 }
 
 TEST_CASE("objects: a pair or pack of one family is one group under its lowest id (pair survey)") {
@@ -3526,7 +3983,10 @@ TEST_CASE("objects: a pair or pack of one family is one group under its lowest i
     CHECK(CoopObjects::PackFamily("Enemy_Stalfos_Weak") == "stalfos");
     CHECK(CoopObjects::PackFamily("Enemy_Lizalfos_Dictionary").empty());
     CHECK(CoopObjects::PackFamily("Enemy_Stalfos_Haribote").empty());
-    CHECK(CoopObjects::PackFamily("Enemy_MiddleBoss_Lizalfos").empty());  // a boss of its own already
+    // lizalfos-sync-0131: the Dodongo's Cavern mid-boss pair is one pair AI (CoopSwitch), never mixed with a plain pack.
+    CHECK(CoopObjects::PackFamily("Enemy_MiddleBoss_Lizalfos") == "middleboss_lizalfos");
+    CHECK(CoopObjects::MiddleBossPair(CoopObjects::PackFamily("Enemy_MiddleBoss_Lizalfos")));
+    CHECK_FALSE(CoopObjects::MiddleBossPair(CoopObjects::PackFamily("Enemy_Lizalfos")));
     CHECK(CoopObjects::PackFamily("Enemy_Keese").empty());
     {  // a Lizalfos pair 5 m apart: one group, never the boss bit (geno-fix-0119); one 40 m off stays alone (nothing sent)
         const std::vector<GroupInput> walk{{id(4), "Enemy_Lizalfos", {0, 0, 0}},
@@ -3536,6 +3996,29 @@ TEST_CASE("objects: a pair or pack of one family is one group under its lowest i
         REQUIRE(g.size() == 1);
         CHECK(g[0] == proto::ObjectGroupEntry{id(9), id(4), 0});
         for (const auto& e : g) CHECK((e.flags & kBoss) == 0);
+    }
+    {  // lizalfos-sync-0131 (Arc): the mid-boss pair, one fighting and one 60 m off at its safe place: one group
+       // under the lowest id, every entry with the boss bit (the root's own lock too), so one game owns both and
+       // its turns move both; a plain Lizalfos beside them stays out of it (its own family, no boss bit).
+        const std::vector<GroupInput> walk{{id(8), "Enemy_MiddleBoss_Lizalfos", {0, 0, 0}},
+                                           {id(5), "Enemy_MiddleBoss_Lizalfos", {60, 0, 0}},
+                                           {id(1), "Enemy_Lizalfos", {2, 0, 0}}};
+        const auto g = CoopObjects::GroupsOf(walk);
+        REQUIRE(g.size() == 2);
+        CHECK(g[0] == proto::ObjectGroupEntry{id(5), id(5), kBoss});
+        CHECK(g[1] == proto::ObjectGroupEntry{id(8), id(5), kBoss});
+        // Its partner dead and gone: the one left is a boss of its own again (its own boss lock).
+        const std::vector<GroupInput> alone{{id(8), "Enemy_MiddleBoss_Lizalfos", {0, 0, 0}}};
+        const std::map<proto::ObjectId, proto::ObjectId> linked{{id(8), id(5)}};
+        const auto a = CoopObjects::GroupsOf(alone, linked);
+        REQUIRE(a.size() == 1);
+        CHECK(a[0] == proto::ObjectGroupEntry{id(8), id(8), kBoss});
+        // A late entrant whose walk has the pair under the other's place picks the same root (lowest id).
+        const std::vector<GroupInput> late{{id(5), "Enemy_MiddleBoss_Lizalfos", {3, 0, 0}},
+                                           {id(8), "Enemy_MiddleBoss_Lizalfos", {-40, 0, 0}}};
+        const auto l = CoopObjects::GroupsOf(late);
+        REQUIRE(l.size() == 2);
+        CHECK(l[1] == proto::ObjectGroupEntry{id(8), id(5), kBoss});
     }
     {  // three plain Wolfos: one group under the lowest id, no boss bit; the root itself sends nothing new
         const std::vector<GroupInput> walk{{id(7), "Enemy_Wolfos", {0, 0, 0}},
@@ -4073,6 +4556,47 @@ TEST_CASE("objects: a ceiling Skulltula copy with our Link under it is flagged t
     CHECK_FALSE(run(1.0f, "CeilingWait", 2, true, 800));  // under 1 s: not yet
 }
 
+TEST_CASE("objects: a copy Gohma in her owner's pre-battle ceiling wait with our Link under her is flagged targeting "
+          "(row 303)") {
+    constexpr const char* kGohma = "Enemy_DungeonBoss_Gohma";
+    CHECK(CoopObjects::WaitsOnCeilingForLink(kGohma, "Pre_Battle_Ceiling_Wait"));
+    CHECK(CoopObjects::WaitsOnCeilingForLink(kGohma, "Pre_Battle_Ceiling_Turn"));
+    CHECK(CoopObjects::WaitsOnCeilingForLink(kGohma, "Pre_Battle_Ceiling_Find_LOD"));
+    CHECK(CoopObjects::WaitsOnCeilingForLink("Enemy_Skulltula", "CeilingWait"));     // issue 35, as before
+    CHECK_FALSE(CoopObjects::WaitsOnCeilingForLink(kGohma, "Sleep"));               // her sleep is on no ceiling
+    CHECK_FALSE(CoopObjects::WaitsOnCeilingForLink(kGohma, "CeilingMove"));         // her fight's own ceiling moves
+    CHECK_FALSE(CoopObjects::WaitsOnCeilingForLink(kGohma, "CeilingServiceWait"));
+    CHECK_FALSE(CoopObjects::WaitsOnCeilingForLink("Enemy_Gohma_Larva", "Pre_Battle_Ceiling_Wait"));  // no boss
+
+    // The owner's (player 2's) Gohma on her ceiling spot (lane1 hs-gohma-downed 20261120-085401: 18.49 59.97 67.79,
+    // the floor at 47.0): 13 m over the floor.
+    auto run = [&](float link_x, const std::string& owners, std::uint8_t owner = 2) {
+        Sync sync;
+        sync.SetPlayer(proto::Vec3{link_x, 0.0f, 0.0f});
+        auto seen = [&] {
+            Seen s = Acting(0x100, 0x11, 2, 0.0f, "Pre_Battle_Ceiling_Wait", kGohma);
+            s.position[1] = 13.0f;
+            return s;
+        };
+        Tick(sync, 0, {seen()});
+        const proto::ObjectId id = *sync.IdOf(0x100);
+        Own(sync, id, owner);
+        std::optional<std::uint8_t> flags;
+        for (std::uint64_t t = 10; t < 1500; t += 66) {
+            proto::ObjectSample s = OwnerSample(id, owner, t * kMs, 0.0f, 2, owners);
+            s.state.position = proto::Vec3{0.0f, 13.0f, 0.0f};
+            sync.Receive(s);
+            for (const auto& p : All<proto::ObjectPresent>(Tick(sync, t * kMs, {seen()}))) {
+                flags = p.objects[0].flags;
+            }
+        }
+        return flags && (*flags & kTargeting) != 0;
+    };
+    CHECK(run(1.0f, "Pre_Battle_Ceiling_Wait"));        // under her: the server gives her to us (row 303)
+    CHECK_FALSE(run(6.0f, "Pre_Battle_Ceiling_Wait"));  // 6 m across: not under her
+    CHECK_FALSE(run(1.0f, "Pre_Battle_Ceiling_Wait", 1));  // ours already: our own AI finds our Link
+}
+
 TEST_CASE("objects: a copy whose wake the Mover put back once is flagged targeting (issue 157)") {
     // A buried Peahat's AI asks for its rise once; the Mover plays the
     // owner's ground animation over it on the next game frame, so every walk
@@ -4211,6 +4735,67 @@ TEST_CASE("objects: a copy's own wake for our Link runs, the owner's rest is not
     CHECK(run(15.0f, "GetUp", false, "Wait").plays == std::vector<std::string>{"Wait"});
     // After kOwnWakeUs the owner's animation is played again (the old rule).
     CHECK(run(5.0f, "GetUp", false, "Wait", 3500).plays == std::vector<std::string>{"Wait"});
+}
+
+TEST_CASE("objects: B2: a dormant owner's rest is not put over the copy's own idle (rc14 Gold Skulltula)") {
+    // Owner rc14 (offline/owner-rc14-snap-2048): A's Gold Skulltulas never left 'Appear_Night' (game-out-A
+    // 17347-17350); B's copy turned for B's Link (Move_L / Move_R / Wait) and the Mover put 'Appear_Night' back over
+    // it every ~2 s (game-out-B 15078-16086). The copy is first seen in 'Appear_Night' (its rest animation).
+    auto wishes = [](const std::string& name, const std::string& theirs_late, std::uint64_t until) {
+        Sync sync;
+        sync.SetPlayer(proto::Vec3{0.0f, 0.0f, 0.0f});
+        Tick(sync, 0, {Acting(0x100, 0x11, 1, 15.0f, "Appear_Night", name)});
+        std::vector<PlayWish> plays;
+        const auto shared = sync.IdOf(0x100);
+        if (!shared) {
+            return plays;  // (not shared at all: nothing wished)
+        }
+        const proto::ObjectId id = *shared;
+        Own(sync, id, 2);
+        for (std::uint64_t t = 10; t <= until; t += 66) {
+            const std::string theirs = t >= 2000 ? theirs_late : "Appear_Night";
+            sync.Receive(OwnerSample(id, 2, t * kMs, 15.0f, 1, theirs));
+            Tick(sync, t * kMs, {Acting(0x100, 0x11, 1, 15.0f, "Move_L", name)});
+        }
+        sync.Plays(until * kMs + 5 * kMs, plays);
+        return plays;
+    };
+    const auto rests = [](const std::vector<PlayWish>& plays) {
+        return std::any_of(plays.begin(), plays.end(), [](const PlayWish& p) { return p.owner_rests; });
+    };
+    // Dormant 3 s or more: the wish is still made (the owner's animation), marked owner_rests.
+    const auto dormant = wishes("Enemy_Skulltula_Gold", "Appear_Night", 3200);
+    REQUIRE(dormant.size() == 1);
+    CHECK(dormant[0].name == "Appear_Night");
+    CHECK(dormant[0].owner_rests);
+    CHECK(CoopObjects::KeepsOwnIdle(dormant[0], "Move_L", false));
+    // Not yet 3 s: played as before.
+    CHECK_FALSE(rests(wishes("Enemy_Skulltula_Gold", "Appear_Night", 2900)));
+    // The owner's enemy acts (any other animation): a normal wish, put over the copy at once.
+    const auto acting = wishes("Enemy_Skulltula_Gold", "Damage", 3200);
+    REQUIRE(acting.size() == 1);
+    CHECK(acting[0].name == "Damage");
+    CHECK_FALSE(acting[0].owner_rests);
+    // Townspeople and bosses keep their own paths: never.
+    CHECK_FALSE(rests(wishes("Npc_Hylia_010_Child", "Appear_Night", 3200)));
+    CHECK_FALSE(rests(wishes("Enemy_DungeonBoss_Goma", "Appear_Night", 3200)));
+}
+
+TEST_CASE("objects: B2: KeepsOwnIdle keeps only the copy's own choice under a dormant owner") {
+    PlayWish w;
+    w.name = "Appear_Night";
+    w.owner_rests = true;
+    CHECK(CoopObjects::KeepsOwnIdle(w, "Move_L", false));
+    CHECK(CoopObjects::KeepsOwnIdle(w, "Wait", false));
+    CHECK_FALSE(CoopObjects::KeepsOwnIdle(w, "Move_L", true));        // one we played: not the AI's
+    CHECK_FALSE(CoopObjects::KeepsOwnIdle(w, "", false));              // nothing read
+    CHECK_FALSE(CoopObjects::KeepsOwnIdle(w, "Appear_Night", false));  // the same base: framed as before
+    PlayWish slot = w;
+    slot.slot = 1;
+    CHECK_FALSE(CoopObjects::KeepsOwnIdle(slot, "Move_L", false));     // a boss's other slot
+    PlayWish awake = w;
+    awake.owner_rests = false;
+    CHECK_FALSE(CoopObjects::KeepsOwnIdle(awake, "Move_L", false));
 }
 
 TEST_CASE("objects: a copy back in its rest animation has not woken for our Link (row 167)") {
@@ -5003,6 +5588,135 @@ TEST_CASE("objects: a boss copy stunned here sends a DAMAGE of 0 and keeps its s
     CHECK(step.writes.empty());
 }
 
+// ai-stuns: a nut, boomerang or hookshot stun on a plain enemy's copy takes no life: the copy's own game stuns it, and
+// a DAMAGE of 0 asks the server to hand it to us. The owner's animation is not played over the stun.
+TEST_CASE("objects: a plain enemy's copy stunned here sends a DAMAGE of 0 and keeps its stun (ai-stuns)") {
+    const std::string lizalfos = "Enemy_Lizalfos";
+    Sync owner;
+    Seen e = Enemy(0x100, 0x11, 6, 0.0f, lizalfos);
+    e.animation = proto::Animation{"Walk", 10.0f, 1.0f};
+    Tick(owner, 0, {e});
+    const proto::ObjectId id = *owner.IdOf(0x100);
+    Own(owner, id, 1, 3);
+    auto samples = All<proto::ObjectSample>(Tick(owner, 10 * kMs, {e}));
+    REQUIRE(samples.size() == 1);
+
+    Sync copy;
+    Seen c = Enemy(0x200, 0x11, 6, 0.0f, lizalfos);
+    c.animation = proto::Animation{"Walk", 10.0f, 1.0f};
+    Tick(copy, 0, {c}, 2);
+    Own(copy, id, 1, 3);
+    proto::ObjectSample s = samples[0];
+    s.player_number = 1;
+    s.state.time = {1000 * kMs, 1};
+    copy.Receive(s);
+    CHECK(All<proto::Damage>(Tick(copy, 1010 * kMs, {c}, 2)).empty());
+
+    c.animation = proto::Animation{"StunA_St", 0.0f, 1.0f};
+    auto damage = All<proto::Damage>(Tick(copy, 1100 * kMs, {c}, 2));
+    REQUIRE(damage.size() == 1);
+    CHECK(damage[0].id == id);
+    CHECK(damage[0].epoch == 3);
+    CHECK(damage[0].amount == 0);
+    std::vector<CoopObjects::PlayWish> plays;
+    copy.Plays(1110 * kMs, plays);
+    CHECK(plays.empty());
+    CHECK(copy.TakeOwnStuns().empty());  // the boss table's own time is a boss's only
+    // Its knock-down is not kept from the owner's play (a plain enemy's own move).
+    CoopObjects::PlayWish wish;
+    wish.name = "Walk";
+    wish.keep_own_stun = true;
+    wish.stun_plain = true;
+    CHECK(CoopObjects::CoversOwnReaction(wish, "Stun_Lp"));
+    CHECK_FALSE(CoopObjects::CoversOwnReaction(wish, "Down_Start"));
+    // geno-polish-ai: one stun rule on both sides. The owner's own Down is no plain stun: it is not put over ours;
+    // the owner's own stun is (both games show one stun).
+    wish.name = "Down_Start";
+    CHECK(CoopObjects::CoversOwnReaction(wish, "Stun_Lp"));
+    wish.name = "StunA_St";
+    CHECK_FALSE(CoopObjects::CoversOwnReaction(wish, "Stun_Lp"));
+}
+
+// geno-polish-ai: the owner's plain enemy in its own Down (a life hit there, its own move) is in no stun, so our copy's
+// own stun still asks for it. Before, the owner's animation was read with the boss rule (Down counts) and kept it.
+TEST_CASE("objects: a plain enemy's copy stunned here asks while the owner's is in its own Down (ai-stuns)") {
+    const std::string lizalfos = "Enemy_Lizalfos";
+    Sync owner;
+    Seen e = Enemy(0x100, 0x11, 6, 0.0f, lizalfos);
+    e.animation = proto::Animation{"Down_Start", 10.0f, 1.0f};
+    Tick(owner, 0, {e});
+    const proto::ObjectId id = *owner.IdOf(0x100);
+    Own(owner, id, 1, 3);
+    auto samples = All<proto::ObjectSample>(Tick(owner, 10 * kMs, {e}));
+    REQUIRE(samples.size() == 1);
+
+    Sync copy;
+    Seen c = Enemy(0x200, 0x11, 6, 0.0f, lizalfos);
+    c.animation = proto::Animation{"Down_Start", 10.0f, 1.0f};
+    Tick(copy, 0, {c}, 2);
+    Own(copy, id, 1, 3);
+    proto::ObjectSample s = samples[0];
+    s.player_number = 1;
+    s.state.time = {1000 * kMs, 1};
+    copy.Receive(s);
+    Tick(copy, 1010 * kMs, {c}, 2);
+    c.animation = proto::Animation{"StunA_St", 0.0f, 1.0f};
+    const auto damage = All<proto::Damage>(Tick(copy, 1100 * kMs, {c}, 2));
+    REQUIRE(damage.size() == 1);
+    CHECK(damage[0].amount == 0);
+}
+
+// ai-stuns (NEXT33 lane run): another player's nut, shown here as a copy, bursts here too and stuns our copy. That
+// stun is the thrower's: its own game asks. Ours only shows it; no DAMAGE, so the enemy never goes to a non-thrower.
+TEST_CASE("objects: a plain enemy's copy stunned beside another player's shot copy asks nothing (ai-stuns)") {
+    const std::string baba = "Enemy_Dekubaba";
+    Sync owner;
+    Seen e = Enemy(0x100, 0x11, 2, 0.0f, baba);
+    e.animation = proto::Animation{"Attack", 10.0f, 1.0f};
+    Tick(owner, 0, {e});
+    const proto::ObjectId id = *owner.IdOf(0x100);
+    Own(owner, id, 1, 3);
+    auto samples = All<proto::ObjectSample>(Tick(owner, 10 * kMs, {e}));
+    REQUIRE(samples.size() == 1);
+
+    Sync copy;
+    std::vector<proto::Vec3> asked;
+    copy.SetShotHitNear([&](const proto::Vec3& at, std::uint64_t) {
+        asked.push_back(at);
+        return true;
+    });
+    Seen c = Enemy(0x200, 0x11, 2, 0.0f, baba);
+    c.animation = proto::Animation{"Attack", 10.0f, 1.0f};
+    Tick(copy, 0, {c}, 2);
+    Own(copy, id, 1, 3);
+    proto::ObjectSample s = samples[0];
+    s.player_number = 1;
+    s.state.time = {1000 * kMs, 1};
+    copy.Receive(s);
+    Tick(copy, 1010 * kMs, {c}, 2);
+
+    c.animation = proto::Animation{"Stun_Start", 0.0f, 1.0f};
+    CHECK(All<proto::Damage>(Tick(copy, 1100 * kMs, {c}, 2)).empty());
+    CHECK_FALSE(asked.empty());
+    // Still shown: the owner's play does not cover the copy's own stun.
+    std::vector<CoopObjects::PlayWish> plays;
+    copy.Plays(1110 * kMs, plays);
+    CHECK(plays.empty());
+    c.animation = proto::Animation{"Stun_Loop", 0.0f, 1.0f};
+    CHECK(All<proto::Damage>(Tick(copy, 3500 * kMs, {c}, 2)).empty());
+
+    // Our own nut hit it (its game's hit record names our shot, issue 133) beside their shot copy: ours, so it asks.
+    c.animation = proto::Animation{"Attack", 10.0f, 1.0f};
+    Tick(copy, 6000 * kMs, {c}, 2);
+    c.hit_ours = true;
+    Tick(copy, 6050 * kMs, {c}, 2);
+    c.hit_ours.reset();
+    c.animation = proto::Animation{"Stun_Start", 0.0f, 1.0f};
+    auto damage = All<proto::Damage>(Tick(copy, 6100 * kMs, {c}, 2));
+    REQUIRE(damage.size() == 1);
+    CHECK(damage[0].amount == 0);
+}
+
 TEST_CASE("objects: a boss copy's own stun is told every walk while it plays, never the owner's (row 169)") {
     const std::string dodongo = "Enemy_DungeonBoss_Dodongo";
     Sync owner;
@@ -5188,19 +5902,24 @@ TEST_CASE("objects: a boss's brain and action verbs go with its samples, a new o
     CHECK_FALSE(ps[0].state.bsa);
 }
 
-TEST_CASE("objects: no stun DAMAGE from a plain enemy, our own boss, or when the owner is stunned too") {
+TEST_CASE("objects: no stun DAMAGE from our own enemy, a plain enemy's knock-down, or when the owner is stunned too") {
     const std::string gohma = "Enemy_DungeonBoss_Gohma";
     Seen plain = Enemy(0x300, 0x33, 2, 0.0f, "Enemy_Stalchild");
     plain.animation = proto::Animation{"Walk", 0.0f, 1.0f};
+    Seen mine = Enemy(0x500, 0x55, 2, 0.0f, "Enemy_Stalchild");
+    mine.animation = proto::Animation{"Walk", 0.0f, 1.0f};
     Seen boss = Enemy(0x400, 0x44, 12, 0.0f, gohma);
     boss.animation = proto::Animation{"Walk", 0.0f, 1.0f};
     Sync sync;
-    Tick(sync, 0, {plain, boss}, 2);
+    Tick(sync, 0, {plain, mine, boss}, 2);
     Own(sync, *sync.IdOf(0x300), 1);
+    Own(sync, *sync.IdOf(0x500), 2);  // ours
     Own(sync, *sync.IdOf(0x400), 2);  // ours
-    plain.animation = proto::Animation{"Stun_Lp", 0.0f, 1.0f};
+    // ai-stuns: a plain enemy's 'Down' / 'Fall' are its own moves or a hit's, no stun; only a boss's are.
+    plain.animation = proto::Animation{"Down_Start", 0.0f, 1.0f};
+    mine.animation = proto::Animation{"Stun_Lp", 0.0f, 1.0f};
     boss.animation = proto::Animation{"Stun_Lp", 0.0f, 1.0f};
-    CHECK(All<proto::Damage>(Tick(sync, 100 * kMs, {plain, boss}, 2)).empty());
+    CHECK(All<proto::Damage>(Tick(sync, 100 * kMs, {plain, mine, boss}, 2)).empty());
 
     // A copy whose owner's boss is stunned already: its stun is the owner's.
     Sync owner;
@@ -7481,6 +8200,12 @@ TEST_CASE("sensor claim: no claim without the input, for a walk that missed him,
 TEST_CASE("carry claim: a Cucco our Link lifts is claimed, one its owner carries is not (row 138(8))") {
     CHECK(CoopSensorClaim::Carried("Lifted"));
     CHECK_FALSE(CoopSensorClaim::Carried("Wait"));
+    // Row 304: child Ruto's carry (her AS command and its states).
+    CHECK(CoopSensorClaim::Carried("Act_LiftRest"));
+    CHECK(CoopSensorClaim::Carried("Act_LiftRest_Wait"));
+    CHECK(CoopSensorClaim::Carried("Act_LiftRest_Ed"));
+    CHECK_FALSE(CoopSensorClaim::Carried("Act_LiftRestX"));
+    CHECK_FALSE(CoopSensorClaim::Carried("Crouch"));
     // A Cucco owned by P2. `ours` is our copy's own AS command, `theirs` the owner's in its samples.
     auto run = [](const std::string& ours, const std::string& theirs) {
         Sync sync;
@@ -7499,11 +8224,41 @@ TEST_CASE("carry claim: a Cucco our Link lifts is claimed, one its owner carries
         const bool claimed = sync.AreaClaim(0x200, 1000 * kMs);
         CHECK(claimed == sync.EventPartner(0x200, 1000 * kMs));
         CHECK(claimed == (flags && (*flags & kTargeting) != 0));
+        // Row 306: held here, said so: the server hands it over at once (Session::carry_owner).
+        CHECK(claimed == (flags && (*flags & proto::object_presence::grabbed_here) != 0));
         return claimed;
     };
     CHECK(run("Lifted", "Wait"));         // our Link carries it: ours, the owner's motion waits
     CHECK_FALSE(run("Lifted", "Lifted"));  // the owner carries it: its Lifted on our copy, it stays theirs
     CHECK_FALSE(run("Wait", "Wait"));      // nobody carries it
+}
+
+TEST_CASE("carry claim: child Ruto our Link carries is ours, the owner's Crouch stays off her (row 304, #64)") {
+    // Shared Ruto owned by P2. `ours`: our copy's own AS command; `theirs`: the owner's in its samples.
+    auto run = [](const std::string& ours, const std::string& theirs) {
+        Sync sync;
+        sync.SetPlayer(proto::Vec3{0.0f, 0.0f, 0.0f});
+        Tick(sync, 0, {Acting(0x300, 0x33, 1, 1.0f, "Wait", "Npc_Zora_Ruto_Child_001")});
+        const proto::ObjectId id = *sync.IdOf(0x300);
+        Own(sync, id, 2);
+        std::optional<std::uint8_t> flags;
+        for (std::uint64_t t = 10; t <= 1000; t += 66) {
+            sync.Receive(OwnerSample(id, 2, t * kMs, 1.0f, 1, theirs));
+            for (const auto& p : All<proto::ObjectPresent>(
+                     Tick(sync, t * kMs, {Acting(0x300, 0x33, 1, 1.0f, ours, "Npc_Zora_Ruto_Child_001")}))) {
+                flags = p.objects[0].flags;
+            }
+        }
+        const bool claimed = sync.AreaClaim(0x300, 1000 * kMs);
+        CHECK(claimed == sync.EventPartner(0x300, 1000 * kMs));  // the owner's motion (#64's Crouch) waits
+        CHECK(claimed == (flags && (*flags & kTargeting) != 0));  // the server hands her to us
+        CHECK(claimed == (flags && (*flags & proto::object_presence::grabbed_here) != 0));  // at once (row 306)
+        return claimed;
+    };
+    CHECK(run("Act_LiftRest", "Crouch"));              // #64: we carry her, the owner's Crouch is not put on her
+    CHECK(run("Act_LiftRest", "Wait"));
+    CHECK_FALSE(run("Act_LiftRest", "Act_LiftRest"));  // the owner carries her: she stays theirs
+    CHECK_FALSE(run("Wait", "Crouch"));                // nobody here carries her
 }
 
 TEST_CASE("objects: a Floormaster at life 0 is split, its death is its whole brood's (row 172)") {
@@ -8068,6 +8823,36 @@ TEST_CASE("row 211: a boss's attack goes on while a rally ball of its own flies 
     }
 }
 
+TEST_CASE("rows 177/211: a rally ball our Link sent back is answered by its maker's own AI: which bosses") {
+    // Proof run 20261123-083911: the copy's own 'Parry02_Ready' was played over by the owner's 'Parry', 0 own stuns.
+    // The walk hands the makers of the balls our Link sent back; each boss in Seen that made one gets its own time
+    // (NoteOwnHit, which lets only a copy run its own), once each.
+    using CoopObjects::RallyMakers;
+    using CoopObjects::RallyReturnedTo;
+    const Seen dorf = Enemy(0x100, 0x11, 70, 0.0f, "Enemy_DungeonBoss_Ganondorf");
+    const Seen phantom = Enemy(0x200, 0x12, 70, 0.0f, "Enemy_DungeonBoss_PhantomGanon");
+    const Seen twinrova = Enemy(0x300, 0x13, 70, 0.0f, "Enemy_DungeonBoss_Twinrova");
+    const Seen baba = Enemy(0x400, 0x14, 4, 0.0f, "Enemy_DekuBaba");
+    const std::vector<Seen> seen{dorf, phantom, twinrova, baba, dorf};
+    // Nothing sent back: nobody.
+    CHECK(RallyReturnedTo(seen, RallyMakers({})).empty());
+    // His light ball and his charge ball: Ganondorf (and Phantom Ganon, the ball's other maker in the table), once.
+    for (const char* ball : {"DungeonBossGanondrof_Bullet_LightBall", "DungeonBossGanondrof_Bullet_ChargeLightBall"}) {
+        CAPTURE(ball);
+        CHECK(RallyReturnedTo(seen, RallyMakers({ball, ball})) == std::vector<std::uint64_t>{0x100, 0x200});
+        CHECK(RallyReturnedTo({dorf}, RallyMakers({ball})) == std::vector<std::uint64_t>{0x100});
+    }
+    // Phantom Ganon's own ball (stage 2): only him.
+    CHECK(RallyReturnedTo(seen, RallyMakers({"DungeonBossPhantomGanon_Bullet_LightBall"})) ==
+          std::vector<std::uint64_t>{0x200});
+    // A shot nobody rallies is no rally ball, so never handed in: no own time from it.
+    CHECK(RallyReturnedTo(seen, RallyMakers({"PhantomGanon_Bullet_Thunder", "Octorok_Bullet"})).empty());
+    // An unread actor (address 0) is skipped.
+    CHECK(RallyReturnedTo({Enemy(0, 0x11, 70, 0.0f, "Enemy_DungeonBoss_Ganondorf")},
+                          RallyMakers({"DungeonBossGanondrof_Bullet_LightBall"}))
+              .empty());
+}
+
 TEST_CASE("row 211: the sync holds a boss's attack from the walk's rally balls (no shared object: never in Seen)") {
     // Proof run 20261123-045939: the ball is no shared object, so RallyMakers over Seen never saw it and the hold
     // never came on. The walk hands the makers in (SetRallyMakers) before each Tick.
@@ -8607,4 +9392,495 @@ TEST_CASE("objects: a boss part its boss holds 10 s past the grace is said once,
     Tick(copy, 100 * kMs + 2 * (Sync::kDeadGraceUs + Sync::kHeldSayUs), walk);
     CHECK(said(copy) == 0);  // once
     CHECK(copy.Removes().empty());
+}
+
+TEST_CASE("objects: the sync digest lists shared objects only, by id, with the owner's life for a copy") {
+    Sync sync;
+    Tick(sync, 0, {Enemy(0x100, 0x11, 2), Enemy(0x200, 0x22, 2)});
+    CHECK(sync.DigestEntries().empty());  // no owner news yet: not shared
+    Own(sync, *sync.IdOf(0x100), 1, 3);
+    Own(sync, *sync.IdOf(0x200), 2);
+    Tick(sync, 100 * kMs, {Enemy(0x100, 0x11, 1), Enemy(0x200, 0x22, 2)});
+    const auto entries = sync.DigestEntries();
+    REQUIRE(entries.size() == 2);
+    const auto field = [](const CoopDigest::Entry& e, const std::string& key) {
+        for (const auto& [k, v] : e.fields) {
+            if (k == key) return v;
+        }
+        return std::string("(none)");
+    };
+    CHECK(entries[0].id.value == 0x11);
+    CHECK(field(entries[0], "name") == "Enemy_Stalchild");
+    CHECK(field(entries[0], "owner") == "1");
+    CHECK(field(entries[0], "epoch") == "3");
+    CHECK(field(entries[0], "life") == "1");
+    CHECK(field(entries[0], "dead") == "0");
+    CHECK(field(entries[0], "local.owner_life") == "(none)");  // ours: no owner samples
+    CHECK(entries[1].id.value == 0x22);
+    CHECK(field(entries[1], "owner") == "2");
+    CHECK(field(entries[1], "life") == "2");
+}
+
+TEST_CASE("objects: row 349: a hit replayed on a copy lets its own reaction show, as our own hit does") {
+    using CoopObjects::HoldsOverReplayedHit;
+    CHECK(HoldsOverReplayedHit("Run"));
+    CHECK(HoldsOverReplayedHit("BasicRoll_L"));
+    CHECK_FALSE(HoldsOverReplayedHit(""));               // the owner shows nothing
+    CHECK_FALSE(HoldsOverReplayedHit("Damage_Back"));    // the owner's own reaction: played as usual
+    CHECK_FALSE(HoldsOverReplayedHit("Damage_Single"));
+    CHECK_FALSE(HoldsOverReplayedHit("Down_Start"));
+    CHECK_FALSE(HoldsOverReplayedHit("Stun_Lp"));
+    CHECK_FALSE(HoldsOverReplayedHit("Dead_Fall"));
+
+    // A copy of player 2's Stalchild; its owner hits it (life 2 -> 1) while it still sends 'Run'.
+    Sync copy;
+    copy.SetHurt(true);  // the hit replay (on in the game: CoopObjects' replay_)
+    Seen c = Enemy(0x200, 0x11, 2);
+    c.animation = proto::Animation{"Run", 0.0f, 1.0f};
+    Tick(copy, 0, {c}, 1);
+    const proto::ObjectId id = *copy.IdOf(0x200);
+    Own(copy, id, 2);
+    proto::ObjectSample s;
+    s.player_number = 2;
+    s.id = id;
+    s.state.time = {1000 * kMs, 1};
+    s.state.position = proto::Vec3{0.0f, 0.0f, 0.0f};
+    s.state.animation = proto::Animation{"Run", 10.0f, 1.0f};
+    s.state.life = proto::ObjectLife{1, 2};
+    copy.Receive(s);
+    auto step = Tick(copy, 1010 * kMs, {c}, 1);
+    REQUIRE(step.writes.size() == 1);
+    CHECK(step.writes[0].hurt == 1);  // the replayed hit (its own game plays the reaction)
+    // Its own game plays 'Damage_Single' now: the owner's 'Run' from before the hit is not put over it.
+    c.animation = proto::Animation{"Damage_Single", 1.0f, 1.0f};
+    Tick(copy, 1030 * kMs, {c}, 1);
+    std::vector<CoopObjects::PlayWish> plays;
+    copy.Plays(1040 * kMs, plays);
+    CHECK(plays.empty());
+    // The owner's own reaction comes: played as usual.
+    s.state.time = {1100 * kMs, 1};
+    s.state.animation = proto::Animation{"Damage_Back", 0.0f, 1.0f};
+    copy.Receive(s);
+    Tick(copy, 1110 * kMs, {c}, 1);
+    plays.clear();
+    copy.Plays(1120 * kMs, plays);
+    REQUIRE(plays.size() == 1);
+    CHECK(plays[0].name == "Damage_Back");
+    // After the hold the owner's 'Run' is played again.
+    s.state.time = {1900 * kMs, 1};
+    s.state.animation = proto::Animation{"Run", 0.0f, 1.0f};
+    copy.Receive(s);
+    Tick(copy, 1910 * kMs, {c}, 1);
+    plays.clear();
+    copy.Plays(1920 * kMs, plays);
+    REQUIRE(plays.size() == 1);
+    CHECK(plays[0].name == "Run");
+
+    // A second Stalchild whose owner's sample already shows its reaction: nothing held, the owner's plays.
+    Sync other;
+    other.SetHurt(true);
+    Seen d = Enemy(0x300, 0x12, 2);
+    Tick(other, 0, {d}, 1);
+    const proto::ObjectId id2 = *other.IdOf(0x300);
+    Own(other, id2, 2);
+    proto::ObjectSample t = s;
+    t.id = id2;
+    t.state.time = {1000 * kMs, 1};
+    t.state.animation = proto::Animation{"Damage_Front", 0.0f, 1.0f};
+    t.state.life = proto::ObjectLife{1, 2};
+    other.Receive(t);
+    REQUIRE(Tick(other, 1010 * kMs, {d}, 1).writes.size() == 1);
+    plays.clear();
+    other.Plays(1020 * kMs, plays);
+    REQUIRE(plays.size() == 1);
+    CHECK(plays[0].name == "Damage_Front");
+}
+
+TEST_CASE("objects: an enemy a game makes during play is shared, made in every game, never twice (row 348)") {
+    using CoopObjects::IsRunTimeSpawn;
+    CHECK(IsRunTimeSpawn("Enemy_Wolfos"));
+    CHECK(IsRunTimeSpawn("Enemy_Keese"));
+    CHECK(IsRunTimeSpawn("Enemy_Peahat_Larva"));        // summoned by the Peahat in a fight
+    CHECK_FALSE(IsRunTimeSpawn("Enemy_Gohma_Larva"));   // the hatch rules (gohma-larva, boss-larva-0116)
+    CHECK_FALSE(IsRunTimeSpawn("Enemy_Stalchild"));     // rolled: its own rule
+    CHECK_FALSE(IsRunTimeSpawn("Enemy_Poe"));
+    CHECK_FALSE(IsRunTimeSpawn("Enemy_Gohma_Egg"));
+    CHECK_FALSE(IsRunTimeSpawn("Enemy_Floormaster_Little"));
+    CHECK_FALSE(IsRunTimeSpawn("Enemy_BabyDodongo"));   // a boss minion: MinionMaker
+    CHECK_FALSE(IsRunTimeSpawn("Enemy_DungeonBoss_Gohma"));
+    CHECK_FALSE(IsRunTimeSpawn("Enemy_DungeonBoss_Morpha_Tentacle"));
+    CHECK_FALSE(IsRunTimeSpawn("Enemy_MiddleBoss_DarkLink"));
+    CHECK_FALSE(IsRunTimeSpawn("Enemy_Dodongo_Attention"));  // a part made with its root
+    CHECK_FALSE(IsRunTimeSpawn("Enemy_Wolfos_Dictionary"));
+    CHECK_FALSE(IsRunTimeSpawn("Enemy_Skulltula_Gold"));
+    CHECK_FALSE(IsRunTimeSpawn("Obj_Pot"));
+
+    const std::string wolfos = "Enemy_Wolfos";
+    const Seen placed = Enemy(0x10, 0x77, 2, 50.0f, wolfos);
+
+    // A (player 1): a hashless one there as the scene loads keeps its order id; one made later is shared.
+    Sync a;
+    CHECK(All<proto::ObjectSpawn>(Tick(a, 0, {placed, Enemy(0x20, ~0ULL, 2, 60.0f, wolfos)}, 1)).empty());
+    CHECK(a.IdOf(0x20)->kind == proto::ObjectKind::placed);
+    const Seen made_a = Enemy(0x100, ~0ULL, 2, 5.0f, wolfos);
+    const auto from_a = All<proto::ObjectSpawn>(Tick(a, 5000 * kMs, {placed, made_a}, 1));
+    REQUIRE(from_a.size() == 1);
+    CHECK(from_a[0].id.kind == proto::ObjectKind::made);
+    CHECK(from_a[0].id.maker == 1);
+    CHECK(from_a[0].actor == wolfos);
+    CHECK(a.OwnerOf(from_a[0].id) == 1);
+    CHECK(a.Removes().empty());
+    // No life: a helper actor, not shared as a spawn.
+    Seen helper = Enemy(0x180, ~0ULL, 0, 9.0f, "Enemy_Wolfos_Helper");
+    helper.life.reset();
+    CHECK(All<proto::ObjectSpawn>(Tick(a, 5100 * kMs, {placed, made_a, helper}, 1)).empty());
+
+    // B (player 2) never made it: it is made here, A's to own.
+    Sync b;
+    Tick(b, 0, {placed}, 2);
+    b.Receive(from_a[0]);
+    Tick(b, 5100 * kMs, {placed}, 2);
+    const auto creates = b.Creates();
+    REQUIRE(creates.size() == 1);
+    CHECK(creates[0].name == wolfos);
+    CHECK(b.OwnerOf(from_a[0].id) == 1);
+    // B's own game then makes the same one there too: waited for (it may be A's copy being bound), then deleted.
+    const Seen own_b = Enemy(0x500, ~0ULL, 2, 6.0f, wolfos);
+    CHECK(All<proto::ObjectSpawn>(Tick(b, 5200 * kMs, {placed, own_b}, 2)).empty());
+    CHECK(All<proto::ObjectSpawn>(Tick(b, 8300 * kMs, {placed, own_b}, 2)).empty());
+    CHECK(b.Removes() == std::vector<std::uint64_t>{0x500});
+    // A second one of B's own near: A's one spawn stood for one only, so this one is B's to share.
+    const auto second = All<proto::ObjectSpawn>(Tick(b, 8400 * kMs, {placed, own_b, Enemy(0x510, ~0ULL, 2, 7.0f, wolfos)}, 2));
+    REQUIRE(second.size() == 1);
+    CHECK(second[0].id.maker == 2);
+    // Far from A's spawn: B's own, shared.
+    const auto far = All<proto::ObjectSpawn>(
+        Tick(b, 8500 * kMs, {placed, own_b, Enemy(0x510, ~0ULL, 2, 7.0f, wolfos), Enemy(0x520, ~0ULL, 2, 200.0f, wolfos)}, 2));
+    REQUIRE(far.size() == 1);
+    CHECK(far[0].id.maker == 2);
+
+    // Review c123-28: B walks over 30 s later and its own spawner makes the same one there, while A's (made here,
+    // walked off 25 m chasing) still fights: A's stands for it, ours goes, nothing new is shared.
+    Sync e;  // player 2
+    Tick(e, 0, {placed}, 2);
+    e.Receive(from_a[0]);
+    Tick(e, 5100 * kMs, {placed}, 2);
+    REQUIRE(e.Creates().size() == 1);
+    proto::ObjectSample moved;
+    moved.player_number = 1;
+    moved.id = from_a[0].id;
+    moved.state.time = {20000 * kMs, 0};
+    moved.state.position = proto::Vec3{30.0f, 0.0f, 0.0f};
+    e.Receive(moved);
+    Tick(e, 20000 * kMs, {placed}, 2);
+    const Seen own_late = Enemy(0x700, ~0ULL, 2, 5.0f, wolfos);
+    CHECK(All<proto::ObjectSpawn>(Tick(e, 35000 * kMs, {placed, own_late}, 2)).empty());
+    CHECK(e.Removes() == std::vector<std::uint64_t>{0x700});
+    CHECK_FALSE(e.IdOf(0x700));
+    // Review c123-28 nit: it left the walk (deleted); a later one of ours that the game puts at the same address is
+    // a new enemy: shared, not deleted (A's spawn stood for one only).
+    Tick(e, 35100 * kMs, {placed}, 2);
+    const auto reused = All<proto::ObjectSpawn>(Tick(e, 60000 * kMs, {placed, Enemy(0x700, ~0ULL, 2, 5.0f, wolfos)}, 2));
+    REQUIRE(reused.size() == 1);
+    CHECK(reused[0].id.maker == 2);
+    CHECK(e.Removes().empty());
+
+    // Both games make it at once and each shares its own: the lower number's is the one.
+    Sync c;  // player 2
+    Tick(c, 0, {placed}, 2);
+    const auto from_c = All<proto::ObjectSpawn>(Tick(c, 5000 * kMs, {placed, Enemy(0x300, ~0ULL, 2, 5.5f, wolfos)}, 2));
+    REQUIRE(from_c.size() == 1);
+    CHECK(from_c[0].id.maker == 2);
+    a.Receive(from_c[0]);
+    const Step a_after = Tick(a, 5300 * kMs, {placed, made_a}, 1);
+    CHECK(All<proto::ObjectRemove>(a_after).empty());  // A keeps its own
+    CHECK(a.Creates().empty());                          // and makes none of player 2's
+    c.Receive(from_a[0]);
+    const Step c_after = Tick(c, 5300 * kMs, {placed, Enemy(0x300, ~0ULL, 2, 5.5f, wolfos)}, 2);
+    const auto gone = All<proto::ObjectRemove>(c_after);
+    REQUIRE(gone.size() == 1);
+    CHECK(gone[0].reason == proto::RemoveReason::gone);
+    CHECK(gone[0].id == from_c[0].id);
+    CHECK(c.Creates().size() == 1);  // A's
+    Tick(c, 8400 * kMs, {placed, Enemy(0x300, ~0ULL, 2, 5.5f, wolfos)}, 2);
+    CHECK(c.Removes() == std::vector<std::uint64_t>{0x300});
+}
+
+TEST_CASE("objects: a boss sample with no shots clears the copy's owner shots (Twinrova hand-over)") {
+    const std::string twinrova = "Enemy_DungeonBoss_Twinrova";
+    Sync owner;
+    Seen e = Enemy(0x100, 0x11, 12, 0.0f, twinrova);
+    e.bsa = proto::BossBsa{1, 2, std::nullopt, {}};
+    e.shots = proto::BossShots{1, {{1, "Twinrova_Bullet_FireBullet", {1.0f, 2.0f, 3.0f}}}};
+    Tick(owner, 0, {e});
+    const proto::ObjectId id = *owner.IdOf(0x100);
+    Own(owner, id, 1, 4);
+    auto samples = All<proto::ObjectSample>(Tick(owner, 10 * kMs, {e}));
+    REQUIRE(samples.size() == 1);
+    REQUIRE(samples[0].state.shots);
+    // The owner's empty tail goes out too.
+    e.shots = proto::BossShots{1, {}};
+    e.bsa = proto::BossBsa{2, 3, std::nullopt, {}};
+    auto tail = All<proto::ObjectSample>(Tick(owner, 200 * kMs, {e}));
+    REQUIRE(tail.size() == 1);
+    REQUIRE(tail[0].state.shots);
+    CHECK(tail[0].state.shots->recent.empty());
+
+    Sync copy;
+    Seen c = Enemy(0x200, 0x11, 12, 0.0f, twinrova);
+    Tick(copy, 0, {c}, 2);
+    Own(copy, id, 1, 4);
+    proto::ObjectSample s = samples[0];
+    s.player_number = 1;
+    s.state.time = {1000 * kMs, 1};
+    copy.Receive(s);
+    Tick(copy, 1010 * kMs, {c}, 2);
+    auto in = copy.BossShotsIn();
+    REQUIRE(in.size() == 1);
+    CHECK(in[0].second.recent.size() == 1);
+    // The tail was missed: the next sample has no shots at all. None is awake there now.
+    s.state.shots.reset();
+    s.state.time = {1100 * kMs, 1};
+    copy.Receive(s);
+    Tick(copy, 1110 * kMs, {c}, 2);
+    in = copy.BossShotsIn();
+    REQUIRE(in.size() == 1);
+    CHECK(in[0].second.recent.empty());
+}
+
+TEST_CASE("objects: a late boss sample does not bring back older shots or orders (Twinrova hand-over)") {
+    const std::string twinrova = "Enemy_DungeonBoss_Twinrova";
+    Sync owner;
+    Seen e = Enemy(0x100, 0x11, 12, 0.0f, twinrova);
+    e.bsa = proto::BossBsa{1, 2, std::nullopt, {}};
+    Tick(owner, 0, {e});
+    const proto::ObjectId id = *owner.IdOf(0x100);
+    Own(owner, id, 1, 4);
+    const auto samples = All<proto::ObjectSample>(Tick(owner, 10 * kMs, {e}));
+    REQUIRE(samples.size() == 1);
+
+    Sync copy;
+    Seen c = Enemy(0x200, 0x11, 12, 0.0f, twinrova);
+    Tick(copy, 0, {c}, 2);
+    std::uint64_t now = 1000;
+    const auto next = [&] {
+        now += 10;
+        Tick(copy, now * kMs, {c}, 2);
+    };
+    const auto own = [&](std::uint8_t player, std::uint16_t epoch) {
+        Own(copy, id, player, epoch);
+        next();
+    };
+    own(1, 4);
+    CHECK(copy.EpochOf(0x200) == 4);
+    CHECK(copy.EpochOf(0x999) == 0);
+    proto::ObjectSample s = samples[0];
+    s.player_number = 1;
+    const auto take = [&](std::uint64_t sent_ms) {
+        s.state.time = {sent_ms * kMs, 1};
+        copy.Receive(s);
+        next();
+    };
+    const auto shots = [&] { return copy.BossShotsIn().at(0).second; };
+    const proto::BossShots one{1, {{1, "Twinrova_Bullet_FireBullet", {1.0f, 2.0f, 3.0f}}}};
+    const proto::BossShots two{2, {{2, "Twinrova_Bullet_FireBullet", {1.0f, 2.0f, 3.0f}}}};
+    const auto owner_life = [&] {
+        for (const auto& entry : copy.DigestEntries()) {
+            for (const auto& [name, value] : entry.fields) {
+                if (name == "local.owner_life") {
+                    return value;
+                }
+            }
+        }
+        return std::string("(none)");
+    };
+    const auto board = [](std::int32_t v) { return proto::KeyedValues{true, {{0, 9, v}}}; };
+    const proto::BossBsa bsa2{2, 5, std::nullopt, {}}, bsa1{1, 2, std::nullopt, {}};
+    s.state.bsa = bsa2;
+    s.state.brain = board(22);
+    s.state.life = proto::ObjectLife{4, 12};
+    s.state.shots = two;
+    s.state.orders = proto::BossOrders{2, {{2, 7, {}}}};
+    take(1100);
+    REQUIRE(copy.BossVerbsIn().size() == 1);
+    CHECK(owner_life() == "4");
+    REQUIRE(copy.BrainStateIn().size() == 1);
+    // The sample before it comes after it: with its shots, and with none.
+    s.state.bsa = bsa1;
+    s.state.variants = proto::BossVariants{};
+    s.state.brain = board(11);
+    s.state.life = proto::ObjectLife{9, 12};
+    s.state.shots = one;
+    s.state.orders = proto::BossOrders{1, {{1, 7, {}}}};
+    take(1050);
+    CHECK(shots() == two);
+    CHECK(copy.BossVerbsIn()[0].second == bsa2);
+    CHECK_FALSE(copy.BossVariantsIn(0x200));
+    CHECK(copy.BrainStateIn()[0].second == board(22));
+    CHECK(owner_life() == "4");
+    REQUIRE(copy.BossOrdersIn().size() == 1);
+    CHECK(copy.BossOrdersIn()[0].second.seq == 2);
+    s.state.shots.reset();
+    s.state.orders.reset();
+    take(1060);
+    CHECK(shots() == two);
+    // The same time again (a sample that came twice) and a newer one are taken.
+    s.state.shots = two;
+    take(1100);
+    CHECK(shots() == two);
+    s.state.shots = proto::BossShots{2, {}};
+    take(1150);
+    CHECK(shots().recent.empty());
+    // A late list does not fill the empty one.
+    s.state.shots = two;
+    take(1140);
+    CHECK(shots().recent.empty());
+    // The owner's clock set back: far behind is no late packet.
+    s.state.shots = one;
+    take(150);
+    CHECK(shots().recent.empty());  // (1 s behind: late)
+    now += 10000;
+    s.state.shots = two;
+    take(9000);
+    s.state.shots = one;
+    take(2000);
+    CHECK(shots() == one);
+    s.state.shots = two;
+    take(2010);
+    CHECK(shots() == two);
+    // Another ownership: the old one's shots are not the new one's, and its clock may be behind.
+    own(3, 5);
+    CHECK(copy.BossShotsIn().empty());
+    s.player_number = 3;
+    s.epoch = 5;
+    s.state.shots = one;
+    take(900);
+    CHECK(shots() == one);
+    // The same player's next ownership (a change away and back that this game saw as one): not the one before's.
+    own(3, 7);
+    CHECK(copy.BossShotsIn().empty());
+    CHECK(copy.EpochOf(0x200) == 7);
+    s.state.shots = two;
+    take(950);  // (the old ownership's sample: not taken)
+    CHECK(copy.BossShotsIn().empty());
+    s.epoch = 7;
+    take(960);
+    CHECK(shots() == two);
+}
+
+// sweep-fix-b2 (owner rc0130 log B, Kakariko): the game takes a far actor (a cucco in its far stand-in,
+// 'Wait_ModelOnlyLOD') off the list the walk reads for seconds at a time, alive at the same address. While our
+// game still holds it (the hook's read, SetAwayHeld) it keeps its owner and its listing past kAwayKeepUs: no
+// "gone ... left", so the server does not hand it to the other game and back.
+TEST_CASE("objects: delete events: an away actor our game still holds keeps its owner past kAwayKeepUs") {
+    const std::string cucco = "Animal_Cucco_CatchCucco";
+    Sync sync;
+    sync.SetDeleteEvents(true);
+    sync.SetPlayer(proto::Vec3{0.0f, 0.0f, 0.0f});
+    Tick(sync, 0, {Enemy(0x100, 0x11, 100, 30.0f, cucco)}, 2);
+    const proto::ObjectId id = *sync.IdOf(0x100);
+    Own(sync, id, 2);
+    Tick(sync, 10 * kMs, {Enemy(0x100, 0x11, 100, 30.0f, cucco)}, 2);
+    REQUIRE(sync.OwnerAt(0x100) == 2);
+
+    // Off the walk for 3 s, held by our game the whole time.
+    Tick(sync, 40 * kMs, {}, 2);
+    Tick(sync, 80 * kMs, {}, 2);
+    REQUIRE(sync.AwayCount() == 1);
+    const auto reads = sync.AwayToRead();
+    REQUIRE(reads.size() == 1);
+    CHECK(reads[0].address == 0x100);
+    CHECK(reads[0].name == cucco);
+    CHECK(reads[0].id == 0x11);
+    bool said = false;
+    for (std::uint64_t t = 200; t <= 3'200; t += 200) {
+        sync.SetAwayHeld({{0x100, 6}});
+        Tick(sync, t * kMs, {}, 2);
+        for (const auto& n : sync.TakeNotes()) {
+            CHECK(n.find("gone " + cucco) == std::string::npos);
+            said = said || n.find("away " + cucco + ": off our walk, our game still has it (state 6)") == 0;
+        }
+    }
+    CHECK(said);
+    CHECK(sync.AwayCount() == 1);
+    CHECK(sync.StillOursCount() == 0);
+
+    // Back on the walk: the same id and owner: 0 owner changes.
+    sync.SetAwayHeld({});
+    Tick(sync, 3'300 * kMs, {Enemy(0x100, 0x11, 100, 30.0f, cucco)}, 2);
+    CHECK(sync.AwayCount() == 0);
+    CHECK(*sync.IdOf(0x100) == id);
+    CHECK(sync.OwnerAt(0x100) == 2);
+
+    // Off again and no longer held (the read finds another actor there): gone kAwayKeepUs after, as before.
+    Tick(sync, 3'340 * kMs, {}, 2);
+    Tick(sync, 3'380 * kMs, {}, 2);
+    REQUIRE(sync.AwayCount() == 1);
+    Tick(sync, 3'380 * kMs + Sync::kAwayKeepUs, {}, 2);
+    CHECK(sync.AwayCount() == 0);
+    CHECK(sync.StillOursCount() == 1);
+}
+
+TEST_CASE("objects: delete events: a held away actor of ours is let go when another player is nearer to it") {
+    const std::string cucco = "Animal_Cucco_CatchCucco";
+    Sync sync;
+    sync.SetDeleteEvents(true);
+    sync.SetPlayer(proto::Vec3{0.0f, 0.0f, 0.0f});
+    Tick(sync, 0, {Enemy(0x100, 0x11, 100, 30.0f, cucco)}, 2);
+    const proto::ObjectId id = *sync.IdOf(0x100);
+    Own(sync, id, 2);
+    Tick(sync, 10 * kMs, {Enemy(0x100, 0x11, 100, 30.0f, cucco)}, 2);
+    Tick(sync, 40 * kMs, {}, 2);
+    Tick(sync, 80 * kMs, {}, 2);
+    REQUIRE(sync.AwayCount() == 1);
+    // Player 1 stands 5 m from it, we 30 m: their game runs it, ours only its far stand-in.
+    proto::PlayerSample p = Where(1, kScene, 100 * kMs);
+    p.position = proto::Vec3{25.0f, 0.0f, 0.0f};
+    sync.Receive(p);
+    for (std::uint64_t t = 200; t <= 2'400; t += 200) {
+        p.time = {t * kMs, 1};
+        sync.Receive(p);
+        sync.SetAwayHeld({{0x100, 6}});
+        Tick(sync, t * kMs, {}, 2);
+    }
+    CHECK(sync.AwayCount() == 0);
+    CHECK(sync.StillOursCount() == 1);  // left (the server gives it to player 1), still in our game
+
+    // An away actor held but owned by player 1 (player 1 nearer): kept listed, not dropped.
+    Tick(sync, 2'500 * kMs, {Enemy(0x100, 0x11, 100, 30.0f, cucco)}, 2);
+    Own(sync, id, 1, 1);
+    Tick(sync, 2'510 * kMs, {Enemy(0x100, 0x11, 100, 30.0f, cucco)}, 2);
+    Tick(sync, 2'540 * kMs, {}, 2);
+    Tick(sync, 2'580 * kMs, {}, 2);
+    REQUIRE(sync.AwayCount() == 1);
+    for (std::uint64_t t = 2'600; t <= 5'000; t += 200) {
+        p.time = {t * kMs, 1};
+        sync.Receive(p);
+        sync.SetAwayHeld({{0x100, 6}});
+        Tick(sync, t * kMs, {}, 2);
+    }
+    CHECK(sync.AwayCount() == 1);
+}
+
+TEST_CASE("objects: delete events: a held away actor still ends at its delete request and at a scene change") {
+    const std::string npc = "Npc_Hylia_049_Child";
+    Sync sync;
+    sync.SetDeleteEvents(true);
+    Tick(sync, 0, {Enemy(0x100, 0x11, 100, 0.0f, npc), Enemy(0x200, 0x22, 100, 5.0f, npc)});
+    Own(sync, *sync.IdOf(0x100), 1);
+    Own(sync, *sync.IdOf(0x200), 1);
+    Tick(sync, 10 * kMs, {Enemy(0x100, 0x11, 100, 0.0f, npc), Enemy(0x200, 0x22, 100, 5.0f, npc)});
+    Tick(sync, 40 * kMs, {});
+    Tick(sync, 80 * kMs, {});
+    REQUIRE(sync.AwayCount() == 2);
+    sync.SetAwayHeld({{0x100, 6}, {0x200, 4}});
+    sync.GameDeleted(0x100, 90 * kMs);
+    Tick(sync, 100 * kMs, {});
+    CHECK(sync.AwayCount() == 1);
+    sync.SetAwayHeld({{0x200, 4}});
+    Tick(sync, 200 * kMs, {}, 1, "KakarikoVillage_Child");
+    CHECK(sync.AwayCount() == 0);
+    sync.SetAwayHeld({{0x200, 4}});  // an old scene's read: nothing away to keep
+    Tick(sync, 300 * kMs, {}, 1, "KakarikoVillage_Child");
+    CHECK(sync.AwayCount() == 0);
 }

@@ -196,10 +196,37 @@ void Game::See(const Facts& facts) {
     facts_ = facts;
     const std::vector<Pad> pads = deps_.pads ? deps_.pads() : std::vector<Pad>{};
     for (int k = 1; k <= CoopLocalInput::kMostExtra; k++) Follow(k, pads);
-    if (deps_.write && facts.game) {
+    {
+        std::lock_guard lock(split_mutex_);
+        if (split_pending_) {
+            split_views_ = split_pending_->first;
+            others_.Use(std::move(split_pending_->second));
+            split_pending_.reset();
+        }
+    }
+    // Split screen with a layer per player: split always (the title and loads too), so no extra layer ever draws over
+    // player 1's whole picture.
+    if (deps_.write && (facts.game || others_.Any())) {
         CoopLocalView::Want want = want_;
         if (CoopLocalLayout::ValidCount(forced_views_) && forced_views_ >= 2) want.players = forced_views_;
+        if (others_.Any()) want.players = split_views_;
         views_.Step(want);
+        if (others_.Any() && views_.Whole()) {
+            std::vector<std::optional<CoopLocalView::Body>> bodies;
+            for (std::size_t i = 0; i < others_.Count(); i++) {
+                const int k = static_cast<int>(i) + 1;
+                const std::uint64_t actor =
+                    k <= CoopLocalInput::kMostExtra && extra_[Index(k)].wanted && facts.game ? ActorOf(k) : 0;
+                CoopLocalView::Body b;
+                namespace pa = CoopPuppet::addr;
+                if (actor && deps_.read(actor + pa::kActorPosition, b.at.data(), sizeof b.at) &&
+                    deps_.read(actor + pa::kActorRotation, b.rotation.data(), sizeof b.rotation))
+                    bodies.push_back(b);
+                else
+                    bodies.push_back(std::nullopt);
+            }
+            others_.Step(split_views_, want.split, *views_.Whole(), bodies);
+        }
     }
     // A scene change deletes and makes the Players again: the wraps follow the new actor.
     for (int k = 1; k <= CoopLocalInput::kMostExtra; k++)
@@ -289,12 +316,64 @@ struct Installation {
 std::unique_ptr<Installation> g_installation;
 std::atomic<Game*> g_game{nullptr};
 int g_auto_slot = -1;   // (calc thread, after Install)
+int g_split_players = 0;   // (SplitStart: until local co-op has started)
+int g_split_tries = 0;
+std::mutex g_split_early_mutex;   // (UseSplit before Install)
+std::optional<std::pair<int, std::vector<std::uint64_t>>> g_split_early;
+}  // namespace
+
+std::vector<CoopLocal::Seat> SplitSeats(int players, const std::vector<CoopLocal::Device>& devices) {
+    std::vector<int> pads;
+    for (const CoopLocal::Device& d : devices)
+        if (!d.keyboard) pads.push_back(d.slot);
+    if (players < 2 || pads.empty()) return {};
+    // One controller for every player: the first stays with player 1 (in its merged pad, with the keyboard).
+    const std::size_t skip = pads.size() >= static_cast<std::size_t>(players) ? 1 : 0;
+    std::vector<CoopLocal::Seat> seats{{kKeyboardSlot, "", std::nullopt}};
+    for (std::size_t i = skip; i < pads.size() && seats.size() < static_cast<std::size_t>(players); i++)
+        seats.push_back({pads[i], "", std::nullopt});
+    return seats;
+}
+
+void Game::UseSplit(int views, std::vector<std::uint64_t> layers) {
+    std::lock_guard lock(split_mutex_);
+    split_pending_ = std::make_pair(views, std::move(layers));
+}
+
+namespace {
+// The calc thread, each frame after Install while a split start is asked for.
+void SplitStartStep(Installation& in) {
+    // (only once the game's scene has a view per player: with one view the kit plays in windows instead)
+    if (g_split_players < 2 || in.game.SplitViews() < 2 || !in.game.InPlay()) return;
+    if (in.core.Get().state != CoopLocal::State::Off) {   // (started, here or from the menu)
+        g_split_players = 0;
+        return;
+    }
+    if (g_split_tries++ % 60 != 0) return;   // (once a second)
+    const std::vector<CoopLocal::Seat> seats = SplitSeats(g_split_players, in.game.Devices());
+    if (seats.empty()) {
+        if (g_split_tries == 1) in.game.Note("split screen: waiting for a controller for player 2");
+        return;
+    }
+    CoopLocal::Config config;
+    config.seats = seats;
+    const CoopLocal::Why why = in.core.Start(config);
+    if (why == CoopLocal::Why::Ok || g_split_tries <= 1 || g_split_tries % 3600 == 1)
+        in.game.Note("split screen: start with " + std::to_string(seats.size()) + " players: " +
+                     std::string(CoopLocal::Text(why)));
+    if (why == CoopLocal::Why::Ok) g_split_players = 0;
+}
 }  // namespace
 
 void Install(Deps deps) {
     if (g_installation) return;   // once, at module start
     g_installation = std::make_unique<Installation>(std::move(deps));
     g_game.store(&g_installation->game);
+    {
+        std::lock_guard lock(g_split_early_mutex);
+        if (g_split_early) g_installation->game.UseSplit(g_split_early->first, std::move(g_split_early->second));
+        g_split_early.reset();
+    }
     CoopLocal::Install(&g_installation->core);
 }
 
@@ -311,6 +390,7 @@ void Frame(const Facts& facts) {
                                   std::string(CoopLocal::Text(why)));
         g_auto_slot = -1;
     }
+    SplitStartStep(*g_installation);
     g_installation->core.Frame();
 }
 
@@ -323,6 +403,12 @@ int Wrap(std::uint32_t id, int phase, std::uint64_t* x) {
     return game ? game->Wrap(id, phase, x) : 0;
 }
 
+int PadOf(std::uint64_t actor) {
+    Game* game = Installed();
+    const int player = game ? game->Players().Of(actor) : 0;
+    return player > 0 ? static_cast<int>(CoopLocalInput::ControllerFor(player)) : 0;
+}
+
 void AutoStart(int slot) { g_auto_slot = slot; }
 
 std::optional<CoopPuppet::Vec3> FirstLink() {
@@ -332,6 +418,14 @@ std::optional<CoopPuppet::Vec3> FirstLink() {
 
 void ForceViews(int players) {
     if (Game* game = Installed()) game->ForceViews(players);
+}
+
+void SplitStart(int players) { g_split_players = players >= 2 && players <= CoopLocal::kMostPlayers ? players : 0; }
+
+void UseSplit(int views, std::vector<std::uint64_t> layers) {
+    std::lock_guard lock(g_split_early_mutex);
+    if (Game* game = Installed()) return game->UseSplit(views, std::move(layers));
+    g_split_early = std::make_pair(views, std::move(layers));   // (Install hands it over)
 }
 
 std::vector<SeatNow> Seats() {

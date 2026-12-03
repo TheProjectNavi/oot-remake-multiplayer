@@ -16,15 +16,72 @@
 // Plain logic: tested in tests/lichii/pivot_test.cpp; coop_objects.cpp reads the floor and drives it.
 #pragma once
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string_view>
+#include <vector>
 
 namespace CoopPivot {
 
 inline constexpr std::string_view kActor = "Obj_ForestTemple_PivotedFloor_A_01";
 inline constexpr std::string_view kFlag = "ForestTemple_SageOfForest_PivotedFloor_A_01";
 inline constexpr std::uint32_t kFlagHash = 0x4037fff8;
+// Row 362: the floor's grab (its ForceControl input) is fed by OR(the basement step switch's focus camera, this saved
+// flag) in Logic/ForestTemple_Level_Room_17_Prefab_60db; coop_dungeon.cpp shares the flag.
+inline constexpr std::string_view kSwitchFlag = "ForestTemple_Room17_Switch_On_01";
+inline constexpr std::uint32_t kSwitchFlagHash = 0x985d21fd;
+inline constexpr std::string_view kGrabInput = "ForceControl";
+
+// Row 362, read from the floor's AI (AI/Obj_ForestTemple_PivotedFloor_A_01.root.ainb, in its pack) and the shared
+// AI/Capstan.module.ainb (AI.Global pack):
+// - ForceControl and Burn only light the floor's torches (ForceControl and Burn: OneShotChemicalRequestIgnite;
+//   ForceControl off: put out). They do not gate the grab.
+// - The grab prompt is the Capstan module's attention: on while the module input IsSendAttention is on (the floor
+//   passes 1) and its blackboard s32 CurrentRotateState is 0; off while it is 1 or 2 (a push turning it). The grab
+//   itself (its saddle) is off while the floor's blackboard bool CanRidden is 0 (GrabObjectRidableChange...module).
+// - A push counts from the blackboard s32 CurrentDirIndex: QueryObjCapstanCalcNextMoveAngle(CurrentDirIndex, the
+//   hinge's angle) gives its TargetIndex; at its end the AI puts CurrentDirIndex and MovedDirIndex to it, snaps the
+//   body to that direction's matrix (QueryCapstanCalcTargetDirIndexMtx) and the floor writes its DirIndex to kFlag.
+//   CurrentDirIndex is set from kFlag only when the floor is made. So after a turn we drove, the floor's AI still
+//   counted from its old direction: our player's next push snapped the floor to old +-1 (a jump) and wrote that
+//   wrong direction to every game. The Mover now sets both keys, with the game's own setter, when our turn ends.
+inline constexpr std::array<std::string_view, 2> kDirKeys{"CurrentDirIndex", "MovedDirIndex"};
+inline constexpr std::string_view kRotateStateKey = "CurrentRotateState";
+inline constexpr std::string_view kCanRiddenKey = "CanRidden";
+inline constexpr int kPushPerLap = 8;  // CapstanParam PushPerLap
+
+// `dir` as the floor's AI keeps it: 0..7.
+int DirOf(int dir);
+
+// Row 362, the receiver's side. The bars' two attention clients (Obj_ForestTemple_PivotedFloor_A_01_Grab_01/_02) send
+// ActionType Grab (murmur3 0x7527438e) with only an AreaFan and an AreaBox check (murmur3 0xaae56150, 0xaac1cced),
+// 15 m: nothing co-op touches. The player's A press (its do action, coop_dbno_body.h kWorkDoAction) is the ActionType
+// the receiver's pick takes: the first valid target of category 0 of its sorted list (patch 0051's note), so another
+// target sorted first (a Talk, a Lift or LockOn copy of another player) takes A from the bars with the floor's own
+// gate open. The enum, as its names follow in main ("None", "Talk", ..., "Crawl", "Grab", ...): Crawl 14 is the value
+// issue 337 proved in a game, so Grab is 15.
+inline constexpr std::int64_t kActionGrab = 15;
+// The enum's name of an ActionType ("?" past the names read from main).
+std::string_view ActionName(std::int64_t type);
+// Beside the bars: the do action (-1: not read) when a Grab target is in our Link's attention list `types` (each
+// entry's ActionType, -1 not valid); kNoGrabNear when none is (not at a bar, or the bars' attention is off).
+inline constexpr int kNoGrabNear = -2;
+int GrabPick(const std::vector<std::int64_t>& types, std::optional<std::uint32_t> action);
+
+// One key of an actor's blackboard (coop_brain_state.h addr: the game's layout): its name's slot (what the game's
+// setter takes as x1) and its value's address.
+struct BoardKey {
+    std::uint64_t name_slot = 0;
+    std::uint64_t value_at = 0;
+};
+using ReadFn = std::function<bool(std::uint64_t address, void* out, std::size_t size)>;
+// The actor's blackboard, [[[actor + 0x270]] + 0x10]; 0 when none (0 or -1).
+std::uint64_t BlackboardOf(const ReadFn& read, std::uint64_t actor);
+// The key `name` in its s32 group (is_s32) or its bool group; none when not there or a read fails.
+std::optional<BoardKey> FindKey(const ReadFn& read, std::uint64_t blackboard, std::string_view name, bool is_s32);
 
 inline constexpr float kStepDeg = 45.0f;             // yaw = 45 x direction (st-pivot3: a push to yaw -45, flag 7)
 inline constexpr std::uint64_t kStepMs = 1400;        // one push's turn

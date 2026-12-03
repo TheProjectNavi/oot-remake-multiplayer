@@ -55,6 +55,7 @@ coop::server::ServerOptions server_options(const SimClock& clock) {
   options.port = 0;
   options.bind = 0x7F000001u;  // 127.0.0.1 only: a test listens on no other address
   options.session.join_password = "test-pass";
+  options.session.seed_gate = false;  // (these games send no MOD_LIST)
   options.now_us = clock.us();
   return options;
 }

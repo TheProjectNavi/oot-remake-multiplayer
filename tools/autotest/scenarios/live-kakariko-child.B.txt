@@ -1,0 +1,17 @@
+# live-kakariko-child B (see the A file).
+mark start
+warp KakarikoVillage_Child Kakariko_WellSide
+wait 1200
+mark title
+press A
+wait 180
+press A
+wait 180
+press A
+wait 300
+press A
+# smoke-b-in-load: the save load is checked, not assumed (rc17e/rc17f: B's 4 presses left it on the Load confirm):
+# A every 2 s until this game's 'coop: save: the game starts loading a save' line, else SETUP-FAIL (90 s).
+loadsave 5400
+wait 600
+mark b-in

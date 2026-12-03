@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "coop/protocol/codec.hpp"
+#include "coop_gold_mode.h"
 #include "coop_objects_sync.h"
 #include "coop_pickups.h"
 #include "coop_world.h"
@@ -1321,6 +1322,10 @@ TEST_CASE("world: another player's moves place our copy, a little behind, then a
     REQUIRE(poses.size() == 1);
     CHECK(poses[0].address == 0x100);
     CHECK(poses[0].position[0] == doctest::Approx(1.5f));
+    // Row 392: with its speed between the two moves (1 m in 100 ms), so it is followed each game frame.
+    REQUIRE(poses[0].velocity);
+    CHECK((*poses[0].velocity)[0] == doctest::Approx(10.0f));
+    CHECK((*poses[0].velocity)[1] == doctest::Approx(0.0f));
     REQUIRE(poses[0].rotation);
     CHECK((*poses[0].rotation)[0] == doctest::Approx(1.0f));
     // Our copy goes where it is put; that is not us moving it.
@@ -1331,6 +1336,8 @@ TEST_CASE("world: another player's moves place our copy, a little behind, then a
     w.Poses(2400 * kMs, poses);
     REQUIRE(poses.size() == 1);
     CHECK(poses[0].position[0] == doctest::Approx(2.5f));
+    REQUIRE(poses[0].velocity);  // row 392: held at its rest place: still (the Follower settles it there)
+    CHECK((*poses[0].velocity)[0] == doctest::Approx(0.0f));
     // Held for half a second, then let be; settling after that is not a move of ours.
     CHECK(Walk(w, 2900 * kMs, {Thing(0x100, 0x50, std::nullopt, kBox, {2.5f, 2.0f, 3.0f})}).send.empty());
     poses.clear();
@@ -1459,6 +1466,103 @@ TEST_CASE("world: a carried pot is moved for the others and breaks where it land
     poses.clear();
     b.Poses(5250 * kMs, poses);
     CHECK(poses.empty());  // it is breaking: not placed any more
+}
+
+TEST_CASE("world: a rock lifted, held still, then carried on follows the carrier, not its old rest place (row 305)") {
+    // Seen in game (carry-304-182cd53b-3): the carrier held the rock still after the lift (its rest place came), then
+    // walked on with it; the other game's copy stayed at the lift spot.
+    const char* const rock = "Obj_LiftRock_A_03";
+    const auto at = [](float x) { return proto::Vec3{x, 2.0f, 3.0f}; };
+    WorldSync b;  // the watcher
+    Walk(b, 1000 * kMs, {Thing(0x900, 0x12, 1, rock)});
+    b.Receive(MoveOf(0x12, 2000 * kMs, 1.0f));
+    b.Receive(MoveOf(0x12, 2050 * kMs, 1.2f));
+    Walk(b, 2050 * kMs, {Thing(0x900, 0x12, 1, rock, at(1.0f))});
+    b.Receive(PlaceOf(0x12, 1.2f));  // held still kRestUs: the carrier's place
+    Walk(b, 2500 * kMs, {Thing(0x900, 0x12, 1, rock, at(1.2f))});
+    // A late move from before the place (unreliable vs reliable channel) leaves the place alone.
+    b.Receive(MoveOf(0x12, 2090 * kMs, 1.1f));
+    Walk(b, 2550 * kMs, {Thing(0x900, 0x12, 1, rock, at(1.2f))});
+    std::vector<CoopObjects::PoseWrite> poses;
+    b.Poses(2600 * kMs, poses);
+    REQUIRE(poses.size() == 1);
+    CHECK(poses[0].position[0] == doctest::Approx(1.2f));
+    // It walks on with it: moves sent after the place.
+    b.Receive(MoveOf(0x12, 2600 * kMs, 2.0f));
+    b.Receive(MoveOf(0x12, 2650 * kMs, 3.0f));
+    Walk(b, 2650 * kMs, {Thing(0x900, 0x12, 1, rock, at(1.2f))});
+    poses.clear();
+    b.Poses(2725 * kMs, poses);  // shows 2625: between the two moves
+    REQUIRE(poses.size() == 1);
+    CHECK(poses[0].position[0] == doctest::Approx(2.5f));
+    // A gap in the moves longer than the show delay: the copy holds the carrier's newest pose (the old place pulled
+    // it back to the lift spot here).
+    poses.clear();
+    b.Poses(2900 * kMs, poses);
+    REQUIRE(poses.size() == 1);
+    CHECK(poses[0].position[0] == doctest::Approx(3.0f));
+    // A gap past kRemoteHoldUs ends the following where the copy is; it is not put back at the old place.
+    Walk(b, 3400 * kMs, {Thing(0x900, 0x12, 1, rock, at(3.0f))});
+    poses.clear();
+    b.Poses(3450 * kMs, poses);
+    CHECK(poses.empty());
+    // Its new rest place comes: the copy goes there.
+    b.Receive(PlaceOf(0x12, 3.5f));
+    Walk(b, 3500 * kMs, {Thing(0x900, 0x12, 1, rock, at(3.0f))});
+    poses.clear();
+    b.Poses(3550 * kMs, poses);
+    REQUIRE(poses.size() == 1);
+    CHECK(poses[0].position[0] == doctest::Approx(3.5f));
+}
+
+TEST_CASE("world: a rock taken again over a slow link (500 ms one way) still follows the carrier (row 305 part 2)") {
+    // In the carrier's clock: lift moves to 2050, held still, its place sent at 2450 (kRestUs after its last move),
+    // taken again at 2500. Each reaches us 500 ms later; the arrival test alone (kPlaceStaleUs, 300 ms) kept the place.
+    const char* const rock = "Obj_LiftRock_A_03";
+    const auto at = [](float x) { return proto::Vec3{x, 2.0f, 3.0f}; };
+    WorldSync b;
+    Walk(b, 1000 * kMs, {Thing(0x900, 0x12, 1, rock)});
+    b.Receive(MoveOf(0x12, 2000 * kMs, 1.0f));
+    b.Receive(MoveOf(0x12, 2050 * kMs, 1.2f));
+    Walk(b, 2550 * kMs, {Thing(0x900, 0x12, 1, rock, at(1.0f))});
+    b.Receive(PlaceOf(0x12, 1.2f));
+    Walk(b, 2950 * kMs, {Thing(0x900, 0x12, 1, rock, at(1.2f))});
+    // A late move from before the place, slower still: it leaves the place alone in both clocks.
+    b.Receive(MoveOf(0x12, 2060 * kMs, 1.1f));
+    Walk(b, 2960 * kMs, {Thing(0x900, 0x12, 1, rock, at(1.2f))});
+    std::vector<CoopObjects::PoseWrite> poses;
+    b.Poses(2970 * kMs, poses);
+    REQUIRE(poses.size() == 1);
+    CHECK(poses[0].position[0] == doctest::Approx(1.2f));
+    // Taken again: 2500 + 300 < 2950 (the arrival test keeps the place), 2500 > 2050 + 350 (the carrier's clock drops it).
+    b.Receive(MoveOf(0x12, 2500 * kMs, 2.0f));
+    Walk(b, 3000 * kMs, {Thing(0x900, 0x12, 1, rock, at(1.2f))});
+    b.Receive(MoveOf(0x12, 2550 * kMs, 3.0f));
+    Walk(b, 3050 * kMs, {Thing(0x900, 0x12, 1, rock, at(2.0f))});
+    poses.clear();
+    b.Poses(3200 * kMs, poses);
+    REQUIRE(poses.size() == 1);
+    CHECK(poses[0].position[0] == doctest::Approx(3.0f));  // not the old place 1.2
+}
+
+TEST_CASE("world: a place with no move of its placer before it (the server's replay) keeps the arrival test") {
+    const char* const rock = "Obj_LiftRock_A_03";
+    WorldSync b;
+    Walk(b, 1000 * kMs, {Thing(0x900, 0x12, 1, rock)});
+    b.Receive(PlaceOf(0x12, 1.2f));  // the replay as we entered: we had no move from its placer
+    Walk(b, 2000 * kMs, {Thing(0x900, 0x12, 1, rock)});
+    b.Receive(MoveOf(0x12, 1500 * kMs, 1.1f));  // sent > kPlaceStaleUs before the place came: older than it
+    Walk(b, 2010 * kMs, {Thing(0x900, 0x12, 1, rock, {1.2f, 2.0f, 3.0f})});
+    std::vector<CoopObjects::PoseWrite> poses;
+    b.Poses(2020 * kMs, poses);
+    REQUIRE(poses.size() == 1);
+    CHECK(poses[0].position[0] == doctest::Approx(1.2f));
+    b.Receive(MoveOf(0x12, 1800 * kMs, 2.0f));  // within kPlaceStaleUs of the place: newer, it wins
+    Walk(b, 2050 * kMs, {Thing(0x900, 0x12, 1, rock, {1.2f, 2.0f, 3.0f})});
+    poses.clear();
+    b.Poses(2300 * kMs, poses);
+    REQUIRE(poses.size() == 1);
+    CHECK(poses[0].position[0] == doctest::Approx(2.0f));
 }
 
 TEST_CASE("world: Reset and a reused address start clean") {
@@ -3287,4 +3391,234 @@ TEST_CASE("world: our Link at a block another player still moves is said once ev
     CHECK_FALSE(Said(Walk(far, 2050 * kMs, {Thing(0x100, 0x50, std::nullopt, kBox, {1.2f, 2.0f, 3.0f})},
                           proto::Vec3{20.0f, 2.0f, 3.0f}),
                      "our Link is at it"));
+}
+
+// ------------------------------------- Gold Skulltulas Shared: the owed token (row 63)
+
+namespace {
+bool Has(const std::vector<std::uint64_t>& list, std::uint64_t v) {
+    return std::find(list.begin(), list.end(), v) != list.end();
+}
+// B saw its copy of the Skulltula, then the copy went with no death of its own (asleep, far, or deleted
+// after the objects sync's grace): A's kill owes B the token.
+void CopyGoesWithNoDeath(WorldSync& b) {
+    GraveWalk(b, 1000 * kMs, {Thing(0x100, kGoldHash, 1, kGold, kGoldAt)});
+    GraveWalk(b, 1100 * kMs, {});
+    b.OweToken(kGoldHash, kGoldAt, 1100 * kMs);
+}
+} // namespace
+
+TEST_CASE("world: Shared: a Skulltula killed in another game whose copy here made no token gets one made here") {
+    CoopGoldMode::ResetForTest();
+    WorldSync b;
+    CopyGoesWithNoDeath(b);
+    for (std::uint64_t t = 1200; t < 1100 + WorldSync::kTokenOwedUs / 1000; t += 100) {
+        GraveWalk(b, t * kMs, {});
+        CHECK(b.MadeTokens().empty());  // not yet: B's own death may still make it
+    }
+    const auto due = GraveWalk(b, (1100 + WorldSync::kTokenOwedUs / 1000) * kMs, {});
+    REQUIRE(b.MadeTokens().size() == 1);
+    CHECK(b.MadeTokens()[0].placement == kGoldHash);
+    CHECK(b.MadeTokens()[0].actor == 0);
+    // The director made it: bound, then it shows in the walk and is that placement's token.
+    b.BindMadeToken(kGoldHash, 0x300);
+    CHECK(b.MadeTokens()[0].actor == 0x300);
+    std::uint64_t t = 5200;
+    GraveWalk(b, t * kMs, {Token(0x300, kGoldAt)});
+    GraveWalk(b, (t += 100) * kMs, {Token(0x300, kGoldAt)});
+    // Our player takes it: one break with the placement's id, and its two keys to write here.
+    std::vector<proto::WorldBreak> sent;
+    std::vector<std::uint64_t> keys;
+    for (int i = 0; i < 20; ++i) {
+        const auto out = GraveWalk(b, (t += 100) * kMs, {});
+        for (const auto& k : Sent<proto::WorldBreak>(out)) sent.push_back(k);
+        keys.insert(keys.end(), out.token_keys.begin(), out.token_keys.end());
+    }
+    REQUIRE(sent.size() == 1);
+    CHECK(sent[0].hash == CoopWorld::TokenId(kGoldHash));
+    REQUIRE(keys.size() == 1);
+    CHECK(keys[0] == kGoldHash);
+}
+
+TEST_CASE("world: Shared: our own copy's death made the token in time: none is made, and its keys are the game's") {
+    CoopGoldMode::ResetForTest();
+    WorldSync b;
+    CopyGoesWithNoDeath(b);
+    GraveWalk(b, 1500 * kMs, {Token(0x200)});  // the game's own, by the Skulltula's place
+    for (std::uint64_t t = 1600; t <= 9000; t += 100) {
+        GraveWalk(b, t * kMs, {Token(0x200)});
+    }
+    CHECK(b.MadeTokens().empty());
+    CHECK(b.Removes().empty());
+    // Taken: the break goes, no key is written by us (the game's own pickup sets them).
+    std::vector<std::uint64_t> keys;
+    std::size_t breaks = 0;
+    for (std::uint64_t t = 9100; t <= 11000; t += 100) {
+        const auto out = GraveWalk(b, t * kMs, {});
+        breaks += Sent<proto::WorldBreak>(out).size();
+        keys.insert(keys.end(), out.token_keys.begin(), out.token_keys.end());
+    }
+    CHECK(breaks == 1);
+    CHECK(keys.empty());
+}
+
+TEST_CASE("world: Shared: our game makes its own token after ours was made: the second one is deleted") {
+    CoopGoldMode::ResetForTest();
+    WorldSync b;
+    CopyGoesWithNoDeath(b);
+    std::uint64_t t = 1100;
+    while (b.MadeTokens().empty() && t < 20000) {
+        GraveWalk(b, (t += 100) * kMs, {});
+    }
+    REQUIRE(b.MadeTokens().size() == 1);
+    b.BindMadeToken(kGoldHash, 0x300);
+    GraveWalk(b, (t += 100) * kMs, {Token(0x300, kGoldAt)});
+    // A late death replay here: the game's own token next to ours.
+    GraveWalk(b, (t += 100) * kMs, {Token(0x300, kGoldAt), Token(0x400, kGoldAt)});
+    GraveWalk(b, (t += 100) * kMs, {Token(0x300, kGoldAt), Token(0x400, kGoldAt)});
+    const auto removes = b.Removes();
+    CHECK(Has(removes, 0x400));
+    CHECK_FALSE(Has(removes, 0x300));
+}
+
+TEST_CASE("world: Shared: a token another player took before ours was due is never made") {
+    CoopGoldMode::ResetForTest();
+    WorldSync b;
+    CopyGoesWithNoDeath(b);
+    GraveWalk(b, 1500 * kMs, {});
+    b.TakenKey(kGoldHash);  // the placement's key came 1 through the flag sync
+    for (std::uint64_t t = 1600; t <= 9000; t += 100) {
+        GraveWalk(b, t * kMs, {});
+    }
+    CHECK(b.MadeTokens().empty());
+    // And one owed after the take is refused.
+    b.OweToken(kGoldHash, kGoldAt, 9000 * kMs);
+    GraveWalk(b, 20000 * kMs, {});
+    CHECK(b.MadeTokens().empty());
+}
+
+TEST_CASE("world: a scene change forgets an owed token (the keys say the rest)") {
+    CoopGoldMode::ResetForTest();
+    WorldSync b;
+    CopyGoesWithNoDeath(b);
+    GraveWalk(b, 1200 * kMs, {}, "Spot_Field");
+    GraveWalk(b, 20000 * kMs, {}, "Spot_Field");
+    CHECK(b.MadeTokens().empty());
+}
+
+TEST_CASE("world: Not shared: nothing is owed, a token taken here sends no break, and another's break is ignored") {
+    CoopGoldMode::ResetForTest();
+    CoopGoldMode::SetChoice(CoopGoldMode::Mode::own);
+    CoopGoldMode::OnConnection();
+    CoopGoldMode::OnHosting();
+    REQUIRE(CoopGoldMode::NotShared());
+    WorldSync b;
+    CopyGoesWithNoDeath(b);
+    for (std::uint64_t t = 1200; t <= 9000; t += 100) {
+        GraveWalk(b, t * kMs, {});
+    }
+    CHECK(b.MadeTokens().empty());
+
+    WorldSync a;
+    GraveWalk(a, 1000 * kMs, {Thing(0x100, kGoldHash, 1, kGold, kGoldAt)});
+    GraveWalk(a, 1100 * kMs, {Token(0x200)});
+    std::size_t breaks = 0;
+    for (std::uint64_t t = 1200; t <= 3000; t += 100) {
+        breaks += Sent<proto::WorldBreak>(GraveWalk(a, t * kMs, {})).size();
+    }
+    CHECK(breaks == 0);
+
+    WorldSync c;
+    GraveWalk(c, 1000 * kMs, {Thing(0x100, kGoldHash, 1, kGold, kGoldAt)});
+    GraveWalk(c, 1100 * kMs, {Token(0x200)});
+    c.Receive(BreakOf(CoopWorld::TokenId(kGoldHash), 0, kGrave));
+    GraveWalk(c, 1200 * kMs, {Token(0x200)});
+    CHECK(c.Removes().empty());
+    CoopGoldMode::ResetForTest();
+}
+
+namespace {
+// Key64 flags; the first `refuse` writes fail (the game's queue busy, issue 175).
+class BusyKeyStore final : public coop::host::FlagStore {
+public:
+    std::map<std::uint64_t, std::uint32_t> keys;
+    int refuse = 0;
+    int writes = 0;
+    std::optional<proto::FlagEntry> read(coop::host::FlagKey key) override {
+        const auto it = keys.find(key.key);
+        if (it == keys.end()) {
+            return std::nullopt;
+        }
+        return proto::FlagEntry(key, proto::FlagKind::boolean, it->second);
+    }
+    bool write(const proto::FlagEntry& e) override {
+        ++writes;
+        if (refuse > 0) {
+            --refuse;
+            return false;
+        }
+        keys[e.key.key] = e.value;
+        return true;
+    }
+};
+}  // namespace
+
+TEST_CASE("world: a made token's key write the game refuses is tried again (review of f36a8852)") {
+    CoopWorld::TakeTokenKeys();  // nothing left from another test
+    constexpr std::uint64_t kPlacement = 0x032f42f523be6425ull;
+
+    SUBCASE("written at once: one line, nothing queued") {
+        BusyKeyStore game;
+        const std::string line = CoopWorld::WriteTokenKeys(game, {kPlacement, 0});
+        CHECK(line.find("2 of its 2 keys written (0 were set)") != std::string::npos);
+        CHECK(game.keys[kPlacement] == 1);
+        CHECK(game.keys[kPlacement + 2] == 1);
+        CHECK(CoopWorld::TakeTokenKeys().empty());
+    }
+    SUBCASE("refused three times: queued again until both keys are set") {
+        BusyKeyStore game;
+        game.refuse = 3;
+        CoopWorld::QueueTokenKeys(kPlacement);
+        std::vector<std::string> lines;
+        int frames = 0;
+        for (auto jobs = CoopWorld::TakeTokenKeys(); !jobs.empty(); jobs = CoopWorld::TakeTokenKeys()) {
+            ++frames;
+            REQUIRE(frames < 10);
+            REQUIRE(jobs.size() == 1);
+            CHECK(jobs[0].placement == kPlacement);
+            if (std::string line = CoopWorld::WriteTokenKeys(game, jobs[0]); !line.empty()) {
+                lines.push_back(std::move(line));
+            }
+        }
+        CHECK(game.keys[kPlacement] == 1);
+        CHECK(game.keys[kPlacement + 2] == 1);
+        CHECK(frames == 3);  // frame 1: both refused; frame 2: one refused, one written; frame 3: the last
+        REQUIRE(lines.size() == 2);  // the first refusal and the end, no line for the silent retry
+        CHECK(lines[0].find("refused: trying again") != std::string::npos);
+        CHECK(lines[1].find("after a retry") != std::string::npos);
+    }
+    SUBCASE("refused for good: given up after kTokenKeyTries, with a line") {
+        BusyKeyStore game;
+        game.refuse = 1 << 20;
+        CoopWorld::QueueTokenKeys(kPlacement);
+        int frames = 0;
+        std::string last;
+        for (auto jobs = CoopWorld::TakeTokenKeys(); !jobs.empty(); jobs = CoopWorld::TakeTokenKeys()) {
+            ++frames;
+            REQUIRE(frames <= CoopWorld::kTokenKeyTries);
+            if (std::string line = CoopWorld::WriteTokenKeys(game, jobs[0]); !line.empty()) {
+                last = std::move(line);
+            }
+        }
+        CHECK(frames == CoopWorld::kTokenKeyTries);
+        CHECK(last.find("given up") != std::string::npos);
+        CHECK(game.keys.empty());
+    }
+    SUBCASE("a key already set is not written again") {
+        BusyKeyStore game;
+        game.keys[kPlacement] = 1;
+        const std::string line = CoopWorld::WriteTokenKeys(game, {kPlacement, 0});
+        CHECK(line.find("1 of its 2 keys written (1 were set)") != std::string::npos);
+        CHECK(game.writes == 1);
+    }
 }

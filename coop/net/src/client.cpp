@@ -1,5 +1,7 @@
 #include "coop/net/client.hpp"
 
+#include "coop/protocol/race.hpp"
+
 // ENet pulls in windows.h on Windows; keep its min and max macros out.
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -63,6 +65,9 @@ constexpr std::uint64_t kPongIntervalUs = 125'000;
 // Held for the host's answer (JOIN_KNOCK): the server turns us away itself
 // when its time is up; we wait this much longer for that REFUSED.
 constexpr std::uint64_t kKnockMarginUs = 5'000'000;
+
+// Seed gate: how often an attempt asks again for ClientConfig::seeds while the game still hashes its mods.
+constexpr std::uint64_t kSeedPollUs = 250'000;
 
 // Time passed since `then`; 0 when an injected clock stepped back.
 constexpr std::uint64_t elapsed(std::uint64_t now, std::uint64_t then) {
@@ -133,6 +138,7 @@ std::string_view to_string(EventKind kind) {
     case EventKind::host_changed: return "host changed";
     case EventKind::player_equip: return "player equip";
     case EventKind::waiting_for_host: return "waiting for host";
+    case EventKind::checking_seeds: return "checking seeds";
   }
   return "unknown";
 }
@@ -156,9 +162,16 @@ std::string_view refuse_reason_text(proto::RefuseReason reason) {
     case proto::RefuseReason::not_let_in:
       return "the host did not let you in (they said no, did not answer in time, or left): "
              "ask them, then join again";
+    case proto::RefuseReason::wrong_world:
+      return "the host plays another randomizer seed than this game (or none, or this game plays one the host "
+             "does not): only games on the host's seed join";
+    case proto::RefuseReason::world_not_ready:
+      return "the host's game is still checking its randomizer seed: join again in a moment";
     case proto::RefuseReason::wrong_coop_version:
       return "another co-op version: this game and the host's are different releases; "
              "run Update.bat in the older kit so both have the newest";
+    case proto::RefuseReason::host_ended:
+      return "the host ended the session";
     case proto::RefuseReason::not_encrypted:
       return "the server did not ask for the join password, so the game did not join it "
              "unencrypted (every session has a password and is encrypted): the host's server "
@@ -231,6 +244,23 @@ void Client::stop() {
 }
 
 void Client::begin_attempt() {
+  // Seed gate: HELLO names the seeds this game plays; until they are hashed, no connection (the server would
+  // turn a seed it cannot check away).
+  hello_seeds_.reset();
+  if (config_.seeds) {
+    hello_seeds_ = config_.seeds();
+    if (!hello_seeds_) {
+      if (!std::exchange(seed_wait_said_, true)) {
+        Event event;
+        event.kind = EventKind::checking_seeds;
+        push(std::move(event));
+      }
+      state_ = State::waiting_retry;
+      retry_at_us_ = now_us() + kSeedPollUs;
+      return;
+    }
+  }
+  seed_wait_said_ = false;
   attempt_started_us_ = now_us();
   held_until_us_ = 0;
   cipher_.reset();
@@ -315,6 +345,7 @@ void Client::service(std::uint32_t wait_ms) {
         if (event.peer == peer_ && state_ == State::connecting) {
           steady_throttle(peer_);  // report 37: ENet's throttle never falls (enet_throttle.hpp)
           proto::Hello hello = config_.hello;
+          if (hello_seeds_) hello.seeds = *hello_seeds_;  // (seed gate)
           last_receive_us_ = now_us();  // the server answered the connect
           // The token of our last place, shown before HELLO: with it the
           // server lets this connection take over our own quiet place.
@@ -376,7 +407,10 @@ void Client::service(std::uint32_t wait_ms) {
           peer_ = nullptr;  // ENet has already reset it
           const bool to_small = event.data == kDisconnectSmallDatagrams;
           if (to_small) use_small_datagrams();
-          if (state_ == State::connecting || state_ == State::handshaking ||
+          if (event.data == kDisconnectHostEnded &&
+              (state_ == State::handshaking || state_ == State::connected)) {
+            refuse_for_good(proto::RefuseReason::host_ended);   // (the host's own stop: no tries, defaults-0130)
+          } else if (state_ == State::connecting || state_ == State::handshaking ||
               state_ == State::connected) {
             end_attempt(to_small                          ? DropReason::small_path
                         : event.data == kDisconnectBacklog ? DropReason::backlog
@@ -542,6 +576,7 @@ void Client::on_receive(const std::uint8_t* data, std::size_t size,
       event.refuse_reason = refused->reason;
       event.reconnecting = ever_welcomed_;
       event.same_network_key = used_same_network_key_;
+      event.world = refused->world;  // seed gate: what the host plays (wrong_world)
       push(std::move(event));
     } else if (channel == proto::kChannelProgress &&
                early_.size() < config_.max_early_messages) {
@@ -562,6 +597,14 @@ void Client::on_receive(const std::uint8_t* data, std::size_t size,
 }
 
 void Client::on_connected_message(proto::Message message, std::uint8_t channel) {
+  // Race mode (coop/protocol/race.hpp): the host's setting, as the server relays it; the world stays ours.
+  if (const auto* mods = std::get_if<proto::ModSettings>(&message)) {
+    if (const auto race = proto::race_of(mods->settings)) race_ = *race;
+  }
+  if (race_ && proto::race_private(message)) {
+    ++race_dropped_;
+    return;
+  }
   if (const auto* pong = std::get_if<proto::Pong>(&message)) {
     // Only an echo of a PING sent on this connection counts.
     const std::uint64_t now = now_us();
@@ -776,6 +819,9 @@ bool Client::send_on(const proto::Message& message, std::uint8_t channel) {
     return false;
   }
   if (!send_raw(message, channel)) return false;
+  if (const auto* mods = std::get_if<proto::ModSettings>(&message)) {  // the host's own race setting
+    if (const auto race = proto::race_of(mods->settings)) race_ = *race;
+  }
   if (const auto* status = std::get_if<proto::PlayerStatus>(&message)) {
     if (Player* self = player_entry(player_number_)) self->status = status->flags;
   }
@@ -794,15 +840,23 @@ bool Client::send_chat(std::string_view text) {
   return send(proto::Chat{proto::kPlayerSelf, std::string(text)});
 }
 
-void Client::refuse_unencrypted() {
+void Client::refuse_unencrypted() { refuse_for_good(proto::RefuseReason::not_encrypted); }
+
+void Client::refuse_for_good(proto::RefuseReason reason) {
   if (peer_ != nullptr) {
     enet_peer_disconnect_now(peer_, 0);
     peer_ = nullptr;
   }
+  if (reason == proto::RefuseReason::host_ended) {   // (as a kick: the room is gone)
+    players_.clear();
+    clear_shared();
+    early_.clear();
+  }
   state_ = State::refused;
   Event event;
   event.kind = EventKind::refused;
-  event.refuse_reason = proto::RefuseReason::not_encrypted;
+  event.refuse_reason = reason;
+  event.reconnecting = ever_welcomed_;
   push(std::move(event));
 }
 
@@ -839,6 +893,10 @@ bool Client::answer_challenge(const proto::JoinChallenge& challenge,
 }
 
 bool Client::send_raw(const proto::Message& message, std::uint8_t channel) {
+  if (race_ && proto::race_private(message)) {  // race mode: kept in our game, done as far as the caller goes
+    ++race_dropped_;
+    return true;
+  }
   std::vector<std::uint8_t> bytes;
   if (proto::encode(message, bytes) != proto::Error::none) return false;
   return send_packet(bytes, channel);
@@ -907,10 +965,13 @@ void Client::clear_shared() {
   their_joins_.clear();
   pending_.clear();
   host_number_ = 0;
+  race_ = false;  // a new session: off until its host's settings say on
 }
 
 void Client::settle_pending(std::span<const proto::FlagEntry> flags) {
-  for (const proto::FlagEntry& flag : flags) pending_.erase(key_of(flag));
+  for (const proto::FlagEntry& flag : flags) {
+    pending_.erase(key_of(flag));
+  }
 }
 
 bool Client::on_host(std::uint8_t number) {
@@ -987,16 +1048,19 @@ bool Client::set_flags(std::span<const proto::FlagEntry> flags) {
   if (host) {
     store_flags(list);
   } else {
-    for (const proto::FlagEntry& flag : list) {
-      auto [it, fresh] = pending_.try_emplace(key_of(flag), flag);
-      if (fresh) continue;
-      if (is_delta(flag) && is_delta(it->second)) {
-        // Both unanswered: a resend must carry both.
-        it->second.value = add_delta(it->second.value, flag.value);
-      } else {
-        it->second = flag;
+    const auto keep = [&list](std::map<FlagKey, proto::FlagEntry>& kept) {
+      for (const proto::FlagEntry& flag : list) {
+        auto [it, fresh] = kept.try_emplace(key_of(flag), flag);
+        if (fresh) continue;
+        if (is_delta(flag) && is_delta(it->second)) {
+          // Both unanswered: a resend must carry both.
+          it->second.value = add_delta(it->second.value, flag.value);
+        } else {
+          it->second = flag;
+        }
       }
-    }
+    };
+    keep(pending_);
   }
   return true;
 }

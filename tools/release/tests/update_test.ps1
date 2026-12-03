@@ -29,6 +29,23 @@ Check ((Compare-KitVersion 'v0.10.1' 'v0.1.0-beta10') -eq 1) 'v0.10.1 is newer t
 Check ((Compare-KitVersion 'v0.1.0-beta10' 'v0.10.1') -eq -1) 'an old v0.1.0-<build> tag is older than v0.10.1'
 Check ((Compare-KitVersion 'v0.11.0' 'v0.10.1') -eq 1) 'v0.11.0 is newer than v0.10.1'
 Check ((Compare-KitVersion 'v0.11.1' 'v0.11.0') -eq 1) 'a hotfix v0.11.1 is newer than v0.11.0'
+# 0.12.0, the release after 0.11.12: newer than every 0.11.x (two-digit hotfix parts too), older than a later 0.12.x.
+Check ((Compare-KitVersion 'v0.12.0' 'v0.11.12') -eq 1) 'v0.12.0 is newer than v0.11.12'
+Check ((Compare-KitVersion 'v0.11.12' 'v0.12.0') -eq -1) 'v0.11.12 is older than v0.12.0'
+Check ((Compare-KitVersion 'v0.12.0' 'v0.11.99') -eq 1) 'v0.12.0 is newer than any v0.11.x'
+Check ((Compare-KitVersion 'v0.12.0-test-1234abcd' 'v0.11.12') -eq 1) 'a v0.12.0 test kit is newer than v0.11.12'
+Check ((Compare-KitVersion 'v0.13.0' 'v0.12.0') -eq 1) 'v0.13.0 is newer than v0.12.0'
+$r0120 = Select-KitRelease @(
+    [pscustomobject]@{ tag_name = 'v0.11.12'; draft = $false; html_url = 'p/v0.11.12'; assets = @(
+        [pscustomobject]@{ name = 'Squadala-v0.11.12-windows.zip'; browser_download_url = 'dl/a'; size = 1 },
+        [pscustomobject]@{ name = 'Squadala-v0.11.12-windows.zip.sha256'; browser_download_url = 'dl/b'; size = 1 }) },
+    [pscustomobject]@{ tag_name = 'v0.12.0'; draft = $false; html_url = 'p/v0.12.0'; assets = @(
+        [pscustomobject]@{ name = 'Squadala-v0.12.0-windows.zip'; browser_download_url = 'dl/c'; size = 1 },
+        [pscustomobject]@{ name = 'Squadala-v0.12.0-windows.zip.sha256'; browser_download_url = 'dl/d'; size = 1 }) },
+    [pscustomobject]@{ tag_name = 'v0.11.9'; draft = $false; html_url = 'p/v0.11.9'; assets = @(
+        [pscustomobject]@{ name = 'Squadala-v0.11.9-windows.zip'; browser_download_url = 'dl/e'; size = 1 },
+        [pscustomobject]@{ name = 'Squadala-v0.11.9-windows.zip.sha256'; browser_download_url = 'dl/f'; size = 1 }) })
+Check ($r0120 -and $r0120.Tag -eq 'v0.12.0') 'the newest release of v0.11.12, v0.12.0 and v0.11.9 is v0.12.0'
 
 $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ('oot-coop-update-test-' + [Guid]::NewGuid().ToString('N').Substring(0, 8))
 New-Item -ItemType Directory -Force -Path $tmp | Out-Null
@@ -142,6 +159,37 @@ try {
     Check ($m -contains '# Time of day follows the host. To turn it off:') 'with its comment'
     Check (-not ($m -contains '# The puppet')) 'without the comment of a switch the player has'
     Check (-not ($m -contains '# No Navi:')) 'without the comment of a switch the player has behind #'
+    # Row 309: an older kit's 'pvp = off' becomes on once, when the new template has the marker; after that the
+    # player's own off stays off.
+    $tpl = [string[]]@('# PvP', 'pvp = on', '# Leave it as it is.', 'options_migrated = 0121')
+    $m = Merge-KitOptions ([string[]]@('# mine', 'pvp = off')) $tpl 'v0.13.0'
+    Check ($m -contains 'pvp = on' -and -not ($m -contains 'pvp = off')) 'migration 0121: an older kit''s pvp = off becomes on'
+    Check (@($m | Where-Object { $_ -match '^pvp' }).Count -eq 1 -and $m -contains 'options_migrated = 0121') 'migration 0121: one pvp line, the marker added'
+    $later = [string[]]@($m | ForEach-Object { if ($_ -eq 'pvp = on') { 'pvp = off' } else { $_ } })
+    $m2 = Merge-KitOptions $later $tpl 'v0.12.2'
+    Check ($m2 -contains 'pvp = off' -and $m2.Count -eq $later.Count) 'migration 0121: once only (the player''s later off stays off)'
+    # Row 11, native-off-0130: the native player is off by default in 0.13.0: once (marker options_migrated_native =
+    # 0130), an old '=1' / '=on' becomes '=0'; '=0' / '=off' stay; a kit without the line gets the template's '=0';
+    # after the marker a player's own '=1' stays (once only).
+    $tplN = [string[]]@('LICHII_COOP_NATIVE_PLAYER=0', 'options_migrated = 0121', 'options_migrated_native = 0130')
+    foreach ($on in @('LICHII_COOP_NATIVE_PLAYER=1', 'LICHII_COOP_NATIVE_PLAYER = on', '# LICHII_COOP_NATIVE_PLAYER=1')) {
+        $n = Merge-KitOptions ([string[]]@('# mine', $on, 'options_migrated = 0121')) $tplN 'v0.13.0'
+        Check ($n -contains 'LICHII_COOP_NATIVE_PLAYER=0' -and -not ($n -contains $on)) "migration 0130: $on becomes =0"
+        Check (@($n | Where-Object { $_ -match 'NATIVE_PLAYER' }).Count -eq 1) "migration 0130: one native player line ($on)"
+        Check ($n -contains 'options_migrated_native = 0130') "migration 0130: the marker added ($on)"
+    }
+    foreach ($off in @('LICHII_COOP_NATIVE_PLAYER=0', 'LICHII_COOP_NATIVE_PLAYER = off')) {
+        $n = Merge-KitOptions ([string[]]@('# mine', $off)) $tplN 'v0.13.0'
+        Check ($n -contains $off -and @($n | Where-Object { $_ -match 'NATIVE_PLAYER' }).Count -eq 1) "migration 0130: $off stays"
+    }
+    $n = Merge-KitOptions ([string[]]@('# mine')) $tplN 'v0.13.0'
+    Check ($n -contains 'LICHII_COOP_NATIVE_PLAYER=0') 'migration 0130: an older kit without the line gets it off (=0)'
+    $n2 = Merge-KitOptions ([string[]]@('LICHII_COOP_NATIVE_PLAYER=1', 'options_migrated = 0121', 'options_migrated_native = 0130')) $tplN 'v0.13.1'
+    Check ($n2 -contains 'LICHII_COOP_NATIVE_PLAYER=1') 'migration 0130: once only (the player''s later 1 stays 1)'
+    $n3 = Merge-KitOptions ([string[]]@('LICHII_COOP_NATIVE_PLAYER=1')) ([string[]]@('LICHII_COOP_NATIVE_PLAYER=0')) 'v0.12.0'
+    Check ($n3 -contains 'LICHII_COOP_NATIVE_PLAYER=1') 'migration 0130: no marker in the template: the player''s line is never changed'
+    $m3 = Merge-KitOptions ([string[]]@('pvp = off')) ([string[]]@('pvp = on')) 'v0.12.0'
+    Check ($m3 -contains 'pvp = off') 'no marker in the template: the player''s line is never changed'
     $same = Merge-KitOptions $mine ([string[]]@('LICHII_COOP_PUPPET=1')) 'v0.1.0-beta3'
     Check ($same.Count -eq $mine.Count) 'nothing new, nothing added'
     # Any key, not only known names (an older updater knew a list and never added server_allow).

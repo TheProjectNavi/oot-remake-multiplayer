@@ -10,6 +10,7 @@
 // ids each have their own mutex, taken only around their own containers, and never while writing the guest.
 
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <functional>
@@ -18,6 +19,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "coop_hit_taken.h"  // kNoId, TakenCopy, Fingerprint, StepLook, MovesSince
 #include "coop_puppet.h"
 
 namespace CoopHitReplay {
@@ -28,12 +30,24 @@ inline constexpr std::uint64_t kComponentLife = 0x2b8;
 inline constexpr std::uint64_t kHitHeader = 0x1f8;
 inline constexpr std::uint64_t kHitAmount = 0x224;
 inline constexpr std::uint64_t kHitRecord = 0x240;
-inline constexpr std::uint64_t kLastHitId = 0x1b18;
+// replay-handle-0122 (B #214): Life+0x1b18 is the Life's attacker LINK id (f_71002bc440 writes [actor+0x18] there;
+// the Life step resets it to ~0 at L_710049e534 when a record names another attacker), never a hit id: nothing
+// reads it as one. The game's "last hit taken" is Life+0x1b94: the step copies the record it takes (+0x240..) to
+// +0x1b58.. (c_026.cpp L_710049db18), so +0x2c4, the attack's own id (also kept at +0x1324, where f_7100384a40
+// checks "this attack hit already"), lands at +0x1b94. Our replay never writes an id of ours into any game word:
+// +0x2c4 stays the record's own (kHitTemplate's), and the Replayer keeps its own ids (Write, StepRan, TakenId).
+inline constexpr std::uint64_t kLifeAttackerId = 0x1b18;    // (doc only)
+inline constexpr std::uint64_t kLifeLastRecordId = 0x1b94;  // u32: +0x2c4 of the record the Life step took last
+// The step's copy of the WHOLE record it took last (TakenCopy, kTakenWords words): the take block L_710049db18
+// (c_026.cpp 27125-27166) copies record +0x250..+0x2d7 to Life+0x1b20..+0x1ba7 and stores nothing else per take
+// (no counter). Replayer::StepRan and every walker (MovesSince) tell a take by this copy.
+inline constexpr std::uint64_t kLifeTakenCopy = 0x1b20;
 inline constexpr std::uint64_t kHitLateMs = 200;  // under Sync::kHurtWaitUs: a hit that waited longer is dropped
 
 // The Kokiri Sword hit a ReDead took (live dump, 2026-11-09): the incoming hit at +0x240..+0x2d8 (attacker
-// actor +0x240, hit id +0x248, present +0x24c, attack kind +0x250, the hit's place +0x27c, the attacker's place
-// +0x2a0). The list links from +0x2d8 on are left alone. Our own player stands in as the attacker.
+// handle +0x240 (ResolveAttacker), hit id +0x248, present +0x24c, attack kind +0x250, the hit's place +0x27c, the attacker's place
+// +0x2a0). The list links from +0x2d8 on are left alone. Words 0..2 (the dump's handle and its id) are never
+// written as they are: Write puts the hit's own attacker handle there (AttackerHandle), or none.
 inline constexpr std::array<std::uint32_t, 0x98 / 4> kHitTemplate{
     0x472d7288, 0x00000021, 0x000000b9, 0x00000001,  // +0x240 attacker, id, present
     0x00060001, 0x40040000, 0x00000014, 0x00000000,  // +0x250
@@ -50,6 +64,7 @@ inline constexpr std::array<std::uint32_t, 0x98 / 4> kHitTemplate{
 using Record = std::array<std::uint32_t, 0x98 / 4>;  // the incoming hit, +0x240..+0x2d8 (protocol 14's HitRecord)
 
 // Indexes into a Record.
+inline constexpr std::size_t kRecHandleId = 2;  // +0x248: the id the attacker handle must still hold
 inline constexpr std::size_t kRecPresent = 3;
 inline constexpr std::size_t kRecKind = 0x250 / 4 - kHitRecord / 4;   // attack kind, two words (the header's too)
 inline constexpr std::size_t kRecPlace = 0x27c / 4 - kHitRecord / 4;  // the hit's place, 3 floats
@@ -59,19 +74,184 @@ inline constexpr std::size_t kRecIdAgain = 0x2c4 / 4 - kHitRecord / 4;
 // hit's place (+0x27c): attack kind and its parameters, plain values. Every other word (pointers, list
 // links, ids of the other process) stays kHitTemplate's; attacker, id, present and places are ours.
 inline constexpr std::size_t kRecKindEnd = kRecPlace;
+// pvp-knockdown (owner rc0130 f2ec4a382: "before some attacks would ragdoll the opponent but now it doesn't happen"):
+// the record's STRENGTH word, +0x2d0: four enum bytes the game fills from the attack's AttackParam row. In the owner's
+// game (offline/owner-rc0130-f2ec-snap-0410, "U2 record of our hit" lines, 27 counted records) the word was
+// 0x03010102 for every plain slash (CutS1/2/4/5: DamageIntensity Weak, KnockbackIntensity Normal), 0x03010302 for the
+// combo's finisher (CutS3: the row with DamageIntensity Strong and the GuardBreak attribute) and 0x03020302 for the
+// spin (ChargeAttack: DamageIntensity Strong, KnockbackIntensity Strong), exactly as
+// GameBalance/AttackParam/Player_Child names them: byte +0x2d1 is the intensity (1 Weak, 3 Strong), +0x2d2 the
+// knock-back (1 Normal, 2 Strong), +0x2d0 the weapon's kind (2 a blade, 3 a seed). The Life step keeps the word with
+// the record it takes (c_026.cpp L_710049db18: +0x2cc.. to Life+0x1b9c..) and the game reads +0x2d1 off the Life
+// (c_027.cpp f_71004bf180). It lies past the kind words, so a replay always had kHitTemplate's 0x03010102: every
+// replayed hit was a plain slash, and no finisher or spin ever knocked a player down.
+inline constexpr std::size_t kRecStrength = 0x2d0 / 4 - kHitRecord / 4;
+// The strength word a replay writes for another game's word `theirs`: each of its bytes that is an enum value (1 to
+// kStrengthByteEnd - 1; the game's own were 0 to 3) is taken, any other keeps kHitTemplate's (a plain slash's). So
+// 0 (none came: an older sender, the stand-in hit) is the template's word, and a record the game made with no attack
+// in it (0x03010000 / 0x03020000: no intensity, only the knock-back) is a plain hit with that knock-back.
+inline constexpr std::uint32_t kStrengthByteEnd = 16;  // (a guard on a foreign word, not a game value)
+inline std::uint32_t ReplayStrength(std::uint32_t theirs) {
+    std::uint32_t out = 0;
+    for (unsigned shift = 0; shift < 32; shift += 8) {
+        const std::uint32_t b = (theirs >> shift) & 0xffu;
+        const std::uint32_t ours = (kHitTemplate[kRecStrength] >> shift) & 0xffu;
+        out |= (b != 0 && b < kStrengthByteEnd ? b : ours) << shift;
+    }
+    return out;
+}
 
-// kHitTemplate with another game's hit kind in it (words kRecKind up to kRecKindEnd), nothing else of it.
+static_assert(kRecKind + kTakenWords == std::tuple_size_v<Record>, "the step copies the record from +0x250 to its end");
+static_assert(kLifeTakenCopy + 4 * (kRecIdAgain - kRecKind) == kLifeLastRecordId);
+
+// What the step's copy holds once it took `rec` (TakenCopy): its words kRecKind.. to the end.
+inline TakenCopy CopyOf(const Record& rec) {
+    TakenCopy c{};
+    for (std::size_t i = 0; i < kTakenWords; ++i) {
+        c[i] = rec[kRecKind + i];
+    }
+    return c;
+}
+
+// The step's copy in a Life component now (`read(address, out, size)`; nullopt: not read).
+template <typename Read>
+std::optional<TakenCopy> ReadTakenCopy(std::uint64_t life, Read&& read) {
+    TakenCopy c{};
+    if (life == 0 || !read(life + kLifeTakenCopy, c.data(), sizeof c)) {
+        return std::nullopt;
+    }
+    return c;
+}
+
+// The same words of the record waiting in a Life component (Life+0x250..): what the copy becomes when it is taken.
+template <typename Read>
+std::optional<TakenCopy> ReadWaitingCopy(std::uint64_t life, Read&& read) {
+    TakenCopy c{};
+    if (life == 0 || !read(life + kHitRecord + 4 * kRecKind, c.data(), sizeof c)) {
+        return std::nullopt;
+    }
+    return c;
+}
+
+// review-b213-1 nit a: a write whose copy equals the copy the step holds already could not be told taken (the take
+// leaves the copy as it was). Only then the attacker's place z (kRecFrom + 2, a value of ours: Hit::from, the
+// hitter's puppet place as last heard, or the hit place) gets its lowest bit flipped: one ulp (|dz| <= 2^-23 |z|,
+// under a millionth of a unit for places in a scene), far below how far that place is off already (puppet places
+// come over the network, frames late). So our write's copy never equals the step's copy when written, and the copy
+// becoming ours means the step took this write. Returns whether it flipped. A non-finite z is never flipped (the
+// LSB of inf is NaN's): left as it is, such a write can only be told taken as before (B #214).
+inline bool Distinguish(Record& rec, const std::optional<TakenCopy>& step_copy) {
+    float z = 0.0f;
+    std::memcpy(&z, &rec[kRecFrom + 2], sizeof z);
+    if (!step_copy || !std::isfinite(z) || CopyOf(rec) != *step_copy) {
+        return false;
+    }
+    rec[kRecFrom + 2] ^= 1u;
+    return true;
+}
+
+// kHitTemplate with another game's hit kind in it (words kRecKind up to kRecKindEnd) and its strength word
+// (kRecStrength, through ReplayStrength: enum bytes only), nothing else of it. pvp-knockdown: protocol 14's record is
+// the other game's whole record, so an enemy's copy takes a finisher or a spin as strongly as the owner's enemy did;
+// before, every replay on a copy was a plain slash.
 inline Record WithHitKind(const Record& other) {
     Record rec = kHitTemplate;
     for (std::size_t i = kRecKind; i < kRecKindEnd; ++i) {
         rec[i] = other[i];
     }
+    rec[kRecStrength] = ReplayStrength(other[kRecStrength]);
     return rec;
+}
+
+// pvp-attacker-handle (B #213): the record's first word (Life +0x240) is a HANDLE to the hit's attacker, never the
+// actor. The game's own Life step (f_710049d8c0, c_026.cpp L_710049de68) takes h = [Life+0x240], id = [Life+0x248]
+// (u32); only when id != ~0 and [h+0x48] (u32) == id is the attacker the actor [h+0x40], and then only while that
+// actor's state [actor+0x2c] is not 7..11 (going away); else the hit has no attacker. Every co-op read of the
+// attacker goes through ResolveAttacker, so it names the same actor the game does (0: none). `read(address, out,
+// size)` reads guest memory and returns false when it cannot.
+inline constexpr std::uint64_t kHandleActor = 0x40;
+inline constexpr std::uint64_t kHandleId = 0x48;
+inline constexpr std::uint32_t kNoHandleId = 0xffffffffu;
+inline constexpr std::uint64_t kAttackerState = 0x2c;
+inline constexpr std::uint32_t kAttackerGoneFirst = 7;  // states 7..11: the game names no attacker
+inline constexpr std::uint32_t kAttackerGoneCount = 5;
+
+// replay-handle-0122: the game's own way to name an actor in a hit (its ActorLink set, f_71002bc440: the Life step
+// calls it at L_710049de98 with the attacker it resolved, into Life+0x1b08): the actor's handle is [actor+0x1b0]
+// (u64, read with acquire), its id [actor+0x18] (u32), and no handle is taken while [actor+0x1b0] is 0 or the
+// actor's state [actor+0x2c] is 7..11. The handle is the game's own lockable object (the Life step calls host
+// imports 137/138 on it around its id read, L_710049e65c), never an actor: an actor in that word had the game
+// treat the actor's first words as that object.
+inline constexpr std::uint64_t kActorHandle = 0x1b0;
+inline constexpr std::uint64_t kActorHandleId = 0x18;
+
+template <typename Read>
+std::uint64_t ResolveAttacker(std::uint64_t handle, std::uint32_t id, Read&& read);
+
+// The handle and id that name `actor` as a hit's attacker, the game's own way, checked by resolving them back to
+// `actor` (ResolveAttacker). None (handle 0, id kNoHandleId) for actor 0, an unreadable or unset handle, or an
+// actor going away: the Life step then names no attacker (h == 0: L_710049dda0 skips the handle; id ~0: the
+// id check at L_710049de68 fails), so nothing it reads can match.
+struct Handle {
+    std::uint64_t handle = 0;
+    std::uint32_t id = kNoHandleId;
+};
+template <typename Read>
+Handle AttackerHandle(std::uint64_t actor, Read&& read) {
+    Handle h;
+    if (actor == 0 || !read(actor + kActorHandle, &h.handle, sizeof h.handle) ||
+        !read(actor + kActorHandleId, &h.id, sizeof h.id) || ResolveAttacker(h.handle, h.id, read) != actor) {
+        return Handle{};
+    }
+    return h;
+}
+
+template <typename Read>
+std::uint64_t ResolveAttacker(std::uint64_t handle, std::uint32_t id, Read&& read) {
+    if (handle == 0 || id == kNoHandleId) {
+        return 0;
+    }
+    std::uint32_t held = 0;
+    if (!read(handle + kHandleId, &held, sizeof held) || held != id) {
+        return 0;
+    }
+    std::uint64_t actor = 0;
+    if (!read(handle + kHandleActor, &actor, sizeof actor) || actor == 0) {
+        return 0;
+    }
+    std::uint32_t state = 0;
+    if (!read(actor + kAttackerState, &state, sizeof state) || state - kAttackerGoneFirst < kAttackerGoneCount) {
+        return 0;
+    }
+    return actor;
+}
+
+// The same from a record copy (its words 0..1 the handle, word 2 the id).
+template <typename Read>
+std::uint64_t ResolveAttacker(const Record& rec, Read&& read) {
+    std::uint64_t handle = 0;
+    std::memcpy(&handle, rec.data(), sizeof handle);
+    return ResolveAttacker(handle, rec[kRecHandleId], read);
+}
+
+// The same from a Life component in guest memory.
+template <typename Read>
+std::uint64_t ResolveLifeAttacker(std::uint64_t life, Read&& read) {
+    std::uint64_t handle = 0;
+    std::uint32_t id = kNoHandleId;
+    if (life == 0 || !read(life + kHitRecord, &handle, sizeof handle) ||
+        !read(life + kHitRecord + 4 * kRecHandleId, &id, sizeof id)) {
+        return 0;
+    }
+    return ResolveAttacker(handle, id, read);
 }
 
 struct Hit {
     std::uint64_t actor = 0;      // the copy
-    std::uint64_t attacker = 0;   // our player, or the hitter's puppet (ReplayAttacker)
+    // The actor the game names as the hit's attacker (written as its handle, AttackerHandle): the hitter's puppet
+    // (ReplayAttacker), or 0: none. Never our own Link: a replay naming it would resolve as our own hit
+    // (HitAttacker, CoopProjectiles::HitIsOurs) and be sent back as one.
+    std::uint64_t attacker = 0;
     std::int32_t amount = 0;
     std::array<float, 3> at{};    // the copy's place
     std::array<float, 3> from{};  // the hitter's place (ours when not known)
@@ -80,6 +260,10 @@ struct Hit {
     // Protocol 14 (every hit shows on every screen): the hit that happened in the other game. Only its hit kind
     // (weapon, element: WithHitKind) goes into this game's damage step; the rest is kHitTemplate's and ours.
     std::optional<Record> record;
+    // pvp-knockdown: the other game's strength word of this hit (the record's +0x2d0: kRecStrength), written through
+    // ReplayStrength; 0: none, the record's own (WithHitKind) or the template's (a plain slash). Set for a PvP
+    // strike's replay (our Link, a copy of the victim), so a finisher or a spin knocks down as in the attacker's game.
+    std::uint32_t strength = 0;
 };
 
 // Row 177 (every boss, every enemy): the actor a replayed hit names as its attacker (the record's +0x240). The
@@ -94,6 +278,8 @@ struct Hit {
 // game's attack permission for its target (target info isForbidAttackPermission), given to the Player only, so a
 // puppet in its target memory held Phantom Ganon's phase 2 Fly with no throw (~22 s, until our stall check). Its
 // own perception still picks every player's puppet it sees (Gohma's turn to player 2, issue 150).
+// replay-handle-0122: `our_link` back means the caller names no attacker (Hit::attacker 0): a handle of our Link
+// would resolve the replay as our own hit. Before, the actor word never resolved, so the game named none either.
 inline std::uint64_t ReplayAttacker(std::uint64_t our_link, std::uint8_t hitter, std::uint64_t hitter_puppet,
                                     bool hitter_unseen, bool lethal = false, bool boss = false) {
     return !lethal && !boss && hitter != 0 && hitter_puppet != 0 && !hitter_unseen ? hitter_puppet : our_link;
@@ -110,7 +296,7 @@ struct Written {
     std::uint64_t actor = 0;
     std::uint64_t life = 0;  // its Life component
     std::int32_t amount = 0;
-    std::uint32_t id = 0;
+    std::uint32_t id = 0;  // the Replayer's own id of this write (never in the game)
     bool exact = false;
     bool real = false;  // the other game's own hit record (protocol 14), not the stand-in
 };
@@ -150,17 +336,58 @@ public:
         return out;
     }
 
-    // Any thread: the hit id we last wrote into this Life component (0xffffffff: none).
+    // Any thread: the Replayer's own id of the hit we last wrote into this Life component (kNoId: none). Our ids
+    // only grow (one counter for every Life, compared as a wrapping difference: CoopActorEvents::HitIdReached);
+    // none is ever written into the game.
     std::uint32_t ReplayedId(std::uint64_t life) {
         std::lock_guard lock(ids_mutex_);
-        const auto it = ids_.find(life);
-        return it == ids_.end() ? 0xffffffffu : it->second;
+        const auto it = lives_.find(life);
+        return it == lives_.end() ? kNoId : it->second.written;
+    }
+
+    // Any thread: our id of the last replay this Life's step took (kNoId: none taken yet), set by StepRan.
+    std::uint32_t TakenId(std::uint64_t life) {
+        std::lock_guard lock(ids_mutex_);
+        const auto it = lives_.find(life);
+        return it == lives_.end() ? kNoId : it->second.taken;
+    }
+
+    // Any thread: the Fingerprint of the copy the step keeps once it took the replay we last wrote into this Life
+    // (kNoPrint: none written): StepLook::print after that take.
+    std::uint64_t Print(std::uint64_t life) {
+        std::lock_guard lock(ids_mutex_);
+        const auto it = lives_.find(life);
+        return it == lives_.end() ? kNoPrint : it->second.print;
+    }
+
+    // Game thread, the LIFE_STEP hook (every Life step, after its damage step, before anything there reads
+    // TakenId). A record can wait across steps (the step skips it while its actor takes no hit, c_026.cpp
+    // L_710049dac4), so a step running is not our record taken: the step copies the record it takes to Life+0x1b58..
+    // (block L_710049db18), and `taken_copy` is that whole copy read now (ReadTakenCopy). Ours is taken when that
+    // copy is our last write's: Write made sure it was not that before (Distinguish). Returns our id newly taken,
+    // else kNoId.
+    std::uint32_t StepRan(std::uint64_t life, const TakenCopy& taken_copy) {
+        std::lock_guard lock(ids_mutex_);
+        const auto it = lives_.find(life);
+        if (it == lives_.end() || it->second.taken == it->second.written || !(taken_copy == it->second.copy)) {
+            return kNoId;
+        }
+        it->second.taken = it->second.written;
+        return it->second.taken;
+    }
+
+    // Any thread: how many hits we have written into this Life component (row 371: GivePvp tells a replay's fall
+    // from harm by this count).
+    std::uint32_t Writes(std::uint64_t life) {
+        std::lock_guard lock(ids_mutex_);
+        const auto it = lives_.find(life);
+        return it == lives_.end() ? 0u : it->second.writes;
     }
 
     // A new scene: its Life components may sit where the old ones were.
     void Forget() {
         std::lock_guard lock(ids_mutex_);
-        ids_.clear();
+        lives_.clear();
     }
 
     std::size_t Waiting() {
@@ -176,24 +403,39 @@ private:
             !guest.Read(table + kComponentLife, &life, 8) || life == 0) {
             return std::nullopt;
         }
-        std::uint32_t last = 0;
-        guest.Read(life + kLastHitId, &last, 4);
-        const std::uint32_t id = (last == 0xffffffffu ? 0x1000u : last + 2u) & 0x7fffffffu;
         const bool real = h.record.has_value();
         Record rec = real ? WithHitKind(*h.record) : kHitTemplate;
-        std::memcpy(&rec[0], &h.attacker, 8);
-        rec[2] = id;
-        rec[kRecIdAgain] = id;
+        if (h.strength != 0) {
+            rec[kRecStrength] = ReplayStrength(h.strength);  // a PvP strike's; else the record's own (WithHitKind)
+        }
+        // The attacker word is the game's handle (+0x240) with its id (+0x248), never an actor. The record's own
+        // attack id (+0x2c4, kRecIdAgain; the step keeps it at Life+0x1b94 and +0x1324) stays the record's, and the
+        // header names that same id (review-b213-1: no id of ours in any game word).
+        const Handle named = AttackerHandle(h.attacker, [&guest](std::uint64_t a, void* out, std::size_t size) {
+            return guest.Read(a, out, size);
+        });
+        std::memcpy(&rec[0], &named.handle, 8);
+        rec[kRecHandleId] = named.id;
         const std::array<float, 3> at{h.at[0], h.at[1] + (h.exact ? 0.0f : 1.0f), h.at[2]};
         std::memcpy(&rec[kRecPlace], at.data(), 12);
         std::memcpy(&rec[kRecFrom], h.from.data(), 12);
         rec[kRecPresent] = 0;  // present last, below
         // The attack header names the same attack kind as the record (the template's: a sword).
-        const std::array<std::uint32_t, 4> header{rec[kRecKind], rec[kRecKind + 1], id, 2};
+        const std::array<std::uint32_t, 4> header{rec[kRecKind], rec[kRecKind + 1], rec[kRecIdAgain], 2};
         const std::array<std::int32_t, 2> amount{4, h.amount};
+        // The step's copy now (the game thread, before this Life's step): ours must differ from it (Distinguish).
+        Distinguish(rec, ReadTakenCopy(life, [&guest](std::uint64_t a, void* out, std::size_t size) {
+            return guest.Read(a, out, size);
+        }));
+        std::uint32_t id = kNoId;
         {
             std::lock_guard lock(ids_mutex_);
-            ids_[life] = id;
+            id = NextId();
+            Life& l = lives_[life];
+            l.written = id;
+            l.copy = CopyOf(rec);
+            l.print = Fingerprint(l.copy);
+            ++l.writes;
         }
         guest.Write(life + kHitHeader, header.data(), sizeof(header));
         guest.Write(life + kHitAmount, amount.data(), sizeof(amount));
@@ -205,8 +447,21 @@ private:
 
     std::mutex hits_mutex_;
     std::vector<Hit> hits_;  // under hits_mutex_
+    // Our own ids (under ids_mutex_): never kNoId, never written into the game.
+    std::uint32_t NextId() {
+        seq_ = seq_ + 1u == kNoId ? 0u : seq_ + 1u;
+        return seq_;
+    }
+    struct Life {
+        std::uint32_t written = kNoId;  // our id of the last write (ReplayedId)
+        std::uint32_t taken = kNoId;    // our id of the last write its step took (TakenId, StepRan)
+        TakenCopy copy{};               // the step's copy once it took that write (StepRan)
+        std::uint64_t print = kNoPrint;  // its Fingerprint (Print)
+        std::uint32_t writes = 0;       // writes so far (Writes)
+    };
     std::mutex ids_mutex_;
-    std::unordered_map<std::uint64_t, std::uint32_t> ids_;  // Life component: the hit id we wrote last
+    std::uint32_t seq_ = 0x0fffu;  // (the first id 0x1000)
+    std::unordered_map<std::uint64_t, Life> lives_;  // Life component: our writes into it
 };
 
 } // namespace CoopHitReplay

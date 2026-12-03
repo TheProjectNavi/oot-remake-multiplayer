@@ -652,3 +652,23 @@ TEST_CASE("local game off: the last publish gives the Director no target for the
     CHECK(input.targets.empty());
     CHECK_FALSE(step.Publish(game.HasSeats()));
 }
+
+TEST_CASE("local game: split screen's own start seats the keyboard for player 1 and the next controllers for the others") {
+    using CoopLocal::Device;
+    const Device keys{CoopLocalGame::kKeyboardSlot, "Keyboard and mouse", true};
+    const Device a{3, "Pad A", false}, b{5, "Pad B", false}, c{7, "Pad C", false};
+    const auto slots = [](const std::vector<CoopLocal::Seat>& seats) {
+        std::vector<int> out;
+        for (const auto& s : seats) out.push_back(s.device);
+        return out;
+    };
+    // one controller for every player: the first stays with player 1
+    CHECK(slots(CoopLocalGame::SplitSeats(2, {keys, a, b})) == std::vector<int>{CoopLocalGame::kKeyboardSlot, 5});
+    CHECK(slots(CoopLocalGame::SplitSeats(3, {keys, a, b, c})) == std::vector<int>{CoopLocalGame::kKeyboardSlot, 5, 7});
+    // fewer: player 1 plays on the keyboard, the controllers go to the others, as many as there are
+    CHECK(slots(CoopLocalGame::SplitSeats(2, {keys, a})) == std::vector<int>{CoopLocalGame::kKeyboardSlot, 3});
+    CHECK(slots(CoopLocalGame::SplitSeats(4, {keys, a, b})) == std::vector<int>{CoopLocalGame::kKeyboardSlot, 3, 5});
+    // none, or no split asked: nothing (the start waits)
+    CHECK(CoopLocalGame::SplitSeats(2, {keys}).empty());
+    CHECK(CoopLocalGame::SplitSeats(1, {keys, a, b}).empty());
+}

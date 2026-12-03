@@ -337,6 +337,155 @@ TEST_CASE("teleport: a map change event the game does not take is asked again, t
     CHECK(t < 15 * kS);  // well before the 60 s give-up
 }
 
+TEST_CASE("teleport: no map change event under a game menu, asked once it closes (teleport-load-0130)") {
+    // Owner's game 2026-12-03: /teleport from the - menu's row; with the world running in menus the event ran under
+    // the menu, reserved HyruleField_Child, and the load (Main.module's Event case) never ran while the menu was up.
+    Trip trip(true);
+    Local menu = At("KokiriForest_Child", 0, 0, 0);
+    menu.menu = true;
+    trip.Start(2, "B", menu, 0);
+    auto a = trip.Accepted(2, Target("HyruleField_Child", 0, 0, 0), menu, kS);
+    REQUIRE(a.scene);
+    CHECK_FALSE(a.start_event);  // not under the menu
+    CHECK(trip.phase() == Trip::Phase::travelling);
+    // The menu stays up far past the give-up time: no event, never given up.
+    for (std::uint64_t t = kS; t < kS + 2 * Trip::kGiveUpUs; t += kS / 2) {
+        a = trip.Tick(menu, t);
+        CHECK_FALSE(a.start_event);
+        CHECK_FALSE(a.cancel_scene);
+    }
+    CHECK(trip.phase() == Trip::Phase::travelling);
+    // Closed: the event at once.
+    Local here = menu;
+    here.menu = false;
+    a = trip.Tick(here, kS + 2 * Trip::kGiveUpUs);
+    CHECK(a.start_event);
+    REQUIRE(a.scene);
+    CHECK(*a.scene == "HyruleField_Child");
+}
+
+TEST_CASE("teleport: a game menu holds the give-up clock at most kMenuWaitUs, then the trip is given up (gamebreak-sweep-0130)") {
+    // A menu reading stuck at true must not keep the trip (and Underway) for ever.
+    Trip trip(true);
+    Local menu = At("KokiriForest_Child", 0, 0, 0);
+    menu.menu = true;
+    trip.Start(2, "B", menu, 0);
+    REQUIRE(trip.Accepted(2, Target("HyruleField_Child", 0, 0, 0), menu, kS).scene);
+    Trip::Actions a;
+    int said = 0;
+    std::uint64_t t = kS;
+    for (; t < kS + Trip::kMenuWaitUs; t += kS / 2) {
+        a = trip.Tick(menu, t);
+        CHECK_FALSE(a.cancel_scene);
+        said += a.menu_wait_over ? 1 : 0;
+    }
+    CHECK(said == 0);
+    CHECK(trip.phase() == Trip::Phase::travelling);
+    for (; t < kS + Trip::kMenuWaitUs + 2 * Trip::kGiveUpUs && trip.phase() == Trip::Phase::travelling; t += kS / 2) {
+        a = trip.Tick(menu, t);
+        said += a.menu_wait_over ? 1 : 0;
+    }
+    CHECK(said == 1);
+    CHECK(trip.phase() == Trip::Phase::idle);
+    CHECK(a.cancel_scene);
+    CHECK(Has(a.lines, "did not change scene in time"));
+    CHECK(t > kS + Trip::kMenuWaitUs + Trip::kGiveUpUs);   // the normal give-up time after the cap, not at once
+}
+
+TEST_CASE("teleport: a load the game's own event asked is never given up nor emptied (teleport-load-0130)") {
+    Trip trip(true);
+    const Local here = At("KokiriForest_Child", 0, 0, 0);
+    trip.Start(2, "B", here, 0);
+    REQUIRE(trip.Accepted(2, Target("HyruleField_Child", 0, 0, 0), here, kS).start_event);
+    // The event reserved our scene and asked its load (ChangeBancOnEvent); the load waits (a menu came up after it).
+    Local waiting = here;
+    waiting.reserved_banc = "HyruleField_Child";
+    waiting.load_pending = true;
+    waiting.event = true;
+    Trip::Actions a;
+    for (std::uint64_t t = 2 * kS; t < 3 * Trip::kGiveUpUs; t += kS / 2) {
+        a = trip.Tick(waiting, t);
+        CHECK_FALSE(a.cancel_scene);
+        CHECK_FALSE(a.start_event);
+    }
+    CHECK(trip.phase() == Trip::Phase::travelling);
+    // The load comes: taken, as any trip.
+    Local loading;
+    loading.loading_banc = true;
+    CHECK(trip.Tick(loading, 3 * Trip::kGiveUpUs).release);
+}
+
+TEST_CASE("teleport: a reservation that no event of the game waits for is still given up (teleport-load-0130)") {
+    Trip trip(true);
+    const Local here = At("KokiriForest_Child", 0, 0, 0);
+    trip.Start(2, "B", here, 0);
+    REQUIRE(trip.Accepted(2, Target("HyruleField_Child", 0, 0, 0), here, kS).start_event);
+    Local stale = here;
+    stale.reserved_banc = "HyruleField_Child";  // load_pending false
+    Trip::Actions a;
+    std::uint64_t t = 2 * kS;
+    for (; t < 3 * Trip::kGiveUpUs && trip.phase() == Trip::Phase::travelling; t += kS / 2) {
+        a = trip.Tick(stale, t);
+    }
+    CHECK(trip.phase() == Trip::Phase::idle);
+    CHECK(a.cancel_scene);
+    CHECK(Has(a.lines, "did not change scene in time"));
+}
+
+TEST_CASE("teleport: no second map change event in the gap between the first one's end and its load (row 329)") {
+    // Owner P1 log 2026-11-28: the first Dm_SY_BancChangeGo began late and ended 1.2 s later, past 3 s after the ask;
+    // the second was asked in the very next frame, the game's load began 0.1 s into it, the arrival never came.
+    Trip trip(true);
+    const Local here = At("DeathMountainTrail_Child", 0, 0, 0);
+    trip.Start(2, "Camila", here, 0);
+    REQUIRE(trip.Accepted(2, Target("KakarikoVillage_Child", 0, 0, 0), here, kS).start_event);
+    CHECK_FALSE(trip.Tick(here, kS + kS / 2).start_event);  // not begun yet
+    Local busy = here;
+    busy.event = true;
+    for (std::uint64_t t = 2 * kS + kS / 2; t <= 4 * kS + kS / 5; t += kS / 10) {
+        CHECK_FALSE(trip.Tick(busy, t).start_event);
+    }
+    // Ended at 4.2 s (3.2 s after the ask): the load comes a frame later. Nothing asked meanwhile.
+    CHECK_FALSE(trip.Tick(here, 4 * kS + kS / 4).start_event);
+    Local loading = here;
+    loading.loading_banc = true;
+    const auto a = trip.Tick(loading, 4 * kS + kS / 3);
+    CHECK(a.release);
+    CHECK_FALSE(a.start_event);
+}
+
+TEST_CASE("teleport: the game's reservation of our scene is waited for, a refused event is asked again later (row 329)") {
+    Trip trip(true);
+    const Local here = At("DeathMountainTrail_Child", 0, 0, 0);
+    trip.Start(2, "Camila", here, 0);
+    REQUIRE(trip.Accepted(2, Target("KakarikoVillage_Child", 0, 0, 0), here, kS).start_event);
+    // The event ran and reserved our scene; the load is late: no second event while the reservation names it.
+    Local reserved = here;
+    reserved.reserved_banc = "KakarikoVillage_Child";
+    for (std::uint64_t t = kS + kS / 2; t < 10 * kS; t += kS / 2) {
+        CHECK_FALSE(trip.Tick(reserved, t).start_event);
+    }
+    CHECK(trip.phase() == Trip::Phase::travelling);
+    // Another trip whose event ran and was refused (nothing reserved): asked again 3 s after it ENDED.
+    Trip other(true);
+    other.Start(2, "Camila", here, 0);
+    REQUIRE(other.Accepted(2, Target("KakarikoVillage_Child", 0, 0, 0), here, kS).start_event);
+    Local busy = here;
+    busy.event = true;
+    CHECK_FALSE(other.Tick(busy, 3 * kS).start_event);
+    CHECK_FALSE(other.Tick(here, 3 * kS + kS / 2).start_event);
+    CHECK_FALSE(other.Tick(here, 5 * kS + kS / 2).start_event);
+    CHECK(other.Tick(here, 6 * kS).start_event);
+}
+
+TEST_CASE("teleport: a scene's default start is its first start point, a boss stage has its own") {
+    CHECK(CoopTeleport::DefaultStart("GohmaStage") == "GohmaStage");
+    CHECK(CoopTeleport::DefaultStart("InsideTheDekuTree") == "Entrance");
+    CHECK(CoopTeleport::DefaultStart("MorphaStage") == "MorphaStage");
+    CHECK_FALSE(CoopTeleport::DefaultStart("Market").has_value());   // no age: not a scene
+    CHECK_FALSE(CoopTeleport::DefaultStart("").has_value());
+}
+
 TEST_CASE("teleport: the arrival event is the entrance's own, else the plain one") {
     CHECK(CoopTeleport::ArrivalEvent("KakarikoVillage_Child", "KakarikoVillage_Entrance") ==
           "Dm_SY_BancChangeArrive_KakarikoVillage_01");
@@ -792,4 +941,298 @@ TEST_CASE("teleport: IsKnownScene is exact and ScenesLike completes a name given
     CHECK(CoopTeleport::ScenesLike("Nothing").empty());
     CHECK(CoopTeleport::ScenesLike("").empty());
     CHECK(CoopTeleport::ScenesLike("Zora", 3).size() == 3);  // capped
+}
+
+// Issue 289: the stages the game enters with the starter '' (DreamBossStage's EventReserveBancChange) and EnemyMuseum.
+constexpr const char* kNoStarterStages[] = {
+    "GohmaStage", "DodongoStage", "BarinadeStage", "PhantomGanonStage", "VolvagiaStage", "MorphaStage",
+    "BongoBongoStage", "TwinrovaStage", "GanondorfStage", "GanonStage", "BigOctoStage", "DarkLinkStage",
+    "DeadHandStage", "DinolfosStage", "FlareDancerStage", "GerudoThiefStage", "IronKnuckleBlackStage",
+    "IronKnuckleWhiteStage", "LizalfosStage", "MegStage", "NaboruStage", "StalfosStage", "StalfosWeakStage",
+    "WolfosStage", "WolfosWhiteStage", "EnemyMuseum"};
+
+// Issue 289: a start with no entrance actor of its name (a boss stage) has no starter for its arrival event.
+TEST_CASE("teleport: the arrival's starter: only a start with an entrance actor has one") {
+    using CoopTeleport::ArrivalHasStarter;
+    for (const char* stage : kNoStarterStages) {
+        CAPTURE(stage);
+        const auto start = CoopTeleport::DefaultStart(stage);
+        REQUIRE(start);
+        CHECK_FALSE(ArrivalHasStarter(stage, *start));
+    }
+    // Entrances the game's own loading zones use.
+    CHECK(ArrivalHasStarter("DodongoCavern", "DodongoCavern_MountainTrailSide"));
+    CHECK(ArrivalHasStarter("InsideTheDekuTree", "Entrance"));
+    CHECK(ArrivalHasStarter("KakarikoVillage_Child", "KakarikoVillage_Entrance"));
+    // A start the list lacks: the game's reservation is left alone.
+    CHECK(ArrivalHasStarter("VolvagiaStage", "NoSuchStart"));
+    CHECK(ArrivalHasStarter("NoSuchScene", "NoSuchStart"));
+}
+
+TEST_CASE("teleport: the arrival's starter is emptied for a boss stage, after the game reserved it") {
+    using CoopTeleport::ArrivalStarter;
+    const std::optional<std::string> none;
+    const std::optional<std::string> stage = std::string("VolvagiaStage");
+    const std::optional<std::string> empty = std::string();
+    ArrivalStarter s;
+    CHECK_FALSE(s.active());
+    CHECK_FALSE(s.Tick(stage, stage, false, 0));  // nothing asked: never a write
+
+    s.Begin("VolvagiaStage", "VolvagiaStage", 1 * kS);
+    REQUIRE(s.active());
+    // Before the game's event reserved our scene nothing is written, whatever the starter holds.
+    CHECK_FALSE(s.Tick(empty, stage, false, 1 * kS + 1));
+    CHECK_FALSE(s.Tick(none, none, false, 1 * kS + 2));
+    // The event reserved the scene and named the start as the starter: emptied.
+    CHECK(s.Tick(stage, stage, false, 2 * kS));
+    CHECK(s.writes() == 1);
+    CHECK_FALSE(s.Tick(stage, empty, false, 2 * kS + 1));  // it is empty: nothing to write
+    // Written again by the game (its queue): emptied again, also during the load.
+    CHECK(s.Tick(stage, stage, true, 3 * kS));
+    CHECK(s.writes() == 2);
+    CHECK_FALSE(s.Tick(none, none, true, 4 * kS));  // flags not read: nothing
+    CHECK(s.active());
+    // The load is over and the game cleared its reservation: over.
+    CHECK_FALSE(s.Tick(empty, empty, false, 8 * kS));
+    CHECK_FALSE(s.active());
+    CHECK_FALSE(s.Tick(stage, stage, false, 9 * kS));
+}
+
+// Row 289 itself: a bleed-out in a stage respawns 'to the entrance' = NearestStart in our own scene, asked by the same
+// map change event; wherever our Link lay, that start is one whose arrival starter is emptied (else black for good).
+TEST_CASE("teleport: the respawn's entrance in a boss stage gets its arrival starter emptied, wherever we lay") {
+    using CoopTeleport::ArrivalStarter;
+    using CoopTeleport::Vec;
+    for (const char* stage : kNoStarterStages) {
+        for (const Vec at : {Vec{0, 0, 0}, Vec{-64.5f, 102.4f, 0}, Vec{500, -200, 500}, Vec{-500, 300, -500}}) {
+            CAPTURE(stage);
+            CAPTURE(at.x);
+            const auto start = CoopTeleport::NearestStart(stage, at);
+            REQUIRE(start);
+            ArrivalStarter s;
+            s.Begin(stage, *start, 0);
+            CHECK(s.active());
+            // Same scene reloaded: the game's reservation names the scene we are in; its starter is emptied.
+            const std::optional<std::string> banc = std::string(stage);
+            CHECK(s.Tick(banc, *start, false, 1));
+        }
+    }
+}
+
+TEST_CASE("teleport: the arrival's starter: an entrance with its actor is never touched, an event never taken ends") {
+    using CoopTeleport::ArrivalStarter;
+    const std::optional<std::string> cavern = std::string("DodongoCavern");
+    const std::optional<std::string> side = std::string("DodongoCavern_MountainTrailSide");
+    ArrivalStarter s;
+    s.Begin("DodongoCavern", "DodongoCavern_MountainTrailSide", 0);
+    CHECK_FALSE(s.active());
+    CHECK_FALSE(s.Tick(cavern, side, false, 1));
+
+    // A stage, but the game never reserved it (the event was refused): given up, nothing written.
+    const std::optional<std::string> other = std::string("FireTemple");
+    const std::optional<std::string> stage = std::string("VolvagiaStage");
+    s.Begin("VolvagiaStage", "VolvagiaStage", 0);
+    CHECK_FALSE(s.Tick(other, stage, false, ArrivalStarter::kUnseenUs - 1));
+    CHECK(s.active());
+    CHECK_FALSE(s.Tick(other, stage, false, ArrivalStarter::kUnseenUs));
+    CHECK_FALSE(s.active());
+    CHECK(s.writes() == 0);
+
+    // Reserved but never cleared by the game: ends after a time no load takes.
+    s.Begin("VolvagiaStage", "VolvagiaStage", 0);
+    CHECK(s.Tick(stage, stage, false, 1 * kS));
+    CHECK_FALSE(s.Tick(stage, std::string(), false, 1 * kS + ArrivalStarter::kSeenUs));
+    CHECK_FALSE(s.active());
+
+    // A new ask starts afresh.
+    s.Begin("GohmaStage", "GohmaStage", 500 * kS);
+    CHECK(s.active());
+    CHECK(s.writes() == 0);
+    CHECK(s.scene() == "GohmaStage");
+}
+
+// respawn-289: the respawn 'to the entrance' is our own scene again, so it is a place move to the start point (no load,
+// no arrival event that can stay black). Every boss stage, wherever we lay, has the place.
+TEST_CASE("teleport: the respawn's entrance is a place move to the start point in our own scene") {
+    using CoopTeleport::PlanEntranceRespawn;
+    const auto volvagia = PlanEntranceRespawn(At("VolvagiaStage", 0, 0, 0));
+    REQUIRE(volvagia);
+    CHECK(volvagia->scene == "VolvagiaStage");
+    CHECK(volvagia->start == "VolvagiaStage");
+    REQUIRE(volvagia->place);
+    // coop_start_points.inc: {"VolvagiaStage", "VolvagiaStage", -64.51f, 102.58f, -0.01f, false}
+    CHECK(volvagia->place->x == doctest::Approx(-64.51f));
+    CHECK(volvagia->place->y == doctest::Approx(102.58f));
+    CHECK(volvagia->place->z == doctest::Approx(-0.01f));
+    for (const char* stage : kNoStarterStages) {
+        for (const Vec at : {Vec{0, 0, 0}, Vec{500, -200, 500}, Vec{-500, 300, -500}}) {
+            CAPTURE(stage);
+            const auto plan = PlanEntranceRespawn(At(stage, at.x, at.y, at.z));
+            REQUIRE(plan);
+            CHECK(plan->scene == stage);
+            CHECK(plan->start == *CoopTeleport::NearestStart(stage, at));
+            CHECK(plan->place.has_value());
+        }
+    }
+    // A dungeon with several entrances: the nearest one, with its own place.
+    const auto cavern = PlanEntranceRespawn(At("DodongoCavern", 0, 0, 0));
+    REQUIRE(cavern);
+    CHECK(cavern->start == *CoopTeleport::NearestStart("DodongoCavern", Vec{0, 0, 0}));
+    CHECK(cavern->place.has_value());
+    // Nothing known: no plan (the respawn's own fallback: up where we lay).
+    CHECK_FALSE(PlanEntranceRespawn(At("NoSuchScene", 0, 0, 0)));
+    Local nowhere;
+    CHECK_FALSE(PlanEntranceRespawn(nowhere));
+    Local no_place = At("VolvagiaStage", 0, 0, 0);
+    no_place.position.reset();
+    CHECK_FALSE(PlanEntranceRespawn(no_place));
+}
+
+namespace {
+using CoopTeleport::ArrivalWatch;
+using Act = ArrivalWatch::Act;
+const std::optional<std::string> kNoFlag;
+const std::optional<std::string> kField = std::string("HyruleField");
+const std::optional<std::string> kKakariko = std::string("KakarikoVillage_Child");
+
+// Our Go event to Kakariko asked at `t`; the game reserves it 0.5 s later, loads for 3 s: returns the load's end.
+std::uint64_t ReserveAndLoad(ArrivalWatch& w, std::uint64_t t, bool retry = false) {
+    w.Begin("KakarikoVillage_Child", "Kakariko_MountainTrailSide", t, retry);
+    REQUIRE(w.active());
+    CHECK(w.Tick(kField, false, true, t + kS / 10) == Act::none);   // our Go event runs: not the arrival
+    CHECK(w.Tick(kKakariko, false, true, t + kS / 2) == Act::none); // reserved
+    CHECK(w.Tick(kKakariko, true, false, t + kS) == Act::none);     // loading
+    CHECK(w.Tick(kNoFlag, true, false, t + 3 * kS) == Act::none);   // loading, flags not read
+    CHECK(w.Tick(kKakariko, true, false, t + 4 * kS) == Act::none); // its last loading frame: the wait counts from it
+    return t + 4 * kS;
+}
+}  // namespace
+
+// Rows 289 + 329b: the black after a map change (no arrival event after the load, the fade kept) lasted for good;
+// nothing watched it. Now it is asked again with no starter, at most kMaxRetries, then given up with a line.
+TEST_CASE("teleport: arrival watch: a load with no arrival event after it is retried, then given up") {
+    ArrivalWatch w;
+    CHECK(w.Tick(kKakariko, false, false, 0) == Act::none);  // nothing asked
+    std::uint64_t end = ReserveAndLoad(w, 1 * kS);
+    // The scene runs, our Link in it, but no event begins (row 289's black): nothing until kStuckUs.
+    CHECK(w.Tick(kKakariko, false, false, end) == Act::none);
+    CHECK(w.Tick(kKakariko, false, false, end + ArrivalWatch::kStuckUs - 1) == Act::none);
+    CHECK(w.Tick(kKakariko, false, false, end + ArrivalWatch::kStuckUs) == Act::retry);
+    CHECK(w.retries() == 1);
+    CHECK(w.active());  // waits for the glue's ask
+    CHECK(w.retry_pending());
+    CHECK(w.scene() == "KakarikoVillage_Child");
+    CHECK(w.start() == "Kakariko_MountainTrailSide");
+    // Retried and black again: the second retry, then given up.
+    end = ReserveAndLoad(w, 20 * kS, true);
+    CHECK(w.retries() == 1);
+    CHECK(w.Tick(kKakariko, false, false, end + ArrivalWatch::kStuckUs) == Act::retry);
+    CHECK(w.retries() == ArrivalWatch::kMaxRetries);
+    end = ReserveAndLoad(w, 40 * kS, true);
+    CHECK(w.Tick(kKakariko, false, false, end + ArrivalWatch::kStuckUs) == Act::gave_up);
+    CHECK_FALSE(w.active());
+    CHECK(w.Tick(kKakariko, false, false, end + 2 * ArrivalWatch::kStuckUs) == Act::none);
+}
+
+TEST_CASE("teleport: arrival watch: an arrival event after the load is the arrival, also after a retry") {
+    ArrivalWatch w;
+    std::uint64_t end = ReserveAndLoad(w, 0);
+    CHECK(w.Tick(kKakariko, false, false, end) == Act::none);
+    CHECK(w.Tick(kKakariko, false, true, end + kS) == Act::arrived);  // the arrival event began
+    CHECK_FALSE(w.active());
+    CHECK(w.retries() == 0);
+    // A retry that arrives: over, its count shown for the log.
+    end = ReserveAndLoad(w, 100 * kS);
+    CHECK(w.Tick(kKakariko, false, false, end + ArrivalWatch::kStuckUs) == Act::retry);
+    end = ReserveAndLoad(w, 120 * kS, true);
+    CHECK(w.Tick(kKakariko, false, true, end + kS / 2) == Act::arrived);
+    CHECK(w.retries() == 1);
+    // A new map change of ours (not a retry) counts afresh.
+    end = ReserveAndLoad(w, 200 * kS);
+    CHECK(w.retries() == 0);
+}
+
+TEST_CASE("teleport: arrival watch: a slow load is never retried, a change the game never took ends quietly") {
+    ArrivalWatch w;
+    w.Begin("KakarikoVillage_Child", "Kakariko_MountainTrailSide", 0);
+    CHECK(w.Tick(kKakariko, false, true, kS) == Act::none);
+    // A minute and more of loading (row 366's slow PC): no retry in the middle of it.
+    for (std::uint64_t t = 2 * kS; t <= 120 * kS; t += 2 * kS) {
+        CHECK(w.Tick(kKakariko, true, false, t) == Act::none);
+    }
+    CHECK(w.Tick(kKakariko, false, false, 121 * kS) == Act::none);
+    CHECK(w.Tick(kKakariko, false, true, 122 * kS) == Act::arrived);
+    // A load that never ends: given up after kLoadCapUs.
+    w.Begin("KakarikoVillage_Child", "Kakariko_MountainTrailSide", 0);
+    CHECK(w.Tick(kKakariko, true, false, kS) == Act::none);
+    CHECK(w.Tick(kKakariko, true, false, kS + ArrivalWatch::kLoadCapUs) == Act::gave_up);
+    // The game never reserved our scene (the event refused: Link in the air): untaken, never a retry.
+    w.Begin("KakarikoVillage_Child", "Kakariko_MountainTrailSide", 0);
+    CHECK(w.Tick(kField, false, false, ArrivalWatch::kUnseenUs - 1) == Act::none);
+    CHECK(w.Tick(kField, false, false, ArrivalWatch::kUnseenUs) == Act::untaken);
+    CHECK_FALSE(w.active());
+    // Nothing to watch without a scene or start.
+    w.Begin("", "Kakariko_MountainTrailSide", 0);
+    CHECK_FALSE(w.active());
+}
+
+// review-b213-2: a retry that is never asked (row 329b: a scene with no Link, so no actor to bind the event to; or
+// no free frame) ended in silence: the watch was already off. Now it waits for the ask and gives up with its line.
+TEST_CASE("teleport: arrival watch: a retry never asked is given up, never silence") {
+    ArrivalWatch w;
+    const std::uint64_t end = ReserveAndLoad(w, 0);
+    const std::uint64_t retry_at = end + ArrivalWatch::kStuckUs;
+    REQUIRE(w.Tick(kNoFlag, false, false, retry_at) == Act::retry);
+    // No Link: nothing is asked, whatever the flags say, until kRetryWaitUs.
+    CHECK(w.Tick(kKakariko, false, false, retry_at + 1) == Act::none);
+    CHECK(w.Tick(kNoFlag, true, false, retry_at + kS) == Act::none);
+    CHECK(w.Tick(kNoFlag, false, true, retry_at + 2 * kS) == Act::none);  // not an arrival: our ask never went
+    CHECK(w.Tick(kNoFlag, false, false, retry_at + ArrivalWatch::kRetryWaitUs - 1) == Act::none);
+    CHECK(w.retry_pending());
+    CHECK(w.Tick(kNoFlag, false, false, retry_at + ArrivalWatch::kRetryWaitUs) == Act::gave_up);
+    CHECK_FALSE(w.active());
+    CHECK_FALSE(w.retry_pending());
+    CHECK(w.retries() == 1);
+    // Asked in time (Link came back): watched again as an arrival.
+    const std::uint64_t end2 = ReserveAndLoad(w, 100 * kS);
+    REQUIRE(w.Tick(kNoFlag, false, false, end2 + ArrivalWatch::kStuckUs) == Act::retry);
+    const std::uint64_t end3 = ReserveAndLoad(w, end2 + ArrivalWatch::kStuckUs + 5 * kS, true);
+    CHECK_FALSE(w.retry_pending());
+    CHECK(w.Tick(kKakariko, false, true, end3 + kS) == Act::arrived);
+}
+
+// The watch's retry empties the starter whatever the start (a start with its entrance actor too).
+TEST_CASE("teleport: arrival watch's retry: the arrival starter is emptied for any start") {
+    using CoopTeleport::ArrivalStarter;
+    const std::optional<std::string> side = std::string("Kakariko_MountainTrailSide");
+    ArrivalStarter s;
+    s.Begin("KakarikoVillage_Child", "Kakariko_MountainTrailSide", 0);
+    CHECK_FALSE(s.active());  // the first ask: the game's own starter is kept
+    s.Begin("KakarikoVillage_Child", "Kakariko_MountainTrailSide", 0, true);
+    REQUIRE(s.active());
+    CHECK(s.Tick(kKakariko, side, false, kS));
+    CHECK(s.writes() == 1);
+}
+
+TEST_CASE("teleport: a scene load the game reserved but has not begun (row 329: no map change event of ours then)") {
+    Local here = At("DeathMountainTrail_Child", 0, 0, 0);
+    CHECK_FALSE(CoopTeleport::LoadReserved(here));  // not read
+    here.reserved_banc = "";
+    CHECK_FALSE(CoopTeleport::LoadReserved(here));  // nothing reserved
+    here.reserved_banc = "DeathMountainTrail_Child";
+    CHECK_FALSE(CoopTeleport::LoadReserved(here));  // the scene we are in (left by the last load)
+    here.reserved_banc = "KakarikoVillage_Child";
+    CHECK(CoopTeleport::LoadReserved(here));  // the gap: the game's own loading zone or event reserved it
+    here.loading_banc = true;
+    CHECK_FALSE(CoopTeleport::LoadReserved(here));  // the load runs (that case is loading_banc's)
+    // A trip's re-ask also waits for a reservation of another scene (the player walked into a loading zone).
+    Trip trip(true);
+    const Local start = At("DeathMountainTrail_Child", 0, 0, 0);
+    trip.Start(2, "Camila", start, 0);
+    REQUIRE(trip.Accepted(2, Target("KakarikoVillage_Child", 0, 0, 0), start, kS).start_event);
+    Local other = start;
+    other.reserved_banc = "DeathMountain_Child";
+    for (std::uint64_t t = kS + kS / 2; t < 10 * kS; t += kS / 2) {
+        CHECK_FALSE(trip.Tick(other, t).start_event);
+    }
 }

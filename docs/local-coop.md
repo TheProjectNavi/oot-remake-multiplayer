@@ -148,6 +148,42 @@ at +0x78 and its own projection at +0x80), the binder runs, and the game runs on
 it. But nothing is drawn in the right half: the layer is not in the pipeline's draw yet. Next: what
 the set-up does after the binder for the first layer, and the layer's flags (+0x88).
 
+Why nothing was drawn (static reading of main, 2026-11-29): main+0x336f5a0 only fills the set-up's descriptor. The
+scene is set up by main+0xc5aa20 (system, descriptor), once per scene, from the descriptor's layer list (u32 +0x8 how
+many, up to 16; the layers at +0xd8; u32 +0xc the scene, 0 = Main). Each listed layer gets its draw steps
+(main+0xc5b000, steps 4 and 5) and its camera's index (main+0xc5a9a0), and the ModelScene is made for that many views
+(+0x8 goes into its create at main+0xc5ac5c). The world set-up lists `Main_3D_0` alone and calls main+0xc5aa20 only
+while Main has no ModelScene yet, so a layer made later is in no scene. The engine itself is built for several views
+per scene.
+
+So the views are made at that set-up (Hookshot patch 0052, wrap 34 on main+0xc5aa20; `CoopLocalLayer::SetUp`): for a
+split-screen start only (`LICHII_COOP_LOCAL_SPLIT=2..4`, read once at boot), at the wrap's phase 0 for scene 0 with one
+layer, the module makes one more world layer per extra player as the game's creator main+0x1174420 does (the maker
+main+0x1174620 with the creator's descriptor, in a block of the game's malloc; then main+0x11745c0), ids 1 to 3, named
+by tails of the game's `Main_3D_0` string, and adds them to the list. The game's set-up then runs as always. Any
+failure (a list that is not one layer, an id taken, no owner or heap, a layer not made) leaves the game's one view; the
+log says why once, and `coop-local-split.txt` beside the game says `on <views>` or `failed: <why>` for the kit's
+launcher (which then starts one window per player, as before). Unset, the wrap does nothing at all (solo untouched).
+A later set-up of a Main scene gets the same layers again (none made again) while the renderer still holds them under
+their ids; otherwise that scene keeps one view and the log says so once.
+
+Each frame from then on (`CoopLocalView::Others`, from `CoopLocalGame::Game::See`; in play or not, so no extra layer
+ever draws over a whole picture): player 1's layer gets its part of a split for that many players (`Views`, which
+also takes a new whole picture when the game changes its size mid-split), and each extra layer the next part of the
+same split, its projection's ratio made again. Its camera (+0x78) sits behind its own Link (5 m back, 2.2 m up,
+looking 1.3 m above it, turning after the way that Link faces), and shows what player 1's camera shows while that
+player has no Link (not joined yet, a load, the title). A layer the renderer no longer holds under its id is never
+written. Local co-op starts by itself at the first frame in play (`CoopLocalGame::SplitStart`): player 1 the keyboard
+(and the first controller when there is one for every player), players 2 to N the next connected controllers, as
+many as there are (it waits for one). The split stays for N players however many joined.
+
+On by default in the kit (`tools/release/kit/scripts/local-coop.ps1` `Start-KitLocalSplit`, from `Start-KitLocalCoop`):
+a local co-op start of 2 to 4 players starts ONE game with `LICHII_COOP_LOCAL_SPLIT=<players>` (every controller, no
+session hosted, Field of view 150%), after taking away an earlier `coop-local-split.txt`, and waits up to 120 s for its
+answer. `on N`: that game plays. `failed: <why>`, no answer (the module not loaded yet at the world's set-up) or the
+game closed: said once, the game is closed, and one window per player starts as before. `local_split = off` in
+`coop-options.ini` skips it. A solo start (1 player) never gets here.
+
 ### With no session
 
 Split screen needs no server. With co-op off, `lichii/hook/coop_hook.cpp`'s `LocalFrameOff` reads

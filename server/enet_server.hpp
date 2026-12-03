@@ -107,6 +107,9 @@ class EnetServer {
   std::uint64_t unsealed_drops() const { return unsealed_drops_; }
   // Connections whose traffic is encrypted now.
   std::size_t encrypted_connections() const { return ciphers_.size(); }
+  // The host ends the session on purpose (HostService::stop): every connection still in is closed with
+  // net::kDisconnectHostEnded, so its game stops and says so instead of trying again (defaults-0130). How many.
+  std::size_t end_session();
 
   // TEST ONLY (ServerOptions::test_delay): packets held right now.
   std::size_t held_packets() const { return held_.size(); }

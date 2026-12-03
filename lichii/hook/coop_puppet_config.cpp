@@ -22,11 +22,19 @@ CoopPuppet::PlannerSettings Settings(const EnvFn& env, const std::function<bool(
     // second Link in the game (Alex's run of 2026-11-09 with the logs on).
     settings.debug = On(env("LICHII_COOP_TEST_PUPPET"));
     settings.debug_anim = On(env("LICHII_COOP_DEBUG_ANIM"));
+    settings.as_vars_probe = On(env("LICHII_COOP_AS_VARS_PROBE"));
+    settings.debug_voice = On(env("LICHII_COOP_DEBUG_VOICE"));
     if (auto actor = env("LICHII_COOP_PUPPET_ACTOR"); !actor.empty()) {
         settings.actor = std::move(actor);
     }
-    settings.native_player = On(env("LICHII_COOP_NATIVE_PLAYER"));
-    // Customize Link's "See everyone as Link" (coop-options.ini): no custom model on any puppet.
+    // Row 11: OFF unless turned on (1/on). native-off-0130 (0.13.0): with it on, co-op talk and chests fail (the
+    // event never begins while a native copy exists); unset or a '#' line (v0.12.0's Linux update.sh adds new keys
+    // behind '#') is off. Only where the game has the input wraps (Hookshot) and only for a Link with the game's own
+    // look (Planner::NativeShows); every other copy, and every copy after a failure this session, is the usual
+    // puppet. CoopNativePlayerGame::Switch reads it the same way.
+    const auto native = env("LICHII_COOP_NATIVE_PLAYER");
+    settings.native_player = native == "1" || native == "on" || native == "ON" || native == "On";
+    // Customize Link's "See everyone as Link" (coop-options.ini): no custom model on any puppet. (Navi)
     settings.everyone_link = On(env("LICHII_COOP_SEE_LINK"));
     bool pack_plain = false;
     if (const auto tunics = env("LICHII_COOP_TUNICS"); tunics == "0" || tunics == "off") {
@@ -66,6 +74,7 @@ CoopPuppet::PlannerSettings Settings(const EnvFn& env, const std::function<bool(
         settings.look_items = std::move(look.actors);
         settings.look_copies = settings.look_items.empty() ? 0 : look.copies;
         settings.look_neutral = settings.look_items.empty() ? 0 : look.neutral;
+        settings.look_twins = settings.look_items.empty() ? std::vector<std::string>{} : std::move(look.twins);
         if (log != nullptr && settings.look_copies > 0) {
             log->push_back("coop: the puppet pack has " + std::to_string(settings.look_items.size()) +
                            " coloured items in " + std::to_string(settings.look_copies) +
@@ -79,8 +88,8 @@ CoopPuppet::PlannerSettings Settings(const EnvFn& env, const std::function<bool(
                         : pack_plain     ? ", tunics off (the pack has none)"
                                          : ", tunics off (LICHII_COOP_TUNICS=0)") +
                        (settings.native_player && settings.actor.empty()
-                            ? ", NATIVE PLAYER TEST (LICHII_COOP_NATIVE_PLAYER): the game's own "
-                              "Player_<Age>, left alone"
+                            ? ", native player: a Link with the game's own look moves as the game's own Link "
+                              "where the game has the input wraps (LICHII_COOP_NATIVE_PLAYER=0 turns it off)"
                             : "") +
                        (settings.debug ? ", test puppet beside you" : ""));
     }
@@ -99,6 +108,7 @@ CoopPuppet::PlannerSettings Settings(const EnvFn& env, const std::function<bool(
 #include <fstream>
 #include <iterator>
 #include <map>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -106,6 +116,7 @@ CoopPuppet::PlannerSettings Settings(const EnvFn& env, const std::function<bool(
 #include "common/fs/path_util.h"
 #include "common/logging.h"
 #include "coop_mod_data.h"
+#include "coop_manifest_cache.h"
 #include "coop_pvp_native.h"
 #include "coop_pvp_native_game.h"
 
@@ -131,18 +142,14 @@ std::string Env(const char* name) {
 // Every mod folder's coop_puppet.json under LoadDir/<title id>, as
 // coop_spawn's PackStandIns looks. LoadDir is the emulator's load/ or
 // Hookshot's mods\contents (hookshot/compat/common/fs/path_util.h).
-std::vector<std::string> PackManifests() {
-    std::vector<std::string> out;
-    std::error_code ec;
-    const auto title = Common::FS::GetEdenPath(Common::FS::EdenPath::LoadDir) / "0400486024DEC000";
-    for (const auto& mod : std::filesystem::directory_iterator(title, ec)) {
-        std::ifstream in(mod.path() / "coop_puppet.json", std::ios::binary);
-        if (!in) {
-            continue;
-        }
-        out.emplace_back((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    }
-    return out;
+// Row 407: read once and kept (coop_manifest_cache.h); again only when a file's size or write time changes. The
+// owner's pack's manifest is 16 MB and the game's present thread asks every 10 s (PickGuardFrame).
+CoopManifestCache::Cache& Manifests() {
+    static CoopManifestCache::Cache cache;
+    return cache;
+}
+std::vector<std::string_view> PackManifests() {
+    return Manifests().Texts(Common::FS::GetEdenPath(Common::FS::EdenPath::LoadDir) / "0400486024DEC000");
 }
 
 bool PackGreenPuppets() {
@@ -220,19 +227,33 @@ std::vector<std::filesystem::path> ModRoots() {
 // looked for where tools/puppet_pack find_characters looks: beside the pack (LoadDir/<title>) and, for Hookshot's
 // mods/contents layout, in mods.
 std::map<std::uint16_t, std::uint16_t> PackCharacterFiles() {
+    // Row 407: each manifest's mod and numbers parsed once (PerText), each mod's Model folder listed once a call (in
+    // place of a look per number, age and root: up to 456 for the owner's 114 characters).
+    struct Parsed {
+        std::string mod;
+        std::map<std::uint16_t, std::uint16_t> numbers;
+    };
+    static CoopManifestCache::PerText<Parsed> parsed;
     std::map<std::uint16_t, std::uint16_t> out;
     const auto roots = ModRoots();
     for (const auto& text : PackManifests()) {
-        const std::string mod = PackCharacterMod(text);
+        const Parsed& p = parsed.Get(text, [](std::string_view t) {
+            Parsed made{PackCharacterMod(t), {}};
+            if (!made.mod.empty()) made.numbers = CoopPuppet::PackCharacterNumbers(t);
+            return made;
+        });
+        const std::string& mod = p.mod;
         if (mod.empty() || mod.find_first_of("/\\") != std::string::npos || mod == "." || mod == "..") continue;
-        for (const auto& [number, file] : CoopPuppet::PackCharacterNumbers(text)) {
+        std::vector<std::set<std::string>> models;
+        for (const auto& root : roots) models.push_back(CoopManifestCache::FileNames(root / mod / "romfs" / "Model"));
+        for (const auto& [number, file] : p.numbers) {
             bool there = false;
             char name[64];
             for (const char* v : {"Child", "Adult"}) {
                 std::snprintf(name, sizeof name, "Player_%s_C%03u.Player_%s.bfres.zs", v, static_cast<unsigned>(file), v);
-                for (const auto& root : roots) {
-                    std::error_code ec;
-                    if (std::filesystem::is_regular_file(root / mod / "romfs" / "Model" / name, ec)) there = true;
+                const std::string key = CoopManifestCache::Lower(name);
+                for (const auto& names : models) {
+                    if (names.count(key) != 0) there = true;
                 }
             }
             if (there) out.emplace(number, file);
@@ -264,6 +285,43 @@ std::vector<CoopPuppet::PackSkin> PackSkinList() {
     return out;
 }
 
+// Every pack's actors that have a body (build.py --puppet-body, and --puppet-pvp's `_Pvp` copies).
+std::vector<std::string> PackBodyActors() {
+    std::vector<std::string> out;
+    for (const auto& text : PackManifests()) {
+        for (auto& name : CoopPuppetBody::PackBodyActors(text)) {
+            out.push_back(std::move(name));
+        }
+    }
+    return out;
+}
+
+// Every pack's no-lift twins (build.py, beside each lifting young copy; row 317's safety net), sorted.
+// Every pack's carry twins (build.py --puppet-carry, beside each lifting young copy; row 7), sorted.
+std::vector<std::string> PackCarryActors() {
+    std::vector<std::string> out;
+    for (const auto& text : PackManifests()) {
+        for (auto& name : CoopPuppet::PackCarryActors(text)) {
+            out.push_back(std::move(name));
+        }
+    }
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    return out;
+}
+
+std::vector<std::string> PackNoLiftActors() {
+    std::vector<std::string> out;
+    for (const auto& text : PackManifests()) {
+        for (auto& name : CoopPuppet::PackNoLiftActors(text)) {
+            out.push_back(std::move(name));
+        }
+    }
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    return out;
+}
+
 // The first manifest with blade copies.
 CoopPuppet::LookItems PackBlades() {
     for (const auto& text : PackManifests()) {
@@ -287,6 +345,15 @@ CoopPuppet::LookItems PackLook() {
 }  // namespace
 
 bool HasPack() { return !PackManifests().empty(); }
+std::vector<std::string> PackManifestTexts() {
+    const auto views = PackManifests();
+    return std::vector<std::string>(views.begin(), views.end());
+}
+
+CoopPuppet::LookItems LookItems() {
+    const std::string items = Env("LICHII_COOP_LOOK_ITEMS");
+    return items == "0" || items == "off" ? CoopPuppet::LookItems{} : PackLook();
+}
 // The stored character numbers the pack has models for (coop_char_slots.h: a pick outside them is put back).
 std::map<std::uint16_t, std::uint16_t> CharacterFiles() { return PackCharacterFiles(); }
 
@@ -328,6 +395,26 @@ std::string CharacterListText() {
 }
 
 // A manifest of a pack built with --puppet-pvp (native puppets phase 4).
+// Row 11 G2: a pack whose manifest lists both CoopNative_<Age> copies (tools/puppet_pack/native_copy.py).
+bool PackNativeCopies() {
+    for (const auto& text : PackManifests()) {
+        if (CoopNativePlayer::PackNativeCopies(text)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// rc17 (native-pvp-0130): a manifest that also lists both CoopNative_<Age>_Pvp.
+bool PackNativePvpCopies() {
+    for (const auto& text : PackManifests()) {
+        if (CoopNativePlayer::PackNativePvpCopies(text)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool PackPvp() {
     for (const auto& text : PackManifests()) {
         if (CoopPvpNative::PackHasPvp(text)) {
@@ -349,7 +436,8 @@ std::string PutSelfSkin(const std::string& id) {
     const auto title = Common::FS::GetEdenPath(Common::FS::EdenPath::LoadDir) / "0400486024DEC000";
     for (const auto& mod : std::filesystem::directory_iterator(title, ec)) {
         const auto pack = mod.path();
-        if (!std::filesystem::exists(pack / "coop_puppet.json", ec)) {
+        // (a pack folder is one with a manifest: only whether it is there, never read here: Manifests() reads them)
+        if (!std::filesystem::exists(pack / std::string_view("coop_puppet.json"), ec)) {
             continue;
         }
         // (Navi) Every pack file any skin has for your own Link: its Player_<Age> packs and, for a skin that
@@ -422,6 +510,7 @@ void Configure(bool perceived_safe) {
         auto blades = PackBlades();
         settings.blade_items = std::move(blades.actors);
         settings.blade_copies = settings.blade_items.empty() ? 0 : blades.copies;
+        settings.blade_twins = settings.blade_items.empty() ? std::vector<std::string>{} : std::move(blades.twins);
         lines.push_back(settings.blade_copies > 0
                             ? "coop: the puppet pack has blade copies of " + std::to_string(settings.blade_items.size()) +
                                   " swords for " + std::to_string(settings.blade_copies) +
@@ -438,18 +527,62 @@ void Configure(bool perceived_safe) {
         settings.character_actors = PackCharacters();
         settings.character_files = PackCharacterFiles();
         for (const auto& text : PackManifests()) {
+            for (auto& name : CoopNativePlayer::PackNativeCharacters(text)) {
+                settings.native_characters.push_back(std::move(name));
+            }
+        }
+        std::sort(settings.native_characters.begin(), settings.native_characters.end());
+        settings.native_characters.erase(
+            std::unique(settings.native_characters.begin(), settings.native_characters.end()),
+            settings.native_characters.end());
+        for (const auto& text : PackManifests()) {
             if (const auto colours = CoopPuppet::PackCharacterColours(text)) {
                 settings.character_apply = colours->first;
                 settings.character_apply_head = colours->second;
             }
+        }
+        for (const auto& text : PackManifests()) {
+            for (auto& [actor, list] : CoopPuppet::PackSoundLists(text)) {
+                settings.sound_lists.emplace(actor, std::move(list));
+            }
+        }
+        if (!settings.sound_lists.empty()) {
+            lines.push_back("coop: the puppet pack gives " + std::to_string(settings.sound_lists.size()) +
+                            " puppets their own sound lists: each character speaks with its own voice");
         }
         if (!settings.character_actors.empty()) {
             lines.push_back("coop: the puppet pack has " + std::to_string(settings.character_actors.size()) +
                             " puppets for the Character Select mod's characters: a player who picked one is shown "
                             "as that character");
         }
+        if (!settings.native_characters.empty()) {
+            // (the list holds their PvP twins CoopNative_<Age>_C<nnn>_Pvp too: counted apart)
+            const auto twins = static_cast<std::size_t>(
+                std::count_if(settings.native_characters.begin(), settings.native_characters.end(),
+                              [](const std::string& n) { return CoopPvpNative::IsPvpActor(n); }));
+            lines.push_back("coop: the puppet pack has " + std::to_string(settings.native_characters.size() - twins) +
+                            " real Players for those characters (G4; " + std::to_string(twins) +
+                            " PvP twins): with the real Player on, a player who picked one is a real Player with "
+                            "that character's model");
+        }
     }
-    if (settings.actor.empty() && !settings.native_player) {
+    // Row 11 G2: a remote copy is only ever the pack's CoopNative_<Age> (off this game's world), never the plain
+    // Player_<Age>: a pack made before them keeps every copy on the puppet.
+    if (settings.native_player && !PackNativeCopies()) {
+        settings.native_player = false;
+        lines.push_back("coop: native player: the puppet pack has no CoopNative copies (made before row 11 G2): "
+                        "every copy stays the puppet");
+    }
+    // rc17 (native-pvp-0130): PvP is on by default; the native copy's _Pvp twin keeps the real Player under PvP.
+    const bool native_pvp = settings.native_player && PackNativePvpCopies();
+    CoopPuppet::SetNativePvpCopies(native_pvp);
+    if (settings.native_player) {
+        lines.push_back(native_pvp ? "coop: native player: the pack has CoopNative_<Age>_Pvp: with PvP on, a player's "
+                                     "copy stays the real Player (its _Pvp twin)"
+                                   : "coop: native player: the pack has no CoopNative_<Age>_Pvp (made before rc17): "
+                                     "with PvP on, every copy is the puppet's _Pvp copy");
+    }
+    if (settings.actor.empty()) {  // (row 11: also with the real Player on: it is per player, the rest plain)
         settings.quiet_scenes = PackQuiet();
         if (!settings.quiet_scenes.empty()) {
             std::string names;
@@ -457,6 +590,18 @@ void Configure(bool perceived_safe) {
                 names += (names.empty() ? "" : ", ") + s;
             }
             lines.push_back("coop: puppets are seen by enemies; quiet puppets (no guard sees them) in " + names);
+        }
+        settings.body_actors = PackBodyActors();
+        settings.no_lift_actors = PackNoLiftActors();
+        if (!settings.no_lift_actors.empty()) {
+            lines.push_back("coop: the puppet pack has " + std::to_string(settings.no_lift_actors.size()) +
+                            " no-lift twins (a young copy the game drops 3x is shown without lifting)");
+        }
+        settings.carry_actors = PackCarryActors();
+        if (!settings.carry_actors.empty()) {
+            lines.push_back("coop: the puppet pack has " + std::to_string(settings.carry_actors.size()) +
+                            " carry twins (a carried young player in Ruto's carried pose; one the game does not make "
+                            "-> the plain copies)");
         }
         settings.perceived = PackPerceived();  // row 177: a hit's attacker may be the hitter's puppet
         if (!perceived_safe && PackPerceived()) {

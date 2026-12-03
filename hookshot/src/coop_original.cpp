@@ -16,6 +16,8 @@ namespace fs = std::filesystem;
 namespace CoopOriginal {
 namespace {
 
+constexpr std::string_view kOursMark = "# Original game";   // OffList's second line starts so
+
 bool Hidden(const std::string& name) {
     return name.empty() || name.front() == '_' || name.front() == '-';
 }
@@ -49,6 +51,12 @@ bool Write(const fs::path& p, const std::string& text) {
     return true;
 }
 
+// A list OffList wrote (by its comment line, older kits' too, which had no "default off" line).
+bool OursIn(const std::string& text) {
+    const auto nl = text.find('\n');
+    return nl != std::string::npos && text.compare(nl + 1, kOursMark.size(), kOursMark) == 0;
+}
+
 }  // namespace
 
 bool OnIn(std::string_view options_ini) {
@@ -66,20 +74,25 @@ std::string With(std::string_view options_ini, bool on) {
 
 std::vector<std::string> ModNames(const fs::path& mods) {
     std::vector<std::string> out;
-    std::error_code ec;
-    for (const auto& top : fs::directory_iterator(mods, ec)) {
-        if (!top.is_directory(ec)) continue;
+    // ++ with an error_code (one per loop; the entry checks use their own): a folder gone or denied mid-scan ends
+    // that scan instead of throwing.
+    std::error_code ec, tec, mec, sec;
+    for (fs::directory_iterator it(mods, ec), end; !ec && it != end; it.increment(ec)) {
+        const auto& top = *it;
+        if (!top.is_directory(sec)) continue;
         const std::string name = Utf8(top.path().filename());
         if (Hidden(name)) continue;
         if (name != "contents") {
             out.push_back(name);
             continue;
         }
-        for (const auto& title : fs::directory_iterator(top.path(), ec)) {
-            if (!title.is_directory(ec)) continue;
-            for (const auto& mod : fs::directory_iterator(title.path(), ec)) {
+        for (fs::directory_iterator t(top.path(), tec), tend; !tec && t != tend; t.increment(tec)) {
+            const auto& title = *t;
+            if (!title.is_directory(sec)) continue;
+            for (fs::directory_iterator m_it(title.path(), mec), mend; !mec && m_it != mend; m_it.increment(mec)) {
+                const auto& mod = *m_it;
                 const std::string m = Utf8(mod.path().filename());
-                if (mod.is_directory(ec) && !Hidden(m)) {
+                if (mod.is_directory(sec) && !Hidden(m)) {
                     out.push_back("contents/" + Utf8(title.path().filename()) + "/" + m);
                 }
             }
@@ -91,7 +104,8 @@ std::vector<std::string> ModNames(const fs::path& mods) {
 
 std::string OffList(const std::vector<std::string>& mods) {
     std::string out = "coop-mods " + std::to_string(HOS_COOP_MODS_VERSION) + "\n";
-    out += "# Original game (co-op's Co-op settings): every mod left out. The list before is in ";
+    out += kOursMark;
+    out += " (co-op's Co-op settings): every mod left out. The list before is in ";
     out += kBackupFile;
     out += "; it comes back when the switch is turned off.\n";
     // (a mod put into the folder after this list was written stays out too: the list never names it, report 266)
@@ -107,8 +121,9 @@ bool ApplyMods(const fs::path& mods, bool on, std::string& why) {
     if (on) {
         if (!fs::exists(kept, ec)) {
             std::string before;
-            // (no list: an empty file marks it, so the way back removes ours instead of keeping it)
-            if (!Read(list, before)) before.clear();
+            // (no list: an empty file marks it, so the way back removes ours instead of keeping it; the same for a list
+            // of ours whose kept file is gone, so the way back never keeps every mod off)
+            if (!Read(list, before) || OursIn(before)) before.clear();
             if (!Write(kept, before)) {
                 why = "could not keep " + Utf8(list) + " as " + kBackupFile;
                 return false;
@@ -120,7 +135,13 @@ bool ApplyMods(const fs::path& mods, bool on, std::string& why) {
         }
         return true;
     }
-    if (!fs::exists(kept, ec)) return true;   // (never original here: nothing to put back)
+    if (!fs::exists(kept, ec)) {
+        // (no kept file: nothing to put back. A list of ours left behind (the kept file lost, or an older kit's) would
+        // leave every mod off with the switch off: it goes, as no list was there before ours, report 266 review)
+        std::string now;
+        if (Read(list, now) && OursIn(now)) fs::remove(list, ec);
+        return true;
+    }
     std::string before;
     if (!Read(kept, before)) {
         why = "could not read " + Utf8(kept);
@@ -134,6 +155,22 @@ bool ApplyMods(const fs::path& mods, bool on, std::string& why) {
     }
     fs::remove(kept, ec);
     return true;
+}
+
+bool Sync(const fs::path& mods, bool on, bool& changed, std::string& why) {
+    changed = false;
+    std::error_code ec;
+    const fs::path list = mods / HOS_COOP_MODS_LIST_FILE, kept = mods / kBackupFile;
+    if (!on) {
+        std::string now;
+        if (!fs::exists(kept, ec) && !(Read(list, now) && OursIn(now))) return true;
+        changed = true;
+        return ApplyMods(mods, false, why);
+    }
+    std::string now;
+    if (fs::exists(kept, ec) && Read(list, now) && now == OffList(ModNames(mods))) return true;
+    changed = true;
+    return ApplyMods(mods, true, why);
 }
 
 void Tab::Open(fs::path options, fs::path mods) {

@@ -284,6 +284,10 @@ class PlayedSlot {
   }
   const std::optional<Path>& slot() const { return slot_; }
   Source source() const { return source_; }
+  // The last slot known played, kept through the title (slot() forgets it there). A host asked for its save while on
+  // the title sends this one, not the newest on disk: in a co-op save folder every slot can be as new (all written
+  // by one transfer), so the newest is any of them.
+  const std::optional<Path>& last() const { return last_; }
   // In the game with no load since the title, on a runtime that shows loads: a new game, nothing saved yet.
   bool new_game(bool in_game, bool title_seen) const {
     return windows_ && title_seen && in_game && !loaded_ && !slot_;
@@ -292,9 +296,11 @@ class PlayedSlot {
  private:
   void set(const Path& p, Source s) {
     slot_ = p;
+    last_ = p;
     source_ = s;
   }
   std::optional<Path> slot_;
+  std::optional<Path> last_;
   Source source_ = Source::none;
   std::optional<Path> last_read_;
   std::optional<Path> window_read_;
@@ -344,8 +350,8 @@ enum class WriteResult {
 // folder has none yet (copied, never moved). Refuses any folder that is not
 // a co-op folder.
 // Row 249: the guest's own values (keep_own_values first, from the slot there now) go into the host's progress.sav
-// before it is written; `own_kept` (optional) says how many (-1: none kept yet, the first join: the host's values
-// are the start).
+// before it is written; `own_kept` (optional) says how many (-1: none kept yet, the first join: a new player's values,
+// new_player_values, are the start; row 328: never the host's wallet, bags and bottles).
 WriteResult write_coop_save(const std::filesystem::path& coop_dir, const SaveSlot& slot,
                             const std::filesystem::path& own_dir, int* own_kept = nullptr);
 
@@ -373,6 +379,24 @@ bool decide_again(bool decided, bool over, bool in_game);
 // chooses again at once, without touching the folder (folder_choice's `own` for the host, `coop_later` for a guest).
 // `ended`: the session the choice was made for was seen over since.
 bool rejoined_in_game(bool decided, bool ended, bool connected, bool in_game);
+// Row 273: the choice was made for a role (host or guest) this game no longer has in the session it is connected to,
+// so that choice is over too (`over` for decide_again / rejoined_in_game). The role changes without a new client and
+// without the client going idle: a host migration (the host left, this guest hosts now), and a reconnect to a
+// restarted server, where the first game back hosts (a guest that came back first hosts, the old host that came back
+// later is a guest). A reconnect that keeps the role is not an end. `connected`: connected with a host known (the
+// role is only read then; during the reconnect nothing changes).
+bool role_changed(bool decided, bool connected, bool decided_as_host, bool is_host);
+// Row 273: a game on the co-op folder (the host's save) goes back to its own folder once it is on the title's menu
+// (`title_menu`: no file being picked) with no file played, and no live session holds it there (`held`: a guest of a
+// live session, or a new host whose group stayed: keeps_group_save). So: the session ended (the Leave, the server
+// gone: solo), or it hosts alone (a lone rejoiner, a host that took over during play with nobody staying). Never
+// under a game being played or loaded.
+bool home_due(bool on_coop_dir, bool title_menu, bool in_game, bool held);
+// Row 273 (A #97's decision): a game that becomes the host with other players staying (a host migration, or others
+// back on a restarted server before its choice) while on the co-op folder keeps playing that save, the group's game,
+// for the whole session: the group's progress stays offered and no older own save goes to the guests. A host alone
+// goes to its own saves.
+bool keeps_group_save(bool on_coop_dir, bool others_in);
 
 // A guest's pending switch to the co-op folder (Hookshot), each frame: `go` only on the title's menu with the host's
 // save in and no file loaded (never during a load, where a re-mount changes the folder under the game's read: the
@@ -382,13 +406,16 @@ bool rejoined_in_game(bool decided, bool ended, bool connected, bool in_game);
 // title loads (CoopSave::CancelPendingSwitch, ResumePendingSwitch).
 enum class PendingStep { keep, go };
 PendingStep pending_step(bool slot_in, bool title_up, bool in_game);
-// A guest that asked without a switch (a join with a file loaded, Resync from host: AskAtTitle) while its game
-// already plays from the co-op folder (it played an earlier host's save) holds the OLDER host's save there. Once it
-// is on the title's menu with no file loaded and the new save not in yet, the title would offer that older one: the
-// game goes back to its own folder first and the co-op folder is emptied, as on any join (folder_choice's `coop`),
-// and the new save is then written and switched to as always. `on_pending_dir`: the folder mounted is the pending
-// co-op folder.
-bool old_coop_first(bool pending, bool slot_in, bool title_up, bool in_game, bool on_pending_dir);
+// A guest that asked without a switch (a join with a file loaded, Resync from host: AskAtTitle), or got the host's
+// next save while it plays from the co-op folder (the host loaded a save), already has that folder mounted with the
+// OLDER host's save. Once it is on the title's menu with no file loaded, the game goes back to its own folder first
+// and the co-op folder is emptied, as on any join (folder_choice's `coop`); the new save is then written and switched
+// to as always. Also when the new save is already in (rejoin-host-273-2): Longshot 3.1 stages the mounted folder in a
+// work copy that a remount of the same folder never copies again, so a save written into it and "switched to" there
+// would leave the game on the older save; leaving the folder first makes the switch copy it fresh. Before the new save
+// is in, it keeps the title from offering the older one. `on_pending_dir`: the folder mounted is the pending co-op
+// folder.
+bool old_coop_first(bool pending, bool title_up, bool in_game, bool on_pending_dir);
 
 // A guest's save state for ONE session (CoopSave): the ask sent, the parts coming in, a slot that came before the
 // save folder was open, whether the host's save is written, the "stuck" note said. A new session starts from a
@@ -480,6 +507,8 @@ class GuestNotices {
       "title and load a save once the chat says Success.";
   // A guest back on the title after playing in the session (save::title_resync_due): the host's save is asked for.
   static constexpr std::string_view kTitleAsked = "The host's save is coming: load a save once the chat says Success.";
+  // A guest of a session in race mode (it keeps its own saves; row 378b): no host's save is asked or waited for.
+  static constexpr std::string_view kRaceOwn = "Race mode is on: you play your own save, not the host's.";
   // A part of transfer `transfer_id` (of `count` parts) came: kLoading when it is a new transfer of a save, else "".
   // A "no save" answer is one part (pack_no_save: a few bytes); a save slot is about 170 KB, many parts.
   std::string on_part(std::uint32_t transfer_id, std::size_t count);
@@ -487,6 +516,10 @@ class GuestNotices {
   // the folder switch failed): no Loading any more (the caller says what happened), no kTooEarly.
   void on_no_save() { loading_ = false; }
   void on_failed() { loading_ = false; }
+  // The save came whole but this guest keeps its own saves (race mode, LICHII_COOP_TEST_OWN_SAVE): nothing is
+  // written, so no Success line; Loading is over, and a save loaded from now on is never kTooEarly (smoke-load-0130:
+  // the rc11 smoke's B said kTooEarly after 'the host's save is in').
+  void on_kept_own() { loading_ = false; }
   // The guest stopped asking (give_up_due): no Loading any more, no kTooEarly; kGaveUp.
   std::string on_gave_up();
   // The save is written and played from: kSuccessTitle when Link is not in the game, else kSuccessPlaying.
@@ -543,6 +576,9 @@ std::vector<OwnValue> read_own_values(std::span<const std::uint8_t> progress);
 // it (wallet, bomb bag, quiver, bullet bag, stick and nut capacity, MPMax, MaxLife; at least 0), a bottle's content
 // only where that save's bottle IsValid is true, and never a life of 0. Returns how many values were written.
 int put_own_values(std::vector<std::uint8_t>& progress, std::span<const OwnValue> own);
+// Row 328: where a new player's own values start in `progress` (a guest's first join, nothing kept): 0 rupees, no
+// ammo, every bottle empty, full life and magic (as much as that save's MaxLife and MPMax). Only values the save has.
+std::vector<OwnValue> new_player_values(std::span<const std::uint8_t> progress);
 
 inline constexpr std::string_view kOwnValuesFile = "coop-own-values.txt";
 std::string own_values_text(std::span<const OwnValue> own);

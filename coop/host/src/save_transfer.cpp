@@ -438,14 +438,14 @@ WriteResult write_coop_save(const fs::path& coop_dir, const SaveSlot& host_slot,
   fs::create_directories(coop_dir, ec);
   if (ec) return WriteResult::failed;
   // Row 249: the guest's own values (from the slot there now, else as kept at the last clear) in the host's save.
+  // Row 328: none kept yet (the first join here): a new player's values, never the host's wallet, bags and bottles.
   keep_own_values(coop_dir);
   SaveSlot slot = host_slot;
-  if (const auto own = kept_own_values(coop_dir)) {
-    int n = 0;
-    for (auto& f : slot.files) {
-      if (f.name == kSlotFiles[0]) n = put_own_values(f.bytes, *own);
-    }
-    if (own_kept != nullptr) *own_kept = n;
+  const auto kept = kept_own_values(coop_dir);
+  for (auto& f : slot.files) {
+    if (f.name != kSlotFiles[0]) continue;
+    const int n = put_own_values(f.bytes, kept ? *kept : new_player_values(f.bytes));
+    if (own_kept != nullptr) *own_kept = kept ? n : -1;
   }
   // The player's own settings, so the game does not start as on a new console.
   for (const char* name : {"option.sav", "account.sav"}) {
@@ -525,8 +525,8 @@ PendingStep pending_step(bool slot_in, bool title_up, bool in_game) {
   return slot_in && title_up && !in_game ? PendingStep::go : PendingStep::keep;
 }
 
-bool old_coop_first(bool pending, bool slot_in, bool title_up, bool in_game, bool on_pending_dir) {
-  return pending && !slot_in && title_up && !in_game && on_pending_dir;
+bool old_coop_first(bool pending, bool title_up, bool in_game, bool on_pending_dir) {
+  return pending && title_up && !in_game && on_pending_dir;
 }
 
 bool decide_again(bool decided, bool over, bool in_game) {
@@ -542,6 +542,18 @@ FolderChoice folder_choice(std::optional<bool> env, bool can_switch, bool connec
 
 bool rejoined_in_game(bool decided, bool ended, bool connected, bool in_game) {
   return decided && ended && connected && in_game;
+}
+
+bool role_changed(bool decided, bool connected, bool decided_as_host, bool is_host) {
+  return decided && connected && decided_as_host != is_host;
+}
+
+bool home_due(bool on_coop_dir, bool title_menu, bool in_game, bool held) {
+  return on_coop_dir && title_menu && !in_game && !held;
+}
+
+bool keeps_group_save(bool on_coop_dir, bool others_in) {
+  return on_coop_dir && others_in;
 }
 
 std::optional<SaveValueAt> save_value_at(std::span<const std::uint8_t> progress, std::uint32_t hash,
@@ -651,6 +663,28 @@ int put_own_values(std::vector<std::uint8_t>& progress, std::span<const OwnValue
     ++n;
   }
   return n;
+}
+
+std::vector<OwnValue> new_player_values(std::span<const std::uint8_t> progress) {
+  static const std::uint32_t life = flag_hash("PlayerStatus.Life"), max_life = flag_hash("PlayerStatus.MaxLife");
+  static const std::uint32_t mp = flag_hash("PlayerStatus.MP"), mp_max = flag_hash("PlayerStatus.MPMax");
+  // An empty bottle's BottleItem: the Enum value "Empty" (murmur3 0xbe69de49, what every bottle of a save with no
+  // bottle content holds).
+  static const std::uint32_t empty = flag_hash("Empty");
+  std::vector<OwnValue> out;
+  for (const auto& f : item_flags()) {
+    if (!per_player_value(f) || !save_value_at(progress, f.hash)) continue;
+    if (f.hash == life || f.hash == mp) {
+      // Full: as much as this save's (shared) MaxLife / MPMax; nothing when that cannot be read.
+      const auto most = save_value_at(progress, f.hash == life ? max_life : mp_max, kSaveTypeInt);
+      if (most) out.push_back({f.hash, get_u32(progress, most->offset)});
+    } else if (f.kind == proto::FlagKind::uint32 && f.name.ends_with(".BottleItem")) {
+      out.push_back({f.hash, empty});
+    } else {
+      out.push_back({f.hash, 0});  // rupees and every ammo count
+    }
+  }
+  return out;
 }
 
 std::string own_values_text(std::span<const OwnValue> own) {

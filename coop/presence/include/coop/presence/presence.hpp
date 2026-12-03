@@ -26,7 +26,12 @@ using protocol::Quat;  // x, y, z, w
 using protocol::Vec3;
 
 // How many samples are kept per player (docs/protocol.md, PLAYER_SAMPLE).
-inline constexpr std::size_t kSampleBuffer = 16;
+// Row 391: enough to reach back over the longest show delay (ShowDelay::kMaxUs,
+// 600 ms) at the fastest send rate (one per SamplerSettings::min_gap_us, 14 ms):
+// 16 covered only 267-533 ms at 60-30 samples a second, so at internet show
+// delays the shown time fell before the oldest sample kept (no pose: the
+// puppet stood, then jumped) and samples older than the front were refused.
+inline constexpr std::size_t kSampleBuffer = 64;
 
 struct Settings {
   // How far behind the receiver's estimate of the server clock the players
@@ -107,6 +112,8 @@ class Player {
   // sample does not overwrite them. Sequence, not server time, so a jump in
   // the sender's clock estimate cannot freeze them.
   const std::optional<std::string>& scene() const { return scene_; }
+  // The sequence of the sample that last set scene(): buffered samples before it may be of the scene before.
+  std::optional<std::uint32_t> scene_sequence() const { return scene_sequence_; }
   std::optional<Age> age() const { return age_; }
   // False while the player's scene is not known.
   bool same_scene(std::string_view local_scene) const;
@@ -197,5 +204,17 @@ class Presence {
 // with a NaN or infinite part counts as no rotation (identity); a t that is
 // not finite gives identity.
 Quat slerp(const Quat& a, const Quat& b, double t);
+
+// Row 391 (puppets jump): the Hermite curve between two samples on one axis,
+// `delta` = p1 - p0, tangents `t0`/`t1` (velocity times the samples' gap),
+// made monotone (Fritsch-Carlson): it never goes past either sample nor turns
+// back between them. A sender's velocity is its last frame's; when its game
+// stopped between two samples (a stall, a stop, a wall) the gap's chord is far
+// shorter than that velocity says, and the plain curve ran ~15% of the tangent
+// past the second sample and came back (owner rc4: 'target jump 1.0-1.4 m'
+// pairs, out and back). A tangent against the chord, or on an axis that did
+// not move, is 0; tangents too long for the chord are cut to fit (alpha^2 +
+// beta^2 <= 9). Tangents that already fit (a steady run, a curve) are unchanged.
+void limit_tangents(double delta, double t0, double t1, double& out0, double& out1);
 
 }  // namespace coop::presence

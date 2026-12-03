@@ -32,6 +32,7 @@ void OneWayKeeper::reset() {
   put_.clear();
   refused_.clear();
   hud_given_.clear();
+  settled_.clear();
   ++stats_.resets;
 }
 
@@ -58,6 +59,7 @@ std::vector<FlagKey> OneWayKeeper::frame(FlagStore& store, bool in_play, const s
     put_.clear();
     refused_.clear();
     hud_given_.clear();
+    settled_.clear();
     ++stats_.save_loads;
     save_load_seen_ = true;
   }
@@ -83,6 +85,11 @@ std::vector<FlagKey> OneWayKeeper::frame(FlagStore& store, bool in_play, const s
       continue;
     }
     if (!was || !given_.contains(k.key) || scene != std::string_view(k.dungeon)) continue;
+    if (settled_.contains(k.key)) {  // rows 363 / 360: left once in this save load, the game's value stays
+      given_.erase(k.key);
+      it->second = false;
+      continue;
+    }
     // Given here, 0 now, in its dungeon, no save load between: the game
     // took it back.
     const auto pb = put_.find(k.key);
@@ -95,6 +102,7 @@ std::vector<FlagKey> OneWayKeeper::frame(FlagStore& store, bool in_play, const s
       refused_.erase(k.key);
       ++stats_.left;
       left_.push_back(k.key);
+      settled_.insert(k.key);  // rows 363 / 360: for the rest of this save load
       it->second = false;
       continue;
     }

@@ -13,10 +13,17 @@
 #include <vector>
 
 #include "coop/host/player_reader.hpp"
+#include "coop_char_colours.h"
+#include "coop_look_share.h"
+#include "coop/net/client.hpp"
 #include "coop_fairy.h"
 #include "coop_lift_player.h"
+#include "coop_move_probe.h"
+#include "coop_pose.h"
+#include "coop_callers.h"
 #include "coop_puppet.h"
 #include "coop_puppet_own.h"
+#include "coop_pvp_native.h"
 #include "coop_sites.h"
 #include "coop_svc.h"
 
@@ -56,6 +63,7 @@ public:
         return true;
     }
     bool Write(std::uint64_t address, const void* in, std::size_t size) override {
+        writes.emplace_back(address, size);
         const auto* p = static_cast<const std::uint8_t*>(in);
         for (std::size_t i = 0; i < size; ++i) {
             const auto it = pages_.find((address + i) & ~0xfffULL);
@@ -76,6 +84,7 @@ public:
     void Set(std::uint64_t address, const T& v) {
         REQUIRE(Write(address, &v, sizeof(T)));
     }
+    std::vector<std::pair<std::uint64_t, std::size_t>> writes;   // every write, the tests' Set too (address, size)
 
 private:
     std::map<std::uint64_t, std::array<std::uint8_t, 0x1000>> pages_;
@@ -100,6 +109,31 @@ struct Game {
         guest.Map(kActor, 0x400);
         guest.Set(kBase + addr::kActorManagerPtr, kManager);
         guest.Set(kBase + addr::kGotCreateDefault, kDefault);
+        BootsFlag(true);   // (the GameDataList default: boots are worn)
+    }
+    // Looks G3: our save's Bool addr::kBootsWriteFlag in a one-entry GameData Bool table (coop/host/game_flags.cpp's
+    // layout: manager at main + 0x4e842a8, table at +0x10), or no GameData manager at all (nullopt).
+    static constexpr std::uint64_t kGameData = 0x600000000;
+    static constexpr std::uint64_t kGameDataPtr = kBase + 0x4e842a8;
+    static constexpr std::uint64_t kEntries = kGameData + 0x1000, kSlots = kGameData + 0x2000;
+    static constexpr std::uint64_t kBootsLive = kEntries + 0x16;   // its live byte (+0x17 the saved copy)
+    void BootsFlag(std::optional<bool> v) {
+        guest.Map(kGameDataPtr, 8);
+        if (!v) {
+            guest.Set(kGameDataPtr, std::uint64_t{0});
+            return;
+        }
+        guest.Map(kGameData, 0x3000);
+        guest.Set(kGameDataPtr, kGameData);
+        constexpr std::uint32_t kCap = 7;
+        guest.Set(kGameData + 0x10, std::uint32_t{1});   // count
+        guest.Set(kGameData + 0x18, kEntries);
+        guest.Set(kGameData + 0x20, kSlots);
+        guest.Set(kGameData + 0x2c, kCap);
+        guest.Set(kSlots + 8 * (addr::kBootsWriteFlag % kCap), addr::kBootsWriteFlag);
+        guest.Set(kSlots + 8 * (addr::kBootsWriteFlag % kCap) + 4, std::uint32_t{0});
+        guest.Set(kBootsLive, static_cast<std::uint8_t>(*v ? 1 : 0));
+        guest.Set(kBootsLive + 1, static_cast<std::uint8_t>(*v ? 1 : 0));
     }
     // What the manager does: a request in the handle slot at once, loading
     // (state 2); later ready (3) with the actor, which is alive.
@@ -134,7 +168,16 @@ CoopPuppet::Input Wants(std::vector<Target> targets, std::string scene = "Kokiri
 
 // Runs the cave's loop for one frame as the cave would, with the game's
 // functions faked. Returns the calls made.
+// Most tests stand 10 s for one frame (a jump of now_ms): the create timeout on wall time only. The stall tests
+// (stall 352b) turn the game-frame floor on (StallGuardOn).
+bool g_stall_guard = false;
+struct StallGuardOn {
+    StallGuardOn() { g_stall_guard = true; }
+    ~StallGuardOn() { g_stall_guard = false; }
+};
+
 std::vector<Call> Frame(Director& d, Game& g, std::uint64_t now_ms) {
+    d.SetStallGuard(g_stall_guard);
     std::vector<Call> calls;
     auto call = d.Step(g.guest, false, 0, now_ms);
     while (call) {
@@ -290,6 +333,46 @@ TEST_CASE("puppet: a quaternion turns into the matrix the reader reads back") {
     CHECK(id[0] == 1.0f);
     CHECK(id[4] == 1.0f);
     CHECK(id[8] == 1.0f);
+}
+
+TEST_CASE("row 430: a name tag takes the drawn copy's place only while that copy was drawn lately") {
+    // Owner rc0130: the tag of a carried player floated beside the pair (it stood at the network place while the body
+    // was in the hands). A place older than kShownFreshMs (the copy hidden or gone) is not used: the network place.
+    const CoopPuppet::ShownAt never{};
+    CHECK_FALSE(CoopPuppet::FreshShown(never, 1000).has_value());
+    const CoopPuppet::ShownAt at{{1.0f, 2.0f, 3.0f}, 1000};
+    REQUIRE(CoopPuppet::FreshShown(at, 1000).has_value());
+    CHECK((*CoopPuppet::FreshShown(at, 1000 + CoopPuppet::kShownFreshMs))[1] == 2.0f);
+    CHECK_FALSE(CoopPuppet::FreshShown(at, 1001 + CoopPuppet::kShownFreshMs).has_value());
+    CHECK_FALSE(CoopPuppet::FreshShown(at, 999).has_value());  // (a clock behind the write: not trusted)
+    // No main director drew a copy in this test: nothing, so the tag keeps the network place (co-op idle too).
+    CHECK_FALSE(CoopPuppet::ShownPlace(1).has_value());
+    CHECK_FALSE(CoopPuppet::ShownPlace(200).has_value());
+}
+
+TEST_CASE("row 423: a copy wanted hidden is made where it is parked, not beside their drawn copy") {
+    // rc11 owner A: row 408's hidden spare P194 was made at its player's place and drawn there, unposed, until its first
+    // park: a second puppet beside the moving one. Hidden: made kHideDrop under their place; shown: at their place; a
+    // real Player hidden: at their place (its own park rule, above, kNativeParkLift).
+    struct Case {
+        CoopPuppet::Show show;
+        std::string actor;
+        float y;
+    };
+    for (const Case& c : {Case{CoopPuppet::Show::hide, "Animal_Cow_LinkHouse", 1.0f - Director::kHideDrop},
+                          Case{CoopPuppet::Show::show, "Animal_Cow_LinkHouse", 1.0f},
+                          Case{CoopPuppet::Show::hide, std::string(CoopNativePlayer::kNativeChild), 1.0f}}) {
+        CAPTURE(c.actor);
+        Game g;
+        Director d([](const std::string&) {});
+        Target t = At(2, 10, 1, -5, c.actor);
+        t.show = c.show;
+        d.SetInput(Wants({t}));
+        const auto calls = Frame(d, g, 100);
+        REQUIRE(calls.size() == 2);
+        CHECK(calls[1].function == kBase + addr::kCreate);
+        CheckPosition(g.guest, kHeap + 0x00, 10, c.y, -5);
+    }
 }
 
 TEST_CASE("puppet: malloc, create, live, follow, delete") {
@@ -524,6 +607,220 @@ TEST_CASE("puppet: refusals do not cost the plain puppet or a tunic one that is 
     }
 }
 
+namespace {
+// The create just asked for (its handle) is dropped by the game (state 4) at `t`; the next create comes 5 s later.
+void DropCreate(Director& d, Game& g, const std::vector<Call>& calls, std::uint64_t t) {
+    std::uint64_t handle = 0;
+    for (const auto& c : calls) {
+        if (c.function == kBase + addr::kCreate) handle = c.x[3];
+    }
+    REQUIRE(handle != 0);
+    g.Request(handle);
+    g.guest.Set(kRequest, std::uint32_t{addr::kRequestDrop});
+    const auto dropped = Frame(d, g, t);
+    REQUIRE(dropped.size() == 1);
+    CHECK(dropped[0].function == kBase + addr::kDropCreate);
+}
+}  // namespace
+
+TEST_CASE("puppet: a young lifting copy the game drops 3x switches to its no-lift twin (lift-create-0121-2)") {
+    Game g;
+    Director d;
+    d.SetNoLiftActors({"CoopPuppet_Child_Red_NoLift"});
+    d.SetInput(Wants({At(1, 0, 0, 0, "CoopPuppet_Child_Red")}));
+    std::uint64_t t = 0;
+    for (int drop = 1; drop <= Director::kLiftDropsFallback; ++drop) {
+        CHECK(d.FailedLifts().empty());
+        DropCreate(d, g, Frame(d, g, t), t + 100);
+        t += 5200;
+    }
+    CHECK(d.FailedLifts() == std::vector<std::string>{"CoopPuppet_Child_Red"});
+    // The planner then asks for the twin (the next create is CoopPuppet_Child_Red_NoLift).
+    d.SetInput(Wants({At(1, 0, 0, 0, CoopPuppet::NoLiftActor("CoopPuppet_Child_Red"))}));
+    const auto calls = Frame(d, g, t);
+    REQUIRE(!calls.empty());
+    CHECK(d.Slots()[0].actor_name == "CoopPuppet_Child_Red_NoLift");
+    // The twin's own drops never count (nothing to fall back to: it keeps asking).
+    DropCreate(d, g, calls, t + 100);
+    CHECK(d.FailedLifts() == std::vector<std::string>{"CoopPuppet_Child_Red"});
+}
+
+TEST_CASE("puppet: no switch without a twin in the pack, or for an actor that was made once") {
+    {
+        Game g;
+        Director d;  // a pack without twins (lifting off, or an older pack)
+        d.SetInput(Wants({At(1, 0, 0, 0, "CoopPuppet_Child_Red")}));
+        std::uint64_t t = 0;
+        for (int drop = 0; drop < 2 * Director::kLiftDropsFallback; ++drop, t += 5200) {
+            DropCreate(d, g, Frame(d, g, t), t + 100);
+        }
+        CHECK(d.FailedLifts().empty());
+    }
+    {
+        Game g;
+        Director d;
+        d.SetNoLiftActors({"CoopPuppet_Child_NoLift"});
+        d.SetInput(Wants({At(1, 0, 0, 0, "CoopPuppet_Child")}));
+        auto calls = Frame(d, g, 0);
+        REQUIRE(calls.size() == 2);
+        g.Spawn(calls[1].x[3]);
+        Frame(d, g, 10);
+        Frame(d, g, 15);
+        REQUIRE(d.Slots()[0].phase == Phase::live);  // taken: the pack's lifting copy works
+        g.guest.Set(kActor, kVtable + 0x100);         // gone (a load) ...
+        calls = Frame(d, g, 20);
+        std::uint64_t t = 20;
+        for (int drop = 0; drop < 2 * Director::kLiftDropsFallback; ++drop) {  // ... and dropped while it loads
+            DropCreate(d, g, calls, t + 100);
+            t += 5200;
+            calls = Frame(d, g, t);
+        }
+        CHECK(d.FailedLifts().empty());
+    }
+}
+
+TEST_CASE("puppet: the no-lift twin's name, and the pack's twins") {
+    CHECK(CoopPuppet::NoLiftActor("CoopPuppet_Child") == "CoopPuppet_Child_NoLift");
+    CHECK(CoopPuppet::NoLiftActor("CoopPuppet_ChildQuiet_Red") == "CoopPuppet_ChildQuiet_Red_NoLift");
+    CHECK(CoopPuppet::NoLiftActor("CoopPuppet_Child_C007") == "CoopPuppet_Child_C007_NoLift");
+    CHECK(CoopPuppet::NoLiftActor("CoopPuppet_Child_Pvp") == "CoopPuppet_Child_NoLift_Pvp");  // build.py's order
+    CHECK(CoopPuppet::NoLiftActor("CoopPuppet_Child_NoLift") == "CoopPuppet_Child_NoLift");
+    CHECK(CoopPvpNative::PvpActor(CoopPuppet::NoLiftActor("CoopPuppet_Child_Red")) ==
+          CoopPuppet::NoLiftActor(CoopPvpNative::PvpActor("CoopPuppet_Child_Red")));
+    CHECK(CoopPvpNative::IsPvpActor(CoopPuppet::NoLiftActor("CoopPuppet_Child_Pvp")));
+    CHECK(CoopPuppet::IsNoLiftActor("CoopPuppet_Child_NoLift_Pvp"));
+    CHECK_FALSE(CoopPuppet::IsNoLiftActor("CoopPuppet_Child_Red"));
+    CHECK_FALSE(CoopPuppet::IsNoLiftActor("_NoLift"));
+    // A character's twin is the same character (its look), never a character of its own in the pack's list.
+    CHECK(CoopPuppet::IsCharacterActor("CoopPuppet_Child_C007_NoLift"));
+    CHECK(CoopPuppet::IsCharacterActor("CoopPuppet_Child_C007_NoLift_Pvp"));
+    const std::string manifest =
+        R"({"actors": [{"actor": "CoopPuppet_Child_Red", "liftable": {}}, {"actor": "CoopPuppet_Child_Red_NoLift",)"
+        R"( "no_lift_of": "CoopPuppet_Child_Red"}, {"actor": "CoopPuppet_Child_C007"},)"
+        R"( {"actor": "CoopPuppet_Child_C007_NoLift", "no_lift_of": "CoopPuppet_Child_C007"}, {"actor": "CoopPuppet_Adult"}]})";
+    CHECK(CoopPuppet::PackNoLiftActors(manifest) ==
+          std::vector<std::string>{"CoopPuppet_Child_C007_NoLift", "CoopPuppet_Child_Red_NoLift"});
+    CHECK(CoopPuppet::PackCharacterActors(manifest) == std::vector<std::string>{"CoopPuppet_Child_C007"});
+    CHECK(CoopPuppet::PackNoLiftActors(R"({"actors": [{"actor": "CoopPuppet_Child"}]})").empty());
+}
+
+TEST_CASE("puppet: the planner shows a player whose lifting copy failed on its no-lift twin") {
+    CoopPuppet::Planner p;
+    std::vector<CoopPuppet::Remote> remotes(1);
+    remotes[0].number = 2;
+    remotes[0].scene = "Kokiri";
+    remotes[0].color = 0xFF3030u;
+    auto in = p.Plan(0x8000000, std::string("Kokiri"), CoopPuppet::Vec3{0, 0, 0}, false, remotes, 1000);
+    REQUIRE(in.targets.size() == 1);
+    const std::string lifting = in.targets[0].actor;
+    CHECK(lifting == "CoopPuppet_Child_Red");
+    p.SetFailedLifts({lifting});
+    in = p.Plan(0x8000000, std::string("Kokiri"), CoopPuppet::Vec3{0, 0, 0}, false, remotes, 1100);
+    REQUIRE(in.targets.size() == 1);
+    CHECK(in.targets[0].actor == "CoopPuppet_Child_Red_NoLift");
+}
+
+TEST_CASE("puppet: a carry twin the game drops turns the carried pose off for the session (row 7)") {
+    Game g;
+    Director d;
+    d.SetCarryActors({"CoopPuppet_Child_Red_Carry"});
+    d.SetNoLiftActors({"CoopPuppet_Child_Red_NoLift"});
+    d.SetInput(Wants({At(1, 0, 0, 0, "CoopPuppet_Child_Red_Carry")}));
+    CHECK_FALSE(d.CarryOff());
+    DropCreate(d, g, Frame(d, g, 0), 100);
+    CHECK(d.CarryOff());                 // the first drop: no carry twin was ever made
+    CHECK(d.FailedLifts().empty());      // ... and it never counts as the lifting copy's drop
+    // A plain copy's drops do not touch the carry switch.
+    Game g2;
+    Director d2;
+    d2.SetCarryActors({"CoopPuppet_Child_Red_Carry"});
+    d2.SetInput(Wants({At(1, 0, 0, 0, "CoopPuppet_Child_Red")}));
+    DropCreate(d2, g2, Frame(d2, g2, 0), 100);
+    CHECK_FALSE(d2.CarryOff());
+}
+
+TEST_CASE("puppet: a carry twin made once never turns the pose off (a later drop is a load's)") {
+    Game g;
+    Director d;
+    d.SetCarryActors({"CoopPuppet_Child_Carry"});
+    d.SetInput(Wants({At(1, 0, 0, 0, "CoopPuppet_Child_Carry")}));
+    auto calls = Frame(d, g, 0);
+    REQUIRE(calls.size() == 2);
+    g.Spawn(calls[1].x[3]);
+    Frame(d, g, 10);
+    Frame(d, g, 15);
+    REQUIRE(d.Slots()[0].phase == Phase::live);
+    g.guest.Set(kActor, kVtable + 0x100);  // gone (a load) ...
+    calls = Frame(d, g, 20);
+    DropCreate(d, g, calls, 120);         // ... and dropped while it loads
+    CHECK_FALSE(d.CarryOff());
+}
+
+TEST_CASE("puppet: a carry twin the game keeps refusing turns the pose off") {
+    Game g;
+    Director d;
+    d.SetCarryActors({"CoopPuppet_Child_Carry"});
+    d.SetInput(Wants({At(1, 0, 0, 0, "CoopPuppet_Child_Carry")}));
+    g.create_result = 0;
+    std::uint64_t t = 0;
+    for (; t < 4000 && !d.CarryOff(); t += 250) Frame(d, g, t);
+    CHECK(d.CarryOff());
+}
+
+TEST_CASE("puppet: the carry twin's name, and the pack's carry twins") {
+    CHECK(CoopPuppet::CarryActor("CoopPuppet_Child") == "CoopPuppet_Child_Carry");
+    CHECK(CoopPuppet::CarryActor("CoopPuppet_ChildQuiet_Red") == "CoopPuppet_ChildQuiet_Red_Carry");
+    CHECK(CoopPuppet::CarryActor("CoopPuppet_Child_Pvp") == "CoopPuppet_Child_Carry_Pvp");  // build.py's order
+    CHECK(CoopPuppet::CarryActor("CoopPuppet_Child_Carry") == "CoopPuppet_Child_Carry");
+    CHECK(CoopPvpNative::PvpActor(CoopPuppet::CarryActor("CoopPuppet_Child_Red")) ==
+          CoopPuppet::CarryActor(CoopPvpNative::PvpActor("CoopPuppet_Child_Red")));
+    CHECK(CoopPvpNative::IsPvpActor(CoopPuppet::CarryActor("CoopPuppet_Child_Pvp")));
+    CHECK(CoopPuppet::IsCarryActor("CoopPuppet_Child_Carry_Pvp"));
+    CHECK_FALSE(CoopPuppet::IsCarryActor("CoopPuppet_Child_Red"));
+    CHECK_FALSE(CoopPuppet::IsCarryActor("CoopPuppet_Child_NoLift"));
+    CHECK_FALSE(CoopPuppet::IsNoLiftActor("CoopPuppet_Child_Carry"));
+    CHECK_FALSE(CoopPuppet::IsCarryActor("_Carry"));
+    CHECK(CoopPuppet::IsCharacterActor("CoopPuppet_Child_C007_Carry"));
+    CHECK(CoopPuppet::IsCharacterActor("CoopPuppet_Child_C007_Carry_Pvp"));
+    const std::string manifest =
+        R"({"actors": [{"actor": "CoopPuppet_Child_Red", "liftable": {}}, {"actor": "CoopPuppet_Child_Red_Carry",)"
+        R"( "carry_of": "CoopPuppet_Child_Red"}, {"actor": "CoopPuppet_Child_C007"},)"
+        R"( {"actor": "CoopPuppet_Child_C007_Carry", "carry_of": "CoopPuppet_Child_C007"}, {"actor": "CoopPuppet_Adult"}]})";
+    CHECK(CoopPuppet::PackCarryActors(manifest) ==
+          std::vector<std::string>{"CoopPuppet_Child_C007_Carry", "CoopPuppet_Child_Red_Carry"});
+    CHECK(CoopPuppet::PackCharacterActors(manifest) == std::vector<std::string>{"CoopPuppet_Child_C007"});
+    CHECK(CoopPuppet::PackNoLiftActors(manifest).empty());
+    CHECK(CoopPuppet::PackCarryActors(R"({"actors": [{"actor": "CoopPuppet_Child"}]})").empty());
+}
+
+TEST_CASE("puppet: the planner shows a young player on the carry twin, the copy once carry is off") {
+    CoopPuppet::PlannerSettings s;
+    s.carry_actors = {"CoopPuppet_Child_Red_Carry"};
+    CoopPuppet::Planner p(s);
+    std::vector<CoopPuppet::Remote> remotes(1);
+    remotes[0].number = 2;
+    remotes[0].scene = "Kokiri";
+    remotes[0].color = 0xFF3030u;
+    auto in = p.Plan(0x8000000, std::string("Kokiri"), CoopPuppet::Vec3{0, 0, 0}, false, remotes, 1000);
+    REQUIRE(in.targets.size() == 1);
+    CHECK(in.targets[0].actor == "CoopPuppet_Child_Red_Carry");
+    p.SetCarryOff(true);
+    in = p.Plan(0x8000000, std::string("Kokiri"), CoopPuppet::Vec3{0, 0, 0}, false, remotes, 1100);
+    REQUIRE(in.targets.size() == 1);
+    CHECK(in.targets[0].actor == "CoopPuppet_Child_Red");
+    // A failed lift wins: the no-lift twin, never a carry twin.
+    p.SetCarryOff(false);
+    p.SetFailedLifts({"CoopPuppet_Child_Red"});
+    in = p.Plan(0x8000000, std::string("Kokiri"), CoopPuppet::Vec3{0, 0, 0}, false, remotes, 1200);
+    REQUIRE(in.targets.size() == 1);
+    CHECK(in.targets[0].actor == "CoopPuppet_Child_Red_NoLift");
+    // An adult player: no carry twin in the pack, the plain copy.
+    remotes[0].adult = true;
+    in = p.Plan(0x8000000, std::string("Kokiri"), CoopPuppet::Vec3{0, 0, 0}, false, remotes, 1300);
+    REQUIRE(in.targets.size() == 1);
+    CHECK_FALSE(CoopPuppet::IsCarryActor(in.targets[0].actor));
+}
+
 TEST_CASE("puppet: an engine-deleted actor is noticed and created again") {
     Game g;
     Director d;
@@ -588,6 +885,45 @@ TEST_CASE("puppet: a create that never arrives is tried again later") {
     const auto calls = Frame(d, g, Director::kCreateTimeoutMs + 6000);
     REQUIRE(calls.size() == 1);
     CHECK(calls[0].function == kBase + addr::kCreate);
+}
+
+TEST_CASE("puppet: a create the old scene asked for ends at the scene change and is made again at once (rc14 B1)") {
+    Game g;
+    std::vector<std::string> log;
+    Director d([&](const std::string& line) { log.push_back(line); });
+    d.SetInput(Wants({At(1, 0, 0, 0)}, "Graveyard_Child"));
+    auto calls = Frame(d, g, 0);
+    REQUIRE(calls.size() == 2);  // block, then the create (never landed: the warp's load ends it)
+    const std::uint64_t old_handle = calls[1].x[3];
+    REQUIRE(d.Slots()[0].phase == Phase::creating);
+    Frame(d, g, 500);
+    // The load (no scene), then the new scene with the player there.
+    d.SetInput(Wants({}, ""));
+    CHECK(Frame(d, g, 1000).empty());
+    CHECK(d.Slots()[0].phase == Phase::creating);  // a load alone ends nothing
+    d.SetInput(Wants({At(1, 5, 0, 0)}, "KakarikoVillage_Child"));
+    std::uint64_t t = 3000;
+    std::uint64_t made_at = 0;
+    std::uint64_t new_handle = 0;
+    for (; t < 3000 + Director::kCreateTimeoutMs && made_at == 0; t += 250) {
+        for (const auto& c : Frame(d, g, t)) {
+            if (c.function == kBase + addr::kCreate) {
+                made_at = t;
+                new_handle = c.x[3];
+            }
+        }
+    }
+    REQUIRE(made_at != 0);
+    CHECK(made_at < 3000 + 5000);  // not after the 10 s timeout nor its 5 s retry wait
+    CHECK(new_handle != old_handle);
+    CHECK(g.guest.Get<std::uint64_t>(old_handle) == 0);  // the old request forgotten (LateStep)
+    bool timed_out = false, ended = false;
+    for (const auto& line : log) {
+        timed_out = timed_out || line.find("not spawned after") != std::string::npos;
+        ended = ended || line.find("not made before the scene changed") != std::string::npos;
+    }
+    CHECK_FALSE(timed_out);
+    CHECK(ended);
 }
 
 TEST_CASE("puppet: no more than the frame's limit of calls") {
@@ -731,6 +1067,27 @@ TEST_CASE("puppet animation: play the command, set its frame, correct only when 
     CHECK(g.guest.Get<std::uint64_t>(request + 0x08) ==
           kHeap + block::kAnimText + block::kAnimCapacity);
     CHECK(d.Slots()[0].anim_name == "Run");
+    CHECK(g.guest.Get<float>(request + 0x1c) == -1.0f);  // a playing command: the game's own fade-in
+
+    // crawl-adult-pose: a sender's held pose (a downed adult's DamageLStand at rate 0, frame 0) is played with
+    // ForceFadeInFrame 0: at rate 0 the game's fade-in from the copy's pose before never finishes (rc17j: the
+    // downed adult knelt between standing and lying).
+    Target held = Playing("DamageLStand", 0.0f, 6);
+    held.anim->rate = 0.0f;
+    d.SetInput(Wants({held}));
+    calls = Frame(d, g, 95);
+    REQUIRE_FALSE(calls.empty());
+    CHECK(calls[0].function == kBase + addr::kPlayAs);
+    CHECK(d.Slots()[0].anim_name == "DamageLStand");
+    CHECK(g.guest.Get<float>(request + 0x14) == 0.0f);
+    CHECK(g.guest.Get<float>(request + 0x18) == -1.0f);  // the slot's default morph is not changed
+    CHECK(g.guest.Get<float>(request + 0x1c) == 0.0f);
+    // Playing again afterwards: the default fade-in again.
+    d.SetInput(Wants({Playing("Run", 1.0f, 7)}));
+    calls = Frame(d, g, 97);
+    REQUIRE_FALSE(calls.empty());
+    CHECK(g.guest.Get<float>(request + 0x1c) == -1.0f);
+    CHECK(d.Slots()[0].anim_name == "Run");
 
     // A name too long for the buffer is not played.
     d.SetInput(Wants({Playing(std::string(block::kAnimCapacity, 'x'), 1.0f, 5)}));
@@ -843,6 +1200,110 @@ TEST_CASE("puppet gear: each known piece worn once, on its own name cell") {
     CHECK(calls[0].x[1] == 6u);
 }
 
+
+// Looks G3 (review-looks-0130, A #105): the game's boots equip sets our save's PlayerStatus Bool
+// addr::kBootsWriteFlag (its get reads the live byte; 0 -> a push into the Bool queue) whoever wears the boots. A
+// co-op copy (puppet, donor, real Player: the same Equip) still wears their boots, and the game never writes: the
+// call carries that live byte as hold_one, and the runtime's guard (CoopCallers::Invoke, as Hookshot's RunCalls
+// makes every call) makes it read 1 around the game call alone. The fake below does what the game's call does.
+TEST_CASE("puppet gear: a friend's boots are worn and our save's Bool is never written (the game's boots equip)") {
+    Game g;
+    std::vector<std::string> log;
+    Director d([&](const std::string& line) { log.push_back(line); });
+    MakeLive(d, g);
+    constexpr std::uint64_t kParts = 0x500000000;
+    constexpr std::uint64_t kEu = kParts + 0x800;
+    g.guest.Map(kParts, 0x1000);
+    g.guest.Set(kActor + addr::kActorParts, kParts);
+    g.guest.Set(kParts + addr::kPartsEquipmentUser, kEu);
+    Target t = At(1, 4, 5, 6);
+    t.gear[0] = "Weapon_Sword_Kokiri";
+    t.gear[4] = "Armor_Adult_Lower_Boots_Iron";
+    // One frame with the game's equip as f_7101013f20 has it for kind 9: the live byte 0 -> "set true" (counted).
+    int game_writes = 0;
+    std::vector<std::uint8_t> live_at_boots;
+    const auto game = [&](const Call& c) {
+        if (c.function == kBase + addr::kEquip && c.x[1] == addr::kBootsKind) {
+            const auto live = g.guest.Get<std::uint8_t>(Game::kBootsLive);
+            live_at_boots.push_back(live);
+            if (live == 0) ++game_writes;
+        }
+        return std::optional<std::uint64_t>(1);
+    };
+    const auto frame = [&](std::uint64_t now) {
+        std::vector<Call> calls;
+        auto call = d.Step(g.guest, false, 0, now);
+        while (call) {
+            calls.push_back(*call);
+            const bool boots = call->function == kBase + addr::kEquip && call->x[1] == addr::kBootsKind;
+            CHECK(call->hold_one == (boots ? Game::kBootsLive : 0u));
+            const auto x0 = CoopCallers::Invoke(g.guest, *call, game);
+            REQUIRE(x0);
+            call = d.Step(g.guest, true, *x0, now);
+            REQUIRE(calls.size() < 16);
+        }
+        return calls;
+    };
+    const auto boots_calls = [](const std::vector<Call>& calls) {
+        return std::count_if(calls.begin(), calls.end(), [](const Call& c) {
+            return c.function == kBase + addr::kEquip && c.x[1] == addr::kBootsKind;
+        });
+    };
+    SUBCASE("our Bool false (we never wore boots): their boots are worn, the game writes nothing, ours stays false") {
+        g.BootsFlag(false);
+        d.SetInput(Wants({t}));
+        g.guest.writes.clear();
+        const auto calls = frame(30);
+        CHECK(calls.size() == 2);
+        CHECK(boots_calls(calls) == 1);
+        REQUIRE(live_at_boots.size() == 1);
+        CHECK(live_at_boots[0] == 1);
+        CHECK(game_writes == 0);
+        CHECK(g.guest.Get<std::uint8_t>(Game::kBootsLive) == 0);       // back at once
+        CHECK(g.guest.Get<std::uint8_t>(Game::kBootsLive + 1) == 0);   // the saved copy: never touched
+        for (const auto& [at, size] : g.guest.writes) {
+            // Of the GameData only the live byte (no saved copy, no queue, no mask, no change ring).
+            const bool game_data = at + size > Game::kGameData && at < Game::kGameData + 0x3000;
+            CHECK((!game_data || (at == Game::kBootsLive && size == 1)));
+        }
+        for (std::uint64_t now = 63; now < 1000; now += 33) CHECK(frame(now).empty());   // worn: not again
+        CHECK(game_writes == 0);
+        CHECK(g.guest.Get<std::uint8_t>(Game::kBootsLive) == 0);
+    }
+    SUBCASE("our Bool false, the call made the old way (no guard): the fake counts the game's write") {
+        g.BootsFlag(false);   // (what be9fe1b36 did for every puppet and donor with boots)
+        d.SetInput(Wants({t}));
+        auto call = d.Step(g.guest, false, 0, 30);
+        while (call) {
+            game(*call);
+            call = d.Step(g.guest, true, 1, 30);
+        }
+        CHECK(game_writes == 1);
+    }
+    SUBCASE("our Bool true: worn, the live byte left alone") {
+        d.SetInput(Wants({t}));
+        g.guest.writes.clear();
+        CHECK(boots_calls(frame(30)) == 1);
+        CHECK(game_writes == 0);
+        CHECK(std::none_of(g.guest.writes.begin(), g.guest.writes.end(),
+                           [](const auto& w) { return w.first == Game::kBootsLive; }));
+        CHECK(g.guest.Get<std::uint8_t>(Game::kBootsLive) == 1);
+    }
+    SUBCASE("no GameData manager (the Bool not found): no boots yet, said once, the sword worn") {
+        g.BootsFlag(std::nullopt);
+        d.SetInput(Wants({t}));
+        const auto calls = frame(30);
+        CHECK(calls.size() == 1);
+        CHECK(boots_calls(calls) == 0);
+        frame(63);
+        CHECK(std::count_if(log.begin(), log.end(), [](const std::string& l) {
+                  return l.find("boots 'Armor_Adult_Lower_Boots_Iron' not worn yet") != std::string::npos;
+              }) == 1);
+        g.BootsFlag(false);   // found again: worn, no write
+        CHECK(boots_calls(frame(96)) == 1);
+        CHECK(game_writes == 0);
+    }
+}
 
 TEST_CASE("puppet gear: a mask is worn in state 1, other pieces in state 2") {
     Game g;
@@ -1365,6 +1826,165 @@ TEST_CASE("puppet move: the game's setter once a frame when asked for") {
     CheckPosition(g2.guest, kActor + addr::kActorPosition, 4, 5, 6);
 }
 
+
+static void PointFindPlayerAt(Game& g, std::uint64_t actor);  // (below)
+namespace {
+// The setter's queue: actor +0x270 -> components, +0x50 -> physics, +0x20 -> controller set, +0x228 & 3 waiting.
+constexpr std::uint64_t kQueueParts = 0x400010000;
+constexpr std::uint64_t kQueuePhysics = 0x400011000;
+constexpr std::uint64_t kQueueSet = 0x400012000;
+
+// A live body copy of player 1 at rest on (4, 5, 6), the setter's queue mapped.
+void LiveBodyCopy(Director& d, Game& g, Target& t, std::uint64_t& now) {
+    namespace m = CoopMoveProbe::addr;
+    g.guest.Map(kQueueParts, 0x100);
+    g.guest.Map(kQueuePhysics, 0x100);
+    g.guest.Map(kQueueSet, 0x400);
+    g.guest.Set(kActor + m::kActorComponents, kQueueParts);
+    g.guest.Set(kQueueParts + m::kComponentPhysics, kQueuePhysics);
+    g.guest.Set(kQueuePhysics + m::kPhysicsInner, kQueueSet);
+    d.SetBodyActors({"Animal_Cow_LinkHouse"});
+    t = At(1, 4, 5, 6);
+    d.SetInput(Wants({t}));
+    auto calls = Frame(d, g, 0);
+    REQUIRE(calls.size() == 2);
+    g.Spawn(calls[1].x[3]);
+    g.guest.Set(kActor, kBase + addr::kActorVtable);
+    Frame(d, g, 10);
+    Frame(d, g, 15);
+    REQUIRE(d.Slots()[0].phase == Phase::live);
+    now = 20;
+    for (int i = 0; i < 20; ++i) Frame(d, g, now += 10);  // at rest on its place
+}
+
+std::ptrdiff_t Setters(const std::vector<Call>& cs) {
+    return std::count_if(cs.begin(), cs.end(), [](const Call& c) { return c.function == kBase + addr::kSetMatrix; });
+}
+
+std::ptrdiff_t Said(const std::vector<std::string>& log, const char* what) {
+    return std::count_if(log.begin(), log.end(),
+                         [&](const std::string& l) { return l.find(what) != std::string::npos; });
+}
+}  // namespace
+
+TEST_CASE("puppet body: shown after a park while the game has a teleport queued, the setter is asked every frame, never held (carry-body-0121-2, sync-lag-0131-2)") {
+    Game g;
+    std::vector<std::string> log;
+    Director d([&](const std::string& line) { log.push_back(line); });
+    Target t;
+    std::uint64_t now = 0;
+    LiveBodyCopy(d, g, t, now);
+    // Hidden: parked 500 m down through the setter, once.
+    t.show = CoopPuppet::Show::hide;
+    d.SetInput(Wants({t}));
+    CHECK(Setters(Frame(d, g, now += 10)) == 1);
+    CHECK(Setters(Frame(d, g, now += 10)) == 0);
+    // The game has not taken the park's teleport yet when the copy is shown again: ours is asked each frame and replaces its place
+    // (the game may drop it; the next frame asks again), and the copy is drawn on its place every frame.
+    g.guest.Set(kQueueSet + Director::kSetQueueWord, std::uint32_t{3});
+    t.show = CoopPuppet::Show::show;
+    d.SetInput(Wants({t}));
+    for (int i = 0; i < 3; ++i) {
+        CHECK(Setters(Frame(d, g, now += 10)) == 1);
+        CheckPosition(g.guest, kActor + addr::kActorPosition, 4, 5, 6);
+    }
+    CHECK(Said(log, "teleport still waits in the game: ours replaced its place") == 1);
+    // The queue is taken: the setter goes on for the rest of the settle frames, then nothing at rest.
+    g.guest.Set(kQueueSet + Director::kSetQueueWord, std::uint32_t{0});
+    int after = 0;
+    for (int i = 0; i < 30; ++i) after += static_cast<int>(Setters(Frame(d, g, now += 10)));
+    CHECK(after >= 1);
+    CHECK(3 + after <= Director::kBodySettleFrames + 1);
+    CheckPosition(g.guest, kActor + addr::kActorPosition, 4, 5, 6);
+    for (int i = 0; i < 5; ++i) CHECK(Setters(Frame(d, g, now += 10)) == 0);
+}
+
+TEST_CASE("puppet body: a teleport queue word that never clears never holds a move, said once a busy run (sync-lag-0131-2)") {
+    Game g;
+    std::vector<std::string> log;
+    Director d([&](const std::string& line) { log.push_back(line); });
+    Target t;
+    std::uint64_t now = 0;
+    LiveBodyCopy(d, g, t, now);
+    g.guest.Set(kQueueSet + Director::kSetQueueWord, std::uint32_t{1});
+    // Walking: every frame a new place, every frame drawn there and its setter asked (rc1 held it up to 30 frames).
+    float x = 4.0f;
+    for (int i = 1; i <= 40; ++i) {
+        x += 0.1f;
+        t = At(1, x, 5, 6);
+        d.SetInput(Wants({t}));
+        INFO("walk frame " << i);
+        CHECK(Setters(Frame(d, g, now += 33)) == 1);
+        float drawn_x = 0.0f;
+        REQUIRE(g.guest.Read(kActor + addr::kActorPosition, &drawn_x, 4));
+        CHECK(drawn_x > x - 0.5f);   // (the follower eases it; never left behind the way a held setter left it)
+    }
+    CHECK(Said(log, "ours replaced its place") == 1);
+    CHECK(Said(log, "did not clear") == 0);
+    CHECK(Said(log, "ours waits") == 0);
+}
+
+TEST_CASE("puppet body: drawn on the synced place every frame, also at rest and after the game moved it (sync-lag-0131-2, row 380)") {
+    Game g;
+    Director d;
+    Target t;
+    std::uint64_t now = 0;
+    LiveBodyCopy(d, g, t, now);
+    // The game's physics moved it 1 mm (under kRestM: no setter owed). rc1 wrote nothing at rest, so it was drawn
+    // where the physics had it; now the synced place is written every frame.
+    g.guest.Set(kActor + addr::kActorPosition, std::array<float, 3>{4.001f, 5.0f, 6.0f});
+    CHECK(Setters(Frame(d, g, now += 10)) == 0);
+    CheckPosition(g.guest, kActor + addr::kActorPosition, 4, 5, 6);
+    // Pushed 20 cm: drawn back on the place this frame, and the body is teleported there.
+    g.guest.Set(kActor + addr::kActorPosition, std::array<float, 3>{4.2f, 5.0f, 6.0f});
+    CHECK(Setters(Frame(d, g, now += 10)) == 1);
+    CheckPosition(g.guest, kActor + addr::kActorPosition, 4, 5, 6);
+}
+
+TEST_CASE("puppet body: only the body gives way to our Link, the picture stays on their place (sync-lag-0131-2, row 380)") {
+    Game g;
+    std::vector<std::string> log;
+    Director d([&](const std::string& line) { log.push_back(line); });
+    Target t;
+    std::uint64_t now = 0;
+    LiveBodyCopy(d, g, t, now);
+    // Our Link stands on the copy's spot: CoopPose::FindPlayer's chain to our own Link (named, so OwnBody reads it).
+    constexpr std::uint64_t kOurLink = 0x400030000;
+    g.guest.Map(kOurLink, 0x1000);
+    PointFindPlayerAt(g, kOurLink);
+    g.guest.Set(kOurLink + addr::kActorPosition, std::array<float, 3>{4.0f, 5.0f, 6.0f});
+    g.guest.Set(kOurLink + 0x260, kOurLink + 0x800);
+    g.guest.Set(kOurLink + 0x800, std::array<char, 8>{'P', 'l', 'a', 'y', 'e', 'r', 0, 0});
+    // The setter takes the give-way place from the transform at its call; after the frame the transform is their
+    // synced place again (drawn there) and the engine's request keeps the body's.
+    d.SetStallGuard(g_stall_guard);
+    std::optional<std::array<float, 3>> at_setter;
+    auto call = d.Step(g.guest, false, 0, now += 10);
+    int calls = 0;
+    while (call) {
+        if (call->function == kBase + addr::kSetMatrix) {
+            std::array<float, 3> p{};
+            REQUIRE(g.guest.Read(kActor + addr::kActorPosition, p.data(), sizeof p));
+            at_setter = p;
+        }
+        call = d.Step(g.guest, true, 0, now);
+        REQUIRE(++calls < 16);
+    }
+    REQUIRE(at_setter.has_value());
+    const float side = CoopPuppetBody::kChildRadius * 2;   // both young capsules on one spot: it goes along x
+    CHECK((*at_setter)[0] == doctest::Approx(4.0f + side).epsilon(0.001));
+    CheckPosition(g.guest, kActor + addr::kActorPosition, 4, 5, 6);
+    std::array<float, 3> request{};
+    REQUIRE(g.guest.Read(kActor + addr::kActorPositionRequest, request.data(), sizeof request));
+    CHECK(request[0] == doctest::Approx(4.0f + side).epsilon(0.001));
+    // Next frames (the physics has the body beside our Link): no setter owed, the picture still on their place.
+    for (int i = 0; i < 3; ++i) {
+        g.guest.Set(kActor + addr::kActorPosition, std::array<float, 3>{4.0f + side, 5.0f, 6.0f});
+        CHECK(Setters(Frame(d, g, now += 10)) == 0);
+        CheckPosition(g.guest, kActor + addr::kActorPosition, 4, 5, 6);
+    }
+    CHECK(Said(log, "gave way") == 0);   // (the 'body:' line comes every 300 frames)
+}
 
 TEST_CASE("puppet: parking a hidden puppet takes its held pieces with it") {
     // A held piece is an actor of its own, and the game keeps stepping it. Parked with
@@ -2107,6 +2727,223 @@ TEST_CASE("puppet gear: nothing is worn while parked, a piece left behind is wor
     CHECK(given_up == 1);
 }
 
+TEST_CASE("puppet gear (row 320): a twin the game did not make falls back to the 0.12.0 copy, made twins stay") {
+    Game g;
+    std::vector<std::string> log;
+    Director d([&](const std::string& line) { log.push_back(line); });
+    MakeLive(d, g);
+    constexpr std::uint64_t kParts = 0x500000000;
+    constexpr std::uint64_t kEu = kParts + 0x800;
+    constexpr std::uint64_t kHolder = kParts + 0x2800;
+    constexpr std::uint64_t kPiece = kParts + 0x2900;
+    constexpr std::uint64_t kName = kParts + 0x2a00;
+    g.guest.Map(kParts, 0x3000);
+    g.guest.Set(kActor + addr::kActorParts, kParts);
+    g.guest.Set(kParts + addr::kPartsEquipmentUser, kEu);
+    for (std::uint32_t s = 0; s < 8; ++s) {
+        g.guest.Set(kEu + addr::kEquipSlots + addr::kEquipSlotStride * s + addr::kEquipSlotId,
+                    std::uint32_t{0xFFFFFFFF});
+    }
+    const auto worn_name = [&](const Call& c) {
+        std::uint64_t text = 0;
+        REQUIRE(g.guest.Read(c.x[2], &text, 8));
+        std::array<char, 64> name{};
+        REQUIRE(g.guest.Read(text, name.data(), name.size() - 1));
+        return std::string(name.data());
+    };
+    const auto made = [&](const std::string& name) {   // the game's piece in the shield's slot (4), next to the puppet
+        const std::uint64_t link = kEu + addr::kEquipSlots + addr::kEquipSlotStride * 4;
+        g.guest.Set(link + addr::kEquipSlotId, std::uint32_t{0x40});
+        g.guest.Set(link + addr::kEquipSlotHolder, kHolder);
+        g.guest.Set(kHolder + addr::kHolderActor, kPiece);
+        g.guest.Set(kPiece + addr::kActorState, addr::kStatePresent);
+        CoopPuppet::Vec3 own{};
+        g.guest.Read(kActor + addr::kActorPosition, &own, sizeof(own));
+        g.guest.Set(kPiece + addr::kActorPosition, own);
+        std::array<char, 64> text{};
+        std::memcpy(text.data(), name.data(), name.size());
+        g.guest.Write(kName, text.data(), text.size());
+        g.guest.Set(kPiece + addr::kActorName, kName);
+    };
+    Target t = At(1, 4, 5, 6);
+    t.gear[1] = "Weapon_Shield_Hylian_Look1_A";
+    t.drawn = std::uint8_t{0};
+    t.show = CoopPuppet::Show::show;
+    d.SetInput(Wants({t}));
+    g.equip_result = 1;
+    auto calls = Frame(d, g, 30);
+    REQUIRE(calls.size() == 1);
+    CHECK(worn_name(calls[0]) == "Weapon_Shield_Hylian_Look1_A");
+
+    // Made: nothing more, however long.
+    made("Weapon_Shield_Hylian_Look1_A");
+    CHECK(Frame(d, g, 100).empty());
+    CHECK(Frame(d, g, 5000).empty());
+
+    // Not made (our save's shield in its slot): first reading, then still so kRefusedForMs later: worn again once
+    // (gear-refused-0130: the game's own equip from our save may have come after ours), not judged yet.
+    made("Weapon_Shield_Hylian");
+    CHECK(Frame(d, g, 6000).empty());
+    CHECK(Frame(d, g, 6000 + Director::kRefusedForMs - 1).empty());
+    calls = Frame(d, g, 6000 + Director::kRefusedForMs);
+    REQUIRE(calls.size() == 1);
+    CHECK(worn_name(calls[0]) == "Weapon_Shield_Hylian_Look1_A");
+    // Still not made after that: the twin is judged, the copy is worn.
+    CHECK(Frame(d, g, 8100).empty());
+    CHECK(Frame(d, g, 8100 + Director::kRefusedForMs - 1).empty());
+    calls = Frame(d, g, 8100 + Director::kRefusedForMs);
+    REQUIRE(calls.size() == 1);
+    CHECK(calls[0].function == kBase + addr::kEquip);
+    CHECK(worn_name(calls[0]) == "Weapon_Shield_Hylian_Look1");
+    made("Weapon_Shield_Hylian_Look1");
+    CHECK(Frame(d, g, 11000).empty());
+    CHECK(Frame(d, g, 20000).empty());   // the copy is not a twin: never judged so
+    int said = 0;
+    for (const auto& line : log) {
+        said += line.find("twin 'Weapon_Shield_Hylian_Look1_A' was not made by the game (its slot holds "
+                          "'Weapon_Shield_Hylian')") != std::string::npos ? 1 : 0;
+    }
+    CHECK(said == 1);
+
+    // For the whole run: a later ask for that twin wears the copy at once; another twin is still asked.
+    t.gear[1] = "Weapon_Shield_Hylian_Look2_A";
+    d.SetInput(Wants({t}));
+    calls = Frame(d, g, 21000);
+    REQUIRE(calls.size() == 1);
+    CHECK(worn_name(calls[0]) == "Weapon_Shield_Hylian_Look2_A");
+    t.gear[1] = "Weapon_Shield_Hylian_Look1_A";
+    d.SetInput(Wants({t}));
+    calls = Frame(d, g, 22000);
+    REQUIRE(calls.size() == 1);
+    CHECK(worn_name(calls[0]) == "Weapon_Shield_Hylian_Look1");
+
+    // Nothing in the slot at all counts as not made too.
+    t.gear[1] = "Weapon_Shield_Deku_Look3_A";
+    d.SetInput(Wants({t}));
+    REQUIRE(Frame(d, g, 23000).size() == 1);
+    g.guest.Set(kEu + addr::kEquipSlots + addr::kEquipSlotStride * 4 + addr::kEquipSlotId, std::uint32_t{0xFFFFFFFF});
+    CHECK(Frame(d, g, 23100).empty());
+    calls = Frame(d, g, 23100 + Director::kRefusedForMs);
+    REQUIRE(calls.size() == 1);
+    CHECK(worn_name(calls[0]) == "Weapon_Shield_Deku_Look3_A");   // (worn again once first)
+    CHECK(Frame(d, g, 25200).empty());
+    calls = Frame(d, g, 25200 + Director::kRefusedForMs);
+    REQUIRE(calls.size() == 1);
+    CHECK(worn_name(calls[0]) == "Weapon_Shield_Deku_Look3");
+    int again = 0;
+    int row198 = 0;
+    for (const auto& line : log) {
+        again += line.find("(the game's equip from our save, after ours on a new actor): worn again") !=
+                         std::string::npos ? 1 : 0;
+        row198 += line.find("copy 'Weapon_Shield_Hylian_Look1_A' was not made") != std::string::npos ? 1 : 0;
+    }
+    CHECK(again == 2);    // once per twin, never twice for the same one
+    CHECK(row198 == 0);   // a twin is judged by row 320 alone
+}
+
+TEST_CASE("puppet gear (gear-refused-0130): a copy our save's piece replaced is worn again once, then said as row 198") {
+    Game g;
+    std::vector<std::string> log;
+    Director d([&](const std::string& line) { log.push_back(line); });
+    MakeLive(d, g);
+    constexpr std::uint64_t kParts = 0x500000000;
+    constexpr std::uint64_t kEu = kParts + 0x800;
+    constexpr std::uint64_t kHolder = kParts + 0x2800;
+    constexpr std::uint64_t kPiece = kParts + 0x2900;
+    constexpr std::uint64_t kName = kParts + 0x2a00;
+    g.guest.Map(kParts, 0x3000);
+    g.guest.Set(kActor + addr::kActorParts, kParts);
+    g.guest.Set(kParts + addr::kPartsEquipmentUser, kEu);
+    for (std::uint32_t s = 0; s < 8; ++s) {
+        g.guest.Set(kEu + addr::kEquipSlots + addr::kEquipSlotStride * s + addr::kEquipSlotId,
+                    std::uint32_t{0xFFFFFFFF});
+    }
+    const auto worn_name = [&](const Call& c) {
+        std::uint64_t text = 0;
+        REQUIRE(g.guest.Read(c.x[2], &text, 8));
+        std::array<char, 64> name{};
+        REQUIRE(g.guest.Read(text, name.data(), name.size() - 1));
+        return std::string(name.data());
+    };
+    const auto made = [&](const std::string& name) {   // the game's piece in the sword's slot (0), next to the puppet
+        const std::uint64_t link = kEu + addr::kEquipSlots;
+        g.guest.Set(link + addr::kEquipSlotId, std::uint32_t{0x30});
+        g.guest.Set(link + addr::kEquipSlotHolder, kHolder);
+        g.guest.Set(kHolder + addr::kHolderActor, kPiece);
+        g.guest.Set(kPiece + addr::kActorState, addr::kStatePresent);
+        CoopPuppet::Vec3 own{};
+        g.guest.Read(kActor + addr::kActorPosition, &own, sizeof(own));
+        g.guest.Set(kPiece + addr::kActorPosition, own);
+        std::array<char, 64> text{};
+        std::memcpy(text.data(), name.data(), name.size());
+        g.guest.Write(kName, text.data(), text.size());
+        g.guest.Set(kPiece + addr::kActorName, kName);
+    };
+    const auto count = [&](const std::string& what) {
+        int n = 0;
+        for (const auto& line : log) n += line.find(what) != std::string::npos ? 1 : 0;
+        return n;
+    };
+    Target t = At(1, 4, 5, 6);
+    t.gear[0] = "Weapon_Sword_Kokiri_Look1";
+    t.drawn = std::uint8_t{0};
+    t.show = CoopPuppet::Show::show;
+    d.SetInput(Wants({t}));
+    g.equip_result = 1;
+    auto calls = Frame(d, g, 30);
+    REQUIRE(calls.size() == 1);
+    CHECK(worn_name(calls[0]) == "Weapon_Sword_Kokiri_Look1");
+    made("Weapon_Sword_Kokiri_Look1");
+    CHECK(Frame(d, g, 100).empty());
+
+    // The new actor's setup wears our save's sword over it (rc0121-f775cce75 lane2 A:6285): worn again once.
+    made("Weapon_Sword_Kokiri");
+    CHECK(Frame(d, g, 1000).empty());
+    CHECK(Frame(d, g, 1000 + Director::kRefusedForMs - 1).empty());
+    calls = Frame(d, g, 1000 + Director::kRefusedForMs);
+    REQUIRE(calls.size() == 1);
+    CHECK(worn_name(calls[0]) == "Weapon_Sword_Kokiri_Look1");
+    CHECK(count("weapon 'Weapon_Sword_Kokiri_Look1': its slot holds 'Weapon_Sword_Kokiri' (the game's equip from our "
+                "save, after ours on a new actor): worn again") == 1);
+    CHECK(count("was not made by the game") == 0);
+
+    // Made then: nothing more.
+    made("Weapon_Sword_Kokiri_Look1");
+    CHECK(Frame(d, g, 3500).empty());
+    CHECK(Frame(d, g, 9000).empty());
+
+    // Not made again on this actor: a real refusal, said once (row 198), not worn again.
+    made("Weapon_Sword_Kokiri");
+    CHECK(Frame(d, g, 10000).empty());
+    CHECK(Frame(d, g, 10000 + Director::kRefusedForMs).empty());
+    CHECK(Frame(d, g, 20000).empty());
+    CHECK(count("weapon copy 'Weapon_Sword_Kokiri_Look1' was not made by the game") == 1);
+    CHECK(count("worn again") == 1);
+}
+
+TEST_CASE("puppet gear (gear-refused-0130, patch 0058): the actors we dress are published for the equip skip") {
+    Game g;
+    Director d;
+    CHECK_FALSE(d.DressedByUs(kActor));
+    MakeLive(d, g);
+    CHECK(d.DressedByUs(kActor));          // our puppet: the game's equip from our save is skipped for it
+    CHECK_FALSE(d.DressedByUs(0));
+    CHECK_FALSE(d.DressedByUs(kActor + 8));  // any other actor (our own Link among them): the game's equip runs
+    // The player leaves: while it is being deleted and once gone, no longer skipped.
+    d.SetInput(Wants({}));
+    CHECK(Frame(d, g, 100).empty());
+    const auto calls = Frame(d, g, 100 + Director::kLeaveGraceMs);
+    REQUIRE(calls.size() == 1);
+    CHECK(calls[0].function == kBase + addr::kRequestDelete);
+    CHECK(d.Slots()[0].phase == Phase::deleting);
+    Frame(d, g, 200 + Director::kLeaveGraceMs);
+    CHECK_FALSE(d.DressedByUs(kActor));
+    g.guest.Set(kActor + addr::kActorState, std::uint32_t{8});
+    Frame(d, g, 4000 + Director::kLeaveGraceMs);
+    CHECK(d.Slots()[0].phase == Phase::idle);
+    CHECK_FALSE(d.DressedByUs(kActor));
+}
+
 TEST_CASE("puppet: a create the game refuses is asked again after 1 s") {
     Game g;
     Director d;
@@ -2438,7 +3275,8 @@ TEST_CASE("native player: Player_Child is created, then left alone and only watc
     CHECK(Frame(d, g, 210).empty());
     REQUIRE(d.Slots()[0].phase == Phase::live);
 
-    // The other player moves, wears things, plays an animation: no call, no write.
+    // The other player moves, wears things, plays an animation: no call, no write. (Its EquipmentUser is not
+    // there in this fake; with one, their gear is worn: "native look G3" below.)
     Target moved = At(1, 8, 2, -4, "Player_Child");
     moved.anim = CoopPuppet::Anim{};
     moved.anim->name = "Run";
@@ -2475,13 +3313,44 @@ TEST_CASE("native player: the planner asks for Player_<Age> only with the switch
     CoopPuppet::PlannerSettings s;
     CHECK(CoopPuppet::Planner(s).ActorFor(false, 0xff0000u) != "Player_Child");
     s.native_player = true;
-    CHECK(CoopPuppet::Planner(s).ActorFor(false, 0xff0000u) == "Player_Child");
-    CHECK(CoopPuppet::Planner(s).ActorFor(true) == "Player_Adult");
+    CHECK(CoopPuppet::Planner(s).ActorFor(false, 0xff0000u) == "CoopNative_Child");  // G2: never Player_<Age>
+    CHECK(CoopPuppet::Planner(s).ActorFor(true) == "CoopNative_Adult");
     s.actor = "CoopPuppet_Adult";  // LICHII_COOP_PUPPET_ACTOR still wins
     CHECK(CoopPuppet::Planner(s).ActorFor(false) == "CoopPuppet_Adult");
     CHECK(CoopNativePlayer::IsPlayerActor("Player_Adult"));
+    CHECK(CoopNativePlayer::IsPlayerActor("CoopNative_Child"));
+    CHECK(CoopNativePlayer::IsPlayerActor("CoopNative_Adult"));
     CHECK_FALSE(CoopNativePlayer::IsPlayerActor("CoopPuppet_Child"));
     CHECK_FALSE(CoopNativePlayer::IsPlayerActor("Player_Child_Red"));
+    CHECK_FALSE(CoopNativePlayer::IsPlayerActor("CoopNative_Child_Red"));
+    CHECK(CoopNativePlayer::ActorFor(false) == "Player_Child");  // a local co-op player stays the game's own
+    CHECK(CoopNativePlayer::RemoteActorFor(true) == "CoopNative_Adult");
+    // rc17 (native-pvp-0130): the native copy's PvP twin is a real Player too; the game's own Player is never copied.
+    CHECK(CoopPvpNative::PvpActor("CoopNative_Adult") == "CoopNative_Adult_Pvp");
+    CHECK(CoopPvpNative::PvpActor("Player_Adult") == "Player_Adult");
+    CHECK(CoopNativePlayer::IsPlayerActor("CoopNative_Child_Pvp"));
+    CHECK(CoopNativePlayer::IsPlayerActor("CoopNative_Adult_Pvp"));
+    CHECK_FALSE(CoopNativePlayer::IsPlayerActor("Player_Child_Pvp"));
+    CHECK_FALSE(CoopNativePlayer::IsPlayerActor("CoopPuppet_Child_Pvp"));
+}
+
+TEST_CASE("native player G2: the pack's native_copies list, both ages or none") {
+    using CoopNativePlayer::PackNativeCopies;
+    CHECK(PackNativeCopies(R"({"actors": [], "native_copies": ["CoopNative_Adult", "CoopNative_Child"], "x": 1})"));
+    CHECK_FALSE(PackNativeCopies(R"({"actors": [], "native_copies": ["CoopNative_Adult"]})"));  // one age left out
+    CHECK_FALSE(PackNativeCopies(R"({"actors": [], "native_copies": []})"));
+    CHECK_FALSE(PackNativeCopies(R"({"actors": ["CoopNative_Adult", "CoopNative_Child"]})"));  // a pack before G2
+    CHECK_FALSE(PackNativeCopies(R"({"native_copies": ["CoopNative_Adult", ], "a": ["CoopNative_Child"]})"));
+    // rc17 (native-pvp-0130): the PvP twins, both ages, beside the plain copies.
+    using CoopNativePlayer::PackNativePvpCopies;
+    CHECK(PackNativePvpCopies(R"({"native_copies": ["CoopNative_Adult", "CoopNative_Adult_Pvp", "CoopNative_Child",
+                                  "CoopNative_Child_Pvp"], "pvp": true})"));
+    CHECK(PackNativeCopies(R"({"native_copies": ["CoopNative_Adult", "CoopNative_Adult_Pvp", "CoopNative_Child",
+                               "CoopNative_Child_Pvp"]})"));
+    CHECK_FALSE(PackNativePvpCopies(R"({"native_copies": ["CoopNative_Adult", "CoopNative_Child"]})"));  // before rc17
+    CHECK_FALSE(PackNativePvpCopies(R"({"native_copies": ["CoopNative_Adult", "CoopNative_Adult_Pvp",
+                                        "CoopNative_Child"]})"));  // one age's twin left out
+    CHECK_FALSE(PackNativePvpCopies(R"({"native_copies": ["CoopNative_Adult_Pvp", "CoopNative_Child_Pvp"]})"));
 }
 
 TEST_CASE("native player: the probe says when the second one moves, with the local Link or alone") {
@@ -2523,6 +3392,678 @@ TEST_CASE("native player: the probe says when the second one moves, with the loc
     line = probe.Step(read, kBase, second, second, 9500);
     REQUIRE(line);
     CHECK(line->find("THE GAME'S PLAYER IS NOW THE SECOND ONE") != std::string::npos);
+    // sweep-fix-a B5: parked by us (500 m up, put back, following their place): our moves are not reported; only the
+    // 5 s line.
+    CoopNativePlayer::Probe parked;
+    put(second, 0.0f);
+    put(local, 0.0f);
+    REQUIRE(parked.Step(read, kBase, second, local, 0, true));
+    put(second, 500.0f);
+    CHECK_FALSE(parked.Step(read, kBase, second, local, 1500, true));
+    put(second, 501.5f);
+    CHECK_FALSE(parked.Step(read, kBase, second, local, 3000, true));
+    line = parked.Step(read, kBase, second, local, 5000, true);
+    REQUIRE(line);
+    CHECK(line->find("no change") != std::string::npos);
+    put(second, 3.0f);  // shown again: the game's own moves are reported as before
+    line = parked.Step(read, kBase, second, local, 6500, false);
+    REQUIRE(line);
+    CHECK(line->find("the second one moved") != std::string::npos);
+}
+
+// Row 11 (3/n): when a copy may be the real Player, and what ends the session's real Players.
+namespace {
+struct NativeReset {
+    NativeReset() { Clear(); }
+    ~NativeReset() { Clear(); }
+    static void Clear() {
+        CoopPose::ResetForTests();  // row 431: the planner asks whether a player's poses come (CoopPose::Comes)
+        CoopPuppet::SetNativeAllowed(0);
+        CoopPuppet::SetNativeFail(nullptr);
+        CoopPuppet::SetPvpCopies(0);
+        CoopPuppet::SetNativePvpCopies(false);
+        CoopPuppet::SetGameHolds(0);
+        CoopPuppet::WatchGamePlaces(false);
+        for (std::uint8_t n = 1; n < 32; ++n) CoopPuppet::ForgetNative(n);
+    }
+};
+std::vector<std::pair<int, std::string>> g_native_fails;
+void RecordNativeFail(std::uint8_t number, const std::string& why) { g_native_fails.emplace_back(number, why); }
+
+// A spawned real Player's three components (Player, Life, Physics).
+void GiveComponents(Game& g) {
+    constexpr std::uint64_t kParts = 0x500000000;
+    g.guest.Map(kParts, 0x400);
+    g.guest.Set(kActor + CoopNativePlayer::addr::kActorParts, kParts);
+    g.guest.Set(kParts + CoopNativePlayer::addr::kPartPlayer, std::uint64_t{0x77000});
+    g.guest.Set(kParts + CoopNativePlayer::addr::kPartLife, std::uint64_t{0x78000});
+    g.guest.Set(kParts + CoopNativePlayer::addr::kPartPhysics, std::uint64_t{0x79000});
+}
+
+// Created and taken; `vtable` as the game would leave it.
+void MakeNativeLive(Director& d, Game& g, const Target& t, std::uint64_t vtable, bool components) {
+    d.SetInput(Wants({t}));
+    auto calls = Frame(d, g, 100);
+    REQUIRE(calls.size() == 2);
+    REQUIRE(calls[1].function == kBase + addr::kCreate);
+    g.Spawn(calls[1].x[3]);
+    g.guest.Set(kActor, vtable);
+    if (components) GiveComponents(g);
+    Frame(d, g, 200);  // the take
+    Frame(d, g, 205);
+    REQUIRE(d.Slots()[0].phase == Phase::live);
+}
+}  // namespace
+
+TEST_CASE("native player: a copy is the real Player only for Link (any colour or tunic) standing in the world") {
+    NativeReset reset;
+    using CoopPuppet::Planner;
+    using CoopPuppet::Show;
+    CoopPuppet::Remote r;
+    r.number = 3;
+    CHECK_FALSE(Planner::NativeShows(r, Show::show, nullptr));  // not allowed (no wraps, the emulator)
+    CoopPuppet::SetNativeAllowed(1u << 2);
+    CHECK_FALSE(Planner::NativeShows(r, Show::show, nullptr));  // allowed, but for another number
+    CoopPuppet::SetNativeAllowed(1u << 3);
+    CHECK(Planner::NativeShows(r, Show::show, nullptr));
+    SUBCASE("row 11 looks: colours, tunic and look copies are worn by the real Player, a character's is its own") {
+        CoopPuppet::Remote c = r;
+        c.color = 0xff0000u;
+        CHECK(Planner::NativeShows(c, Show::show, nullptr));
+        c.tunic_copy = "CoopPuppet_Child_Red";
+        CHECK(Planner::NativeShows(c, Show::show, nullptr));
+        c.look_copy = std::size_t{1};
+        CHECK(Planner::NativeShows(c, Show::show, nullptr));
+        c = r;
+        c.character = 2;  // another mesh: kept (G4), Planner::ActorFor gives its own real Player or its puppet
+        CHECK(Planner::NativeShows(c, Show::show, nullptr));
+    }
+    SUBCASE("row 11 looks: a refused look is the plain copy for that player only, until the look changes") {
+        CoopPuppet::Remote c = r;
+        c.color = 0xff0000u;
+        CoopPuppet::Remote other = r;
+        other.number = 4;
+        CoopPuppet::SetNativeAllowed((1u << 3) | (1u << 4));
+        CoopPuppet::NativeLookFailed(3, Planner::LookKey(c));
+        CHECK_FALSE(Planner::NativeShows(c, Show::show, nullptr));
+        CHECK_FALSE(Planner::NativeShows(c, Show::show, nullptr));  // still the same look
+        CHECK(Planner::NativeShows(other, Show::show, nullptr));     // another player: still the real Player
+        CHECK(CoopPuppet::NativeAllowed() == ((1u << 3) | (1u << 4)));  // the session's real Players go on
+        c.gear[0] = "Sword_Master";  // another sword: tried again
+        CHECK(Planner::NativeShows(c, Show::show, nullptr));
+        CHECK(Planner::NativeShows(c, Show::show, nullptr));
+    }
+    SUBCASE("row 11 looks: the look key follows each part of the look") {
+        CoopPuppet::Remote c = r;
+        const auto k = Planner::LookKey(c);
+        CHECK(Planner::LookKey(c) == k);
+        c.adult = true;
+        CHECK(Planner::LookKey(c) != k);
+        c = r;
+        c.color = 0x00ff00u;
+        CHECK(Planner::LookKey(c) != k);
+        c = r;
+        c.tunic_copy = "CoopPuppet_Child_C001";
+        CHECK(Planner::LookKey(c) != k);
+        c = r;
+        c.look_copy = std::size_t{0};
+        CHECK(Planner::LookKey(c) != k);
+        c = r;
+        c.gear[3] = "";
+        CHECK(Planner::LookKey(c) != k);
+    }
+    SUBCASE("hidden, held or riding") {
+        CHECK_FALSE(Planner::NativeShows(r, Show::hide, nullptr));
+        CHECK_FALSE(Planner::NativeShows(r, Show::hold, nullptr));
+        CHECK_FALSE(Planner::NativeShows(r, Show::show, "riding"));
+        CHECK(Planner::NativeShows(r, Show::show, "near"));  // another reason: still shown
+    }
+    SUBCASE("PvP on real bodies") {
+        // A pack without CoopNative_<Age>_Pvp: a PvP copy is the puppet's _Pvp one.
+        CoopPuppet::SetPvpCopies(1u << 3);
+        CHECK_FALSE(Planner::NativeShows(r, Show::show, nullptr));
+        CHECK_FALSE(Planner::NativeKept(r));
+        CoopPuppet::SetPvpCopies(1u << 4);
+        CHECK(Planner::NativeShows(r, Show::show, nullptr));
+        // rc17 (native-pvp-0130, PvP on by default): with the native PvP twins the real Player stays.
+        CoopPuppet::SetNativePvpCopies(true);
+        CoopPuppet::SetPvpCopies(1u << 3);
+        CHECK(Planner::NativeShows(r, Show::show, nullptr));
+        CHECK(Planner::NativeKept(r));
+        CHECK_FALSE(Planner::NativeShows(r, Show::show, "riding"));  // Epona: still the stand-in while riding
+        CoopPuppet::WatchGamePlaces(true);
+        CoopPuppet::SetGameHolds(3);  // carried by our Link: parked (its donor, the _Pvp / Carry puppet, shows) ...
+        CHECK_FALSE(Planner::NativeShows(r, Show::show, nullptr));
+        CHECK(Planner::NativeKept(r));  // ... and kept (row 312: no delete of the donor being carried)
+        CoopPuppet::Remote c = r;
+        // A Character Select character: kept (G4); Planner::ActorFor gives its real Player's _Pvp twin when the pack
+        // has it, else the character puppet's _Pvp copy ("native player G4 + PvP" below).
+        c.character = 2;
+        CoopPuppet::SetGameHolds(0);
+        CHECK(Planner::NativeKept(c));
+    }
+    SUBCASE("our Link holds that copy") {
+        CoopPuppet::WatchGamePlaces(true);
+        CoopPuppet::SetGameHolds(3);
+        CHECK_FALSE(Planner::NativeShows(r, Show::show, nullptr));
+        CoopPuppet::SetGameHolds(4);
+        CHECK(Planner::NativeShows(r, Show::show, nullptr));
+    }
+    SUBCASE("numbers outside the mask") {
+        CoopPuppet::SetNativeAllowed(0xffffffffu);
+        CoopPuppet::Remote z = r;
+        z.number = 0;
+        CHECK_FALSE(Planner::NativeShows(z, Show::show, nullptr));
+        z.number = 32;
+        CHECK_FALSE(Planner::NativeShows(z, Show::show, nullptr));
+    }
+    SUBCASE("the actor: Player_<Age> only when it shows, with the switch on") {
+        CoopPuppet::PlannerSettings s;
+        s.native_player = true;
+        CHECK(Planner(s).ActorFor(false, std::nullopt, 0, std::nullopt, true) == "CoopNative_Child");
+        CHECK(Planner(s).ActorFor(false, std::nullopt, 0, std::nullopt, false) != "CoopNative_Child");
+        s.quiet_everywhere = true;  // guards: always the quiet copy, never the real Player
+        CHECK(Planner(s).ActorFor(false, std::nullopt, 0, std::nullopt, true) != "Player_Child");
+        s.quiet_everywhere = false;
+        s.native_player = false;
+        CHECK(Planner(s).ActorFor(true, std::nullopt, 0, std::nullopt, true) != "Player_Adult");
+    }
+}
+
+// G4 (g4-charsel-step2): a Character Select pick is shown as that character's real Player, CoopNative_<Age>_C<nnn>
+// (tools/puppet_pack/native_copy.py), when the pack made it; else the character's puppet as before.
+TEST_CASE("native player G4: the characters' real Players by name, and the pack's list of them") {
+    namespace N = CoopNativePlayer;
+    CHECK(N::IsNativeCharacter("CoopNative_Adult_C005"));
+    CHECK(N::IsNativeCharacter("CoopNative_Child_C120"));
+    CHECK(N::IsPlayerActor("CoopNative_Adult_C005"));
+    CHECK_FALSE(N::IsNativeCharacter("CoopNative_Adult"));
+    CHECK_FALSE(N::IsNativeCharacter("CoopNative_Adult_C05"));
+    CHECK_FALSE(N::IsNativeCharacter("CoopNative_Adult_C0050"));
+    CHECK_FALSE(N::IsNativeCharacter("CoopNative_Adult_Red"));
+    CHECK_FALSE(N::IsNativeCharacter("CoopNative_Adult_X005"));
+    CHECK_FALSE(N::IsNativeCharacter("CoopPuppet_Adult_C005"));   // the character's puppet is no real Player
+    CHECK_FALSE(N::IsPlayerActor("CoopPuppet_Adult_C005"));
+    CHECK(N::IsPlayerActor("CoopNative_Adult_C005_Pvp"));   // its PvP twin (g4-charsel-step2-r)
+    CHECK(N::NativeCharacterFor(true, 5) == "CoopNative_Adult_C005");
+    CHECK(N::NativeCharacterFor(false, 120) == "CoopNative_Child_C120");
+    CHECK(N::NativeCharacterFor(false, 1000).empty());
+    const auto list = N::PackNativeCharacters(
+        R"({"native_copies": ["CoopNative_Adult", "CoopNative_Child", "CoopNative_Child_C005", "CoopNative_Adult_C005"],)"
+        R"( "actors": ["CoopNative_Adult_C009"]})");
+    CHECK(list == std::vector<std::string>{"CoopNative_Adult_C005", "CoopNative_Child_C005"});
+    CHECK(N::PackNativeCopies(R"({"native_copies": ["CoopNative_Adult", "CoopNative_Child", "CoopNative_Adult_C005"]})"));
+    CHECK(N::PackNativeCharacters(R"({"native_copies": ["CoopNative_Adult", "CoopNative_Child"]})").empty());
+    CHECK(N::PackNativeCharacters(R"({"actors": []})").empty());   // a pack before G2
+}
+
+TEST_CASE("native player G4: the planner gives a picked character its real Player when the pack has it") {
+    CoopPuppet::PlannerSettings s;
+    s.native_player = true;
+    s.character_files = {{7, 5}};   // the mod's character number 7 is file 5
+    s.character_actors = {"CoopPuppet_Adult_C005", "CoopPuppet_Child_C005"};
+    s.native_characters = {"CoopNative_Adult_C005"};
+    using CoopPuppet::Planner;
+    CHECK(Planner(s).ActorFor(true, std::nullopt, 7, std::nullopt, true) == "CoopNative_Adult_C005");
+    CHECK(Planner(s).ActorFor(true, std::nullopt, 7, std::nullopt, false) == "CoopPuppet_Adult_C005");  // the donor
+    CHECK(Planner(s).ActorFor(true, std::nullopt, 0, std::nullopt, true) == "CoopNative_Adult");       // Link
+    // No real Player of that character in this pack: its puppet, as before G4 (never Link's real Player).
+    CHECK(Planner(s).ActorFor(false, std::nullopt, 7, std::nullopt, true) == "CoopPuppet_Child_C005");
+    // A pick this pack has no file for: not a real Player (the colour/plain puppet, as before G4).
+    CHECK_FALSE(CoopNativePlayer::IsPlayerActor(Planner(s).ActorFor(true, std::nullopt, 8, std::nullopt, true)));
+    SUBCASE("it failed here (Director::NativeFails): the character's puppet") {
+        Planner p(s);
+        p.SetFailedTunics({"CoopNative_Adult_C005"});
+        CHECK(p.ActorFor(true, std::nullopt, 7, std::nullopt, true) == "CoopPuppet_Adult_C005");
+        CHECK(p.ActorFor(true, std::nullopt, 0, std::nullopt, true) == "CoopNative_Adult");  // Link's stays
+    }
+    SUBCASE("guards: the quiet copy, never a real Player") {
+        s.quiet_everywhere = true;
+        CHECK_FALSE(CoopNativePlayer::IsPlayerActor(Planner(s).ActorFor(true, std::nullopt, 7, std::nullopt, true)));
+    }
+    SUBCASE("the real Player off: the character's puppet") {
+        s.native_player = false;
+        CHECK(Planner(s).ActorFor(true, std::nullopt, 7, std::nullopt, true) == "CoopPuppet_Adult_C005");
+    }
+}
+
+TEST_CASE("native player G4: a planned character is its real Player, its puppet the donor, its colours sent") {
+    NativeReset reset;
+    CoopPuppet::PlannerSettings s;
+    s.native_player = true;
+    s.character_files = {{7, 5}};
+    s.character_actors = {"CoopPuppet_Adult_C005"};
+    s.native_characters = {"CoopNative_Adult_C005"};
+    CoopPuppet::Planner p(s);
+    std::vector<CoopPuppet::Remote> remotes(1);
+    remotes[0].number = 2;
+    remotes[0].scene = "Kokiri";
+    remotes[0].adult = true;
+    remotes[0].character = 7;
+    remotes[0].custom = 0x123456u;
+    CoopPuppet::SetNativeAllowed(1u << 2);
+    auto in = p.Plan(kBase, std::string("Kokiri"), CoopPuppet::Vec3{10, 0, 10}, false, remotes, 1000);
+    REQUIRE(in.targets.size() == 1);
+    CHECK(in.targets[0].actor == "CoopNative_Adult_C005");
+    CHECK(in.targets[0].donor == "CoopPuppet_Adult_C005");
+    CHECK(in.targets[0].custom == ((std::uint64_t{7} << 32) | 0x123456u));
+    CHECK(in.targets[0].look_key == CoopPuppet::Planner::LookKey(remotes[0]));
+    CoopPuppet::Remote link = remotes[0];
+    link.character = 0;
+    CHECK(CoopPuppet::Planner::LookKey(link) != CoopPuppet::Planner::LookKey(remotes[0]));  // its own look
+    SUBCASE("its look refused: the character's puppet") {
+        CoopPuppet::NativeLookFailed(2, CoopPuppet::Planner::LookKey(remotes[0]));
+        in = p.Plan(kBase, std::string("Kokiri"), CoopPuppet::Vec3{10, 0, 10}, false, remotes, 1100);
+        REQUIRE(in.targets.size() == 1);
+        CHECK(in.targets[0].actor == "CoopPuppet_Adult_C005");
+    }
+}
+
+// g4-charsel-step2-r (G4 + rc17 native-pvp-0130): PvP is on by default, so a character pick under PvP is shown as its
+// real Player's PvP twin CoopNative_<Age>_C<nnn>_Pvp when the pack lists that twin; else the character's puppet's
+// _Pvp copy (never Link's real Player, never a twin the pack does not have).
+TEST_CASE("native player G4 + PvP: a character's real Player under PvP is its _Pvp twin when the pack has it") {
+    NativeReset reset;
+    CoopPuppet::PlannerSettings s;
+    s.native_player = true;
+    s.character_files = {{7, 5}};
+    s.character_actors = {"CoopPuppet_Adult_C005", "CoopPuppet_Adult_C005_Pvp"};
+    s.native_characters = {"CoopNative_Adult_C005", "CoopNative_Adult_C005_Pvp"};
+    std::vector<CoopPuppet::Remote> remotes(1);
+    remotes[0].number = 2;
+    remotes[0].scene = "Kokiri";
+    remotes[0].adult = true;
+    remotes[0].character = 7;
+    remotes[0].custom = 0x123456u;
+    CoopPuppet::SetNativeAllowed(1u << 2);
+    CoopPuppet::SetNativePvpCopies(true);
+    CoopPuppet::SetPvpCopies(1u << 2);
+    const auto plan = [&](const CoopPuppet::PlannerSettings& with, std::uint64_t now) {
+        CoopPuppet::Planner p(with);
+        return p.Plan(kBase, std::string("Kokiri"), CoopPuppet::Vec3{10, 0, 10}, false, remotes, now);
+    };
+    auto in = plan(s, 1000);
+    REQUIRE(in.targets.size() == 1);
+    CHECK(in.targets[0].actor == "CoopNative_Adult_C005_Pvp");
+    CHECK(in.targets[0].donor == "CoopPuppet_Adult_C005_Pvp");
+    CHECK(in.targets[0].custom == ((std::uint64_t{7} << 32) | 0x123456u));  // the character's parts and colours
+    CHECK(CoopPuppet::Planner(s).ActorFor(true, std::nullopt, 7, std::nullopt, true, true) == "CoopNative_Adult_C005");
+    SUBCASE("a pack without the character's twin: its puppet's _Pvp copy") {
+        CoopPuppet::PlannerSettings old = s;
+        old.native_characters = {"CoopNative_Adult_C005"};
+        in = plan(old, 1000);
+        REQUIRE(in.targets.size() == 1);
+        CHECK(in.targets[0].actor == "CoopPuppet_Adult_C005_Pvp");
+        // (PvP off for them: the plain character copy is still theirs)
+        CHECK(CoopPuppet::Planner(old).ActorFor(true, std::nullopt, 7, std::nullopt, true, false) ==
+              "CoopNative_Adult_C005");
+    }
+    SUBCASE("the twin failed here (Director::NativeFails): its puppet's _Pvp copy") {
+        CoopPuppet::Planner p(s);
+        p.SetFailedTunics({"CoopNative_Adult_C005_Pvp"});
+        CHECK(p.ActorFor(true, std::nullopt, 7, std::nullopt, true, true) == "CoopPuppet_Adult_C005");
+        CHECK(p.ActorFor(true, std::nullopt, 7, std::nullopt, true, false) == "CoopNative_Adult_C005");
+    }
+    SUBCASE("names: the twin is a character's real Player, listed by the pack") {
+        namespace N = CoopNativePlayer;
+        CHECK(N::IsNativeCharacter("CoopNative_Adult_C005_Pvp"));
+        CHECK(N::IsPlayerActor("CoopNative_Child_C120_Pvp"));
+        CHECK_FALSE(N::IsNativeCharacter("CoopNative_Adult_Pvp"));     // Link's twin: a real Player, no character
+        CHECK(N::IsPlayerActor("CoopNative_Adult_Pvp"));
+        CHECK_FALSE(N::IsNativeCharacter("CoopNative_Adult_C005_Red"));
+        CHECK_FALSE(N::IsNativeCharacter("CoopPuppet_Adult_C005_Pvp"));
+        CHECK(CoopPvpNative::PvpActor("CoopNative_Adult_C005") == "CoopNative_Adult_C005_Pvp");
+        CHECK(N::PackNativeCharacters(R"({"native_copies": ["CoopNative_Adult", "CoopNative_Adult_Pvp", )"
+                                      R"("CoopNative_Adult_C005", "CoopNative_Adult_C005_Pvp"]})") ==
+              std::vector<std::string>{"CoopNative_Adult_C005", "CoopNative_Adult_C005_Pvp"});
+        CHECK(N::PackNativePvpCopies(R"({"native_copies": ["CoopNative_Adult", "CoopNative_Adult_Pvp", )"
+                                     R"("CoopNative_Child", "CoopNative_Child_Pvp", "CoopNative_Adult_C005"]})"));
+        CHECK_FALSE(N::PackNativePvpCopies(R"({"native_copies": ["CoopNative_Adult", "CoopNative_Child", )"
+                                           R"("CoopNative_Adult_C005_Pvp"]})"));
+    }
+}
+
+TEST_CASE("native player G4: a character's real Player not made twice drops only that copy") {
+    NativeReset reset;
+    g_native_fails.clear();
+    CoopPuppet::SetNativeAllowed(0xffffu);
+    CoopPuppet::SetNativeFail(&RecordNativeFail);
+    Game g;
+    Director d;
+    d.SetInput(Wants({At(1, 0, 0, 0, "CoopNative_Child_C005")}));
+    Frame(d, g, 0);
+    Frame(d, g, Director::kCreateTimeoutMs + 1);          // timeout 1
+    const auto again = Frame(d, g, Director::kCreateTimeoutMs + 6000);
+    REQUIRE(again.size() == 1);
+    CHECK(again[0].function == kBase + addr::kCreate);
+    Frame(d, g, 2 * Director::kCreateTimeoutMs + 6001);   // timeout 2
+    CHECK(CoopPuppet::NativeAllowed() == 0xffffu);        // the session's real Players go on
+    CHECK(g_native_fails.empty());
+    const auto failed = d.FailedTunics();
+    CHECK(std::find(failed.begin(), failed.end(), "CoopNative_Child_C005") != failed.end());
+    CHECK(d.NativeTimeouts(1) == 0);   // (Link's real Player of that player counts its own timeouts from 0)
+}
+
+TEST_CASE("native player: a real Player without its components ends the session's real Players") {
+    NativeReset reset;
+    g_native_fails.clear();
+    CoopPuppet::SetNativeAllowed(0xffffu);
+    CoopPuppet::SetNativeFail(&RecordNativeFail);
+    Game g;
+    Director d;
+    MakeNativeLive(d, g, At(1, 0, 0, 0, "Player_Child"), kBase + addr::kActorVtable, false);
+    for (std::uint64_t t = 240; t < 600; t += 33) Frame(d, g, t);
+    CHECK(CoopPuppet::NativeAllowed() == 0u);  // every copy plain at the next plan
+    REQUIRE_FALSE(g_native_fails.empty());
+    CHECK(g_native_fails[0].first == 1);
+    CHECK(g_native_fails[0].second.find("component") != std::string::npos);
+}
+
+// rc6 smoke (f3e9d638b, A): the main thread held its core 10.5 s at the warp, so every create timed out (the plain
+// puppet's too). One slow create is a slow load, not a real Player the game cannot make: only the kNativeTimeouts-th
+// timeout before any real Player spawned ends the session's real Players.
+TEST_CASE("native player: one create timeout (a slow load) keeps the real Players, the second ends them") {
+    NativeReset reset;
+    g_native_fails.clear();
+    CoopPuppet::SetNativeAllowed(0xffffu);
+    CoopPuppet::SetNativeFail(&RecordNativeFail);
+    Game g;
+    Director d;
+    d.SetInput(Wants({At(1, 0, 0, 0, CoopNativePlayer::RemoteActorFor(false))}));
+    Frame(d, g, 0);
+    Frame(d, g, Director::kCreateTimeoutMs + 1);          // timeout 1: retried in 5 s
+    CHECK(d.Slots()[0].phase == Phase::idle);
+    CHECK(CoopPuppet::NativeAllowed() == 0xffffu);
+    CHECK(g_native_fails.empty());
+    const auto again = Frame(d, g, Director::kCreateTimeoutMs + 6000);
+    REQUIRE(again.size() == 1);
+    CHECK(again[0].function == kBase + addr::kCreate);    // the real Player asked again
+    Frame(d, g, 2 * Director::kCreateTimeoutMs + 6001);   // timeout 2: the fallback
+    CHECK(CoopPuppet::NativeAllowed() == 0u);
+    REQUIRE(g_native_fails.size() == 1);
+    CHECK(g_native_fails[0].first == 1);
+    CHECK(g_native_fails[0].second.find("2x") != std::string::npos);
+}
+
+// review-c123-29: in a row per player, no session-wide 'proven' skip: a timeout, a spawn, then one more timeout keeps
+// the real Players (a spawn resets the count); a later second timeout in a row still falls back (never invisible).
+TEST_CASE("native player: create timeouts count in a row per player, reset by a spawn") {
+    NativeReset reset;
+    g_native_fails.clear();
+    CoopPuppet::SetNativeAllowed(0xffffu);
+    CoopPuppet::SetNativeFail(&RecordNativeFail);
+    Game g;
+    Director d;
+    d.SetInput(Wants({At(1, 0, 0, 0, CoopNativePlayer::RemoteActorFor(false))}));
+    std::uint64_t t = 0;
+    Frame(d, g, t);
+    Frame(d, g, t += Director::kCreateTimeoutMs + 1);                // timeout 1
+    const auto again = Frame(d, g, t += 6000);                       // asked again
+    REQUIRE(again.size() == 1);
+    REQUIRE(again[0].function == kBase + addr::kCreate);
+    g.Spawn(again[0].x[3]);                                          // ... and made (a real Player)
+    g.guest.Set(kActor, kBase + addr::kActorVtable);
+    GiveComponents(g);
+    for (int i = 0; i < 30 && d.Slots()[0].phase != Phase::live; ++i) Frame(d, g, t += 33);
+    REQUIRE(d.Slots()[0].phase == Phase::live);
+    CHECK(g_native_fails.empty());
+    g.guest.Set(kActor + addr::kActorState, std::uint32_t{7});      // gone (a load)
+    const auto made = [&] {
+        for (int i = 0; i < 400; ++i) {
+            for (const auto& c : Frame(d, g, t += 33)) {
+                if (c.function == kBase + addr::kCreate) return true;
+            }
+        }
+        return false;
+    };
+    REQUIRE(made());                                                  // asked again after the load
+    Frame(d, g, t += Director::kCreateTimeoutMs + 1);                // timeout 1 again (the spawn reset the count)
+    CHECK(CoopPuppet::NativeAllowed() == 0xffffu);
+    CHECK(g_native_fails.empty());
+    REQUIRE(made());
+    Frame(d, g, t += Director::kCreateTimeoutMs + 1);                // timeout 2 in a row: the plain puppet
+    CHECK(CoopPuppet::NativeAllowed() == 0u);
+    CHECK(g_native_fails.size() == 1);
+}
+
+// CoopPose::FindPlayer's chain (as the own-drawn test) ending at `actor`: the game's local Link is `actor`.
+static void PointFindPlayerAt(Game& g, std::uint64_t actor) {
+    constexpr std::uint64_t kScene = 0x500000000;
+    g.guest.Map(kBase + 0x4e97648, 8);
+    g.guest.Map(kScene, 0x1000);
+    g.guest.Set(kBase + 0x4e97648, kScene);
+    g.guest.Set(kScene + 0x1f0, kScene + 0x100);
+    g.guest.Set(kScene + 0x100 + 0x50, std::uint32_t{0x20});
+    g.guest.Set(kScene + 0x100 + 0x58, kScene + 0x200);
+    g.guest.Set(kScene + 0x200 + 0x78, kScene + 0x300);
+    g.guest.Set(kScene + 0x300 + 0x30, std::uint64_t{1});
+    g.guest.Set(kScene + 0x300 + 0x40, kScene + 0x400);
+    g.guest.Set(kScene + 0x400 + 0x10, std::uint32_t{7});
+    g.guest.Set(kScene + 0x400 + 0x8, kScene + 0x500);
+    g.guest.Set(kScene + 0x500 + 0x48, std::uint32_t{7});
+    g.guest.Set(kScene + 0x500 + 0x40, actor);
+    g.guest.Set(actor + addr::kActorState, addr::kStatePresent);  // (our Link is present: FindPlayer wants state 4)
+}
+
+// Row 423: a real Player deleted while drawn (made again as something else) is drawn off on the delete's frame: its
+// donor stands in from then, and the game removes the old body only frames later (no second model meanwhile).
+TEST_CASE("row 423: a real Player is drawn off the frame its delete is asked") {
+    NativeReset reset;
+    CoopPuppet::SetNativeAllowed(0xffffu);
+    Game g;
+    Director d;
+    MakeNativeLive(d, g, At(1, 0, 0, 0, "Player_Child"), kBase + addr::kActorVtable, true);
+    const std::uint64_t flags = kActor + CoopCharColours::kActorFlags;
+    g.guest.Set(flags, std::uint32_t{0x810000u});
+    d.SetInput(Wants({At(1, 0, 0, 0, "CoopPuppet_Child")}));
+    bool deleted = false;
+    for (std::uint64_t t = 240; t < 600 && !deleted; t += 33) {
+        for (const auto& c : Frame(d, g, t)) {
+            if (c.function == kBase + addr::kRequestDelete && c.x[0] == kActor) deleted = true;
+        }
+    }
+    REQUIRE(deleted);
+    CHECK((g.guest.Get<std::uint32_t>(flags) & Director::kNativeHideBits) == 0u);
+}
+
+// Row 11 first run: after a load the copy's actor is freed and our own new Link may be made at its address (the
+// same Player class, so Resolve's vtable check passes): the slot forgets it, never deletes or poses it.
+TEST_CASE("native player: our own Link at a freed copy's address is never taken for the copy") {
+    NativeReset reset;
+    CoopPuppet::SetNativeAllowed(0xffffu);
+    Game g;
+    Director d;
+    MakeNativeLive(d, g, At(1, 0, 0, 0, "Player_Child"), kBase + addr::kActorVtable, true);
+    PointFindPlayerAt(g, kActor);  // our new Link is at the copy's address
+    // The copy is now wanted as something else (a plain puppet): the old code would delete kActor = our Link.
+    d.SetInput(Wants({At(1, 0, 0, 0, "CoopPuppet_Child")}));
+    for (std::uint64_t t = 240; t < 600; t += 33) {
+        for (const auto& c : Frame(d, g, t)) {
+            CHECK_FALSE((c.function == kBase + addr::kRequestDelete && c.x[0] == kActor));
+            for (int i = 0; i < 8; ++i) CHECK_FALSE((c.function != kBase + addr::kCreate && c.x[i] == kActor));
+        }
+    }
+    CHECK(d.Slots()[0].actor != kActor);
+}
+
+TEST_CASE("native player: an actor class without the known setter ends the session's real Players") {
+    NativeReset reset;
+    g_native_fails.clear();
+    CoopPuppet::SetNativeAllowed(0xffffu);
+    CoopPuppet::SetNativeFail(&RecordNativeFail);
+    Game g;
+    Director d;
+    MakeNativeLive(d, g, At(2, 0, 0, 0, "Player_Child"), kVtable, true);
+    for (std::uint64_t t = 240; t < 600; t += 33) Frame(d, g, t);
+    CHECK(CoopPuppet::NativeAllowed() == 0u);
+    REQUIRE_FALSE(g_native_fails.empty());
+    CHECK(g_native_fails[0].first == 2);
+    CHECK(g_native_fails[0].second.find("setter") != std::string::npos);
+}
+
+TEST_CASE("native player: put back on its player's place with the game's setter, given up after 90 frames") {
+    NativeReset reset;
+    g_native_fails.clear();
+    CoopPuppet::SetNativeAllowed(0xffffu);
+    CoopPuppet::SetNativeFail(&RecordNativeFail);
+    Game g;
+    Director d;
+    MakeNativeLive(d, g, At(1, 0, 0, 0, "Player_Child"), kBase + addr::kActorVtable, true);
+    for (std::uint64_t t = 240; t < 400; t += 33) {
+        CHECK(Frame(d, g, t).empty());  // on its place: the game runs it, no call of ours
+    }
+    CHECK(g_native_fails.empty());
+    CHECK(CoopPuppet::NativeAllowed() == 0xffffu);
+
+    // Its player 1 m away: nudged a small step toward them (row 405, coop_native_keep.h; at most kNudgeMaxMps).
+    // 5 m away: put there with the game's setter.
+    d.SetInput(Wants({At(1, 1.0f, 0, 0, "Player_Child")}));
+    const auto nudge = Frame(d, g, 400);
+    REQUIRE(nudge.size() == 1);
+    CHECK(nudge[0].function == kBase + addr::kSetMatrix);
+    CHECK(nudge[0].x[0] == kActor);
+    const auto stepped = g.guest.Get<std::array<float, 3>>(kActor + addr::kActorPosition);
+    CHECK(stepped[0] > 0.0f);
+    CHECK(stepped[0] <= CoopNativeKeep::kNudgeMaxMps * static_cast<float>(CoopNativeKeep::kMaxStepMs) / 1000.0f);
+    d.SetInput(Wants({At(1, 5.0f, 0, 0, "Player_Child")}));
+    auto calls = Frame(d, g, 433);
+    REQUIRE(calls.size() == 1);
+    CHECK(calls[0].function == kBase + addr::kSetMatrix);
+    CHECK(calls[0].x[0] == kActor);
+    CheckPosition(g.guest, kActor + addr::kActorPosition, 5.0f, 0, 0);
+    CHECK(Frame(d, g, 466).empty());  // it stayed there: nothing more
+    CHECK(g_native_fails.empty());
+
+    // It never follows (the game has it back where it was each frame): the session's real Players end.
+    std::uint64_t t = 500;
+    for (std::uint32_t i = 0; i < Director::kNativeFarFrames + 5 && g_native_fails.empty(); ++i, t += 33) {
+        g.guest.Set(kActor + addr::kActorPosition, std::array<float, 3>{0, 0, 0});
+        Frame(d, g, t);
+    }
+    REQUIRE(g_native_fails.size() == 1);
+    CHECK(g_native_fails[0].first == 1);
+    CHECK(g_native_fails[0].second.find("does not follow") != std::string::npos);
+    CHECK(CoopPuppet::NativeAllowed() == 0u);
+}
+
+TEST_CASE("native player: a local co-op player's real Player is never checked or put back") {
+    NativeReset reset;
+    g_native_fails.clear();
+    CoopPuppet::SetNativeAllowed(0xffffu);
+    CoopPuppet::SetNativeFail(&RecordNativeFail);
+    Game g;
+    Director d;
+    const auto local = static_cast<std::uint8_t>(coop::protocol::kMaxPlayers + 1);
+    MakeNativeLive(d, g, At(local, 0, 0, 0, "Player_Child"), kVtable, false);  // no components, other class
+    d.SetInput(Wants({At(local, 9.0f, 0, 0, "Player_Child")}));
+    for (std::uint64_t t = 240; t < 3000; t += 33) {
+        for (const Call& c : Frame(d, g, t)) CHECK(c.function != kBase + addr::kSetMatrix);
+    }
+    CHECK(g_native_fails.empty());
+    CHECK(CoopPuppet::NativeAllowed() == 0xffffu);
+
+    // (looks G3) Its gear is its own save's, the game's: never equipped by us, whatever the target says.
+    constexpr std::uint64_t kParts = 0x500000000;
+    constexpr std::uint64_t kEu = 0x510000000;
+    g.guest.Map(kParts, 0x400);
+    g.guest.Map(kEu, 0x1000);
+    g.guest.Set(kActor + addr::kActorParts, kParts);
+    g.guest.Set(kParts + addr::kPartsEquipmentUser, kEu);
+    Target geared = At(local, 0, 0, 0, "Player_Child");
+    geared.gear[0] = "Weapon_Sword_Kokiri";
+    geared.gear[1] = "Weapon_Shield_Deku";
+    d.SetInput(Wants({geared}));
+    for (std::uint64_t t = 3000; t < 3500; t += 33) {
+        for (const Call& c : Frame(d, g, t)) CHECK(c.function != kBase + addr::kEquip);
+    }
+}
+
+// Looks G3: another player's real Player was made wearing OUR save's gear and was never equipped, so
+// CoopNativeLook::Copy found a gear mismatch against its donor whenever their gear differed from ours, and the
+// player was the plain copy. It now wears their gear with the puppets' own equip call and rules, and the module
+// writes only the slot's own block (the piece's name and its cell): never anything of our save.
+TEST_CASE("native look G3: another player's real Player wears their gear, with the puppets' equip call only") {
+    NativeReset reset;
+    g_native_fails.clear();
+    CoopPuppet::SetNativeAllowed(0xffffu);
+    CoopPuppet::SetNativeFail(&RecordNativeFail);
+    Game g;
+    std::vector<std::string> log;
+    Director d([&](const std::string& line) { log.push_back(line); });
+    Target t = At(1, 0, 0, 0, "Player_Child");
+    MakeNativeLive(d, g, t, kBase + addr::kActorVtable, true);
+    constexpr std::uint64_t kParts = 0x500000000;   // (GiveComponents' table)
+    constexpr std::uint64_t kEu = 0x510000000;
+    g.guest.Map(kEu, 0x1000);
+    g.guest.Set(kParts + addr::kPartsEquipmentUser, kEu);
+    const std::uint64_t block = d.Slots()[0].block;
+    REQUIRE(block != 0);
+
+    t.gear[0] = "Weapon_Sword_Kokiri";
+    t.gear[1] = "Weapon_Shield_Deku";
+    t.gear[4] = "Armor_Child_Lower_Boots_Iron";
+    d.SetInput(Wants({t}));
+    g.guest.writes.clear();
+    const auto calls = Frame(d, g, 300);
+    REQUIRE(calls.size() == 3);
+    const std::array<std::size_t, 3> pieces{0, 1, 4};
+    for (std::size_t k = 0; k < pieces.size(); ++k) {
+        const std::size_t i = pieces[k];
+        CHECK(calls[k].function == kBase + addr::kEquip);
+        CHECK(calls[k].x[0] == kEu);   // the real Player's own EquipmentUser
+        CHECK(calls[k].x[1] == CoopPuppet::kGearKinds[i]);
+        CHECK(calls[k].x[2] == block + block::kGearPtr + 8 * i);
+        std::array<char, block::kGearCapacity> name{};
+        g.guest.Read(g.guest.Get<std::uint64_t>(calls[k].x[2]), name.data(), name.size());
+        CHECK(std::string(name.data()) == *t.gear[i]);
+    }
+    // Every write of the module is in the slot's own block: no GameData, no save, nothing of our Link.
+    REQUIRE_FALSE(g.guest.writes.empty());
+    for (const auto& [at, size] : g.guest.writes) {
+        CHECK(at >= block);
+        CHECK(at + size <= block + block::kSize);
+    }
+    CHECK(Frame(d, g, 333).empty());   // worn: not asked again
+    CHECK(d.Slots()[0].actor == kActor);
+
+    SUBCASE("their gear changes mid-session: only that piece is worn again") {
+        t.gear[1] = "Weapon_Shield_Hylian";
+        d.SetInput(Wants({t}));
+        const auto again = Frame(d, g, 366);
+        REQUIRE(again.size() == 1);
+        CHECK(again[0].function == kBase + addr::kEquip);
+        CHECK(again[0].x[0] == kEu);
+        CHECK(again[0].x[1] == CoopPuppet::kGearKinds[1]);
+    }
+    SUBCASE("their boots taken off: the game's own armor take-off, as on a puppet") {
+        t.gear[4] = "";
+        d.SetInput(Wants({t}));
+        std::vector<Call> off;
+        for (std::uint64_t now = 366; now < 366 + Director::kTakeOffMs + 200; now += 33) {
+            for (const Call& c : Frame(d, g, now)) off.push_back(c);
+        }
+        REQUIRE(off.size() == 1);
+        CHECK(off[0].function == kBase + addr::kUnequipArmor);
+        CHECK(off[0].x[0] == kEu);
+        CHECK(off[0].x[1] == CoopPuppet::kGearKinds[4] - addr::kArmorKindFirst);
+    }
+    SUBCASE("their sword put away for good (no take-off call): the real Player keeps it, never made again") {
+        t.gear[0] = "";
+        d.SetInput(Wants({t}));
+        for (std::uint64_t now = 366; now < 366 + 3 * Director::kTakeOffMs; now += 33) {
+            for (const Call& c : Frame(d, g, now)) {
+                CHECK(c.function != kBase + addr::kRequestDelete);
+                CHECK(c.function != kBase + addr::kCreate);
+                CHECK(c.function != kBase + addr::kEquip);
+            }
+        }
+        CHECK(d.Slots()[0].actor == kActor);
+        CHECK(d.Slots()[0].phase == Phase::live);
+        CHECK(std::count_if(log.begin(), log.end(), [](const std::string& l) {
+                  return l.find("real Player keeps weapon 'Weapon_Sword_Kokiri'") != std::string::npos;
+              }) == 1);
+    }
+    CHECK(g_native_fails.empty());
 }
 
 TEST_CASE("puppet link sound: a sound call the cave did not make does not silence the puppet") {
@@ -2707,6 +4248,44 @@ TEST_CASE("puppet stray: an actor of another name at the address is left alone")
     g.guest.Set(kActor + 0x260, kText);
     CHECK(Deletes(Frame(d, g, Director::kCreateTimeoutMs + 2000), kActor) == 0);
     CHECK(d.Slots()[0].strays == 0);
+}
+
+// B #188 nit: our own Link is kept off the stray-delete list by its pointer, not only by class or name.
+TEST_CASE("puppet stray: our own Link at a stray's address is never deleted, whatever its name") {
+    SUBCASE("it became our Link after it was listed") {
+        Game g;
+        Director d;
+        d.SetInput(Wants({At(1, 0, 0, 0)}));
+        auto calls = Frame(d, g, 0);
+        g.Spawn(calls[1].x[3], 3);
+        Frame(d, g, 10);
+        CHECK(Deletes(Frame(d, g, Director::kCreateTimeoutMs + 20), kActor) == 1);
+        REQUIRE(d.Slots()[0].strays == 1);
+        PointFindPlayerAt(g, kActor);  // same class and name: only the pointer tells
+        CHECK(Deletes(Frame(d, g, Director::kCreateTimeoutMs + 2000), kActor) == 0);
+        CHECK(d.Slots()[0].strays == 0);
+    }
+    SUBCASE("it is our Link when its delete did not finish (it would be listed)") {
+        Game g;
+        Director d;
+        d.SetInput(Wants({At(1, 0, 0, 0)}));
+        auto calls = Frame(d, g, 0);
+        g.Spawn(calls[1].x[3]);
+        Frame(d, g, 10);
+        Frame(d, g, 20);
+        REQUIRE(d.Slots()[0].phase == Phase::live);
+        d.SetInput(Wants({}));
+        Frame(d, g, 30);
+        CHECK(Deletes(Frame(d, g, 30 + Director::kLeaveGraceMs), kActor) == 1);
+        REQUIRE(d.Slots()[0].phase == Phase::deleting);
+        PointFindPlayerAt(g, kActor);  // freed, and our new Link made at its address before the delete was seen
+        int deletes = 0;
+        for (std::uint64_t t = 30 + Director::kLeaveGraceMs + 33; t < 30 + Director::kLeaveGraceMs + 12000; t += 33) {
+            deletes += Deletes(Frame(d, g, t), kActor);
+        }
+        CHECK(deletes == 0);
+        CHECK(d.Slots()[0].strays == 0);
+    }
 }
 
 TEST_CASE("puppet stray: an actor freed or being deleted before the timeout gets no delete call") {
@@ -3077,4 +4656,1433 @@ TEST_CASE("puppet characters: a colour routine that cannot be called gives the p
               return l.find("could not be called") != std::string::npos;
           }) == 1);
     CHECK(Dresses(Frame(d, g, now + 20 + kAgainMs)) == 0);   // never asked of it again
+}
+
+// Row 11 looks (native-look-0121 2/n): the real Player's look donor.
+namespace {
+constexpr std::uint64_t kHeap2 = 0x210000000;
+
+// Frame, with each malloc its own block (the real Player and its donor are two slots).
+std::vector<Call> FrameBlocks(Director& d, Game& g, std::uint64_t now_ms, std::vector<std::uint64_t>& heaps) {
+    d.SetStallGuard(g_stall_guard);
+    std::vector<Call> calls;
+    auto call = d.Step(g.guest, false, 0, now_ms);
+    while (call) {
+        calls.push_back(*call);
+        std::uint64_t result = 0;
+        if (call->function == kBase + addr::kMalloc) {
+            result = heaps.size() == 0 ? kHeap : kHeap2 + 0x1000 * heaps.size();
+            g.guest.Map(result, block::kSize);
+            heaps.push_back(result);
+        } else if (call->function == kBase + addr::kCreate) {
+            result = g.create_result;
+        } else if (call->function == kBase + addr::kRequestDelete) {
+            result = 1;
+        } else if (call->function == kBase + addr::kTakeCreated) {
+            REQUIRE(g.guest.Read(call->x[0] + addr::kRequestActor, &result, 8));
+        } else if (call->function == kBase + addr::kEquipState) {
+            calls.pop_back();
+        }
+        call = d.Step(g.guest, true, result, now_ms);
+        REQUIRE(calls.size() < 32);
+    }
+    return calls;
+}
+}  // namespace
+
+// rc17 (native-pvp-0130): PvP on by default (024be2c80) set every peer's PvP bit, and NativeKept turned every PvP
+// copy into the puppet: no session showed the native Link. With the pack's CoopNative_<Age>_Pvp the PvP copy is the
+// real Player's twin; LivePvpActor gives the shown body (the twin, or its _Pvp donor while parked).
+TEST_CASE("native player: with PvP on, a PvP copy is the real Player's _Pvp twin (3 players, both ages)") {
+    NativeReset reset;
+    CoopPuppet::PlannerSettings s;
+    s.native_player = true;
+    s.tunics = true;
+    CoopPuppet::Planner p(s);
+    std::vector<CoopPuppet::Remote> remotes(3);
+    for (std::size_t i = 0; i < remotes.size(); ++i) {
+        remotes[i].number = static_cast<std::uint8_t>(i + 2);
+        remotes[i].scene = "Kokiri";
+        remotes[i].adult = i == 1;
+    }
+    CoopPuppet::SetNativeAllowed((1u << 2) | (1u << 3) | (1u << 4));
+    CoopPuppet::SetPvpCopies((1u << 2) | (1u << 3) | (1u << 4));  // PvP on: every peer is a _Pvp copy
+    SUBCASE("a pack before rc17: the puppet's _Pvp copies") {
+        const auto in = p.Plan(kBase, std::string("Kokiri"), CoopPuppet::Vec3{10, 0, 10}, false, remotes, 1000);
+        REQUIRE(in.targets.size() == 3);
+        for (const auto& t : in.targets) {
+            CHECK_FALSE(CoopNativePlayer::IsPlayerActor(t.actor));
+            CHECK(CoopPvpNative::IsPvpActor(t.actor));
+        }
+    }
+    SUBCASE("the pack's native PvP twins: the real Player, PvP on") {
+        CoopPuppet::SetNativePvpCopies(true);
+        auto in = p.Plan(kBase, std::string("Kokiri"), CoopPuppet::Vec3{10, 0, 10}, false, remotes, 1000);
+        REQUIRE(in.targets.size() == 3);
+        CHECK(in.targets[0].actor == "CoopNative_Child_Pvp");
+        CHECK(in.targets[1].actor == "CoopNative_Adult_Pvp");
+        CHECK(in.targets[2].actor == "CoopNative_Child_Pvp");
+        for (const auto& t : in.targets) {
+            CHECK(CoopNativePlayer::IsPlayerActor(t.actor));
+            CHECK(CoopPvpNative::IsPvpActor(t.actor));  // LivePvpActor: hits, shield, replays as the puppet's
+            CHECK(t.donor.rfind("CoopPuppet_", 0) == 0);  // a hold or ride shows the puppet donor
+            CHECK(CoopPvpNative::IsPvpActor(t.donor));  // review-c123-34: it stands in for the twin
+        }
+        SUBCASE("a downed player (WantedCopy plain): the plain real Player") {
+            CoopPuppet::SetPvpCopies((1u << 3) | (1u << 4));
+            in = p.Plan(kBase, std::string("Kokiri"), CoopPuppet::Vec3{10, 0, 10}, false, remotes, 1100);
+            REQUIRE(in.targets.size() == 3);
+            CHECK(in.targets[0].actor == "CoopNative_Child");
+            CHECK(CoopPvpNative::OnlyPvpDiffers(in.targets[0].actor, "CoopNative_Child_Pvp"));  // PvpHold applies
+        }
+        SUBCASE("carried by our Link: the real Player kept, parked, its _Pvp puppet donor shows (row 312)") {
+            // (before row 312 the real Player was swapped for a puppet: the donor being carried was deleted)
+            CoopPuppet::WatchGamePlaces(true);
+            CoopPuppet::SetGameHolds(2);
+            in = p.Plan(kBase, std::string("Kokiri"), CoopPuppet::Vec3{10, 0, 10}, false, remotes, 1100);
+            REQUIRE(in.targets.size() == 3);
+            CHECK(in.targets[0].actor == "CoopNative_Child_Pvp");
+            CHECK(in.targets[0].native_parked);
+            CHECK(CoopPvpNative::IsPvpActor(in.targets[0].donor));
+            CHECK(CoopNativePlayer::IsPlayerActor(in.targets[1].actor));
+            CHECK_FALSE(in.targets[1].native_parked);
+        }
+    }
+}
+
+TEST_CASE("native look: the planner names the donor of a real Player, with the player's look key") {
+    NativeReset reset;
+    CoopPuppet::PlannerSettings s;
+    s.native_player = true;
+    s.tunics = true;
+    CoopPuppet::Planner p(s);
+    std::vector<CoopPuppet::Remote> remotes(1);
+    remotes[0].number = 2;
+    remotes[0].scene = "Kokiri";
+    remotes[0].color = 0xff0000u;
+    CoopPuppet::SetNativeAllowed(1u << 2);
+    auto in = p.Plan(kBase, std::string("Kokiri"), CoopPuppet::Vec3{10, 0, 10}, false, remotes, 1000);
+    REQUIRE(in.targets.size() == 1);
+    CHECK(in.targets[0].actor == CoopNativePlayer::RemoteActorFor(false));   // (984a43963: the pack's CoopNative_Child)
+    CHECK(in.targets[0].donor == p.ActorFor(false, 0xff0000u, 0, std::nullopt, false));
+    CHECK(in.targets[0].donor.rfind("CoopPuppet_Child", 0) == 0);
+    CHECK(in.targets[0].look_key == CoopPuppet::Planner::LookKey(remotes[0]));
+    SUBCASE("not the real Player: no donor") {
+        CoopPuppet::SetNativeAllowed(0);
+        in = p.Plan(kBase, std::string("Kokiri"), CoopPuppet::Vec3{10, 0, 10}, false, remotes, 1100);
+        REQUIRE(in.targets.size() == 1);
+        CHECK_FALSE(CoopNativePlayer::IsPlayerActor(in.targets[0].actor));
+        CHECK(in.targets[0].donor.empty());
+    }
+    SUBCASE("its look refused: the plain copy, no donor") {
+        CoopPuppet::NativeLookFailed(2, CoopPuppet::Planner::LookKey(remotes[0]));
+        in = p.Plan(kBase, std::string("Kokiri"), CoopPuppet::Vec3{10, 0, 10}, false, remotes, 1100);
+        REQUIRE(in.targets.size() == 1);
+        CHECK_FALSE(CoopNativePlayer::IsPlayerActor(in.targets[0].actor));
+        CHECK(in.targets[0].donor.empty());
+        SUBCASE("a mismatch stays refused over a scene load") {
+            in = p.Plan(kBase, std::string("Kakariko"), CoopPuppet::Vec3{10, 0, 10}, false, remotes, 1200);
+            CHECK(CoopPuppet::NativeLookRefused(2, CoopPuppet::Planner::LookKey(remotes[0])));
+        }
+        SUBCASE("they leave (or a new session): ForgetNative, the real Player again") {
+            CoopPuppet::ForgetNative(2);
+            CHECK_FALSE(CoopPuppet::NativeLookRefused(2, CoopPuppet::Planner::LookKey(remotes[0])));
+            in = p.Plan(kBase, std::string("Kokiri"), CoopPuppet::Vec3{10, 0, 10}, false, remotes, 1200);
+            REQUIRE(in.targets.size() == 1);
+            CHECK(CoopNativePlayer::IsPlayerActor(in.targets[0].actor));
+        }
+    }
+    SUBCASE("a wait ran out (transient): the plain copy until our next scene load, then the real Player") {
+        const std::uint64_t key = CoopPuppet::Planner::LookKey(remotes[0]);
+        CoopPuppet::NativeLookFailed(2, key, true);
+        CHECK(CoopPuppet::NativeLookRefused(2, key));
+        in = p.Plan(kBase, std::string("Kokiri"), CoopPuppet::Vec3{10, 0, 10}, false, remotes, 1100);
+        REQUIRE(in.targets.size() == 1);
+        CHECK_FALSE(CoopNativePlayer::IsPlayerActor(in.targets[0].actor));
+        CHECK(CoopPuppet::NativeLookRefused(2, key));   // (the same scene: still)
+        in = p.Plan(kBase, std::string("Kakariko"), CoopPuppet::Vec3{10, 0, 10}, false, remotes, 1200);
+        CHECK_FALSE(CoopPuppet::NativeLookRefused(2, key));
+        SUBCASE("ForgetNative clears it too") {
+            CoopPuppet::NativeLookFailed(2, key, true);
+            CoopPuppet::ForgetNative(2);
+            CHECK_FALSE(CoopPuppet::NativeLookRefused(2, key));
+        }
+    }
+}
+
+TEST_CASE("PlayerOf: a donor's slot number is its player's, any other number its own") {
+    CHECK(CoopPuppet::PlayerOf(0) == 0);
+    CHECK(CoopPuppet::PlayerOf(3) == 3);
+    CHECK(CoopPuppet::PlayerOf(CoopPuppet::kDonorBase) == CoopPuppet::kDonorBase);
+    CHECK(CoopPuppet::PlayerOf(CoopPuppet::kDonorBase + 1) == 1);
+    CHECK(CoopPuppet::PlayerOf(CoopPuppet::kDonorBase + coop::protocol::kMaxPlayers) == coop::protocol::kMaxPlayers);
+    CHECK(CoopPuppet::PlayerOf(CoopPuppet::kDonorBase + coop::protocol::kMaxPlayers + 1) ==
+          CoopPuppet::kDonorBase + coop::protocol::kMaxPlayers + 1);
+}
+
+TEST_CASE("native look: the Director keeps the donor made and parked, and lets it go with its real Player") {
+    NativeReset reset;
+    Game g;
+    g.guest.Map(kActor2, 0x400);
+    g.guest.Map(kRequest2, 0x30);
+    std::vector<std::string> log;
+    Director d([&](const std::string& line) { log.push_back(line); });
+    Target t = At(1, 3, 0, 0, CoopNativePlayer::RemoteActorFor(false));
+    t.donor = "CoopPuppet_Child_Red";
+    t.look_key = 77;
+    d.SetInput(Wants({t}));
+    std::vector<std::uint64_t> heaps;
+    int creates = 0;
+    std::uint64_t now = 100;
+    for (; now < 2000 && creates < 2; now += 33) {
+        for (const auto& c : FrameBlocks(d, g, now, heaps)) {
+            if (c.function != kBase + addr::kCreate) continue;
+            if (creates++ == 0) {
+                g.Spawn(c.x[3]);
+                g.guest.Set(kActor, kBase + addr::kActorVtable);
+                GiveComponents(g);
+            } else {
+                SpawnSecond(g, c.x[3]);
+            }
+        }
+    }
+    REQUIRE(creates == 2);
+    for (int i = 0; i < 4; ++i, now += 33) FrameBlocks(d, g, now, heaps);
+    const auto slots = d.Slots();
+    REQUIRE(slots.size() == 2);
+    CHECK(slots[1].number == CoopPuppet::kDonorBase + 1);
+    CHECK(slots[1].actor_name == "CoopPuppet_Child_Red");
+    CHECK(slots[1].phase == Phase::live);
+    CHECK((d.LiveMask() & ~(1u << 1)) == 0u);   // the donor is never a shown copy
+    const auto looks = d.NativeLooks();
+    REQUIRE(looks.size() == 1);
+    CHECK(looks[0].number == 1);
+    CHECK(looks[0].actor == kActor);
+    CHECK(looks[0].donor == kActor2);
+    CHECK(looks[0].cell == slots[0].block + block::kNativeLook);
+    CHECK(looks[0].donor_name == "CoopPuppet_Child_Red");
+    CHECK(looks[0].look_key == 77u);
+    CHECK(looks[0].idle_handles == 0u);   // (their gear not known: nothing is idle)
+
+    SUBCASE("a carried slot their player emptied is an idle handle, a worn one, or an empty sword slot, is not") {
+        // (owner rc0130: the held slingshot stays put away on the real Player, the donor's fresh copy has none)
+        t.gear[CoopPuppet::kGearHeld] = std::string();
+        t.gear[CoopPuppet::kGearSubWeapon] = std::string("Weapon_DekuStick");
+        t.gear[0] = std::string();
+        d.SetInput(Wants({t}));
+        FrameBlocks(d, g, now, heaps);
+        const auto idle = d.NativeLooks();
+        REQUIRE(idle.size() == 1);
+        CHECK(idle[0].idle_handles == (1u << CoopPuppet::kGearSlots[CoopPuppet::kGearHeld]));
+        CHECK(CoopPuppet::kGearSlots[CoopPuppet::kGearHeld] == 3);
+    }
+
+    SUBCASE("the donor (stand-in or hidden) wears its player's look: eyes, hair, the same player") {
+        // (looks-native-0130 G1: the donor's own number kDonorBase + 1 has no look; it was dressed with "none" and
+        // every action's stand-in showed the game's own eyes, hair and grip)
+        coop::net::Client client{coop::net::ClientConfig{}};   // (never started: nothing sent)
+        coop::net::Event look;
+        look.kind = coop::net::EventKind::message;
+        look.message = coop::protocol::PlayerLook{
+            1, {{CoopCharColours::kLinkEyesPart, 0x2040C0u}, {CoopCharColours::kLinkHairPart, 0xC08020u}}};
+        CoopLookShare::OnEvent(look, client);
+        const auto views = d.DressTargets();
+        coop::net::Event welcomed;
+        welcomed.kind = coop::net::EventKind::welcomed;
+        CoopLookShare::OnEvent(welcomed, client);   // (the shared looks cleared for the next test)
+        REQUIRE(views.size() == 2);
+        const auto own = std::find_if(views.begin(), views.end(), [](const auto& v) { return v.number == 1; });
+        const auto donor = std::find_if(views.begin(), views.end(),
+                                        [](const auto& v) { return v.number == CoopPuppet::kDonorBase + 1; });
+        REQUIRE(own != views.end());
+        REQUIRE(donor != views.end());
+        CHECK(own->player == 1);
+        CHECK(donor->player == 1);
+        REQUIRE(own->eyes.has_value());
+        CHECK(*own->eyes == 0x2040C0u);
+        CHECK(donor->eyes == own->eyes);
+        CHECK(donor->hair == own->hair);
+        CHECK(donor->hair.has_value());
+        CHECK(donor->custom == own->custom);
+    }
+    SUBCASE("the donor's actor changes (their colour): NativeLooks waits for the new one") {
+        t.donor = "CoopPuppet_Child_Blue";
+        d.SetInput(Wants({t}));
+        FrameBlocks(d, g, now, heaps);
+        const auto again = d.NativeLooks();
+        REQUIRE(again.size() == 1);
+        CHECK(again[0].donor == 0u);
+        CHECK(again[0].donor_name == "CoopPuppet_Child_Blue");
+    }
+    SUBCASE("the plain copy again, another actor than the donor (their colour changed): the donor is deleted") {
+        Target plain = At(1, 3, 0, 0, "CoopPuppet_Child_Blue");
+        d.SetInput(Wants({plain}));
+        int deletes = 0;
+        for (std::uint64_t end = now + CoopPuppet::Director::kLeaveGraceMs + 500; now < end; now += 33) {
+            deletes += Deletes(FrameBlocks(d, g, now, heaps), kActor2);
+        }
+        CHECK(deletes == 1);
+        CHECK(d.NativeLooks().empty());
+    }
+}
+
+// Row 11 animations (native-look-0121 3/n): the real Player only while they move; their puppet for the rest.
+TEST_CASE("native looks (design-look-mismatch): a piece the game took off a real Player is worn again") {
+    // Owner rc0130 (A 16767): our own held-item change emptied their real Player's held slot; the look compare
+    // tells the handle (SetNativeUndressed) and the Director wears the piece again instead of dropping the player.
+    NativeReset reset;
+    g_native_fails.clear();
+    CoopPuppet::SetNativeAllowed(0xffffu);
+    CoopPuppet::SetNativeFail(&RecordNativeFail);
+    Game g;
+    std::vector<std::string> log;
+    Director d([&](const std::string& line) { log.push_back(line); });
+    Target t = At(1, 0, 0, 0, "Player_Child");
+    MakeNativeLive(d, g, t, kBase + addr::kActorVtable, true);
+    constexpr std::uint64_t kParts = 0x500000000;   // (GiveComponents' table)
+    constexpr std::uint64_t kEu = 0x510000000;
+    g.guest.Map(kEu, 0x3000);
+    g.guest.Set(kParts + addr::kPartsEquipmentUser, kEu);
+    for (std::uint32_t s = 0; s < 8; ++s) {
+        g.guest.Set(kEu + addr::kEquipSlots + addr::kEquipSlotStride * s + addr::kEquipSlotId,
+                    std::uint32_t{0xFFFFFFFF});
+    }
+    std::uint64_t now = 300;
+    g.equip_result = 1;   // (the game wears it: the Director's worn name is set)
+    t.gear[CoopPuppet::kGearHeld] = "Weapon_Range_SlingShot";
+    d.SetInput(Wants({t}));
+    int equips = 0;
+    const auto run = [&](std::uint64_t until) {
+        for (; now < until; now += 33) {
+            for (const auto& c : Frame(d, g, now)) {
+                equips += c.function == kBase + addr::kEquip && c.x[0] == kEu ? 1 : 0;
+            }
+        }
+    };
+    const auto said = [&] {
+        int n = 0;
+        for (const auto& line : log) n += line.find("its slot is empty (taken off by the game") != std::string::npos ? 1 : 0;
+        return n;
+    };
+    run(now + 3000);
+    REQUIRE(equips == 1);   // worn once; the slot stays empty in this fake, and nothing asks again by itself
+    CHECK(said() == 0);
+    // The look compare tells handle 3 (the held slot) differs: worn again, kRewearMs apart, kRewearTries at most.
+    d.SetNativeUndressed(1, 1u << 3);
+    run(now + 500);
+    CHECK(equips == 2);
+    run(now + 10000);
+    CHECK(equips == 1 + Director::kRewearTries);
+    CHECK(said() == Director::kRewearTries);
+    // It matched again (bit 0), then our next item switch empties it again: tried anew (not a cap for the session).
+    d.SetNativeUndressed(1, 0);
+    run(now + 200);
+    d.SetNativeUndressed(1, 1u << 3);
+    run(now + 500);
+    CHECK(equips == 2 + Director::kRewearTries);
+    // A slot that holds a piece is not ours to wear again (the other side's difference).
+    d.SetNativeUndressed(1, 0);
+    run(now + 200);
+    const std::uint64_t link = kEu + addr::kEquipSlots + addr::kEquipSlotStride * 3;
+    g.guest.Set(link + addr::kEquipSlotId, std::uint32_t{0x30});
+    g.guest.Set(link + addr::kEquipSlotHolder, kEu + 0x2800);
+    g.guest.Set(kEu + 0x2800 + addr::kHolderActor, kEu + 0x2900);
+    d.SetNativeUndressed(1, 1u << 3);
+    const int before = equips;
+    run(now + 3000);
+    CHECK(equips == before);
+    CHECK(d.Slots()[0].actor == kActor);   // never made again or dropped for it
+    CHECK(g_native_fails.empty());
+}
+
+TEST_CASE("native moves: the real Player shows standing and moving, the puppet everything else") {
+    using CoopPuppet::Planner;
+    CoopPuppet::Remote r;
+    r.number = 2;
+    CHECK(Planner::NativeMoves(r));   // no animation known yet
+    for (const char* name : {"Wait", "Walk", "Run"}) {
+        r.anim = CoopPuppet::Anim{name};
+        CHECK(Planner::NativeMoves(r));
+    }
+    // rc17 (native-pvp-0130): the Player's own stand/move commands from its AS command table (romfs
+    // AS/Player_Child.root.asb): walking and running ("Move") are the real Player now, not the donor (row 376).
+    for (const char* name : {"Move", "Turn", "Brake", "MoveIceEd", "WaitAgainst", "WaitUnbalanced", "WaitUnsteady"}) {
+        r.anim = CoopPuppet::Anim{name};
+        CHECK(Planner::NativeMoves(r));
+    }
+    // Everything else (buttons, idles, other states) is their puppet. MoveStart / MoveEd / MoveDash are pool names,
+    // not commands: never sent, and never the real Player if they were.
+    for (const char* name : {"SwordSwingA", "Roll", "DemoOcarina", "WaitShield", "Crawl", "Swim", "Climb", "HorseRide",
+                             "Jump", "ItemBoomerang", "MoveStart", "MoveEd", "MoveDash", "Wait_Look", "Mov", "MoveX"}) {
+        r.anim = CoopPuppet::Anim{name};
+        CHECK_FALSE(Planner::NativeMoves(r));
+    }
+}
+
+// Row 376 (owner, rc17: the other Link slid with no walk animation): a drawn look donor takes its player's pose
+// copy, as their plain puppet does; a parked one none; every other slot its own number (0 stays 0).
+TEST_CASE("pose copy: a drawn look donor takes its player's poses") {
+    using CoopPuppet::kDonorBase;
+    using CoopPuppet::PoseNumberOf;
+    CHECK(PoseNumberOf(kDonorBase + 2, true) == 2);
+    CHECK(PoseNumberOf(kDonorBase + 2, false) == 0);
+    CHECK(PoseNumberOf(kDonorBase + coop::protocol::kMaxPlayers, true) == coop::protocol::kMaxPlayers);
+    for (const bool drawn : {true, false}) {
+        CHECK(PoseNumberOf(2, drawn) == 2);  // a plain puppet: as before, drawn or not
+        CHECK(PoseNumberOf(16, drawn) == 16);
+        CHECK(PoseNumberOf(0, drawn) == 0);
+        CHECK(PoseNumberOf(kDonorBase, drawn) == kDonorBase);  // not a donor number
+    }
+}
+
+TEST_CASE("native moves: the planner parks the real Player at once and shows it again after kNativeBackMs") {
+    NativeReset reset;
+    CoopPuppet::PlannerSettings s;
+    s.native_player = true;
+    CoopPuppet::Planner p(s);
+    std::vector<CoopPuppet::Remote> remotes(1);
+    remotes[0].number = 2;
+    remotes[0].scene = "Kokiri";
+    remotes[0].anim = CoopPuppet::Anim{"Run"};
+    CoopPuppet::SetNativeAllowed(1u << 2);
+    const std::string native = CoopNativePlayer::RemoteActorFor(false);
+    const auto plan = [&](std::uint64_t now) {
+        auto in = p.Plan(kBase, std::string("Kokiri"), CoopPuppet::Vec3{10, 0, 10}, false, remotes, now);
+        REQUIRE(in.targets.size() == 1);
+        // Always the same real Player (never deleted for an action) with its donor.
+        CHECK(in.targets[0].actor == native);
+        CHECK_FALSE(in.targets[0].donor.empty());
+        return in.targets[0];
+    };
+    CHECK_FALSE(plan(1000).native_parked);   // first plan, moving: shown at once
+    remotes[0].anim = CoopPuppet::Anim{"SwordSwingA"};
+    CHECK(plan(1033).native_parked);         // the swing: parked, their puppet shows it, at once
+    remotes[0].anim = CoopPuppet::Anim{"Wait"};
+    CHECK(plan(1066).native_parked);         // still held
+    CHECK(plan(1066 + CoopPuppet::Planner::kNativeBackMs - 1).native_parked);
+    remotes[0].anim = CoopPuppet::Anim{"Roll"};    // another action within the hold: starts again
+    CHECK(plan(1300).native_parked);
+    remotes[0].anim = CoopPuppet::Anim{"Walk"};
+    CHECK(plan(1400).native_parked);
+    CHECK_FALSE(plan(1400 + CoopPuppet::Planner::kNativeBackMs).native_parked);
+}
+
+// Row 312 (lift-child-312, rc17f hand-shots-0121-6 p4/lift2-before-A): a young player standing next to our Link was
+// their real Player, which has no Lift prompt and is never lifted: A did nothing. With lifting on (a connected
+// session) and a pack that lifts, a young player within reach is shown by their donor (the young puppet with Lift);
+// out of reach, the real Player again after kNativeBackMs. An adult never; lifting off or a pack without it: never.
+TEST_CASE("native moves: a young player near our Link is shown by their liftable donor (row 312)") {
+    NativeReset reset;
+    using CoopPuppet::Planner;
+    CoopPuppet::Remote r;
+    r.number = 2;
+    r.young = true;
+    r.position = {1.0f, 0.0f, 0.5f};
+    const std::optional<CoopPuppet::Vec3> ours = CoopPuppet::Vec3{0.0f, 0.0f, 0.0f};
+    CHECK(Planner::LiftNear(false, true, r, ours));            // 1.1 m: near
+    CHECK_FALSE(Planner::LiftNear(false, false, r, ours));     // lifting off (not connected, no lifting pack)
+    CHECK_FALSE(Planner::LiftNear(false, true, r, std::nullopt));  // our Link not read
+    CoopPuppet::Remote adult = r;
+    adult.young = false;
+    CHECK_FALSE(Planner::LiftNear(false, true, adult, ours));  // adults are never lifted (owner rule 11-19)
+    r.position = {2.3f, 0.0f, 0.0f};
+    CHECK_FALSE(Planner::LiftNear(false, true, r, ours));      // 2.3 m coming in: not yet
+    CHECK(Planner::LiftNear(true, true, r, ours));             // 2.3 m going out: still near (no flicker)
+    r.position = {2.7f, 0.0f, 0.0f};
+    CHECK_FALSE(Planner::LiftNear(true, true, r, ours));       // past kLiftLeaveM: gone
+    r.position = {0.5f, 2.0f, 0.0f};
+    CHECK_FALSE(Planner::LiftNear(false, true, r, ours));      // another floor
+
+    CoopPuppet::PlannerSettings s;
+    s.native_player = true;
+    s.no_lift_actors = {"CoopPuppet_Child_NoLift"};   // the pack lifts
+    Planner p(s);
+    std::vector<CoopPuppet::Remote> remotes(1);
+    remotes[0].number = 2;
+    remotes[0].young = true;
+    remotes[0].scene = "Kokiri";
+    remotes[0].anim = CoopPuppet::Anim{"Wait"};
+    remotes[0].position = {10.0f, 0.0f, 10.0f};
+    CoopPuppet::SetNativeAllowed(1u << 2);
+    const std::string native = CoopNativePlayer::RemoteActorFor(false);
+    const auto plan = [&](std::uint64_t now, float at) {
+        auto in = p.Plan(kBase, std::string("Kokiri"), CoopPuppet::Vec3{at, 0, 10}, false, remotes, now);
+        REQUIRE(in.targets.size() == 1);
+        CHECK(in.targets[0].actor == native);   // the real Player is kept (never deleted for this)
+        CHECK_FALSE(in.targets[0].donor.empty());
+        return in.targets[0];
+    };
+    CHECK_FALSE(plan(1000, 20.0f).native_parked);   // not connected (no WatchGamePlaces): the real Player
+    CHECK_FALSE(plan(1033, 10.9f).native_parked);
+    CoopPuppet::WatchGamePlaces(true);
+    CHECK_FALSE(plan(1066, 20.0f).native_parked);   // connected, far: the real Player
+    CHECK(plan(1100, 10.9f).native_parked);         // 0.9 m (the rc17f shot): their donor, with Lift
+    CHECK(plan(1133, 12.3f).native_parked);         // 2.3 m going out: still the donor
+    CHECK(plan(1166, 20.0f).native_parked);         // out of reach: back after kNativeBackMs ...
+    CHECK_FALSE(plan(1166 + Planner::kNativeBackMs, 20.0f).native_parked);
+    remotes[0].young = false;                       // an adult next to us: the real Player
+    CHECK_FALSE(plan(2000, 10.9f).native_parked);
+    // Rows 435/436: a young player next to us that holds a thing (their sample is in the carry) is their real Player
+    // for the hold (its own Lifter holds our copy of the thing); their donor again once the carry is over.
+    remotes[0].young = true;
+    CHECK(plan(2033, 10.9f).native_parked);
+    remotes[0].anim = CoopPuppet::Anim{"LiftReady"};
+    CHECK_FALSE(plan(2066, 10.9f).native_parked);
+    remotes[0].anim = CoopPuppet::Anim{"Wait"};
+    CHECK(plan(2100, 10.9f).native_parked);
+    // The player carrying OUR Link. Seat ride off (the default, the kill switch): their real Player (row 419: its
+    // Lifter holds our Link). Seat ride on: their copy for the whole carry (our real Link rides the seat on it),
+    // whatever their sample plays; near or far.
+    CoopPuppet::SetCarrySeat(std::nullopt);
+    CoopPuppet::SetOurCarrier(2);
+    remotes[0].anim = CoopPuppet::Anim{"LiftReady"};
+    CHECK_FALSE(plan(2110, 10.9f).native_parked);
+    remotes[0].anim = CoopPuppet::Anim{"Wait"};
+    CHECK_FALSE(plan(2120, 10.9f).native_parked);
+    CoopPuppet::SetCarrySeat(0);
+    remotes[0].anim = CoopPuppet::Anim{"LiftReady"};
+    CHECK(plan(2133, 10.9f).native_parked);
+    CHECK(plan(2166, 20.0f).native_parked);
+    CoopPuppet::SetCarrySeat(std::nullopt);
+    CoopPuppet::SetOurCarrier(0);
+    remotes[0].anim = CoopPuppet::Anim{"Wait"};
+    CHECK(plan(2200, 10.9f).native_parked);
+    remotes[0].young = false;
+
+    CoopPuppet::Planner no_lift([] {
+        CoopPuppet::PlannerSettings n;
+        n.native_player = true;   // a pack without lifting (no no-lift twins): never handed over
+        return n;
+    }());
+    remotes[0].young = true;
+    auto in = no_lift.Plan(kBase, std::string("Kokiri"), CoopPuppet::Vec3{10.9f, 0, 10}, false, remotes, 3000);
+    REQUIRE(in.targets.size() == 1);
+    CHECK_FALSE(in.targets[0].native_parked);
+}
+
+// Row 431 (owner rc0130 7c3cbe93f: "puppet poses/animations only sync once I get really close"): the real Player
+// shows no bones of its player, their look donor takes them all, and the donor stood in only inside the 2 m lift ring.
+// While a player's body poses come, their donor is the body shown at any distance; the real Player stays kept, parked,
+// and is shown only while it holds (an object, our Link) or when no pose comes.
+TEST_CASE("native moves: a player whose poses come is shown by their look donor at any distance (row 431)") {
+    NativeReset reset;
+    using CoopPuppet::Planner;
+    CoopPuppet::PlannerSettings s;
+    s.native_player = true;
+    Planner p(s);
+    std::vector<CoopPuppet::Remote> remotes(1);
+    remotes[0].number = 2;
+    remotes[0].young = true;
+    remotes[0].scene = "Kokiri";
+    remotes[0].anim = CoopPuppet::Anim{"Move"};
+    remotes[0].position = {10.0f, 0.0f, 10.0f};
+    CoopPuppet::SetNativeAllowed(1u << 2);
+    const std::string native = CoopNativePlayer::RemoteActorFor(false);
+    const auto plan = [&](std::uint64_t now) {
+        auto in = p.Plan(kBase, std::string("Kokiri"), CoopPuppet::Vec3{60.0f, 0, 10}, false, remotes, now);  // 50 m
+        REQUIRE(in.targets.size() == 1);
+        CHECK(in.targets[0].actor == native);   // the real Player is kept (never deleted for this)
+        CHECK_FALSE(in.targets[0].donor.empty());
+        return in.targets[0];
+    };
+    const auto pose = [](std::uint8_t number, std::uint64_t now) {
+        coop::protocol::PlayerPose m;
+        m.player_number = number;
+        m.skeleton = CoopPose::SkeletonId(120, "Player_Child");
+        CoopPose::Receive(m, now);
+    };
+    CHECK_FALSE(CoopPose::Comes(2, 100'000));
+    CHECK_FALSE(plan(100'000).native_parked);        // no pose comes: their real Player, as before
+    pose(3, 100'010);                                // another player's
+    CHECK_FALSE(plan(100'020).native_parked);
+    pose(2, 100'030);
+    CHECK(CoopPose::Comes(2, 100'040));
+    CHECK(plan(100'040).native_parked);              // theirs come: their donor, 50 m away, walking
+    remotes[0].anim = CoopPuppet::Anim{"Wait"};
+    pose(2, 100'500);
+    CHECK(plan(100'520).native_parked);              // and standing
+    // While they hold a thing their real Player is the body (rows 435/436: its Lifter holds our copy of it).
+    remotes[0].anim = CoopPuppet::Anim{"LiftReady"};
+    pose(2, 100'600);
+    CHECK_FALSE(plan(100'620).native_parked);
+    remotes[0].anim = CoopPuppet::Anim{"Wait"};
+    pose(2, 100'700);
+    CHECK(plan(100'720).native_parked);
+    // The player carrying our Link too (row 419, seat ride off). (SetOurCarrier counts only in a connected session:
+    // WatchGamePlaces; this pack has no lifting, so there is no lift ring here.)
+    CoopPuppet::WatchGamePlaces(true);
+    CoopPuppet::SetCarrySeat(std::nullopt);
+    CoopPuppet::SetOurCarrier(2);
+    CHECK_FALSE(plan(100'740).native_parked);
+    CoopPuppet::SetOurCarrier(0);
+    CHECK(plan(100'760).native_parked);
+    // Their poses stop (an older build, a lost stream): the real Player again once they have moved for kNativeBackMs.
+    remotes[0].anim = CoopPuppet::Anim{"Move"};
+    const std::uint64_t late = 100'700 + CoopPose::kFreshMs + 100;
+    CHECK_FALSE(CoopPose::Comes(2, late));
+    CHECK(plan(late).native_parked);
+    CHECK_FALSE(plan(late + Planner::kNativeBackMs).native_parked);
+    // A pose from another time (a leaked track) never counts.
+    CHECK_FALSE(CoopPose::Comes(2, 1000));
+}
+
+// rc4 tour (the Kakariko gate): a hold, our cutscene or a ride only parks the real Player (their donor stands in);
+// it is never swapped for another actor (a delete and a create every short event, ~20 a session).
+TEST_CASE("native moves: a hold, our cutscene or a ride keeps the real Player, parked") {
+    NativeReset reset;
+    CoopPuppet::PlannerSettings s;
+    s.native_player = true;
+    CoopPuppet::Planner p(s);
+    std::vector<CoopPuppet::Remote> remotes(1);
+    remotes[0].number = 2;
+    remotes[0].scene = "Kokiri";
+    remotes[0].anim = CoopPuppet::Anim{"Run"};
+    CoopPuppet::SetNativeAllowed(1u << 2);
+    const std::string native = CoopNativePlayer::RemoteActorFor(false);
+    const auto plan = [&](std::uint64_t now, bool our_event) {
+        auto in = p.Plan(kBase, std::string("Kokiri"), CoopPuppet::Vec3{10, 0, 10}, our_event, remotes, now);
+        REQUIRE(in.targets.size() == 1);
+        CHECK(in.targets[0].actor == native);
+        CHECK_FALSE(in.targets[0].donor.empty());
+        return in.targets[0];
+    };
+    CHECK_FALSE(plan(1000, false).native_parked);
+    const auto held = plan(1033, true);  // our cutscene: hidden, kept
+    CHECK(held.native_parked);
+    CHECK(held.show == CoopPuppet::Show::hide);
+    CHECK(plan(1066, false).native_parked);  // the event ended: back after kNativeBackMs, as after an action
+    CHECK_FALSE(plan(1066 + CoopPuppet::Planner::kNativeBackMs, false).native_parked);
+    CHECK(CoopPuppet::Planner::NativeKept(remotes[0]));
+    CHECK_FALSE(CoopPuppet::Planner::NativeShows(remotes[0], CoopPuppet::Show::hold, nullptr));
+    CHECK(CoopPuppet::Planner::NativeKept(remotes[0]));  // (a hold or a ride: shown by the donor, the real Player kept)
+    CoopPuppet::SetNativeAllowed(0);
+    CHECK_FALSE(CoopPuppet::Planner::NativeKept(remotes[0]));  // a real change (not allowed): the plain copy
+}
+
+// rc17 (native-pvp-0130, review-c123-34): with PvP on, the body hit and locked on to is the one SHOWN. The real
+// Player's PvP twin while it is shown; its _Pvp look donor while the twin is parked (a swing, a roll, the shield ...).
+// Before, the native branch never gave LivePvpActor anything, and the donor was the plain puppet (no Tgt sensor).
+TEST_CASE("native PvP: LivePvpActor is the shown body, the _Pvp donor while the twin is parked, the twin while shown") {
+    NativeReset reset;
+    Game g;
+    g.guest.Map(kActor2, 0x400);
+    g.guest.Map(kRequest2, 0x30);
+    Director d;
+    Target t = At(1, 3, 0, 0, "CoopNative_Child_Pvp");
+    t.donor = "CoopPuppet_Child_Red_Pvp";
+    d.SetInput(Wants({t}));
+    std::vector<std::uint64_t> heaps;
+    int creates = 0;
+    std::uint64_t now = 100;
+    for (; now < 2000 && creates < 2; now += 33) {
+        for (const auto& c : FrameBlocks(d, g, now, heaps)) {
+            if (c.function != kBase + addr::kCreate) continue;
+            if (creates++ == 0) {
+                g.Spawn(c.x[3]);
+                g.guest.Set(kActor, kBase + addr::kActorVtable);
+                GiveComponents(g);
+            } else {
+                SpawnSecond(g, c.x[3]);
+            }
+        }
+    }
+    REQUIRE(creates == 2);
+    const auto actor_of = [&d](std::uint8_t number) {
+        for (const auto& s : d.Slots()) {
+            if (s.number == number) return s.actor;
+        }
+        return std::uint64_t{0};
+    };
+    for (int i = 0; i < 4; ++i, now += 33) FrameBlocks(d, g, now, heaps);
+    const std::uint64_t twin = actor_of(1), donor = actor_of(CoopPuppet::kDonorBase + 1);
+    REQUIRE(twin != 0);
+    REQUIRE(donor != 0);
+    REQUIRE(twin != donor);
+    // Not dressed yet: the twin is parked, the _Pvp donor stands in (drawn): it is the one hit.
+    FrameBlocks(d, g, now += 33, heaps);
+    CHECK(d.LivePvpActor(1) == donor);
+    CHECK(d.LivePvpParkedActor(1) == twin);   // (kept shielded for the swap)
+    // Dressed: the twin is shown, the donor parked: the twin is hit.
+    d.SetNativeDressed(1, twin);
+    for (int i = 0; i < 3; ++i, now += 33) FrameBlocks(d, g, now, heaps);
+    CHECK(d.LivePvpActor(1) == twin);
+    CHECK(d.LivePvpParkedActor(1) == donor);
+    // A sword swing: the twin parks, the donor stands in, the same frame.
+    Target swing = t;
+    swing.native_parked = true;
+    swing.anim = CoopPuppet::Anim{"SwordSwingA"};
+    d.SetInput(Wants({swing}));
+    FrameBlocks(d, g, now += 33, heaps);
+    CHECK(d.LivePvpActor(1) == donor);
+    CHECK(d.LivePvpParkedActor(1) == twin);
+    d.SetInput(Wants({t}));
+    // Row 381: back on their place this frame, still settling (not drawn): the drawn _Pvp donor is the one hit.
+    FrameBlocks(d, g, now += 33, heaps);
+    CHECK(d.LivePvpActor(1) == donor);
+    // Drawn from the next frame (its own command is not read here: no settle beyond that frame).
+    FrameBlocks(d, g, now += 33, heaps);
+    CHECK(d.LivePvpActor(1) == twin);
+    CHECK(d.LivePvpActor(CoopPuppet::kDonorBase + 1) == 0);   // (never a number of its own)
+}
+
+// Row 433 (owner rc13, C4): targeting a player, the camera zoomed far out for a second. A lift's fresh spare (row 408,
+// numbered kFreshBase + the copy's number, hidden 500 m under until swapped in) and the lifted copy parked there
+// before its delete (row 423) were in no _Pvp list (PlayerOf leaves kFreshBase + n as is), so the lock-on switch
+// never took them out and a lock on the lifted copy followed it 500 m away. Every parked body is now listed.
+TEST_CASE("native PvP: row 433: a lift's hidden spare is one of its player's parked _Pvp bodies (lock-on switch)") {
+    NativeReset reset;
+    Game g;
+    Director d;
+    const std::string pvp = "CoopPuppet_Child_Red_Pvp";
+    Target shown = At(1, 3, 0, 0, pvp);
+    Target spare = At(static_cast<std::uint8_t>(CoopPuppet::kFreshBase + 1), 3, 0, 0, pvp);
+    spare.show = CoopPuppet::Show::hide;
+    d.SetInput(Wants({shown, spare}));
+    std::vector<std::uint64_t> heaps;
+    int creates = 0;
+    std::uint64_t now = 100;
+    for (; now < 2000 && creates < 2; now += 33) {
+        for (const auto& c : FrameBlocks(d, g, now, heaps)) {
+            if (c.function != kBase + addr::kCreate) continue;
+            if (creates++ == 0) {
+                g.Spawn(c.x[3]);
+                g.guest.Set(kActor, kBase + addr::kActorVtable);
+                GiveComponents(g);
+            } else {
+                SpawnSecond(g, c.x[3]);
+            }
+        }
+    }
+    REQUIRE(creates == 2);
+    for (int i = 0; i < 4; ++i, now += 33) FrameBlocks(d, g, now, heaps);
+    std::uint64_t shown_actor = 0, spare_actor = 0;
+    for (const auto& s : d.Slots()) {
+        if (s.number == 1) shown_actor = s.actor;
+        if (s.number == CoopPuppet::kFreshBase + 1) spare_actor = s.actor;
+    }
+    REQUIRE(shown_actor != 0);
+    REQUIRE(spare_actor != 0);
+    REQUIRE(shown_actor != spare_actor);
+    CHECK(d.LivePvpActor(1) == shown_actor);
+    CHECK(d.LivePvpAimActor(1) == shown_actor);
+    const auto parked = d.LivePvpParkedActors(1);
+    CHECK(std::count(parked.begin(), parked.end(), spare_actor) == 1);  // RED before row 433: in no list
+    CHECK(std::count(parked.begin(), parked.end(), shown_actor) == 0);
+    CHECK(d.LivePvpParkedActor(1) == 0);  // (the one-body list is as before: a spare never takes its place)
+    for (std::uint8_t n = 2; n <= coop::protocol::kMaxPlayers; ++n) {
+        CHECK(d.LivePvpParkedActors(n) == std::array<std::uint64_t, Director::kPvpParkedMax>{});
+    }
+}
+
+TEST_CASE("native PvP: the look donor gets the same twins as the copy (its _Pvp puppet, the carry twin)") {
+    NativeReset reset;
+    CoopPuppet::PlannerSettings s;
+    s.native_player = true;
+    s.tunics = true;
+    std::vector<CoopPuppet::Remote> remotes(1);
+    remotes[0].number = 2;
+    remotes[0].scene = "Kokiri";
+    remotes[0].color = 0xff0000u;
+    CoopPuppet::SetNativeAllowed(1u << 2);
+    CoopPuppet::SetNativePvpCopies(true);
+    const std::string plain = CoopPuppet::Planner(s).ActorFor(false, 0xff0000u, 0, std::nullopt, false);
+    SUBCASE("PvP off: the plain donor") {
+        CoopPuppet::Planner p(s);
+        const auto in = p.Plan(kBase, std::string("Kokiri"), CoopPuppet::Vec3{10, 0, 10}, false, remotes, 1000);
+        REQUIRE(in.targets.size() == 1);
+        CHECK(in.targets[0].actor == "CoopNative_Child");
+        CHECK(in.targets[0].donor == plain);
+    }
+    SUBCASE("PvP on: the twin and the _Pvp donor") {
+        CoopPuppet::SetPvpCopies(1u << 2);
+        CoopPuppet::Planner p(s);
+        const auto in = p.Plan(kBase, std::string("Kokiri"), CoopPuppet::Vec3{10, 0, 10}, false, remotes, 1000);
+        REQUIRE(in.targets.size() == 1);
+        CHECK(in.targets[0].actor == "CoopNative_Child_Pvp");
+        CHECK(in.targets[0].donor == CoopPvpNative::PvpActor(plain));
+    }
+    SUBCASE("PvP on, a pack with carry twins: the donor is the carry twin of its _Pvp copy, as their puppet") {
+        CoopPuppet::SetPvpCopies(1u << 2);
+        s.carry_actors = {CoopPuppet::CarryActor(CoopPvpNative::PvpActor(plain))};
+        CoopPuppet::Planner p(s);
+        const auto in = p.Plan(kBase, std::string("Kokiri"), CoopPuppet::Vec3{10, 0, 10}, false, remotes, 1000);
+        REQUIRE(in.targets.size() == 1);
+        CHECK(in.targets[0].actor == "CoopNative_Child_Pvp");   // (no carry twin of a real Player)
+        CHECK(in.targets[0].donor == CoopPuppet::CarryActor(CoopPvpNative::PvpActor(plain)));
+        CHECK(CoopPvpNative::IsPvpActor(in.targets[0].donor));
+    }
+}
+
+// B #187 audit B3: the gravity call goes only to a function in main's text, through a vtable in main's data.
+TEST_CASE("native moves: a parked real Player's gravity call is never made through a pointer outside main") {
+    NativeReset reset;
+    Game g;
+    g.guest.Map(kActor2, 0x400);
+    g.guest.Map(kRequest2, 0x30);
+    std::vector<std::string> log;
+    Director d([&](const std::string& line) { log.push_back(line); });
+    Target t = At(1, 3, 0, 0, CoopNativePlayer::RemoteActorFor(false));
+    t.donor = "CoopPuppet_Child_Red";
+    t.native_parked = true;
+    d.SetInput(Wants({t}));
+    std::vector<std::uint64_t> heaps;
+    int creates = 0;
+    std::uint64_t now = 100;
+    for (; now < 2000 && creates < 2; now += 33) {
+        for (const auto& c : FrameBlocks(d, g, now, heaps)) {
+            if (c.function != kBase + addr::kCreate) continue;
+            if (creates++ == 0) {
+                g.Spawn(c.x[3]);
+                g.guest.Set(kActor, kBase + addr::kActorVtable);
+                GiveComponents(g);
+            } else {
+                SpawnSecond(g, c.x[3]);
+            }
+        }
+    }
+    REQUIRE(creates == 2);
+    constexpr std::uint64_t kCct = 0x600000000, kPhysics = 0x79000;
+    std::uint64_t vtable = kBase + 0x4900000;     // main's data
+    std::uint64_t function = kBase + 0x1234560;   // main's text
+    SUBCASE("the function in rodata") { function = kBase + addr::kMainTextEnd + 0x100; }
+    SUBCASE("the function past main") { function = kBase + addr::kMainEnd + 0x100; }
+    SUBCASE("the function under main") { function = kBase - 0x1000; }
+    SUBCASE("the function not aligned") { function = kBase + 0x1234562; }
+    SUBCASE("the vtable on the heap") { vtable = 0x600001000; }
+    SUBCASE("the vtable in text") { vtable = kBase + 0x100000; }
+    g.guest.Map(kCct, 0x400);
+    g.guest.Map(kPhysics, 0x100);
+    g.guest.Map(vtable, 0x400);
+    g.guest.Set(kPhysics + 0x20, kCct + 0x280);
+    g.guest.Set(kCct + 0x280 + 0x10, kCct + 0x300);
+    g.guest.Set(kCct + 0x300 + 8, kCct);
+    g.guest.Set(kCct, vtable);
+    g.guest.Set(vtable + 0x1f0, function);
+    int gravity_calls = 0;
+    for (int i = 0; i < 10; ++i, now += 33) {
+        for (const auto& c : FrameBlocks(d, g, now, heaps)) gravity_calls += c.function == function;
+    }
+    CHECK(gravity_calls == 0);
+    CHECK(std::count_if(log.begin(), log.end(), [](const std::string& l) {
+              return l.find("is not main's data / text: not called") != std::string::npos;
+          }) == 1);   // said once
+    for (const auto& s : d.Slots()) {
+        if (s.number == 1) CHECK(s.parked);   // still parked (by the re-pose)
+    }
+}
+
+// review-c123-27 on df80c980e: the real Player was deleted on each action and made again after it (churn, and each
+// new one shown before it wore their look). Now it is made once and only parked/shown.
+TEST_CASE("native moves: the real Player is kept and parked while their puppet shows, no create or delete over many swaps") {
+    NativeReset reset;
+    Game g;
+    g.guest.Map(kActor2, 0x400);
+    g.guest.Map(kRequest2, 0x30);
+    std::vector<std::string> log;
+    Director d([&](const std::string& line) { log.push_back(line); });
+    Target t = At(1, 3, 0, 0, CoopNativePlayer::RemoteActorFor(false));
+    t.donor = "CoopPuppet_Child_Red";
+    d.SetInput(Wants({t}));
+    std::vector<std::uint64_t> heaps;
+    int creates = 0;
+    std::uint64_t now = 100;
+    for (; now < 2000 && creates < 2; now += 33) {
+        for (const auto& c : FrameBlocks(d, g, now, heaps)) {
+            if (c.function != kBase + addr::kCreate) continue;
+            if (creates++ == 0) {
+                g.Spawn(c.x[3]);
+                g.guest.Set(kActor, kBase + addr::kActorVtable);
+                GiveComponents(g);
+            } else {
+                SpawnSecond(g, c.x[3]);
+            }
+        }
+    }
+    REQUIRE(creates == 2);
+    // Its character controller, as the game's OneShotPhysicsCctSetGravityScale finds it (NativeGravity).
+    constexpr std::uint64_t kCct = 0x600000000, kCctVtable = kBase + 0x4900000, kGravityFn = kBase + 0x1234560;
+    g.guest.Map(kCct, 0x400);
+    g.guest.Map(kCctVtable, 0x400);   // (in main's data; the call in main's text: NativeGravity checks both)
+    constexpr std::uint64_t kPhysics = 0x79000;          // (GiveComponents: [[actor + 0x270] + 0x50])
+    g.guest.Map(kPhysics, 0x100);
+    g.guest.Set(kPhysics + 0x20, kCct + 0x280);         // inner
+    g.guest.Set(kCct + 0x280 + 0x10, kCct + 0x300);     // holder
+    g.guest.Set(kCct + 0x300 + 8, kCct);                // the cct
+    g.guest.Set(kActor + 0x4AC, std::uint32_t{0x00810001u});   // row 353: drawn (model-visible + shown bits)
+    // Row 353: its GameModelController ([[actor + 0x270] + 0x260]) with the shadow alpha the game gave it.
+    constexpr std::uint64_t kController = 0x7a000;
+    g.guest.Map(kController, 0x200);
+    g.guest.Set(std::uint64_t{0x500000000} + Director::kModelController, kController);   // (GiveComponents' table)
+    g.guest.Set(kController + Director::kShadowAlpha, 0.75f);
+    g.guest.Set(kController + Director::kModelDirty, std::uint32_t{0x1u});
+    g.guest.Set(kCct, kCctVtable);
+    g.guest.Set(kCctVtable + 0x1f0, kGravityFn);
+    // sweep-fix-a A2: its SetLinearVelocity (slot 0x78, the proven function): speed 0 once a park and a put-back.
+    constexpr std::uint64_t kVelocityFn = kBase + CoopLiftPlayer::thrown_velocity::kSetLinearVelocity;
+    g.guest.Set(kCctVtable + CoopLiftPlayer::thrown_velocity::kSlotSetLinearVelocity, kVelocityFn);
+    std::vector<float> gravity;   // every scale given, in order
+    int stills = 0;
+    const auto take = [&](const std::vector<Call>& calls) {
+        for (const auto& c : calls) {
+            if (c.function == kVelocityFn) {
+                ++stills;
+                CHECK(c.x[0] == kCct);
+                std::array<float, 3> v{1, 1, 1};
+                CHECK(g.guest.Read(c.x[1], v.data(), sizeof v));
+                CHECK((v == std::array<float, 3>{0, 0, 0}));
+            }
+            if (c.function != kGravityFn) continue;
+            CHECK(c.x[0] == kCct);
+            gravity.push_back(c.s0);
+        }
+    };
+    for (int i = 0; i < 4; ++i, now += 33) take(FrameBlocks(d, g, now, heaps));   // (both live)
+    const auto player = [&d]() {
+        for (const auto& s : d.Slots()) {
+            if (s.number == 1) return s;
+        }
+        FAIL("no slot of player 1");
+        return Director::SlotView{};
+    };
+    // Not wearing their look yet: never shown; their donor stands in, drawn (player 1's shown copy).
+    for (int i = 0; i < 6; ++i, now += 33) {
+        take(FrameBlocks(d, g, now, heaps));
+        CHECK(player().parked);
+        CHECK(d.LiveMask() == (1u << 1));
+    }
+    float y = 0;
+    REQUIRE(g.guest.Read(kActor + addr::kActorPosition + 4, &y, 4));
+    CHECK(y > Director::kNativeParkLift - 1.0f);   // row 353: parked ABOVE their place (under it: a void-out)
+    std::uint32_t flags = 0;   // row 353: parked: not drawn (ExecuteModelSetVisible's bit and the shown bit off)
+    REQUIRE(g.guest.Read(kActor + 0x4AC, &flags, 4));
+    CHECK(flags == 0x00000001u);
+    float shadow = -1.0f;   // and no shadow: alpha 0, the setter's dirty bit given (the game's 0x1 kept)
+    std::uint32_t dirty = 0;
+    REQUIRE(g.guest.Read(kController + Director::kShadowAlpha, &shadow, 4));
+    REQUIRE(g.guest.Read(kController + Director::kModelDirty, &dirty, 4));
+    CHECK(shadow == 0.0f);
+    CHECK(dirty == (0x1u | Director::kShadowDirty));
+    g.guest.Set(kController + Director::kModelDirty, std::uint32_t{0x1u});   // (the game took it)
+    d.SetNativeDressed(1, kActor2);          // (another actor's word: not this real Player's)
+    take(FrameBlocks(d, g, now += 33, heaps));
+    CHECK(player().parked);
+    CHECK((gravity == std::vector<float>{0.0f}));   // parked: no gravity, once (it does not fall under the floor)
+    CHECK(stills == 1);                             // and its speed 0, once (A2: the teleport keeps a speed)
+    // It moved anyway (the game's own scale back on it): put back, and gravity 0 given again, once.
+    g.guest.Set(kActor + addr::kActorPosition + 4, 0.0f);
+    take(FrameBlocks(d, g, now += 33, heaps));
+    take(FrameBlocks(d, g, now += 33, heaps));
+    CHECK((gravity == std::vector<float>{0.0f, 0.0f}));
+    CHECK(stills == 2);   // (A2: the put-back clears its speed again)
+    CHECK(std::count_if(log.begin(), log.end(), [](const std::string& l) {
+              return l.find("parked real Player moved off its spot") != std::string::npos;
+          }) == 1);
+    d.SetNativeDressed(1, kActor);           // dressed: shown, the donor hidden again
+    take(FrameBlocks(d, g, now += 33, heaps));
+    CHECK_FALSE(player().parked);
+    CHECK((gravity == std::vector<float>{0.0f, 0.0f, 1.0f}));   // shown: the game's own 1.0 back
+    CHECK(stills == 2);   // (shown: its speed is the game's)
+    // Row 381: back on their place this frame, their donor still drawn (it settles); its own command is not read
+    // here (no AS chain), so it is drawn on the next frame, as before.
+    CHECK(d.LiveMask() == (1u << 1));
+    take(FrameBlocks(d, g, now += 33, heaps));
+    std::uint32_t shown_flags = 0;   // row 353: drawn again, only the bits we turned off back (0x1 the game's own)
+    REQUIRE(g.guest.Read(kActor + 0x4AC, &shown_flags, 4));
+    CHECK(shown_flags == 0x00810001u);
+    float shown_shadow = -1.0f;   // its shadow back: the alpha it had, dirty again
+    std::uint32_t shown_dirty = 0;
+    REQUIRE(g.guest.Read(kController + Director::kShadowAlpha, &shown_shadow, 4));
+    REQUIRE(g.guest.Read(kController + Director::kModelDirty, &shown_dirty, 4));
+    CHECK(shown_shadow == 0.75f);
+    CHECK((shown_dirty & Director::kShadowDirty) != 0);
+    CHECK(std::any_of(log.begin(), log.end(), [](const std::string& l) {
+        return l.find("P1 parked real Player not drawn (visible bits 0x810000 off") != std::string::npos;
+    }));
+    CHECK(d.LiveMask() == (1u << 1));   // rc4 tour: the shown real Player is their shown copy (the fairy, the tag)
+    CHECK(std::any_of(log.begin(), log.end(),
+                      [](const std::string& l) { return l.find("P1 real Player shown") != std::string::npos; }));
+
+    // Twenty sword swings and walks: show/hide only, the same two actors throughout.
+    Target swing = t;
+    swing.native_parked = true;
+    swing.anim = CoopPuppet::Anim{"SwordSwingA"};
+    int creates_after = 0, deletes_after = 0;
+    gravity.clear();
+    for (int n = 0; n < 20; ++n) {
+        d.SetInput(Wants({swing}));
+        for (int i = 0; i < 3; ++i, now += 33) {
+            const auto calls = FrameBlocks(d, g, now, heaps);
+            take(calls);
+            for (const auto& c : calls) creates_after += c.function == kBase + addr::kCreate;
+            deletes_after += Deletes(calls, kActor) + Deletes(calls, kActor2);
+            CHECK(player().parked);                    // the frame it swings: parked
+            CHECK(d.LiveMask() == (1u << 1));          // and their puppet drawn, that same frame
+        }
+        d.SetInput(Wants({t}));
+        for (int i = 0; i < 3; ++i, now += 33) {
+            const auto calls = FrameBlocks(d, g, now, heaps);
+            take(calls);
+            for (const auto& c : calls) creates_after += c.function == kBase + addr::kCreate;
+            deletes_after += Deletes(calls, kActor) + Deletes(calls, kActor2);
+            CHECK_FALSE(player().parked);
+            CHECK(d.LiveMask() == (1u << 1));   // (shown again: still their shown copy)
+        }
+    }
+    CHECK(creates_after == 0);
+    CHECK(deletes_after == 0);
+    // One scale a swap, never one a frame: 0 at each park, 1 at each show.
+    REQUIRE(gravity.size() == 40);
+    for (std::size_t i = 0; i < gravity.size(); ++i) CHECK(gravity[i] == (i % 2 == 0 ? 0.0f : 1.0f));
+    const auto slots = d.Slots();
+    REQUIRE(slots.size() == 2);
+    CHECK(player().actor == kActor);
+    CHECK(player().phase == Phase::live);
+
+    // ---- Row 381 (owner rc17s: "Link puppet sometimes does a roll walking down stairs", "puppets roll randomly"):
+    // the real Player's own AS command (slot 0 by kControllerPath, as PlayerReader reads our Link) is read now.
+    constexpr std::uint64_t kAs = 0x7c000;   // [[[parts + 0x40] + 0x18] + 0x18] = the controller
+    g.guest.Map(kAs, 0x1000);
+    g.guest.Set(std::uint64_t{0x500000000} + 0x40, kAs);
+    g.guest.Set(kAs + 0x18, kAs + 0x100);
+    g.guest.Set(kAs + 0x100 + 0x18, kAs + 0x200);
+    g.guest.Set(kAs + 0x200 + addr::kSlotCount, std::int32_t{1});
+    g.guest.Set(kAs + 0x200 + addr::kSlots, kAs + 0x300);
+    g.guest.Set(kAs + 0x300, kAs + 0x400);   // slot 0
+    const auto own = [&](const char* name) {   // the command its slot 0 plays now
+        static std::uint64_t at = kAs + 0x800;
+        at += 0x40;
+        REQUIRE(g.guest.Write(at, name, std::strlen(name) + 1));
+        g.guest.Set(kAs + 0x400 + addr::kSlotName, at);
+    };
+    const auto drawn = [&]() {
+        std::uint32_t f = 0;
+        REQUIRE(g.guest.Read(kActor + 0x4AC, &f, 4));
+        return (f & Director::kNativeHideBits) == Director::kNativeHideBits;
+    };
+    own("Move");
+    for (int i = 0; i < 2; ++i, now += 33) take(FrameBlocks(d, g, now, heaps));
+    REQUIRE(drawn());   // walking with them: their real Player
+    // Shown, it lands by itself on a step (their player walks on): drawn this frame, then their donor from the next.
+    own("Land");
+    take(FrameBlocks(d, g, now += 33, heaps));
+    CHECK(drawn());
+    for (int i = 0; i < 5; ++i, now += 33) {
+        take(FrameBlocks(d, g, now, heaps));
+        CHECK_FALSE(drawn());
+        CHECK_FALSE(player().parked);              // on their place, input live (not parked)
+        CHECK(d.LiveMask() == (1u << 1));          // their donor is their shown copy meanwhile
+    }
+    own("LandRoll");   // (any command not one of the Player's stand-and-move ones)
+    for (int i = 0; i < 3; ++i, now += 33) {
+        take(FrameBlocks(d, g, now, heaps));
+        CHECK_FALSE(drawn());
+    }
+    own("Move");   // standing or moving again: drawn after kNativeSettleFrames frames of it
+    for (std::uint32_t i = 0; i < Director::kNativeSettleFrames; ++i, now += 33) {
+        take(FrameBlocks(d, g, now, heaps));
+        CHECK_FALSE(drawn());
+    }
+    take(FrameBlocks(d, g, now += 33, heaps));
+    CHECK(drawn());
+    CHECK(std::count_if(log.begin(), log.end(), [](const std::string& l) {
+              return l.find("P1 real Player plays 'Land' by itself") != std::string::npos;
+          }) == 1);
+    // Back from a park (a swing): it comes out of the game's fall and lands with the stick held, the roll the owner
+    // saw. It is not drawn until its own command stands or moves; their donor shows their walk meanwhile.
+    d.SetInput(Wants({swing}));
+    for (int i = 0; i < 3; ++i, now += 33) take(FrameBlocks(d, g, now, heaps));
+    REQUIRE(player().parked);
+    own("Fall");
+    d.SetInput(Wants({t}));
+    for (int i = 0; i < 4; ++i, now += 33) {
+        take(FrameBlocks(d, g, now, heaps));
+        CHECK_FALSE(player().parked);
+        CHECK_FALSE(drawn());
+        CHECK(d.LiveMask() == (1u << 1));
+    }
+    own("LandRoll");
+    for (int i = 0; i < 4; ++i, now += 33) {
+        take(FrameBlocks(d, g, now, heaps));
+        CHECK_FALSE(drawn());
+    }
+    own("Wait");
+    for (std::uint32_t i = 0; i < Director::kNativeSettleFrames; ++i, now += 33) take(FrameBlocks(d, g, now, heaps));
+    take(FrameBlocks(d, g, now += 33, heaps));
+    CHECK(drawn());
+    CHECK(d.LiveMask() == (1u << 1));
+
+    // ---- pickup-invis-fable (owner rc0130-cand 3d547c248: "Player goes invisible for a second when they pick something
+    // up on others screens"): the game stops running the real Player (its state is no longer 'present', not a delete's)
+    // while their target wants it shown (a pick-up). Their donor stands in from the next frame on, the real Player is
+    // not drawn, and nothing is created or deleted; once the game runs it again it settles, then is drawn.
+    // pickup-invis-fable-2 (owner cd044db67, game-out-A 12129-12207): a suspend of a frame or two (the game's own,
+    // right after its Lifter takes a thing; it wakes by itself) changes nothing: still the body drawn, no stand-in.
+    g.guest.Set(kActor + addr::kActorState, std::uint32_t{5});
+    for (std::uint32_t i = 0; i + 1 < Director::kNativeSuspendFrames; ++i) {
+        take(FrameBlocks(d, g, now += 33, heaps));
+        CHECK(drawn());
+        CHECK(player().phase == Phase::live);
+    }
+    g.guest.Set(kActor + addr::kActorState, std::uint32_t{addr::kStatePresent});
+    for (int i = 0; i < 3; ++i) {
+        take(FrameBlocks(d, g, now += 33, heaps));
+        CHECK(drawn());
+        CHECK(d.LiveMask() == (1u << 1));
+    }
+    CHECK(std::count_if(log.begin(), log.end(), [](const std::string& l) {
+              return l.find("is not run by the game") != std::string::npos;
+          }) == 0);
+    CHECK(std::count_if(log.begin(), log.end(), [](const std::string& l) {
+              return l.find("P1 real Player was suspended by the game for 9 frame(s) and runs again: left as it was "
+                            "(on its first suspended frame: state 5, request word ") != std::string::npos;
+          }) == 1);
+    // One frame: nothing either. And frames with the game's own wake pending (no reason, request 0x200000) do not
+    // count: kNativeSuspendFrames + 5 of them change nothing.
+    g.guest.Set(kActor + addr::kActorState, std::uint32_t{5});
+    take(FrameBlocks(d, g, now += 33, heaps));
+    CHECK(drawn());
+    g.guest.Set(kActor + addr::kActorRequest, std::uint32_t{addr::kRequestWake});
+    for (std::uint32_t i = 0; i < Director::kNativeSuspendFrames + 5; ++i) {
+        take(FrameBlocks(d, g, now += 33, heaps));
+        CHECK(drawn());
+    }
+    g.guest.Set(kActor + addr::kActorRequest, std::uint32_t{0});
+    g.guest.Set(kActor + addr::kActorState, std::uint32_t{addr::kStatePresent});
+    take(FrameBlocks(d, g, now += 33, heaps));
+    CHECK(drawn());
+    CHECK(std::count_if(log.begin(), log.end(), [](const std::string& l) {
+              return l.find("is not run by the game") != std::string::npos;
+          }) == 0);
+    // (pickup-invis-fable-3) The rule itself: the wake-pending case is state 5 + no reason + the wake bit, nothing
+    // else; it ends at kNativeWakeFrames; any other state than 5 is the reaction at once.
+    CHECK(Director::NativeWaking(5, true, addr::kRequestWake));
+    CHECK_FALSE(Director::NativeWaking(5, true, addr::kRequestWake | 0x400));
+    CHECK_FALSE(Director::NativeWaking(5, true, 0));
+    CHECK_FALSE(Director::NativeWaking(5, false, addr::kRequestWake));
+    CHECK_FALSE(Director::NativeWaking(6, true, addr::kRequestWake));
+    CHECK_FALSE(Director::NativeOffLong(5, 1, Director::kNativeWakeFrames - 1));
+    CHECK(Director::NativeOffLong(5, 1, Director::kNativeWakeFrames));
+    CHECK_FALSE(Director::NativeOffLong(5, Director::kNativeSuspendFrames - 1, Director::kNativeSuspendFrames - 1));
+    CHECK(Director::NativeOffLong(5, Director::kNativeSuspendFrames, Director::kNativeSuspendFrames));
+    CHECK(Director::NativeOffLong(6, 1, 1));
+    CHECK_FALSE(Director::NativeOffLong(addr::kStatePresent, 0, 0));
+    // A long one with a reason set: 9 frames nothing, from frame kNativeSuspendFrames on their donor stands in (the
+    // whole reaction, once; 11 frames and more: still once).
+    g.guest.Set(kActor + addr::kActorRequest, std::uint32_t{0x400});
+    g.guest.Set(kActor + addr::kActorState, std::uint32_t{5});
+    for (std::uint32_t i = 0; i + 1 < Director::kNativeSuspendFrames; ++i) {
+        take(FrameBlocks(d, g, now += 33, heaps));
+        CHECK(drawn());
+    }
+    CHECK(std::count_if(log.begin(), log.end(), [](const std::string& l) {
+              return l.find("is not run by the game") != std::string::npos;
+          }) == 0);
+    take(FrameBlocks(d, g, now += 33, heaps));
+    CHECK_FALSE(drawn());
+    take(FrameBlocks(d, g, now += 33, heaps));
+    CHECK_FALSE(drawn());
+    g.guest.Set(kActor + addr::kActorState, std::uint32_t{6});
+    for (int i = 0; i < 30; ++i, now += 33) {   // (a whole pick-up: their donor, every frame)
+        take(FrameBlocks(d, g, now, heaps));
+        CHECK_FALSE(drawn());
+        CHECK(d.LiveMask() == (1u << 1));
+        CHECK(player().phase == Phase::live);
+    }
+    CHECK(std::count_if(log.begin(), log.end(), [](const std::string& l) {
+              return l.find("is not run by the game") != std::string::npos;
+          }) == 1);
+    CHECK(std::count_if(log.begin(), log.end(), [](const std::string& l) {
+              return l.find("P1 real Player is not run by the game (state 5, request word 0x400, suspend reasons 0x1") !=
+                         std::string::npos &&
+                     l.find(", shown; frame 10 of it, on its first: state 5, request word 0x400") != std::string::npos;
+          }) == 1);
+    g.guest.Set(kActor + addr::kActorState, std::uint32_t{addr::kStatePresent});
+    take(FrameBlocks(d, g, now += 33, heaps));
+    CHECK_FALSE(drawn());                    // (their donor drew this frame)
+    CHECK(d.LiveMask() == (1u << 1));
+    for (std::uint32_t i = 0; i < Director::kNativeSettleFrames; ++i, now += 33) take(FrameBlocks(d, g, now, heaps));
+    take(FrameBlocks(d, g, now += 33, heaps));
+    CHECK(drawn());
+    CHECK(d.LiveMask() == (1u << 1));
+    CHECK(std::count_if(log.begin(), log.end(), [](const std::string& l) {
+              return l.find("P1 real Player is run by the game again") != std::string::npos;
+          }) == 1);
+    // Another state than the suspend (6): the reaction on its first frame, as before.
+    g.guest.Set(kActor + addr::kActorRequest, std::uint32_t{0});
+    g.guest.Set(kActor + addr::kActorState, std::uint32_t{6});
+    take(FrameBlocks(d, g, now += 33, heaps));
+    CHECK_FALSE(drawn());
+    CHECK(std::count_if(log.begin(), log.end(), [](const std::string& l) {
+              return l.find("P1 real Player is not run by the game (state 6, ") != std::string::npos;
+          }) == 1);
+    // (rca-review-fable) Their donor stands in; the state then turns 5 with low counts: still not run, no 'run
+    // again' line and not drawn, until it is 'present'.
+    g.guest.Set(kActor + addr::kActorState, std::uint32_t{5});
+    for (int i = 0; i < 3; ++i) {
+        take(FrameBlocks(d, g, now += 33, heaps));
+        CHECK_FALSE(drawn());
+    }
+    CHECK(std::count_if(log.begin(), log.end(), [](const std::string& l) {
+              return l.find("P1 real Player is run by the game again") != std::string::npos;
+          }) == 1);
+    g.guest.Set(kActor + addr::kActorState, std::uint32_t{addr::kStatePresent});
+    take(FrameBlocks(d, g, now += 33, heaps));
+    CHECK(std::count_if(log.begin(), log.end(), [](const std::string& l) {
+              return l.find("P1 real Player is run by the game again (state 4)") != std::string::npos;
+          }) == 2);
+}
+
+TEST_CASE("row 381: a real Player settles while its own command is not a stand-and-move one") {
+    using CoopPuppet::Director;
+    bool settling = false;
+    std::uint32_t frames = 0;
+    CHECK_FALSE(Director::NativeSettle(settling, frames, std::string("Move")));   // shown: nothing
+    CHECK(Director::NativeSettle(settling, frames, std::string("Land")));         // its own landing
+    CHECK(Director::NativeSettle(settling, frames, std::string("LandRoll")));
+    for (std::uint32_t i = 1; i < Director::kNativeSettleFrames; ++i) {
+        CHECK(Director::NativeSettle(settling, frames, std::string("Move")));
+    }
+    CHECK_FALSE(Director::NativeSettle(settling, frames, std::string("Move")));   // kNativeSettleFrames in a row
+    // A one-frame blend back to its own command starts the count again.
+    CHECK(Director::NativeSettle(settling, frames, std::string("Fall")));
+    CHECK(Director::NativeSettle(settling, frames, std::string("Wait")));
+    CHECK(Director::NativeSettle(settling, frames, std::string("Fall")));
+    for (std::uint32_t i = 1; i < Director::kNativeSettleFrames; ++i) {
+        CHECK(Director::NativeSettle(settling, frames, std::string("Wait")));
+    }
+    CHECK_FALSE(Director::NativeSettle(settling, frames, std::string("Wait")));
+    // Not read (no AS chain): never settles, as before row 381.
+    settling = true;
+    CHECK_FALSE(Director::NativeSettle(settling, frames, std::nullopt));
+    CHECK_FALSE(settling);
+    // Every stand-and-move command and none playing ("") count as standing or moving.
+    for (const auto name : CoopPuppet::Planner::kNativeMoveCommands) {
+        CHECK(CoopPuppet::Planner::IsNativeMoveCommand(name));
+    }
+    CHECK(CoopPuppet::Planner::IsNativeMoveCommand(""));
+    CHECK_FALSE(CoopPuppet::Planner::IsNativeMoveCommand("Land"));
+}
+
+// ---- stall 352b (rc8 smoke and tours 2/3): every first real Player create timed out because the 10 s ran while the
+// game stalled (a teleport, the first Player model load: 5-13 frames in 10 s); a create the game makes after its
+// timeout; a new session's count of real Player timeouts.
+namespace {
+std::uint64_t RunTo(Director& d, Game& g, std::uint64_t from, std::uint64_t to, std::uint64_t step,
+                    std::vector<Call>* all = nullptr) {
+    std::uint64_t t = from;
+    while (t + step <= to) {
+        t += step;
+        auto calls = Frame(d, g, t);
+        if (all != nullptr) all->insert(all->end(), calls.begin(), calls.end());
+    }
+    return t;
+}
+
+int Count(const std::vector<Call>& calls, std::uint64_t function) {
+    int n = 0;
+    for (const auto& c : calls) n += c.function == function;
+    return n;
+}
+
+// The create's handle slot from a first frame (malloc, then create).
+std::uint64_t FirstCreate(Director& d, Game& g) {
+    const auto calls = Frame(d, g, 0);
+    REQUIRE(calls.size() == 2);
+    REQUIRE(calls[1].function == kBase + addr::kCreate);
+    return calls[1].x[3];
+}
+}  // namespace
+
+TEST_CASE("stall 352b: a create while the game stalls (a frame every 2.5 s) is not timed out, it lands and is the copy") {
+    StallGuardOn guard;
+    Game g;
+    Director d;
+    d.SetInput(Wants({At(1, 0, 0, 0)}));
+    const std::uint64_t h = FirstCreate(d, g);
+    g.Request(h);                                        // loading (state 2)
+    std::vector<Call> all;
+    std::uint64_t t = RunTo(d, g, 0, 12500, 2500, &all);  // 12.5 s, 5 game frames
+    CHECK(d.Slots()[0].phase == Phase::creating);        // still waited for
+    g.Spawn(h);                                          // made once the stall ends
+    RunTo(d, g, t, t + 200, 33, &all);
+    CHECK(d.Slots()[0].phase == Phase::live);
+    CHECK(d.Slots()[0].actor == kActor);
+    CHECK(Count(all, kBase + addr::kCreate) == 0);       // never asked again
+}
+
+TEST_CASE("stall 352b: with the game running, a create the game never makes still times out after 10 s") {
+    StallGuardOn guard;
+    Game g;
+    Director d;
+    d.SetInput(Wants({At(1, 0, 0, 0)}));
+    g.Request(FirstCreate(d, g));
+    RunTo(d, g, 0, Director::kCreateTimeoutMs - 100, 33);
+    CHECK(d.Slots()[0].phase == Phase::creating);
+    RunTo(d, g, Director::kCreateTimeoutMs - 100, Director::kCreateTimeoutMs + 200, 33);
+    CHECK(d.Slots()[0].phase == Phase::idle);            // timed out: asked again 5 s later
+}
+
+TEST_CASE("stall 352b: a request that lands after its timeout is kept as the copy, the newer one is deleted when it lands") {
+    StallGuardOn guard;
+    Game g;
+    Director d;
+    d.SetInput(Wants({At(1, 0, 0, 0)}));
+    const std::uint64_t h1 = FirstCreate(d, g);
+    g.Request(h1);
+    std::uint64_t t = RunTo(d, g, 0, Director::kCreateTimeoutMs + 300, 33);
+    REQUIRE(d.Slots()[0].phase == Phase::idle);
+    std::vector<Call> retry;
+    t = RunTo(d, g, t, t + 5500, 33, &retry);            // asked again, in another handle slot
+    REQUIRE(Count(retry, kBase + addr::kCreate) == 1);
+    const std::uint64_t h2 = Find(retry, addr::kCreate)->x[3];
+    CHECK(h2 != h1);
+    g.Spawn(h1);                                         // the first one lands after all
+    std::vector<Call> landed;
+    t = RunTo(d, g, t, t + 200, 33, &landed);
+    CHECK(Count(landed, kBase + addr::kTakeCreated) == 1);
+    CHECK(Deletes(landed, kActor) == 0);
+    CHECK(d.Slots()[0].phase == Phase::live);
+    CHECK(d.Slots()[0].actor == kActor);
+    CHECK(g.guest.Get<std::uint64_t>(h1) == 0);          // its handle slot freed, as the game does
+    SpawnSecond(g, h2);                                  // and the newer one too: taken and deleted
+    std::vector<Call> second;
+    RunTo(d, g, t, t + 400, 33, &second);
+    CHECK(Count(second, kBase + addr::kTakeCreated) == 1);
+    CHECK(Deletes(second, kActor2) >= 1);
+    CHECK(Deletes(second, kActor) == 0);
+    CHECK(d.Slots()[0].actor == kActor);                 // one copy of the player, never two
+    CHECK(d.Slots()[0].phase == Phase::live);
+}
+
+TEST_CASE("stall 352b: a request that lands after its player left is taken and deleted, never left in the game") {
+    StallGuardOn guard;
+    Game g;
+    Director d;
+    d.SetInput(Wants({At(1, 0, 0, 0)}));
+    const std::uint64_t h1 = FirstCreate(d, g);
+    g.Request(h1);
+    std::uint64_t t = RunTo(d, g, 0, Director::kCreateTimeoutMs + 300, 33);
+    REQUIRE(d.Slots()[0].phase == Phase::idle);
+    d.SetInput(Wants({}));                               // they left
+    g.Spawn(h1);
+    std::vector<Call> landed;
+    RunTo(d, g, t, t + 400, 33, &landed);
+    CHECK(Count(landed, kBase + addr::kTakeCreated) == 1);
+    CHECK(Deletes(landed, kActor) >= 1);
+    CHECK(d.Slots()[0].phase != Phase::live);
+    CHECK(Count(landed, kBase + addr::kCreate) == 0);
+}
+
+TEST_CASE("stall 352b: a request dropped by the game after its timeout is dropped and forgotten") {
+    StallGuardOn guard;
+    Game g;
+    Director d;
+    d.SetInput(Wants({At(1, 0, 0, 0)}));
+    const std::uint64_t h1 = FirstCreate(d, g);
+    g.Request(h1);
+    std::uint64_t t = RunTo(d, g, 0, Director::kCreateTimeoutMs + 300, 33);
+    REQUIRE(d.Slots()[0].phase == Phase::idle);
+    g.guest.Set(kRequest, std::uint32_t{addr::kRequestDrop});
+    std::vector<Call> dropped;
+    RunTo(d, g, t, t + 200, 33, &dropped);
+    CHECK(Count(dropped, kBase + addr::kDropCreate) == 1);
+    CHECK(g.guest.Get<std::uint64_t>(h1) == 0);
+}
+
+// rc8 audit (B #191 nit): a count of real Player create timeouts left from the last session made the first timeout of
+// the next session the fallback to plain copies.
+TEST_CASE("stall 352b: a new session starts every real Player's create timeouts from 0") {
+    NativeReset reset;
+    g_native_fails.clear();
+    CoopPuppet::SetNativeAllowed(0xffffu);
+    CoopPuppet::SetNativeFail(&RecordNativeFail);
+    Game g;
+    Director d;
+    d.SetInput(Wants({At(1, 0, 0, 0, CoopNativePlayer::RemoteActorFor(false))}));
+    Frame(d, g, 0);
+    Frame(d, g, Director::kCreateTimeoutMs + 1);            // timeout 1 (the last session)
+    CHECK(d.NativeTimeouts(1) == 1);
+    d.ResetNativeTimeouts(~0u);                             // the session ended; a new one
+    Frame(d, g, Director::kCreateTimeoutMs + 2);
+    CHECK(d.NativeTimeouts(1) == 0);
+    const auto again = Frame(d, g, Director::kCreateTimeoutMs + 6000);
+    REQUIRE(again.size() == 1);
+    CHECK(again[0].function == kBase + addr::kCreate);
+    Frame(d, g, 2 * Director::kCreateTimeoutMs + 6001);     // the new session's first timeout: not the fallback
+    CHECK(d.NativeTimeouts(1) == 1);
+    CHECK(CoopPuppet::NativeAllowed() == 0xffffu);
+    CHECK(g_native_fails.empty());
+    d.ResetNativeTimeouts(1u << 2);                         // another player's (re)join leaves player 1's count
+    Frame(d, g, 2 * Director::kCreateTimeoutMs + 6002);
+    CHECK(d.NativeTimeouts(1) == 1);
+}
+
+// rc9 review nit (create-stall-0121): a create that lands after its timeout and is adopted as the copy goes through the
+// same take as one in time (Director::TookActor), so it counts as made: a carry twin taken late never turns the pose
+// off on a later drop (a load's), as for a carry twin taken in time.
+TEST_CASE("stall 352b: a carry twin taken late counts as made: a later drop does not turn the pose off") {
+    StallGuardOn guard;
+    Game g;
+    Director d;
+    d.SetCarryActors({"CoopPuppet_Child_Carry"});
+    d.SetInput(Wants({At(1, 0, 0, 0, "CoopPuppet_Child_Carry")}));
+    const std::uint64_t h1 = FirstCreate(d, g);
+    g.Request(h1);
+    std::uint64_t t = RunTo(d, g, 0, Director::kCreateTimeoutMs + 300, 33);
+    REQUIRE(d.Slots()[0].phase == Phase::idle);          // timed out, watched as late
+    g.Spawn(h1);                                         // lands after all, before the retry: adopted
+    std::vector<Call> landed;
+    t = RunTo(d, g, t, t + 200, 33, &landed);
+    REQUIRE(Count(landed, kBase + addr::kTakeCreated) == 1);
+    REQUIRE(d.Slots()[0].phase == Phase::live);
+    REQUIRE(d.Slots()[0].actor == kActor);
+    g.guest.Set(kActor, kVtable + 0x100);                // gone (a load) ...
+    std::vector<Call> calls;                             // ... its next create (within the retry wait) ...
+    for (std::uint64_t until = t + 7000; t < until && Count(calls, kBase + addr::kCreate) == 0;) {
+        t += 33;
+        calls = Frame(d, g, t);
+    }
+    REQUIRE(Count(calls, kBase + addr::kCreate) == 1);
+    DropCreate(d, g, calls, t + 100);                    // ... dropped while it loads
+    CHECK_FALSE(d.CarryOff());
+}
+
+// sweep-fix-a A1 (owner rc0130 logs: 47 'fairy coop: puppet: P2 lift over (Dm_Npc_Navi_Look1)', 22 Navi re-makes):
+// the fairies' director shares its slots' numbers with the players' copies, so a lift of the player (player-keyed lift
+// globals) made Navi again after every lift. SetAfterLift(false) (the fairies' director): no lift over, no spare.
+TEST_CASE("puppet: a director with SetAfterLift(false) never makes a copy fresh after its player's lift") {
+    for (const bool on : {true, false}) {
+        CAPTURE(on);
+        Game g;
+        std::vector<std::string> log;
+        Director d([&](const std::string& line) { log.push_back(line); });
+        d.SetAfterLift(on);
+        d.SetInput(Wants({At(1, 0, 0, 0, "CoopPuppet_Child")}));
+        auto calls = Frame(d, g, 0);
+        REQUIRE(calls.size() == 2);
+        g.Spawn(calls[1].x[3]);
+        Frame(d, g, 10);
+        Frame(d, g, 15);
+        REQUIRE(d.Slots()[0].phase == Phase::live);
+        // Its player carried (the carried pose on its sample: a fairy director's target has its player's anim too).
+        Target carried = At(1, 0, 0, 0, "CoopPuppet_Child");
+        carried.anim = CoopPuppet::Anim{std::string(CoopLiftPlayer::kCarriedPose), 0.0f, 1.0f};
+        d.SetInput(Wants({carried}));
+        for (std::uint64_t ms = 20; ms <= 200; ms += 33) Frame(d, g, ms);
+        d.SetInput(Wants({At(1, 0, 0, 0, "CoopPuppet_Child")}));
+        std::size_t creates = 0;
+        for (std::uint64_t ms = 233; ms <= 233 + 3 * 500; ms += 33) {
+            for (const auto& c : Frame(d, g, ms)) {
+                if (c.function == kBase + addr::kCreate) ++creates;
+            }
+        }
+        bool over = false;
+        for (const auto& l : log) over = over || l.find("lift over") != std::string::npos;
+        CHECK(over == on);
+        CHECK((creates > 0) == on);  // (on: the hidden spare's create, row 408)
+        if (!on) {
+            CHECK(creates == 0);
+            for (const auto& s : d.Slots()) CHECK(s.number < CoopPuppet::kFreshBase);
+        }
+    }
 }

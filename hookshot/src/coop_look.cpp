@@ -17,8 +17,12 @@ const std::array<PartInfo, kParts>& Parts() {
         {Part::goron_tunic, "goron_tunic", "Tunic", "Goron Tunic"},
         {Part::zora_tunic, "zora_tunic", "Tunic", "Zora Tunic"},
         {Part::cap_trim, "cap_trim", "Tunic", "Cap trim"},
+        {Part::cap_trim_hoods, "cap_trim_hoods", "Tunic", "Cap trim on hoods"},
         {Part::eyes, "eyes", "Eyes", "Colour"},
         {Part::hair, "hair", "Hair", "Colour"},
+        {Part::link_vest, "link_vest", "Link", "Vest"},
+        {Part::link_leather, "link_leather", "Link", "Leather and boots"},
+        {Part::link_gear, "link_gear", "Link", "Equipment"},
         {Part::hylian_frame, "hylian_frame", "Hylian Shield", "Frame"},
         {Part::hylian_face, "hylian_face", "Hylian Shield", "Face"},
         {Part::hylian_emblem, "hylian_emblem", "Hylian Shield", "Emblem"},
@@ -39,6 +43,9 @@ const std::array<PartInfo, kParts>& Parts() {
         {Part::char_cloth2, "char_cloth2", "Character", "Clothing Color 2"},
         {Part::char_cloth3, "char_cloth3", "Character", "Clothing Color 3"},
         {Part::char_gear, "char_gear", "Character", "Equipment"},
+        {Part::navi_body, "navi_body", "Navi", "Body"},
+        {Part::navi_glow, "navi_glow", "Navi", "Glow"},
+        {Part::navi_wings, "navi_wings", "Navi", "Wings"},
     }};
     return kTable;
 }
@@ -166,8 +173,9 @@ bool WriteSettings(const Look& look, std::string& coop_ini, std::string* options
     std::string out = text;
     for (const PartInfo& info : Parts()) {
         // (the equipment's row is shown or hidden, not a colour)
-        const std::string colour = info.part == Part::char_gear ? (look[info.part] ? "hidden" : "")
-                                                                : ColourText(look[info.part]);
+        const std::string colour = IsGearSwitch(info.part)             ? (look[info.part] ? "hidden" : "")
+                                   : info.part == Part::cap_trim_hoods ? (look[info.part] ? "on" : "")
+                                                                       : ColourText(look[info.part]);
         const std::string key = SettingsKey(info);
         if (colour.empty()) {
             // An unset part other than the tunic is left out of a file that never had it.
@@ -196,11 +204,17 @@ Look ReadParts(std::string_view text, std::vector<std::string>* errors) {
         if (!value || value->empty()) {
             continue;
         }
-        if (info.part == Part::char_gear) {
+        if (IsGearSwitch(info.part)) {
             if (*value == "hidden") {
                 look[info.part] = kGearHidden;
             } else if (*value != "shown" && errors != nullptr) {
                 errors->push_back(key + " = " + *value + " is not shown or hidden");
+            }
+        } else if (info.part == Part::cap_trim_hoods) {
+            if (*value == "on") {
+                look[info.part] = kOn;
+            } else if (*value != "off" && errors != nullptr) {
+                errors->push_back(key + " = " + *value + " is not on or off");
             }
         } else if (const auto colour = CoopColors::Parse(*value)) {
             look[info.part] = colour;
@@ -208,7 +222,46 @@ Look ReadParts(std::string_view text, std::vector<std::string>* errors) {
             errors->push_back(key + " = " + *value + " is not a colour (a name such as red, or #RRGGBB)");
         }
     }
+    // Rows 354/358: the rc kits' Dark preset (its pink glow, then its too bright violet) is today's Dark.
+    if (look[Part::navi_body] == kDarkNaviBody &&
+        (look[Part::navi_glow] == kDarkNaviGlowRc || look[Part::navi_glow] == kDarkNaviGlowRc2) &&
+        look[Part::navi_wings] == kDarkNaviWings) {
+        look[Part::navi_glow] = kDarkNaviGlow;
+    }
     return look;
+}
+
+std::string EnvParts(std::string_view value, std::vector<std::string>* errors) {
+    const auto trim = [](std::string_view s) {
+        while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.remove_prefix(1);
+        while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.remove_suffix(1);
+        return s;
+    };
+    std::string text;
+    while (!value.empty()) {
+        const std::size_t comma = value.find(',');
+        const std::string_view pair = trim(value.substr(0, comma));
+        value = comma == std::string_view::npos ? std::string_view{} : value.substr(comma + 1);
+        if (pair.empty()) {
+            continue;
+        }
+        const std::size_t colon = pair.find(':');
+        const std::string_view key = trim(pair.substr(0, colon));
+        const PartInfo* found = nullptr;
+        for (const PartInfo& info : Parts()) {
+            if (info.part != Part::tunic && key == info.key) found = &info;
+        }
+        if (colon == std::string_view::npos || found == nullptr) {
+            if (errors != nullptr) {
+                errors->push_back("LICHII_COOP_LOOK: '" + std::string(pair) +
+                                  (colon == std::string_view::npos ? "' is not key:value"
+                                                                   : "' names no part (the tunic is LICHII_COOP_COLOR)"));
+            }
+            continue;
+        }
+        text += SettingsKey(*found) + " = " + std::string(trim(pair.substr(colon + 1))) + "\n";
+    }
+    return text;
 }
 
 std::vector<std::pair<std::uint8_t, std::uint32_t>> Wire(const Look& look) {

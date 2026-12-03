@@ -4,6 +4,7 @@
 // of each kind, typing, the host's locked values and the notes.
 #include <doctest/doctest.h>
 
+#include <algorithm>
 #include <filesystem>
 #include <optional>
 #include <fstream>
@@ -91,6 +92,7 @@ TEST_CASE("mods tab: the list shows each mod with its switch, and Left / Right s
     CHECK(v.rows[0].name.rfind("Restart needed: ", 0) == 0);
     tab.Press(Input::kRight);
     CHECK(tab.view().rows[RowNamed(tab.view(), "Big HUD 2")].on);
+    CHECK_FALSE(tab.BackTaken());  // (Hookshot's menu is answered from it: coop_menu_handoff.h)
     CHECK_FALSE(tab.Press(Input::kBack));  // the list: the menu closes
 }
 
@@ -104,7 +106,10 @@ TEST_CASE("mods tab: a mod's page moves it and changes each kind of setting") {
     CHECK(v.rows[0].kind == RowKind::kHeading);
     CHECK(v.rows[0].name == "Big HUD");
     CHECK(RowNamed(v, "By someone, version 2") > 0);
-    CHECK(v.rows[v.selected].name == "On");
+    CHECK(v.rows[v.selected].name == "About");   // (the page opens on its text: the description)
+    CHECK(v.help == "Bigger hearts.");
+    tab.Press(Input::kDown);  // On
+    CHECK(tab.view().rows[tab.view().selected].name == "On");
 
     tab.Press(Input::kDown);  // Move up: first already
     tab.Press(Input::kDown);  // Move down
@@ -152,8 +157,10 @@ TEST_CASE("mods tab: a mod's page moves it and changes each kind of setting") {
     tab.Press(Input::kDecide);
     CHECK(m.Value("glow") == "1");
 
+    CHECK(tab.BackTaken());
     CHECK(tab.Press(Input::kBack));
     CHECK_FALSE(tab.on_mod_page());
+    CHECK_FALSE(tab.BackTaken());
     // back on Big HUD's row, the first under the restart note's rows (the note breaks at the list's width: 1 or more)
     v = tab.view();
     int notes = 0;
@@ -169,7 +176,7 @@ TEST_CASE("mods tab: typing stops at the setting's max_length and a long value s
     Tab tab({m.loader.get(), nullptr, nullptr});
     tab.Show();
     tab.Press(Input::kDecide);
-    for (int i = 0; i < 4; ++i) tab.Press(Input::kDown);
+    for (int i = 0; i < 5; ++i) tab.Press(Input::kDown);   // (About first)
     tab.Press(Input::kDown);  // Size, look, Label
     auto v = tab.view();
     REQUIRE(v.rows[v.selected].name == "Label");
@@ -198,7 +205,7 @@ TEST_CASE("mods tab: Paste into a text row (the pad's way) and Ctrl+V while typi
     Tab tab({m.loader.get(), nullptr, nullptr});
     tab.Show();
     tab.Press(Input::kDecide);
-    for (int i = 0; i < 5; ++i) tab.Press(Input::kDown);
+    for (int i = 0; i < 6; ++i) tab.Press(Input::kDown);   // (About first)
     auto v = tab.view();
     REQUIRE(v.rows[v.selected].name == "Label");
     CHECK(v.change == "Paste");
@@ -242,7 +249,7 @@ TEST_CASE("mods tab: Paste is only for text rows (a number row still steps)") {
     Tab tab({m.loader.get(), nullptr, nullptr});
     tab.Show();
     tab.Press(Input::kDecide);
-    for (int i = 0; i < 3; ++i) tab.Press(Input::kDown);
+    for (int i = 0; i < 4; ++i) tab.Press(Input::kDown);   // (About first)
     auto v = tab.view();
     REQUIRE(v.rows[v.selected].name == "Size");
     CHECK(v.change == "Switch");
@@ -303,13 +310,72 @@ TEST_CASE("mods tab: the randomizer's row is its name and a Settings button that
     const int sw = RowNamed(v, "Randomizer");
     REQUIRE(sw > 0);
     CHECK(v.rows[sw].kind == RowKind::kToggle);
+    CHECK(tab.BackTaken());
     CHECK(tab.Press(Input::kBack));
     CHECK_FALSE(tab.on_mod_page());
+    CHECK_FALSE(tab.BackTaken());
     tab.Select(static_cast<std::size_t>(row));
     CHECK(tab.Press(Input::kRight));  // Left / Right on the button change nothing
     CHECK_FALSE(tab.on_mod_page());
     CHECK(tab.Press(Input::kDecide));  // A: its page
     CHECK(tab.on_mod_page());
+}
+
+// Row 359 (rc11 hand shots): the host cycled the randomizer's Settings preset and put it back to Default; every step
+// was a Set, so a seed was built for Keysanity (and sent to the guest, who built it too). A "restart" choice is now
+// browsed with Left / Right and set by A only.
+TEST_CASE("mods tab: row 359 - browsing the randomizer's Settings preset sets nothing until A") {
+    Mods m;
+    Put(m.root / CoopRando::kFolder / "mod.json", CoopRando::ManifestText());
+    m.loader->Refresh();
+    int sets = 0;
+    m.loader->OnSetting([&](const std::string& id, const std::string& key, const std::string&) {
+        if (id == CoopRando::kId && key == "preset") ++sets;
+    });
+    const auto preset = [&] { return m.loader->Value(CoopRando::kId, "preset"); };
+    Tab tab({m.loader.get(), nullptr, nullptr});
+    tab.Show();
+    tab.Select(static_cast<std::size_t>(RowNamed(tab.view(), "OoT Remake Randomizer")));
+    tab.Press(Input::kDecide);
+    REQUIRE(tab.on_mod_page());
+    const auto to_settings = [&] {
+        for (int i = 0; i < 40 && tab.view().rows[tab.view().selected].name != "Settings"; ++i) tab.Press(Input::kDown);
+        REQUIRE(tab.view().rows[tab.view().selected].name == "Settings");
+    };
+    to_settings();
+    const std::string was = preset();
+    const std::string shown = tab.view().rows[tab.view().selected].value;
+    // Right, Right, Left, Left: the row shows each preset, nothing is set, and back on the stored one nothing waits.
+    tab.Press(Input::kRight);
+    CHECK(tab.view().rows[tab.view().selected].value != shown);
+    CHECK(tab.view().help == "Press again to confirm");
+    tab.Press(Input::kRight);
+    tab.Press(Input::kLeft);
+    tab.Press(Input::kLeft);
+    CHECK(tab.view().rows[tab.view().selected].value == shown);
+    CHECK(tab.view().help != "Press again to confirm");
+    CHECK(preset() == was);
+    CHECK(sets == 0);
+    // Browsed, then moved away or Back: dropped, nothing set.
+    tab.Press(Input::kRight);
+    tab.Press(Input::kUp);
+    tab.Press(Input::kDown);
+    CHECK(tab.view().rows[tab.view().selected].value == shown);
+    tab.Press(Input::kRight);
+    tab.Press(Input::kBack);
+    tab.Press(Input::kDecide);
+    to_settings();
+    CHECK(tab.view().rows[tab.view().selected].value == shown);
+    CHECK(sets == 0);
+    // Browsed, then A: that one value is set, once.
+    tab.Press(Input::kRight);
+    const std::string picked = tab.view().rows[tab.view().selected].value;
+    tab.Press(Input::kDecide);
+    CHECK(sets == 1);
+    CHECK(preset() != was);
+    CHECK(tab.view().rows[tab.view().selected].value == picked);
+    CHECK(tab.view().help != "Press again to confirm");
+    // A setting without "restart" still changes at once (Big HUD's look, the test above).
 }
 
 TEST_CASE("mods tab: an empty folder says where mods go") {
@@ -373,33 +439,105 @@ TEST_CASE("mods tab: a text longer than a row is handed over as several note row
     }
 }
 
-TEST_CASE("mods tab: a mod's long description shows as several rows of its page") {
+namespace {
+// Whole in the help box (kHelpWidth x kHelpLines): a fifth line would be the cut.
+bool FitsHelpBox(const std::string& text) {
+    const std::string shown = CoopPauseTab::HelpText(text, CoopPauseTab::kHelpWidth, CoopPauseTab::kHelpLines + 1);
+    return std::count(shown.begin(), shown.end(), '\n') < static_cast<std::ptrdiff_t>(CoopPauseTab::kHelpLines);
+}
+}  // namespace
+
+TEST_CASE("mods tab: a long note and description are pages of the About row, the note first, nothing cut") {
     const fs::path root = ModTestDir("coop-mods-tab-long");
     std::error_code ec;
     fs::remove_all(root, ec);
     const std::string description =
-        "打乱宝箱、迷宫道具和奖励（OOTRR）。联机时所有人玩房主的种子，拾取共享。换种子只需重启游戏，不用重新构建。";
+        "Shuffles chests, dungeon items and rewards (OOTRR). In co-op everyone plays the host's seed and every pickup is shared. A new seed needs a restart of the game, never a game build.";
     Put(root / "long" / "mod.json",
-        R"json({"id": "long", "name": "Long", "description": "打乱宝箱、迷宫道具和奖励（OOTRR）。联机时所有人玩房主的种子，拾取共享。换种子只需重启游戏，不用重新构建。"})json");
+        R"json({"id": "long", "name": "Long", "description": "Shuffles chests, dungeon items and rewards (OOTRR). In co-op everyone plays the host's seed and every pickup is shared. A new seed needs a restart of the game, never a game build."})json");
     {
         CoopMods::Loader loader(root, {nullptr, 1, nullptr, nullptr});
         loader.Start();
         Tab tab({&loader, nullptr, nullptr});
         tab.Show();
+        // the list: the help is a first page that fits whole (no "...")
+        const auto list = tab.view();
+        CHECK(list.help.find("...") == std::string::npos);
+        CHECK(FitsHelpBox(list.help));
         tab.Press(Input::kDecide);
         REQUIRE(tab.on_mod_page());
+        for (const auto& row : tab.view().rows) CHECK((row.kind != RowKind::kNote || row.name.rfind("By ", 0) == 0));
+        const auto first = tab.view();
+        REQUIRE(first.rows[first.selected].name == "About");
+        const std::string count = first.rows[first.selected].value;   // "1/2"
+        REQUIRE(count.size() == 3);
+        REQUIRE(count.rfind("1/", 0) == 0);
+        const int pages = count[2] - '0';
+        REQUIRE(pages >= 2);   // (183 letters do not fit 40 x 4)
         std::string joined;
-        int notes = 0;
-        for (const auto& row : tab.view().rows) {
-            if (row.kind == RowKind::kNote) {
-                ++notes;
-                joined += row.name;
-            }
+        for (int page = 0; page < pages; ++page) {
+            const auto v = tab.view();
+            REQUIRE(v.rows[v.selected].name == "About");
+            CHECK(FitsHelpBox(v.help));   // fits the help box whole: nothing cut
+            CHECK(v.help.find("...") == std::string::npos);
+            joined += (joined.empty() ? "" : " ") + v.help;
+            tab.Press(Input::kDecide);   // the next page; the last one goes round to the first
         }
-        CHECK(notes >= 2);
-        CHECK(joined == description);
+        CHECK(tab.view().rows[tab.view().selected].value == "1/" + std::to_string(pages));
+        std::string flat;
+        for (const char c : joined) flat += c == '\n' ? ' ' : c;
+        CHECK(flat == description);
     }
     fs::remove_all(root, ec);
+}
+
+TEST_CASE("mods tab: HelpPages puts the note before the description and every page fits the help box") {
+    const std::string note = "Start Squadala.bat once so the game is built with this mod, then turn it on.";
+    const std::string text = note + "\n" +
+        "Shuffles chests, dungeon items and rewards (OOTRR). In co-op everyone plays the host's seed.";
+    const auto pages = CoopModsTab::HelpPages(text);
+    REQUIRE(pages.size() >= 2);
+    CHECK(pages.front().rfind("Start Squadala.bat", 0) == 0);
+    for (const auto& p : pages) {
+        CHECK(FitsHelpBox(p));
+        CHECK(p.find("...") == std::string::npos);
+    }
+    CHECK(CoopModsTab::HelpPages("").empty());
+    CHECK(CoopModsTab::HelpPages("Short.") == std::vector<std::string>{"Short."});
+    // Chinese has no spaces: the pages still fit
+    const auto zh = CoopModsTab::HelpPages("打乱宝箱、迷宫道具和奖励（OOTRR）。联机时所有人玩房主的种子，拾取共享。换种子只需重启游戏，不用重新构建。再加一句话让它变得更长一些。");
+    for (const auto& p : zh) CHECK(FitsHelpBox(p));
+}
+
+TEST_CASE("mods tab: a help page ends where a sentence does (rc4: the list's help ended '... needs a restart of the')") {
+    // tabs-card-0121: the Mods list shows the About text's first page alone; it ended mid-sentence at a word
+    const std::string description =
+        "Shuffles chests, dungeon items and rewards (OOTRR). In co-op everyone plays the host's seed and every pickup is shared. A new seed needs a restart of the game, never a game build.";
+    const auto pages = CoopModsTab::HelpPages(description);
+    // (row 373: the help box is the title's width now, so the pages are counted by the rule, not by their words)
+    REQUIRE(pages.size() >= 2);
+    std::string joined;
+    for (const auto& p : pages) {
+        CHECK(FitsHelpBox(p));
+        CHECK_MESSAGE((!p.empty() && p.back() == '.'), p);   // (every page ends a sentence)
+        joined += (joined.empty() ? "" : " ") + p;
+    }
+    CHECK(joined == description);   // (no word lost or added)
+    CHECK(pages.back() == "A new seed needs a restart of the game, never a game build.");
+    // a stop inside a word ("1.1.1") is no sentence's end; one in the first half is not taken (a word break then)
+    for (const auto& p : CoopModsTab::HelpPages(
+             "Only for other game files (1.1.1, with Pack, Banc, Event and System) that you keep somewhere else on this PC, "
+             "beside the ones the kit brings for every player who joins.")) {
+        CHECK(FitsHelpBox(p));
+        const bool split = p.find("1.1") != std::string::npos && p.find("1.1.1") == std::string::npos;
+        CHECK_FALSE(split);
+    }
+    // Chinese: a page ends after 。 when one is in its second half
+    const auto zh = CoopModsTab::HelpPages(
+        "打乱宝箱、迷宫道具和奖励（OOTRR）。联机时所有人玩房主的种子，拾取共享。换种子只需重启游戏，不用重新构建。再加一句话让它变得更长一些，再长一些，再长一些，再长一些。");
+    REQUIRE(zh.size() >= 2);
+    const std::string stop = "。";
+    CHECK_MESSAGE(zh[0].compare(zh[0].size() - stop.size(), stop.size(), stop) == 0, zh[0] << " / " << zh[1]);
 }
 
 TEST_CASE("mods tab: a mod's title, settings and text are its author's own words, never looked up in the translation table") {
@@ -422,4 +560,76 @@ TEST_CASE("mods tab: a mod's title, settings and text are its author's own words
     CHECK(heading);
     CHECK(caption);
     CHECK(text);
+}
+
+TEST_CASE("mods tab (row 355 d): the row picked stays picked when the randomizer's note comes above it") {
+    // rc8 hand shot 10: on the randomizer's page the player picked a setting; the seed was built, its status note
+    // ("Randomizer: seed ... is built") came above, and the picked place then held the Settings heading: no row showed
+    // the cursor and A did nothing. The row picked is kept by what it is, wherever it moves.
+    Mods m;
+    Put(m.root / CoopRando::kFolder / "mod.json", CoopRando::ManifestText());
+    m.loader->Refresh();
+    std::string status;   // (no note yet)
+    Tab tab({m.loader.get(), nullptr, [&status] { return status; }});
+    tab.Show();
+    auto v = tab.view();
+    const int row = RowNamed(v, "OoT Remake Randomizer");
+    REQUIRE(row >= 0);
+    tab.Select(static_cast<std::size_t>(row));
+    REQUIRE(tab.Press(Input::kDecide));
+    REQUIRE(tab.on_mod_page());
+    v = tab.view();
+    const int sw = RowNamed(v, "Randomizer");
+    REQUIRE(sw > 0);
+    tab.Select(static_cast<std::size_t>(sw));
+    CHECK(tab.view().selected == sw);
+    status = "seed JQT2YXCT (default) is built now";   // (the note comes, above the rows)
+    v = tab.view();
+    REQUIRE(RowNamed(v, "Randomizer: seed JQT2YXCT (default) is built now") > 0);
+    const int moved = RowNamed(v, "Randomizer");
+    CHECK(moved == sw + 1);
+    CHECK(v.selected == moved);   // (the cursor on it, not on the row now at its old place)
+    const auto switch_value = [&] {   // (the "Randomizer" row: the setting "on" of its folder)
+        for (const auto& s : m.loader->Settings(CoopRando::kFolder)) {
+            if (s.setting.key == "on") return s.value;
+        }
+        return std::string("?");
+    };
+    const std::string was = switch_value();
+    CHECK(tab.Press(Input::kDecide));   // A: the row the player sees picked
+    CHECK(switch_value() != was);
+    status.clear();   // (the note goes again: still the same row)
+    v = tab.view();
+    CHECK(v.selected == RowNamed(v, "Randomizer"));
+    CHECK(tab.Press(Input::kDown));   // (Down from it: the next row below it, as shown)
+    v = tab.view();
+    CHECK(v.selected > RowNamed(v, "Randomizer"));
+}
+
+TEST_CASE("mods tab (row 355 d, review): a press that brings a note above the row keeps that row picked") {
+    // Left on a mod's switch on the list: the "Restart needed: ..." note comes on top, above every mod. The row the
+    // player switched stays picked (it was the place that was kept, so the cursor went down onto another row).
+    Mods m;
+    Tab tab({m.loader.get(), nullptr, nullptr});
+    tab.Show();
+    auto v = tab.view();
+    REQUIRE(v.selected == RowNamed(v, "Big HUD 2"));
+    CHECK(tab.Press(Input::kLeft));   // switched off: a restart is needed now
+    v = tab.view();
+    REQUIRE(v.rows[0].kind == RowKind::kNote);
+    CHECK(v.selected == RowNamed(v, "Big HUD 2"));
+    CHECK_FALSE(v.rows[RowNamed(v, "Big HUD 2")].on);
+    CHECK(tab.Press(Input::kRight));   // the same row switched back on, not the one under it
+    v = tab.view();
+    CHECK(v.rows[RowNamed(v, "Big HUD 2")].on);
+    CHECK(v.selected == RowNamed(v, "Big HUD 2"));
+    // Down then Up: by the rows as shown; a mod's page and Back land on the mod's own row.
+    CHECK(tab.Press(Input::kDown));
+    v = tab.view();
+    const int other = v.selected;
+    CHECK(other != RowNamed(v, "Big HUD 2"));
+    CHECK(tab.Press(Input::kDecide));
+    CHECK(tab.on_mod_page());
+    CHECK(tab.Press(Input::kBack));
+    CHECK(tab.view().selected == other);
 }

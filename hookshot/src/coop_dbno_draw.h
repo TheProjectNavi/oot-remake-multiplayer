@@ -15,7 +15,7 @@
 
 namespace CoopDbnoDraw {
 
-// Who and what, without the numbers: "You are down", "Saria is reviving you", "Hold A to revive Saria",
+// Who and what, without the numbers: "You are down", "Saria is reviving you", "Hold B to revive Saria",
 // "Reviving Saria", "Watching Saria  A: next player".
 std::string Caption(const CoopDbno::View& view);
 
@@ -23,14 +23,15 @@ std::string Caption(const CoopDbno::View& view);
 std::string Progress(float progress);
 
 // The whole line: the caption, then the clock while a clock runs (downed, reviving), then the progress while a revive
-// is held. Spectating: the caption only.
+// is held; downed with nobody reviving and a teammate up (row 330), "Hold A: give up" (held: "Giving up 50%").
+// Spectating: the caption only.
 std::string Line(const CoopDbno::View& view);
 
-// The line for the game's banner (SimpleInfo_00, one line of `columns` columns, CoopNativeUi::Columns: a wide letter
-// 2): always fits, and the live part (the clock, the revive's share, "A: next player") is never cut. Too long (a
+// The line for the game's banner (SimpleInfo_00, one line at most `width` wide, CoopNativeUi::Width: the game's font,
+// kBannerWidth): always fits, and the live part (the clock, the revive's share, "A: next player") is never cut. Too long (a
 // 16-letter name, a wide-letter name, a long translation): "(out of sight)" goes first, then the name is cut with
 // "...", then the words before the live part.
-std::string BannerLine(const CoopDbno::View& view, std::size_t columns);
+std::string BannerLine(const CoopDbno::View& view, std::size_t width);
 
 // Whether the game's banner is held for `view` now (`now_ms` any steady clock). Downed and reviving: always (short:
 // the bleed-out clock). Spectating can last minutes, and notices wait while the banner is held, so it is held only

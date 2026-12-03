@@ -70,6 +70,32 @@ bool valid_number(std::uint8_t n) { return n >= 1 && n <= coop::protocol::kMaxPl
 
 }  // namespace
 
+void limit_tangents(double delta, double t0, double t1, double& out0, double& out1) {
+  out0 = t0;
+  out1 = t1;
+  if (!std::isfinite(delta) || !std::isfinite(t0) || !std::isfinite(t1)) {
+    out0 = out1 = 0.0;
+    return;
+  }
+  // An axis that did not move: no bulge out and back on it.
+  if (std::fabs(delta) <= 1e-9) {
+    out0 = out1 = 0.0;
+    return;
+  }
+  double alpha = t0 / delta;
+  double beta = t1 / delta;
+  if (alpha < 0.0) alpha = 0.0;
+  if (beta < 0.0) beta = 0.0;
+  const double r2 = alpha * alpha + beta * beta;
+  if (r2 > 9.0) {
+    const double k = 3.0 / std::sqrt(r2);
+    alpha *= k;
+    beta *= k;
+  }
+  out0 = alpha * delta;
+  out1 = beta * delta;
+}
+
 Quat slerp(const Quat& a, const Quat& b, double t) {
   std::array<double, 4> q0{a[0], a[1], a[2], a[3]};
   std::array<double, 4> q1{b[0], b[1], b[2], b[3]};
@@ -182,6 +208,11 @@ std::optional<Pose> Player::pose_at(std::uint64_t show_us, const Settings& setti
       if (settings.hermite && a.velocity && b.velocity) {
         const DVec m0 = to_d(*a.velocity);
         const DVec m1 = to_d(*b.velocity);
+        DVec l0{};
+        DVec l1{};
+        for (std::size_t k = 0; k < 3; ++k) {
+          limit_tangents(p1[k] - p0[k], m0[k] * scale * d, m1[k] * scale * d, l0[k], l1[k]);
+        }
         const double s2 = s * s;
         const double s3 = s2 * s;
         const double h00 = 2 * s3 - 3 * s2 + 1;
@@ -193,8 +224,8 @@ std::optional<Pose> Player::pose_at(std::uint64_t show_us, const Settings& setti
         const double g01 = -6 * s2 + 6 * s;
         const double g11 = 3 * s2 - 2 * s;
         for (std::size_t k = 0; k < 3; ++k) {
-          const double t0 = m0[k] * scale * d;
-          const double t1 = m1[k] * scale * d;
+          const double t0 = l0[k];
+          const double t1 = l1[k];
           p[k] = h00 * p0[k] + h10 * t0 + h01 * p1[k] + h11 * t1;
           v[k] = (g00 * p0[k] + g10 * t0 + g01 * p1[k] + g11 * t1) / d / scale;
         }

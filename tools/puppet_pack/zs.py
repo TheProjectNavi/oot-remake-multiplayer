@@ -10,6 +10,12 @@ from . import sarc
 ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
 
 
+class ZsError(ValueError):
+    """A .zs file that does not decompress (cut short, damaged, or its dictionary missing). A ValueError, so every
+    caller that skips an unreadable file (`except ValueError`) skips this one too; zstandard's own ZstdError is not
+    a ValueError and used to escape them (rc17 audit nit: write_form_names stopped the pack build)."""
+
+
 def _zstd():
     try:
         import zstandard
@@ -21,10 +27,24 @@ def _zstd():
 def frame_dict_id(b):
     if b[:4] != ZSTD_MAGIC:
         raise ValueError("not a zstd frame")
+    if len(b) < 6:
+        raise ZsError(f"zstd frame cut short ({len(b)} bytes)")
     fhd = b[4]
     n = (0, 1, 2, 4)[fhd & 3]
     off = 5 + (0 if (fhd >> 5) & 1 else 1)
     return int.from_bytes(b[off:off + n], "little") if n else 0
+
+
+def _decompress(dctx, raw, did):
+    try:
+        return dctx.decompressobj().decompress(raw)
+    except _zstd().ZstdError as e:
+        raise ZsError(f"damaged zstd frame (dictionary id {did}): {e}") from e
+
+
+def decompress_plain(raw):
+    """A zstd frame made without a dictionary (id 0); no ZsDic needed. ZsError when it does not decompress."""
+    return _decompress(_zstd().ZstdDecompressor(), raw, 0)
 
 
 class Dicts:
@@ -34,7 +54,7 @@ class Dicts:
         z = _zstd()
         raw = zsdic_pack_bytes
         if raw[:4] == ZSTD_MAGIC:
-            raw = z.ZstdDecompressor().decompressobj().decompress(raw)
+            raw = decompress_plain(raw)
         self.by_name = {}
         self.by_id = {}
         for name, data in sarc.read(raw).items():
@@ -48,15 +68,12 @@ class Dicts:
             return cls(f.read())
 
     def decompress(self, raw):
-        z = _zstd()
         did = frame_dict_id(raw)
         if did == 0:
-            dctx = z.ZstdDecompressor()
-        else:
-            if did not in self.by_id:
-                raise ValueError(f"no dictionary with id {did}")
-            dctx = z.ZstdDecompressor(dict_data=self.by_id[did])
-        return dctx.decompressobj().decompress(raw)
+            return decompress_plain(raw)
+        if did not in self.by_id:
+            raise ZsError(f"no dictionary with id {did}")
+        return _decompress(_zstd().ZstdDecompressor(dict_data=self.by_id[did]), raw, did)
 
     def compress(self, data, dict_name=None, level=16):
         z = _zstd()

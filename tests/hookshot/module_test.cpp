@@ -4,6 +4,10 @@
 #include <doctest/doctest.h>
 
 #include <array>
+#include <thread>
+#include <memory>
+#include <chrono>
+#include <atomic>
 #include <cctype>
 #include <cstddef>
 
@@ -12,24 +16,42 @@
 #include <fstream>
 #include <optional>
 #include <sstream>
+#include <set>
 #include <string>
 #include <vector>
 
 #include "coop_boss_native.h"
+#include "coop_dbno_body.h"
 #include "coop_counters.h"
 #include "coop_world.h"
 #include "coop_hold.h"
+#include "coop_exit_thread.h"
 #include "coop_hookshot.h"
 #include "coop_null_page.h"
 #include "hos_coop_save_load.h"
 #include "hos_coop_crash.h"
 #include "hos_coop_sound.h"
+#include "hos_coop_pane_body.h"
+#include "hos_coop_minimap_move.h"
+#include "hos_coop_pane_text.h"
 #include "hos_coop_world.h"
 #include "hos_coop_actors.h"
 #include "hos_coop_nodes.h"
 #include "hos_coop_bosses.h"
 #include "hos_coop_boss_orders.h"
+#include "hos_coop_boss_shooter.h"
+#include "hos_coop_crawl.h"
+#include "hos_coop_pose_play.h"
+#include "hos_coop_pose_play2.h"
+#include "hos_coop_equip_skip.h"
+#include "hos_coop_pose_slot.h"
+#include "hos_coop_crawl_camera.h"
+#include "hos_coop_attention_pick.h"
+#include "hos_coop_crawl_turn.h"
+#include "hos_coop_steer_move.h"
+#include "hos_coop_navi_glow.h"
 #include "coop_boss_orders.h"
+#include "coop_shooter_probe.h"
 #include "coop_svc.h"
 
 namespace {
@@ -52,6 +74,13 @@ std::string Patch() {
     return ReadFile(kRepo / "hookshot" / "patches" / "0001-coop-bridge.patch");
 }
 
+// Where the module's next wrap branch starts after the one at `from` (npos: none): a source check reads only its own
+// branch, whichever branch a later patch puts after it (rows 44 + 337: 0055's branch, with its Write, went between
+// 0051's and 0046's, and 0051's "no Write" check read it).
+std::size_t NextWrapBranch(const std::string& module, std::size_t from) {
+    return from == std::string::npos ? std::string::npos : module.find("\n    if (id == HOS_COOP_WRAP_", from + 1);
+}
+
 // The lines a patch adds to a new file, without their '+'.
 std::string NewFile(const std::string& patch, const std::string& path) {
     const auto start = patch.find("+++ b/" + path + "\n");
@@ -67,6 +96,21 @@ std::string NewFile(const std::string& patch, const std::string& path) {
         at = end + 1;
     }
     return out;
+}
+
+// `text` without the lines `patch` adds to `path` (each once, the first match): what it was before that patch.
+std::string WithoutAddedLines(std::string text, const std::string& patch, const std::string& path) {
+    const std::size_t from = patch.find("diff --git a/" + path + " ");
+    if (from == std::string::npos) return text;
+    const std::size_t to = patch.find("\ndiff --git a/", from + 1);
+    std::istringstream in(patch.substr(from, to == std::string::npos ? std::string::npos : to - from));
+    for (std::string line; std::getline(in, line);) {
+        if (line.size() < 1 || line[0] != '+' || line.rfind("+++", 0) == 0) continue;
+        const std::string whole = line.substr(1) + "\n";
+        const std::size_t at = text.find(whole);
+        if (at != std::string::npos) text.erase(at, whole.size());
+    }
+    return text;
 }
 
 // `text` with a later patch's hunks for `path` applied (unified diff: context
@@ -271,6 +315,21 @@ TEST_CASE("hookshot: the null page is armed before the first puppet create reach
     CHECK(src.find("CoopPuppetConfig::Configure(PerceivedSafe())") != std::string::npos);
 }
 
+// rc3 smoke (0.13.0): SetWrapsPresent at the module's start read g_world_wraps before the world hello had set it,
+// so every game logged "no input wraps" and the native player never ran. It is set from the hello, after the mask.
+TEST_CASE("hookshot: the native player's wraps are set from the world hello, after its mask") {
+    const std::string src = ReadFile(kRepo / "hookshot" / "src" / "coop_hookshot.cpp");
+    const std::string call = "CoopNativePlayerGame::SetWrapsPresent(CoopPlayerInput::WrapsIn(level.wraps));";
+    const auto store = src.find("g_world_wraps.store(level.wraps);");
+    const auto set = src.find(call);
+    REQUIRE(store != std::string::npos);
+    REQUIRE(set != std::string::npos);
+    CHECK(store < set);
+    CHECK(set - store < 400);  // in the same hello case
+    CHECK(src.find("SetWrapsPresent(", set + call.size()) == std::string::npos);  // the only call
+    CHECK(src.find("SetWrapsPresent(") == set + std::string("CoopNativePlayerGame::").size());
+}
+
 TEST_CASE("hookshot: the module refuses puppet creates before they reach the game") {
     const std::string src = ReadFile(kRepo / "hookshot" / "src" / "coop_hookshot.cpp");
     const auto refused = src.find("if (Refused(c))");
@@ -279,6 +338,20 @@ TEST_CASE("hookshot: the module refuses puppet creates before they reach the gam
     REQUIRE(call != std::string::npos);
     CHECK(refused < call);
     CHECK(src.find("LICHII_COOP_HOOKSHOT_LINK_PUPPETS") != std::string::npos);
+}
+
+// Looks G3: a call's hold_one byte is held by CoopCallers::Invoke around the game call itself, after the refusal.
+TEST_CASE("hookshot: every game call goes through CoopCallers::Invoke, directly around g_api->call") {
+    const std::string src = ReadFile(kRepo / "hookshot" / "src" / "coop_hookshot.cpp");
+    const auto refused = src.find("if (Refused(c))");
+    const auto invoke = src.find("return CoopCallers::Invoke(guest, c, [ctx](const CoopPuppet::Call& call) {");
+    const auto call = src.find("g_api->call(ctx, &k, &x0)");
+    REQUIRE(refused != std::string::npos);
+    REQUIRE(invoke != std::string::npos);
+    REQUIRE(call != std::string::npos);
+    CHECK(refused < invoke);
+    CHECK(invoke < call);
+    CHECK(call - invoke < 700);   // in that lambda
 }
 
 TEST_CASE("hookshot: the module builds every hook file the emulator builds, but the cave") {
@@ -371,11 +444,64 @@ TEST_CASE("hookshot: co-op's per-frame work runs at each present, the game calls
     // The rare site does nothing, as before.
     CHECK_FALSE(WorkAt(HOS_COOP_SITE_RARE, false).on_frame);
     CHECK_FALSE(WorkAt(HOS_COOP_SITE_RARE, true).calls);
+    // crash-age-0130 (rc17 smoke 1 heap corruption): one OnFrame at a time; the second caller skips, never waits.
+    CoopHookshot::OnFrameGate gate;
+    CHECK(gate.TryEnter());
+    CHECK_FALSE(gate.TryEnter());  // the other site's call while one runs
+    gate.Leave();
+    CHECK(gate.TryEnter());
+    gate.Leave();
+    {
+        const std::string src = ReadFile(kRepo / "hookshot" / "src" / "coop_hookshot.cpp");
+        const auto at = src.find("if (w.on_frame) {");
+        REQUIRE(at != std::string::npos);
+        const auto body = src.substr(at, 400);
+        CHECK(body.find("gate.TryEnter()") != std::string::npos);
+        CHECK(body.find("gate.TryEnter()") < body.find("CoopHook::OnFrame(g_system);"));
+        CHECK(body.find("gate.Leave();") != std::string::npos);
+    }
     // The patch calls the present site from the game's present, only once the module is loaded.
     const std::string patch = Patch();
     CHECK(patch.find("+    hos_coop_present();") != std::string::npos);
     CHECK(patch.find("+    if (__atomic_load_n(&state, __ATOMIC_ACQUIRE) == 2) coop_frame(NULL, HOS_COOP_SITE_PRESENT);") !=
           std::string::npos);
+}
+
+TEST_CASE("hookshot: crash-age-0130 row 377: a module-lifetime thread destroyed still joinable is let go of, not std::terminate") {
+    // Longshot ends the game with ExitProcess (the window closed): the CRT atexit list (hos_coop_stop) never runs, the
+    // other threads end, our DLL unloads and its globals are destroyed with their std::thread still joinable.
+    auto go = std::make_shared<std::atomic<bool>>(false);
+    auto done = std::make_shared<std::atomic<bool>>(false);
+    {
+        CoopExitThread::Thread t;
+        CHECK_FALSE(t.joinable());
+        t = std::thread([go, done] {
+            while (!go->load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            done->store(true);
+        });
+        CHECK(t.joinable());
+    }   // (a plain std::thread here calls std::terminate: the 0xC0000409 of the WER dumps)
+    go->store(true);
+    for (int i = 0; i < 2000 && !done->load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    CHECK(done->load());   // the thread was let go of and ran on
+    {
+        CoopExitThread::Thread joined([] {});
+        joined.join();     // a joined one is destroyed as before
+    }
+    // Every module-lifetime std::thread global is one (look worker: the dumps' g_worker; mods hasher; play-test bridge;
+    // room list), and Longshot's window close is still ExitProcess (else this would not be needed).
+    const std::pair<const char*, const char*> globals[] = {
+        {"coop_look_live.cpp", "CoopExitThread::Thread g_worker;"},
+        {"coop_mods_runtime.cpp", "CoopExitThread::Thread g_hasher;"},
+        {"coop_playtest.cpp", "CoopExitThread::Thread g_thread;"},
+        {"coop_room_list.cpp", "CoopExitThread::Thread g_thread;"},
+    };
+    for (const auto& [file, decl] : globals) {
+        const std::string src = ReadFile(kRepo / "hookshot" / "src" / file);
+        INFO(file);
+        CHECK(src.find(decl) != std::string::npos);
+        CHECK(src.find("\nstd::thread g_") == std::string::npos);
+    }
 }
 
 TEST_CASE("hookshot: co-op draws over the picture through Hookshot's ImGui (chat lines, name tags)") {
@@ -397,10 +523,17 @@ TEST_CASE("hookshot: co-op draws over the picture through Hookshot's ImGui (chat
     CHECK(module.find("COOP_HOOKSHOT_EXPORT void hos_coop_draw(const HosCoopDraw* d)") != std::string::npos);
     // The game look: the renderer prefers hos_coop_draw2 and hands it the font and picture calls; the module has it.
     CHECK(vk.find("\"hos_coop_draw2\"") != std::string::npos);
-    CHECK(vk.find("font_load, use_font, image, draw_image}") != std::string::npos);
+    CHECK(vk.find("font_load, use_font,") != std::string::npos);
     CHECK(vk.find("AddFontFromFileTTF") != std::string::npos);
     CHECK(vk.find("ImGui::RegisterUserTexture(t)") != std::string::npos);
     CHECK(module.find("COOP_HOOKSHOT_EXPORT void hos_coop_draw2(const HosCoopDraw* d)") != std::string::npos);
+    // Pictures turned natively (the maps' player arrows at any angle): hos_coop_draw3 first, its table with
+    // draw_image_turned (ImGui's AddImageQuad); the module has it and keeps hos_coop_draw2 for an older Hookshot.
+    CHECK(vk.find("\"hos_coop_draw3\"") != std::string::npos);
+    CHECK(vk.find("image, draw_image, draw_image_turned}") != std::string::npos);
+    CHECK(vk.find("if (const auto d3 = draw3_fn.load(std::memory_order_acquire)) d3(&c);") != std::string::npos);
+    CHECK(vk.find("AddImageQuad") != std::string::npos);
+    CHECK(module.find("COOP_HOOKSHOT_EXPORT void hos_coop_draw3(const HosCoopDraw* d)") != std::string::npos);
 }
 
 TEST_CASE("hookshot: the chat box gets Hookshot's keys first, and the game none while it types") {
@@ -664,6 +797,77 @@ TEST_CASE("hookshot: a module tab may draw a picture beside its page (patch 0019
     CHECK(module.find("COOP_HOOKSHOT_EXPORT int hos_coop_view(double eye[3], double target[3])") != std::string::npos);
 }
 
+TEST_CASE("hookshot: the module may turn the player camera's yaw and pitch (patch 0040, hos_coop_turn.h)") {
+    const std::string patch = ReadFile(kRepo / "hookshot" / "patches" / "0040-coop-camera-angles.patch");
+    REQUIRE_FALSE(patch.empty());
+    // hookshot/src's header is 0040's with 0043's added lines (the wake's state -1).
+    CHECK(WithoutAddedLines(ReadFile(kRepo / "hookshot" / "src" / "hos_coop_turn.h"),
+                            ReadFile(kRepo / "hookshot" / "patches" / "0043-coop-camera-wake.patch"),
+                            "host/hos_coop_turn.h") == NewFile(patch, "host/hos_coop_turn.h"));
+    // The bridge looks for the optional export; the camera hook asks it first, whatever the Mouse camera row, and
+    // writes the angles only in states 3 and 4, the pitch within the camera's limits.
+    CHECK(patch.find("GetProcAddress(m, \"hos_coop_turn\")") != std::string::npos);
+    CHECK(patch.find("+    if (looks_like_camera(cam) && coop_turns(cam)) {") != std::string::npos);
+    CHECK(patch.find("+    if ((state != STATE_FOLLOWS && state != STATE_PLAYER) || !isfinite(yaw) || !isfinite(pitch)) return 0;") !=
+          std::string::npos);
+    CHECK(patch.find("+    if (pitch < lo) pitch = lo;") != std::string::npos);
+    // Host files only: no lift, no game code, no new hook in the game (hos_mouse_camera is already called).
+    for (std::size_t at = patch.find("diff --git a/"); at != std::string::npos; at = patch.find("diff --git a/", at + 1)) {
+        bool allowed = false;
+        for (const std::string prefix : {"diff --git a/host/coop_bridge.c ", "diff --git a/host/mouse_native.c ",
+                                         "diff --git a/host/hos_coop_turn.h "}) {
+            allowed = allowed || patch.compare(at, prefix.size(), prefix) == 0;
+        }
+        CHECK(allowed);
+    }
+    const std::string module = ReadFile(kRepo / "hookshot" / "src" / "coop_hookshot.cpp");
+    CHECK(module.find("COOP_HOOKSHOT_EXPORT int hos_coop_turn(float* yaw, float* pitch, int state)") !=
+          std::string::npos);
+    // Asked with co-op off too, so a camera still turned is put back (review of fd5949c1).
+    CHECK(module.find("return CoopLookView::Turn(yaw, pitch, state, g_on) ? 1 : 0;") != std::string::npos);
+    const std::string live = ReadFile(kRepo / "hookshot" / "src" / "coop_look_live.cpp");
+    CHECK(live.find("g_steer.Command({*yaw, *pitch}, state, coop_on && g_orbit.Asked(NowMs()))") != std::string::npos);
+}
+
+TEST_CASE("hookshot: the camera wake (patch 0043) asks the module with state -1 and clears only the skip bit") {
+    const std::string patch = ReadFile(kRepo / "hookshot" / "patches" / "0043-coop-camera-wake.patch");
+    REQUIRE_FALSE(patch.empty());
+    CHECK(patch.find("+    if (__atomic_load_n(&state, __ATOMIC_ACQUIRE) == 2 && coop_turn_fn) hos_coop_camera_wake();") !=
+          std::string::npos);
+    CHECK(patch.find("+    if (hos_coop_turn_filter(NULL, NULL, -1) != 1) return;") != std::string::npos);
+    CHECK(patch.find("+    if (*skip & NODE_SKIP_UPDATE) __atomic_fetch_and(skip, (char)~NODE_SKIP_UPDATE, __ATOMIC_SEQ_CST);") != std::string::npos);
+    CHECK(patch.find("+#define WAKE_AFTER_NS 50000000LL") != std::string::npos);
+    for (std::size_t at = patch.find("diff --git a/"); at != std::string::npos; at = patch.find("diff --git a/", at + 1)) {
+        bool allowed = false;
+        for (const std::string prefix : {"diff --git a/host/coop_bridge.c ", "diff --git a/host/mouse_native.c ",
+                                         "diff --git a/host/hos_coop_turn.h "}) {
+            allowed = allowed || patch.compare(at, prefix.size(), prefix) == 0;
+        }
+        CHECK(allowed);
+    }
+    const std::string view = ReadFile(kRepo / "hookshot" / "src" / "coop_look_view.h");
+    CHECK(view.find("return asked && want_.has_value() && phase_ != Phase::lost;") != std::string::npos);
+}
+
+TEST_CASE("hookshot: every export's guard site has a name of its own (a crash log names the right export)") {
+    const std::string module = ReadFile(kRepo / "hookshot" / "src" / "coop_hookshot.cpp");
+    REQUIRE_FALSE(module.empty());
+    const std::string key = "CoopBoundary::Site site{\"";
+    std::set<std::string> names;
+    int sites = 0;
+    for (std::size_t at = module.find(key); at != std::string::npos; at = module.find(key, at + 1)) {
+        const std::size_t from = at + key.size();
+        const std::string name = module.substr(from, module.find('"', from) - from);
+        CAPTURE(name);
+        CHECK(names.insert(name).second);
+        ++sites;
+    }
+    CHECK(sites > 10);
+    // The two camera exports: each its own.
+    CHECK(module.find("COOP_HOOKSHOT_EXPORT void hos_coop_camera(uint64_t frame, const float* block, float width, float height) {\n"
+                      "    static CoopBoundary::Site site{\"hos_coop_camera\"};") != std::string::npos);
+}
+
 namespace {
 
 // s without spaces, tabs and line ends.
@@ -845,6 +1049,83 @@ TEST_CASE("hookshot: the sound wrap (patch 0014) is one row in 0005's table, its
     CHECK(module.find("if (id == HOS_COOP_WRAP_SOUND_EMIT) {") != std::string::npos);
 }
 
+TEST_CASE("hookshot: the pane text wrap (patch 0041) is one row in 0005's table, its header hookshot/src's") {
+    const std::string patch = ReadFile(kRepo / "hookshot" / "patches" / "0041-coop-pane-text-wrap.patch");
+    CHECK(NewFile(patch, "host/hos_coop_pane_text.h") == ReadFile(kRepo / "hookshot" / "src" / "hos_coop_pane_text.h"));
+    char row[128];
+    std::snprintf(row, sizeof row, "+    (%u, 0x439520, (0xd503237f, 0xa9bd7bfd, 0xf9000bf5, 0xa9024ff4)),",
+                  HOS_COOP_WRAP_PANE_TEXT);
+    CHECK(patch.find(row) != std::string::npos);
+    // After 0024's last row (9), at the table's end.
+    CHECK(patch.find(" stp x20, x19\n+    # HOS_COOP_WRAP_PANE_TEXT") != std::string::npos);   // (after 0036's boss orders row)
+    // The id is free in the one wrap space (1-9, 16-19, 24).
+    for (const unsigned used : {HOS_COOP_WRAP_SOUND_EMIT, HOS_COOP_WRAP_GAME_OVER_SAVE, HOS_COOP_WRAP_SAVE_LOADED,
+                                HOS_COOP_WRAP_EVENT_REQUEST, HOS_COOP_WRAP_BOSS_ORDER}) {
+        CHECK(HOS_COOP_WRAP_PANE_TEXT != used);
+    }
+    CHECK(HOS_COOP_WRAP_PANE_TEXT < 64);
+    // The module copies the text only while the play-test bridge is on, and never writes for it.
+    const std::string module = ReadFile(kRepo / "hookshot" / "src" / "coop_hookshot.cpp");
+    const auto at = module.find("if (id == HOS_COOP_WRAP_PANE_TEXT) {");
+    REQUIRE(at != std::string::npos);
+    const std::string body = module.substr(at, module.find("return 0;", at) - at);
+    CHECK(body.find("phase == 0 && CoopPlaytest::On()") != std::string::npos);
+    CHECK(body.find("Write") == std::string::npos);
+}
+
+TEST_CASE("hookshot: minimap-blink-0130, patch 0068 gives the minimap's groups one move up and down, as across") {
+    // Owner, local co-op 0.13.0 (8:9 halves, patch 0047): the minimap's icons drawn at the map, then 440 px of the 2160
+    // picture above it, every other frame: up and down the icons' group took the plan's plany (bounds of the panes the
+    // game places by code), across the one move ui_ex (live_map_anchor). Now one move up and down too: down by ui_ey.
+    const std::string patch = ReadFile(kRepo / "hookshot" / "patches" / "0068-coop-minimap-move.patch");
+    CHECK(NewFile(patch, "host/hos_coop_minimap_move.h") == ReadFile(kRepo / "hookshot" / "src" / "hos_coop_minimap_move.h"));
+    CHECK(patch.find("-    const float up = pushed_y != 0.0f ? 0.0f : n->plany;\n") != std::string::npos);
+    CHECK(patch.find("+    const float up = hos_coop_minimap_up(pushed_y != 0.0f, live_map_anchor(n), ui_ey, n->plany);\n") !=
+          std::string::npos);
+    CHECK(patch.find("+#include \"hos_coop_minimap_move.h\"") != std::string::npos);
+    const float ey = 1080.0f * (1.0f / (16.0f / 27.0f) - 1.0f);   // 742.5 at 8:9 (k = (8/9) / 1.5)
+    // a minimap group: down by ey, whatever the plan said this present (0 or -ey: the old blink's two places)
+    CHECK(hos_coop_minimap_up(0, 1, ey, 0.0f) == doctest::Approx(-742.5f));
+    CHECK(hos_coop_minimap_up(0, 1, ey, -ey) == doctest::Approx(-742.5f));
+    // made from a parent already moved: moves with it, never twice
+    CHECK(hos_coop_minimap_up(1, 1, ey, 0.0f) == 0.0f);
+    // every other pane: the plan's move, as before
+    CHECK(hos_coop_minimap_up(0, 0, ey, ey) == doctest::Approx(742.5f));
+    CHECK(hos_coop_minimap_up(1, 0, ey, ey) == 0.0f);
+    // 16:9 and wider: ey 0, nothing moves up or down
+    CHECK(hos_coop_minimap_up(0, 1, 0.0f, 0.0f) == 0.0f);
+}
+
+TEST_CASE("hookshot: the pane body wraps (patch 0042) are two rows after 0041's, its header hookshot/src's") {
+    const std::string patch = ReadFile(kRepo / "hookshot" / "patches" / "0042-coop-pane-body-wrap.patch");
+    CHECK(NewFile(patch, "host/hos_coop_pane_body.h") == ReadFile(kRepo / "hookshot" / "src" / "hos_coop_pane_body.h"));
+    char row[128];
+    std::snprintf(row, sizeof row, "+    (%u, 0x76a460, (0xd503237f, 0xa9bc7bfd, 0xa9015ff8, 0xa90257f6)),",
+                  HOS_COOP_WRAP_PANE_BODY);
+    CHECK(patch.find(row) != std::string::npos);
+    std::snprintf(row, sizeof row, "+    (%u, 0x377a990, (0xd503237f, 0xa9bc7bfd, 0xf9000bf7, 0xa90257f6)),",
+                  HOS_COOP_WRAP_PANE_ALIAS);
+    CHECK(patch.find(row) != std::string::npos);
+    // After 0041's row, at the table's end.
+    CHECK(patch.find(" stp x20, x19\n+    # HOS_COOP_WRAP_PANE_BODY") != std::string::npos);
+    // The ids are free in the one wrap space (1-10, 16-19, 24, 25).
+    for (const unsigned id : {HOS_COOP_WRAP_PANE_BODY, HOS_COOP_WRAP_PANE_ALIAS}) {
+        for (const unsigned used : {HOS_COOP_WRAP_SOUND_EMIT, HOS_COOP_WRAP_GAME_OVER_SAVE, HOS_COOP_WRAP_SAVE_LOADED,
+                                    HOS_COOP_WRAP_EVENT_REQUEST, HOS_COOP_WRAP_BOSS_ORDER, HOS_COOP_WRAP_PANE_TEXT}) {
+            CHECK(id != used);
+        }
+        CHECK(id < 64);
+    }
+    CHECK(HOS_COOP_WRAP_PANE_BODY != HOS_COOP_WRAP_PANE_ALIAS);
+    // The module copies the texts only while the play-test bridge is on, and never writes for them.
+    const std::string module = ReadFile(kRepo / "hookshot" / "src" / "coop_hookshot.cpp");
+    const auto at = module.find("if (id == HOS_COOP_WRAP_PANE_BODY || id == HOS_COOP_WRAP_PANE_ALIAS) {");
+    REQUIRE(at != std::string::npos);
+    const std::string body = module.substr(at, module.find("return 0;", at) - at);
+    CHECK(body.find("phase == 0 && CoopPlaytest::On()") != std::string::npos);
+    CHECK(body.find("Write") == std::string::npos);
+}
+
 TEST_CASE("hookshot: the AI node starts (patch 0029) are one generic world event, their header hookshot/src's") {
     const std::string patch = ReadFile(kRepo / "hookshot" / "patches" / "0029-coop-node-starts.patch");
     CHECK(NewFile(patch, "host/hos_coop_nodes.h") == ReadFile(kRepo / "hookshot" / "src" / "hos_coop_nodes.h"));
@@ -907,6 +1188,13 @@ TEST_CASE("hookshot: the game's menu screens reach the module, the mouse knows a
           std::string::npos);
     CHECK(module.find("COOP_HOOKSHOT_EXPORT int hos_coop_game_pause_page(void) noexcept {") != std::string::npos);
     CHECK(module.find("return g_on ? CoopPauseTab::MousePage() : -2;") != std::string::npos);   // (off: no page)
+    // The menu mouse held off while co-op presses the game's buttons for the player (coop_auto_press.h): the menu's
+    // mouse frame asks after taking its sample (the hunk's context: its !got return), so the sample is dropped (no hover moves the focus, no click later).
+    CHECK(patch.find("+    coop_menu_mouse_held = (int (*)(void))(void *)GetProcAddress(m, \"hos_coop_menu_mouse_held\");") !=
+          std::string::npos);
+    CHECK(patch.find("+    if (hos_coop_menu_mouse_held_now()) {") != std::string::npos);
+    CHECK(module.find("COOP_HOOKSHOT_EXPORT int hos_coop_menu_mouse_held(void) noexcept {") != std::string::npos);
+    CHECK(module.find("return g_on && CoopTitle::MenuMouseHeld() ? 1 : 0;") != std::string::npos);
 }
 
 TEST_CASE("hookshot: the save-load wraps (patch 0024) are four rows in 0005's table, their header hookshot/src's") {
@@ -989,6 +1277,370 @@ TEST_CASE("hookshot: the boss orders wrap (patch 0036) is one row in 0005's tabl
     CHECK(module.find("t.OnReceive(x[0], actor, type, payload, t_own_call)") != std::string::npos);
     CHECK(module.find("WrapIn(HOS_COOP_WRAP_BOSS_ORDER) && Env(\"LICHII_COOP_BOSS_ORDERS\") != \"0\"") !=
           std::string::npos);
+}
+
+TEST_CASE("hookshot: the crawl's room check (patch 0046, 0.13.0 downed-move) is one row after 0045's, answered only for our downed Link") {
+    const std::string patch = ReadFile(kRepo / "hookshot" / "patches" / "0046-coop-crawl-room.patch");
+    CHECK(NewFile(patch, "host/hos_coop_crawl.h") == ReadFile(kRepo / "hookshot" / "src" / "hos_coop_crawl.h"));
+    // The row, with the function's first words (read from the game's main: pacibsp; stp x29, x30, [sp, #-0x30]!;
+    // str x28; stp x20, x19; mov x29, sp; sub sp, sp, #0xec0), right after 0045's last row.
+    CHECK(patch.find("+    (31, 0x301ac50, (0xd503237f, 0xa9bd7bfd, 0xf9000bfc, 0xa9024ff4, 0x910003fd, 0xd13b03ff)),") !=
+          std::string::npos);
+    CHECK(patch.find("     (30, 0x2eb26b0,") != std::string::npos);
+    CHECK(HOS_COOP_WRAP_CRAWL_ROOM == 31);  // free in the one wrap space (0045: 28-30) and in the hello's 64 bits
+    const std::string module = ReadFile(kRepo / "hookshot" / "src" / "coop_hookshot.cpp");
+    // Phase 0 only; "no room" (x0 = 0, the game's function skipped) only when the dbno body says so; else the game's.
+    const std::size_t from = module.find("if (id == HOS_COOP_WRAP_CRAWL_ROOM && phase == 0) {");
+    REQUIRE(from != std::string::npos);
+    // (it sits before 0049's pose-play branch, which sits before the shooter branch: the shooter test reads that
+    // branch up to the action verb's)
+    const std::size_t to = module.find("if ((id == HOS_COOP_WRAP_POSE_PLAY || id == HOS_COOP_WRAP_POSE_PLAY_2) && phase == 0) {", from);
+    REQUIRE(to != std::string::npos);
+    const std::string branch = module.substr(from, to - from);
+    CHECK(branch.find("if (CoopDbno::Body::TheCrawl().NoRoom(x[0])) {") != std::string::npos);
+    CHECK(branch.find("x[0] = 0;") != std::string::npos);
+    CHECK(branch.find("Write(") == std::string::npos);  // no guest memory written
+}
+
+TEST_CASE("hookshot: the game's AS play request (patch 0049, 0.13.0 downed-move root fix) is one row after 0046's, skipped only on our held Link's slot 0") {
+    const std::string patch = ReadFile(kRepo / "hookshot" / "patches" / "0049-coop-pose-play.patch");
+    CHECK(NewFile(patch, "host/hos_coop_pose_play.h") == ReadFile(kRepo / "hookshot" / "src" / "hos_coop_pose_play.h"));
+    // The row, with the function's first words (read from the game's main, main+0x2022a0: pacibsp; sub sp, sp, #0x80;
+    // stp x29, x30, [sp, #0x40]; str x23, [sp, #0x50]; stp x22, x21, [sp, #0x60]; stp x20, x19, [sp, #0x70]), right
+    // after 0046's row. The same function the puppets play through (CoopPuppet::addr::kPlayAs).
+    CHECK(patch.find("+    (32, 0x2022a0, (0xd503237f, 0xd10203ff, 0xa9047bfd, 0xf9002bf7, 0xa90657f6, 0xa9074ff4)),") !=
+          std::string::npos);
+    CHECK(patch.find("     (31, 0x301ac50,") != std::string::npos);
+    CHECK(CoopPuppet::addr::kPlayAs == 0x2022a0);
+    CHECK(HOS_COOP_WRAP_POSE_PLAY == 32);  // the next id after 0046's 31; in the hello's 64 bits
+    const std::string module = ReadFile(kRepo / "hookshot" / "src" / "coop_hookshot.cpp");
+    const std::size_t from = module.find("if ((id == HOS_COOP_WRAP_POSE_PLAY || id == HOS_COOP_WRAP_POSE_PLAY_2) && phase == 0) {");
+    REQUIRE(from != std::string::npos);
+    const std::size_t to = module.find("if (id == HOS_COOP_WRAP_SHOOTER_PREPARE ||", from);
+    REQUIRE(to != std::string::npos);
+    const std::string branch = module.substr(from, to - from);
+    // Every other actor: one read and the game's play (the held actor first, before any name read).
+    CHECK(branch.find("HeldActor()") < branch.find("x[0] + 8"));
+    CHECK(branch.find("slot != 0") != std::string::npos);
+    CHECK(branch.find("TheCrawl().SkipPlay(actor, slot, std::string_view(name))") != std::string::npos);
+    // lift-anim-0131: our carried Link held in the carried pose, the same skip (coop_carried_pose.h).
+    CHECK(branch.find("CoopCarriedPose::TheBody().HeldActor()") < branch.find("x[0] + 8"));
+    CHECK(branch.find("CoopCarriedPose::TheBody().SkipPlay(actor, slot, std::string_view(name))") != std::string::npos);
+    CHECK(branch.find("CoopCarriedPose::TheCarriers().Any()") < branch.find("x[0] + 8"));  // order 2: third-game carriers
+    CHECK(branch.find("CoopCarriedPose::TheCarriers().SkipPlay(actor, slot, std::string_view(name),") != std::string::npos);
+    CHECK(branch.find("x[0] = 1;") != std::string::npos);  // the request's own "already playing" answer
+    CHECK(branch.find("Write(") == std::string::npos);     // no guest memory written
+    CHECK(module.find("WrapIn(HOS_COOP_WRAP_POSE_PLAY)") != std::string::npos);  // the hello's log line
+}
+
+TEST_CASE("hookshot: the game's other AS play request (patch 0057, row 44) is one row after 0056's, skipped as 0049's on our held Link's slot 0") {
+    const std::string patch = ReadFile(kRepo / "hookshot" / "patches" / "0057-coop-pose-play2.patch");
+    CHECK(NewFile(patch, "host/hos_coop_pose_play2.h") == ReadFile(kRepo / "hookshot" / "src" / "hos_coop_pose_play2.h"));
+    // The row, with the function's first words (read from the game's main, main+0xace1b0: pacibsp; sub sp, sp, #0x80;
+    // stp x29, x30, [sp, #0x40]; stp x24, x23, [sp, #0x50]; stp x22, x21, [sp, #0x60]; stp x20, x19, [sp, #0x70]),
+    // right after 0056's row.
+    CHECK(patch.find("+    (38, 0xace1b0, (0xd503237f, 0xd10203ff, 0xa9047bfd, 0xa9055ff8, 0xa90657f6, 0xa9074ff4)),") !=
+          std::string::npos);
+    CHECK(patch.find("     (37, 0x9352f0,") != std::string::npos);
+    CHECK(HOS_COOP_WRAP_POSE_PLAY_2 == 38);  // the next id after 0056's 37; in the hello's 64 bits
+    const std::string module = ReadFile(kRepo / "hookshot" / "src" / "coop_hookshot.cpp");
+    // The same branch as 0049's (the same request, the same "already playing" answer): one handler for both ids.
+    CHECK(module.find("if ((id == HOS_COOP_WRAP_POSE_PLAY || id == HOS_COOP_WRAP_POSE_PLAY_2) && phase == 0) {") !=
+          std::string::npos);
+    const std::size_t first = module.find("id == HOS_COOP_WRAP_POSE_PLAY_2");
+    REQUIRE(first != std::string::npos);
+    CHECK(module.find("id == HOS_COOP_WRAP_POSE_PLAY_2", first + 1) == std::string::npos);  // (no second branch)
+    CHECK(module.find("WrapIn(HOS_COOP_WRAP_POSE_PLAY_2)") != std::string::npos);  // the hello's log line
+}
+
+TEST_CASE("hookshot: the game's equip from the save (patch 0058, gear-refused-0130) is one row after 0057's, skipped only for the actors we dress") {
+    const std::string patch = ReadFile(kRepo / "hookshot" / "patches" / "0058-coop-equip-skip.patch");
+    CHECK(NewFile(patch, "host/hos_coop_equip_skip.h") == ReadFile(kRepo / "hookshot" / "src" / "hos_coop_equip_skip.h"));
+    // The row, with the function's first words (read from the game's main, main+0x2df6c80: pacibsp; sub sp, sp,
+    // #0x140; stp x29, x30, [sp, #0xe0]; stp x28, x27, [sp, #0xf0]; stp x26, x25, [sp, #0x100]; stp x24, x23,
+    // [sp, #0x110]), right after 0057's row: a game build with other words leaves it unwrapped.
+    CHECK(patch.find("+    (39, 0x2df6c80, (0xd503237f, 0xd10503ff, 0xa90e7bfd, 0xa90f6ffc, 0xa91067fa, 0xa9115ff8)),") !=
+          std::string::npos);
+    CHECK(patch.find("     (38, 0xace1b0,") != std::string::npos);
+    CHECK(HOS_COOP_WRAP_EQUIP_SKIP == 39);  // the next id after 0057's 38; in the hello's 64 bits
+    const std::string module = ReadFile(kRepo / "hookshot" / "src" / "coop_hookshot.cpp");
+    const std::size_t from = module.find("if (id == HOS_COOP_WRAP_EQUIP_SKIP && phase == 0) {");
+    REQUIRE(from != std::string::npos);
+    const std::size_t to = module.find("if ((id == HOS_COOP_WRAP_POSE_PLAY", from);
+    REQUIRE(to != std::string::npos);
+    const std::string branch = module.substr(from, to - from);
+    // One read (the EquipmentUser's actor, +0x18) and the Director's published actors; no name compare, no write.
+    CHECK(branch.find("x[0] + 0x18") != std::string::npos);
+    CHECK(branch.find("TheDirector().DressedByUs(actor)") != std::string::npos);
+    CHECK(branch.find("return 0;") < branch.find("return 1;"));  // (everything else runs the game's equip)
+    CHECK(branch.find("Write(") == std::string::npos);
+    CHECK(branch.find("find(\"") == std::string::npos);
+    CHECK(module.find("WrapIn(HOS_COOP_WRAP_EQUIP_SKIP)") != std::string::npos);  // the hello's log line
+}
+
+TEST_CASE("hookshot: the camera switcher (patch 0064, cam-shake-0131) is one row after 0059's, the Crawl bit is set there, on the game's thread") {
+    const std::string patch = ReadFile(kRepo / "hookshot" / "patches" / "0064-coop-crawl-camera.patch");
+    CHECK(NewFile(patch, "host/hos_coop_crawl_camera.h") == ReadFile(kRepo / "hookshot" / "src" / "hos_coop_crawl_camera.h"));
+    // main+0x27bf960's first words, from dump/main.plain (text at file offset 0x100): pacibsp; sub sp, sp, #0x1a0;
+    // stp d13, d12, [sp, #0x110]; stp d11, d10, [sp, #0x120]; stp d9, d8, [sp, #0x130]; stp x29, x30, [sp, #0x140].
+    CHECK(patch.find("+    (41, 0x27bf960, (0xd503237f, 0xd10683ff, 0x6d1133ed, 0x6d122beb, 0x6d1323e9, 0xa9147bfd)),") !=
+          std::string::npos);
+    CHECK(patch.find("     (40, 0x2028f0,") != std::string::npos);
+    CHECK(HOS_COOP_WRAP_CRAWL_CAMERA == 41);  // the next id after 0059's 40; in the hello's 64 bits
+    const std::string module = ReadFile(kRepo / "hookshot" / "src" / "coop_hookshot.cpp");
+    const std::size_t from = module.find("if (id == HOS_COOP_WRAP_CRAWL_CAMERA && phase == 0) {");
+    REQUIRE(from != std::string::npos);
+    const std::size_t to = NextWrapBranch(module, from);
+    REQUIRE(to != std::string::npos);
+    const std::string branch = module.substr(from, to - from);
+    CHECK(branch.find("SwitcherCamera(guest, x[0])") != std::string::npos);
+    CHECK(branch.find("return 1") == std::string::npos);  // the game's switcher always runs
+    CHECK(module.find("SetCameraWrapped(WrapIn(HOS_COOP_WRAP_CRAWL_CAMERA))") != std::string::npos);
+    // The present thread no longer writes the bit: CrawlCamera only publishes the word (no Fetch32 / Write in it).
+    const std::string body = ReadFile(kRepo / "lichii" / "hook" / "coop_dbno_body.cpp");
+    const std::size_t a = body.find("void Crawl::CrawlCamera(");
+    const std::size_t b = body.find("bool Crawl::SwitcherCamera(");
+    REQUIRE(a != std::string::npos);
+    REQUIRE(b != std::string::npos);
+    const std::string crawl_camera = body.substr(a, b - a);
+    CHECK(crawl_camera.find("Fetch32(") == std::string::npos);
+    CHECK(crawl_camera.find("Write(") == std::string::npos);
+}
+
+TEST_CASE("hookshot: the per-player hook finds Link by his components, not slot 100's fixed offset (patch 0065, puppet-split-423-2)") {
+    // Our pack's LiftableRef on Link (row 419) puts his Liftable (0x280 bytes) right after his Life component (0x1d20),
+    // so slot 100 (components +800) lies at +0x1fd0 of the block, not the shipped +0x1d50 (lane-2 probe 12-02:
+    // Life 0x1050147468, Liftable 0x1050149188, slot 100 0x1050149438); hos_oot_lift_player returned for our Link every
+    // frame (no bridge teleport, map None, no 'cheats: inventory probe').
+    const std::string patch = ReadFile(kRepo / "hookshot" / "patches" / "0065-coop-lift-link.patch");
+    CHECK(patch.find("+    if (!oot_lift_is_link(c, actor, components)) return;") != std::string::npos);
+    CHECK(patch.find("-        !hos_oot_is_player(c, movement - 0x1d50)) return;") != std::string::npos);
+    // The component slots (Life, then Player) come first; the shipped fixed offset only last.
+    const std::size_t slots = patch.find("+    const uint64_t slots[] = {0x2b8, 0x358};");
+    const std::size_t shipped = patch.find("+           hos_oot_is_player(c, movement - 0x1d50);");
+    REQUIRE(shipped != std::string::npos);
+    REQUIRE(slots != std::string::npos);
+    CHECK(slots < shipped);
+    CHECK(patch.find("+        if (!block || !hos_oot_is_player(c, block)) continue;") != std::string::npos);
+    // The slots are the module's own (the native-player probe's Life and Player parts).
+    const std::string native = ReadFile(kRepo / "lichii" / "hook" / "coop_native_player.h");
+    CHECK(native.find("kPartLife = 0x2b8;") != std::string::npos);
+    CHECK(native.find("kPartPlayer = 0x358;") != std::string::npos);
+}
+
+TEST_CASE("hookshot: the game's AS slot play (patch 0059, row 44) is one row after 0051's, skipped on our held Link's controller, slot 0") {
+    const std::string patch = ReadFile(kRepo / "hookshot" / "patches" / "0059-coop-pose-slot.patch");
+    CHECK(NewFile(patch, "host/hos_coop_pose_slot.h") == ReadFile(kRepo / "hookshot" / "src" / "hos_coop_pose_slot.h"));
+    // The row, with the function's first words (read from the game's main, main+0x2028f0: pacibsp; sub sp, sp, #0xb0;
+    // stp d9, d8, [sp, #0x50]; stp x29, x30, [sp, #0x60]; stp x26, x25, [sp, #0x70]; stp x24, x23, [sp, #0x80]), right
+    // after 0051's row (mid-table: a later patch's row at the table's end does not move its context).
+    CHECK(patch.find("+    (40, 0x2028f0, (0xd503237f, 0xd102c3ff, 0x6d0523e9, 0xa9067bfd, 0xa90767fa, 0xa9085ff8)),") !=
+          std::string::npos);
+    CHECK(patch.find("     (33, 0x206d80,") != std::string::npos);
+    CHECK(HOS_COOP_WRAP_POSE_SLOT == 40);  // after 0058's 39; in the hello's 64 bits
+    const std::string module = ReadFile(kRepo / "hookshot" / "src" / "coop_hookshot.cpp");
+    const std::size_t from = module.find("if (id == HOS_COOP_WRAP_POSE_SLOT && phase == 0) {");
+    REQUIRE(from != std::string::npos);
+    const std::size_t to = module.find("if (id == HOS_COOP_WRAP_SHOOTER_PREPARE", from);
+    REQUIRE(to != std::string::npos);
+    const std::string branch = module.substr(from, to - from);
+    // Keyed by the controller (x0), slot w2; the name through x1's char*; the module's own SkipSlotPlay answers.
+    CHECK(branch.find("TheCrawl().HeldController()") != std::string::npos);
+    CHECK(branch.find("x[0] != held") != std::string::npos);
+    CHECK(branch.find("x[2] & 0xffffffffu") != std::string::npos);
+    CHECK(branch.find("CoopRuntime::Read(x[1], &text, sizeof text)") != std::string::npos);
+    CHECK(branch.find("TheCrawl().SkipSlotPlay(x[0], slot, std::string_view(name))") != std::string::npos);
+    CHECK(branch.find("CoopCarriedPose::TheBody().HeldController()") != std::string::npos);  // lift-anim-0131
+    CHECK(branch.find("CoopCarriedPose::TheBody().SkipSlotPlay(x[0], slot, std::string_view(name))") != std::string::npos);
+    CHECK(branch.find("CoopCarriedPose::TheCarriers().SkipSlotPlay(x[0], slot, std::string_view(name),") != std::string::npos);
+    CHECK(module.find("id == HOS_COOP_WRAP_POSE_SLOT", to) == std::string::npos);  // (no second branch after it)
+    CHECK(module.find("WrapIn(HOS_COOP_WRAP_POSE_SLOT)") != std::string::npos);  // the hello's log line
+}
+
+TEST_CASE("hookshot: the game's attention pick (patch 0051, row 337 root fix) is one row after 0049's, answered only for our downed child's receiver") {
+    const std::string patch = ReadFile(kRepo / "hookshot" / "patches" / "0051-coop-attention-pick.patch");
+    CHECK(NewFile(patch, "host/hos_coop_attention_pick.h") ==
+          ReadFile(kRepo / "hookshot" / "src" / "hos_coop_attention_pick.h"));
+    // The row, with the function's first words (read from the game's main, main+0x206d80 = dump/main.plain file
+    // offset +0x100: pacibsp; sub sp, sp, #0x80; stp x29, x30, [sp, #0x20]; stp x28, x27, [sp, #0x30]; stp x26, x25,
+    // [sp, #0x40]; stp x24, x23, [sp, #0x50]), right after 0049's row.
+    CHECK(patch.find("+    (33, 0x206d80, (0xd503237f, 0xd10203ff, 0xa9027bfd, 0xa9036ffc, 0xa90467fa, 0xa9055ff8)),") !=
+          std::string::npos);
+    CHECK(patch.find("     (32, 0x2022a0,") != std::string::npos);
+    CHECK(HOS_COOP_WRAP_ATTENTION_PICK == 33);  // the next id after 0049's 32; in the hello's 64 bits
+    const std::string module = ReadFile(kRepo / "hookshot" / "src" / "coop_hookshot.cpp");
+    const std::size_t from = module.find("if (id == HOS_COOP_WRAP_ATTENTION_PICK && phase == 0) {");
+    REQUIRE(from != std::string::npos);
+    const std::size_t to = NextWrapBranch(module, from);  // (the next wrap's branch: only this one is read)
+    REQUIRE(to != std::string::npos);
+    const std::string branch = module.substr(from, to - from);
+    // Every other receiver: one compare and the game's pick (before any read).
+    CHECK(branch.find("PickReceiver()") < branch.find("PickCrawl("));
+    CHECK(branch.find("x[0] = *entry;") != std::string::npos);
+    CHECK(branch.find("Write(") == std::string::npos);  // no guest memory written
+    CHECK(module.find("WrapIn(HOS_COOP_WRAP_ATTENTION_PICK)") != std::string::npos);  // the hello's log line
+}
+
+TEST_CASE("hookshot: Navi's halo (patch 0054, row 316) is one row after 0052's, tinting only Navi users at phase 0") {
+    const std::string patch = ReadFile(kRepo / "hookshot" / "patches" / "0054-coop-navi-glow.patch");
+    CHECK(NewFile(patch, "host/hos_coop_navi_glow.h") == ReadFile(kRepo / "hookshot" / "src" / "hos_coop_navi_glow.h"));
+    // The row, with the function's first words (read from the game's main at main+0x105f60: pacibsp; sub sp, sp,
+    // #0x50; stp x29, x30, [sp, #0x10]; stp x24, x23, [sp, #0x20]; stp x22, x21, [sp, #0x30]; stp x20, x19,
+    // [sp, #0x40]), right after 0052's row.
+    CHECK(patch.find("+    (35, 0x105f60, (0xd503237f, 0xd10143ff, 0xa9017bfd, 0xa9025ff8, 0xa90357f6, 0xa9044ff4)),") !=
+          std::string::npos);
+    CHECK(patch.find("     (34, 0xc5aa20,") != std::string::npos);
+    CHECK(HOS_COOP_WRAP_NAVI_GLOW == 35);  // the next id after 0052's 34; in the hello's 64 bits
+    const std::string module = ReadFile(kRepo / "hookshot" / "src" / "coop_hookshot.cpp");
+    const std::size_t from = module.find("if (id == HOS_COOP_WRAP_NAVI_GLOW) {");
+    REQUIRE(from != std::string::npos);
+    const std::size_t to = module.find("return 0;", from);
+    REQUIRE(to != std::string::npos);
+    const std::string branch = module.substr(from, to - from);
+    // Phase 0 only, through the one table (coop_navi_glow.h Apply: only a listed Navi user, never a game colour);
+    // the game's function always runs.
+    CHECK(branch.find("if (phase == 0) {") != std::string::npos);
+    CHECK(branch.find("CoopNaviGlow::Apply(") != std::string::npos);
+    CHECK(branch.find("return 1") == std::string::npos);
+    // The table is filled every frame, on unless LICHII_COOP_NAVI_GLOW=0, and empty without the wrap.
+    CHECK(module.find("NaviGlowFrame();") != std::string::npos);
+    CHECK(module.find("!WrapIn(HOS_COOP_WRAP_NAVI_GLOW)") != std::string::npos);
+    CHECK(module.find("Env(\"LICHII_COOP_NAVI_GLOW\") == \"0\"") != std::string::npos);
+}
+
+TEST_CASE("hookshot: the crawl's move step (patch 0055, rows 44 + 337) is one row after 0054's, turning only our downed child's crawl axis") {
+    const std::string patch = ReadFile(kRepo / "hookshot" / "patches" / "0055-coop-crawl-turn.patch");
+    CHECK(NewFile(patch, "host/hos_coop_crawl_turn.h") == ReadFile(kRepo / "hookshot" / "src" / "hos_coop_crawl_turn.h"));
+    // The row, with the function's first words (read from the game's main at main+0x27d3640 with
+    // tools/game_scan/nso.py Main.load('dump/main.plain'), the reader that gives 0054's row: pacibsp; sub sp, sp,
+    // #0x60; str d8, [sp, #0x30]; stp x29, x30, [sp, #0x38]; str x21, [sp, #0x48]; stp x20, x19, [sp, #0x50]),
+    // right after 0054's row.
+    CHECK(patch.find("+    (36, 0x27d3640, (0xd503237f, 0xd10183ff, 0xfd001be8, 0xa903fbfd, 0xf90027f5, 0xa9054ff4)),") !=
+          std::string::npos);
+    CHECK(patch.find("     (35, 0x105f60,") != std::string::npos);
+    CHECK(HOS_COOP_WRAP_CRAWL_TURN == 36);  // the next id after 0054's 35; in the hello's 64 bits
+    const std::string module = ReadFile(kRepo / "hookshot" / "src" / "coop_hookshot.cpp");
+    const std::size_t from = module.find("if (id == HOS_COOP_WRAP_CRAWL_TURN && phase == 0) {");
+    REQUIRE(from != std::string::npos);
+    const std::size_t to = NextWrapBranch(module, from);  // (the next wrap's branch: only this one is read)
+    REQUIRE(to != std::string::npos);
+    const std::string branch = module.substr(from, to - from);
+    // Every other crawl: one compare and the game's step (before any read); only the axis is written, and the
+    // game's step always runs.
+    CHECK(branch.find("TurnActor()") < branch.find("Read("));
+    CHECK(branch.find("TurnAxis(") != std::string::npos);
+    CHECK(branch.find("Write(x[0] + 0x6c,") != std::string::npos);
+    CHECK(branch.find("return 1") == std::string::npos);
+    CHECK(module.find("WrapIn(HOS_COOP_WRAP_CRAWL_TURN)") != std::string::npos);  // the hello's log line
+}
+
+TEST_CASE("hookshot: the game's mover (patch 0056, rows 44 + 337) is one row after 0055's, skipping only the game's own writes for our steered Link") {
+    const std::string patch = ReadFile(kRepo / "hookshot" / "patches" / "0056-coop-steer-move.patch");
+    CHECK(NewFile(patch, "host/hos_coop_steer_move.h") == ReadFile(kRepo / "hookshot" / "src" / "hos_coop_steer_move.h"));
+    // The row, with the function's first words (read from the game's main at main+0x9352f0 with
+    // tools/game_scan/nso.py Main.load('dump/main.plain'), the reader that gives 0055's row: pacibsp; sub sp, sp,
+    // #0x30; stp x29, x30, [sp, #0x20]; add x29, sp, #0x20; ldrb w8, [x0, #0xe51]; ldp s3, s2, [x1]: no PC-relative
+    // word), right after 0055's row (its added lines are the hunk's context).
+    CHECK(patch.find("+    (37, 0x9352f0, (0xd503237f, 0xd100c3ff, 0xa9027bfd, 0x910083fd, 0x39794408, 0x2d400823)),") !=
+          std::string::npos);
+    CHECK(patch.find("     (36, 0x27d3640,") != std::string::npos);
+    CHECK(HOS_COOP_WRAP_STEER_MOVE == 37);  // the next id after 0055's 36; in the hello's 64 bits
+    // The module's own calls are the game's (the dbno body's addresses).
+    CHECK(CoopDbno::Body::addr::kMoverSet == 0x9352f0);
+    CHECK(CoopDbno::Body::addr::kMoveTurn == 0x2e78250);
+    const std::string module = ReadFile(kRepo / "hookshot" / "src" / "coop_hookshot.cpp");
+    const std::size_t from = module.find("if (id == HOS_COOP_WRAP_STEER_MOVE && phase == 0) {");
+    REQUIRE(from != std::string::npos);
+    const std::size_t to = NextWrapBranch(module, from);  // (the next wrap's branch: only this one is read)
+    REQUIRE(to != std::string::npos);
+    const std::string branch = module.substr(from, to - from);
+    // Every other mover: one compare and the game's function (before the clock); nothing is read or written.
+    CHECK(branch.find("SteerWork()") < branch.find("steady_clock"));
+    CHECK(branch.find("x[0] != ours") < branch.find("steady_clock"));
+    CHECK(branch.find("SkipMove(x[0], x[1], now_us) ? 1 : 0") != std::string::npos);
+    CHECK(branch.find("Read(") == std::string::npos);
+    CHECK(branch.find("Write(") == std::string::npos);
+    // The hello tells the dbno body whether it may steer, and logs it.
+    CHECK(module.find("SetSteerWrapped(WrapIn(HOS_COOP_WRAP_STEER_MOVE))") != std::string::npos);
+    CHECK(module.find("patch 0056") != std::string::npos);
+}
+
+TEST_CASE("hookshot: the shooter wraps (patch 0045, row 286's probe) are three rows at the table's end, the probe reads only, rows 222/286's table answers a copy's own call") {
+    const std::string patch = ReadFile(kRepo / "hookshot" / "patches" / "0045-coop-shooter-wraps.patch");
+    CHECK(NewFile(patch, "host/hos_coop_boss_shooter.h") ==
+          ReadFile(kRepo / "hookshot" / "src" / "hos_coop_boss_shooter.h"));
+    const auto row = [&](std::uint32_t id, std::uint64_t at) {
+        char text[64];
+        std::snprintf(text, sizeof text, "+    (%u, 0x%llx, (0x", id, static_cast<unsigned long long>(at));
+        CHECK_MESSAGE(patch.find(text) != std::string::npos, text);
+    };
+    row(HOS_COOP_WRAP_SHOOTER_PREPARE, CoopShooterProbe::addr::kPrepare);
+    row(HOS_COOP_WRAP_SHOOTER_SHOOT, CoopShooterProbe::addr::kShoot);
+    row(HOS_COOP_WRAP_SHOOTER_SLEEP, CoopShooterProbe::addr::kSleep);
+    // Free in the one wrap space (0042: 26-27, 0044 on another branch: 11), and in the hello's 64 bits.
+    CHECK(HOS_COOP_WRAP_SHOOTER_PREPARE == 28);
+    CHECK(HOS_COOP_WRAP_SHOOTER_SLEEP < 64);
+    CHECK(patch.find("     (27, 0x377a990,") != std::string::npos);
+    const std::string module = ReadFile(kRepo / "hookshot" / "src" / "coop_hookshot.cpp");
+    CHECK(module.find("if (Env(\"LICHII_COOP_SHOOTER_PROBE\") != \"1\") {") != std::string::npos);
+    // The probe writes nothing. The branch answers once: rows 222/286's table skips a copy's own AI call with the
+    // game's "nothing free" (x0 only, coop_boss_shooter_table.h); no other register is written. Guest memory is
+    // written only by the table's Writer (twinrova-fix-222), checked below.
+    const std::size_t from = module.find("if (id == HOS_COOP_WRAP_SHOOTER_PREPARE ||");
+    REQUIRE(from != std::string::npos);
+    const std::size_t to = module.find("if (id == HOS_COOP_WRAP_ACTION_VERB && phase == 0) {", from);
+    REQUIRE(to != std::string::npos);
+    const std::string branch = module.substr(from, to - from);
+    const std::size_t answer = branch.find("return 1");
+    REQUIRE(answer != std::string::npos);
+    CHECK(branch.find("return 1", answer + 1) == std::string::npos);
+    const std::size_t write = branch.find("] = ");
+    REQUIRE(write != std::string::npos);
+    CHECK(branch.find("] = ", write + 1) == std::string::npos);
+    CHECK(branch.compare(write - 3, 12, "x[0] = a.x0;") == 0);
+    const std::size_t skip = branch.find("if (a.skip) {");
+    REQUIRE(skip != std::string::npos);
+    CHECK(skip < write);
+    CHECK(write < answer);
+    // twinrova-fix-222: the branch's one guest write is the Writer it hands to the table (nothing else writes).
+    const auto starts = [](const std::string& text, std::size_t pos, const std::string& lit) {
+        return pos != std::string::npos && text.compare(pos, lit.size(), lit) == 0;
+    };
+    const std::size_t guest = branch.find("Write(");
+    REQUIRE(guest != std::string::npos);
+    CHECK(branch.find("Write(", guest + 1) == std::string::npos);
+    CHECK(starts(branch, guest - 20, "return CoopRuntime::Write(at, in, n);"));
+    const std::size_t lambda = branch.find("const CoopBossShooter::Writer write = [](");
+    REQUIRE(lambda != std::string::npos);
+    CHECK(lambda < guest);
+    CHECK(branch.find("table.OnCall(read, kind, x[0], x[1], x[2], t_own_call, &s, write);", guest) != std::string::npos);
+    CHECK(branch.find("write", branch.find("&s, write);") + 11) == std::string::npos);  // used once
+    // The table uses it only for a copy that has the owner's list (after the owner's and the not-started returns),
+    // only in its own prepare (the prepare params' asked record and place: twinrova-286) and its own shoot (the
+    // shoot params' key, record and place: the owner's shot record).
+    const std::string table = ReadFile(kRepo / "lichii" / "hook" / "coop_boss_shooter_table.cpp");
+    std::vector<std::size_t> writes;
+    for (auto at = table.find("write("); at != std::string::npos; at = table.find("write(", at + 1)) {
+        writes.push_back(at);
+    }
+    REQUIRE(writes.size() == 5);
+    CHECK(starts(table, writes[0], "write(x1 + addr::kPrepareIndex, &f.shot.asked, 4)"));
+    CHECK(starts(table, writes[1], "write(x1 + addr::kPrepareTail, f.shot.tail.data(), kPrepareTailSize)"));
+    CHECK(starts(table, writes[2], "write(x1 + addr::kShootKey, &f.shot.key, 4)"));
+    CHECK(starts(table, writes[3], "write(x1 + addr::kShootIndex, &index, 4)"));
+    CHECK(starts(table, writes[4], "write(x1 + addr::kShootTail, f.shot.tail.data(), kShootTailSize)"));
+    const std::size_t owner_return = table.find("if (e.member.role == Role::owner) {\n        s.valid = true;");
+    const std::size_t not_started = table.find("if (!e.started) {\n        ++counts_.copy_own_ran;", owner_return);
+    const std::size_t own_prepare = table.find("if (kind == Kind::prepare) {", not_started);
+    const std::size_t own_shoot = table.find("if (kind == Kind::shoot) {", not_started);
+    REQUIRE(owner_return != std::string::npos);
+    REQUIRE(not_started != std::string::npos);
+    REQUIRE(own_prepare != std::string::npos);
+    REQUIRE(own_shoot != std::string::npos);
+    CHECK(own_prepare < writes[0]);
+    CHECK(writes[1] < own_shoot);
+    CHECK(own_shoot < writes[2]);
+    CHECK(writes[4] < table.find("void Table::OnDone("));  // all five in OnCall
 }
 
 TEST_CASE("hookshot: on Linux the exe exports every function the module finds in it by name") {
@@ -1081,7 +1733,49 @@ TEST_CASE("hookshot: a guest that joins with a file loaded asks for the host's s
     // Both choices reach it: the first one of a run, and a new session after one that ended during play.
     const std::string frame = body("void SwitchFrame(coop::net::Client& client) {");
     CHECK(frame.find("choice == save::FolderChoice::coop_later") != std::string::npos);
+    // Row 378b: each choice says whether it was race mode's, and an ask for the host's save ends that.
+    CHECK(in_game.find("g_own_race = !client.is_host() && client.race();") != std::string::npos);
+    CHECK(frame.find("g_own_race = choice == save::FolderChoice::coop && client.race();") != std::string::npos);
+    CHECK(ask.find("g_own_race = false;") != std::string::npos);
     CHECK(frame.find("save::rejoined_in_game(g_decided, g_ended, connected, g_in_game)") != std::string::npos);
+    // Row 273: a role change in the same client (host migration, a reconnect to a restarted server) ends the choice,
+    // every choice records its role, and on the title a game that is no live guest goes home through RemountLocked.
+    CHECK(frame.find("save::role_changed(g_decided, connected, g_decided_host,") != std::string::npos);
+    CHECK(frame.find("st == coop::net::State::refused || role;") != std::string::npos);
+    CHECK(frame.find("g_decided_host = connected && client.is_host();") != std::string::npos);
+    CHECK(in_game.find("g_decided_host = client.is_host();") != std::string::npos);
+    // A new host with others staying keeps the group's save (no remount); HomeFrame runs after the choice (and with
+    // no session), and only a game no live session holds goes home.
+    CHECK(frame.find("g_group_save = g_decided_host && save::keeps_group_save(") != std::string::npos);
+    CHECK(frame.find("if (own != g_dir && !g_group_save) {") != std::string::npos);
+    CHECK(in_game.find("save::keeps_group_save(save::is_coop_dir(g_dir), OthersIn(client))") != std::string::npos);
+    CHECK(frame.find("HomeFrame();\n    PendingFrame();") != std::string::npos);
+    CHECK(frame.find("save::home_due(") == std::string::npos);
+    const std::string home = body("void HomeFrame() {");
+    // remount-leave: every session end goes through OverLocked (SwitchFrame's `over`, and SoloFrame with no session:
+    // the menu's Leave drops the session, so its frame never ran again); SoloFrame then goes home on the title.
+    CHECK(frame.find("if (over) OverLocked();") != std::string::npos);
+    CHECK(frame.find("save::decide_again(") == std::string::npos);
+    const std::string over = body("void OverLocked() {");
+    CHECK(over.find("save::decide_again(g_decided, true, g_in_game)") != std::string::npos);
+    CHECK(over.find("Remount") == std::string::npos);   // (never under a game played: HomeFrame decides)
+    const std::string solo = body("void SoloFrame() {");
+    const auto solo_over = solo.find("OverLocked();");
+    REQUIRE(solo_over != std::string::npos);
+    CHECK(solo.find("HomeFrame();", solo_over) != std::string::npos);
+    CHECK(solo.find("g_live = false;") != std::string::npos);
+    CHECK(solo.find("PendingFrame") == std::string::npos);   // (no host's save is written with no session)
+    // Both no-session paths of the frame run it (solo, and solo reading only with a code mod: the folder only).
+    const std::string hook = ReadFile(kRepo / "lichii" / "hook" / "coop_hook.cpp");
+    const auto solo_path = hook.find("case CoopSessionEnd::Path::solo:");
+    const auto read_only = hook.find("case CoopSessionEnd::Path::read_only:");
+    REQUIRE(solo_path != std::string::npos);
+    REQUIRE(read_only != std::string::npos);
+    const auto solo_call = hook.find("CoopSave::SoloFrame();", solo_path);
+    CHECK(solo_call < read_only);
+    CHECK(hook.find("CoopSave::SoloFrame();", read_only) != std::string::npos);
+    CHECK(home.find("g_decided && (g_use || g_group_save)") != std::string::npos);
+    CHECK(home.find("RemountLocked(own)") != std::string::npos);
     // On the title before the new save is in, a game still on an earlier host's co-op folder goes back to its own
     // first, through the one switch path (never the older save offered).
     const std::string pending = body("void PendingFrame() {");
@@ -1109,7 +1803,18 @@ TEST_CASE("hookshot: a guest's ask makes the host's game save first, with the ca
     CHECK(module.find("constexpr std::uint64_t kRequestAutoSave = 0xba7730;") != std::string::npos);
     CHECK(module.find("constexpr std::uint64_t kAutoSaveKindEvent = 5;") != std::string::npos);
     const std::string ask = body("void RequestHostAutoSave(void* ctx) {");
-    CHECK(ask.find("if (!CoopSave::TakeSaveRequest()) return;") != std::string::npos);   // only a guest's ask
+    CHECK(ask.find("const auto request = CoopSave::TakeSaveRequest();\n    if (request == CoopSave::SaveRequest::none && "
+                   "g_autosave_ask.kind == CoopSave::SaveRequest::none) return;") !=
+          std::string::npos);   // only a guest's ask (or the test commands' autosave), or one still open
+    // rejoin-host-273-3: the gate's answer is read (the mark main+0xba77dc sets) and a refusal is asked again until
+    // its window ends (the guests' round, or the test's own); the refusal logs the gate's inputs
+    CHECK(module.find("constexpr std::uint64_t kAutoSaveMark = 5;") != std::string::npos);
+    CHECK(ask.find("const bool before = marked(state);") < ask.find("base + kRequestAutoSave"));
+    CHECK(ask.find("if (marked(state)) {") > ask.find("base + kRequestAutoSave"));
+    CHECK(ask.find("g_autosave_ask.next_us = now + kAutoSaveRetryUs;") != std::string::npos);
+    CHECK(ask.find("if (now >= g_autosave_ask.until_us) {") != std::string::npos);
+    CHECK(ask.find(": coop::host::save::Planner::kFreshSaveUs);") != std::string::npos);
+    CHECK(module.find("std::string AutoSaveRefusal(std::uint64_t mgr) {") != std::string::npos);
     CHECK(ask.find("base + kSystemComponent") != std::string::npos);
     CHECK(ask.find("base + kRequestAutoSave") != std::string::npos);
     CHECK(ask.find("g_api->write") == std::string::npos);   // the game's own call; nothing written by us
@@ -1122,11 +1827,15 @@ TEST_CASE("hookshot: a guest's ask makes the host's game save first, with the ca
     const std::string save = ReadFile(kRepo / "lichii" / "hook" / "coop_save.cpp");
     CHECK(save.find("const bool fresh = g_save_requests && g_in_game && "
                     "!g_played.new_game(g_in_game, g_title_seen);") != std::string::npos);
-    CHECK(save.find("return g_in_game && g_planner.take_save_request();") != std::string::npos);
+    CHECK(save.find("if (!g_in_game) return SaveRequest::none;") <
+          save.find("if (g_planner.take_save_request()) return SaveRequest::guests;"));
+    // (the test commands' autosave asks only while a file is played, and only where the call exists)
+    CHECK(save.find("if (!g_save_requests || !g_in_game) return false;") != std::string::npos);
     // (the calc thread's every-frame look takes no lock: an atomic set when an ask opens a round)
-    const auto take = save.find("bool TakeSaveRequest() {");
+    const auto take = save.find("SaveRequest TakeSaveRequest() {");
     REQUIRE(take != std::string::npos);
-    CHECK(save.find("if (!g_save_request_due.exchange(false, std::memory_order_acq_rel)) return false;", take) <
+    CHECK(save.find("if (!g_save_request_due.exchange(false, std::memory_order_acq_rel)) return SaveRequest::none;",
+                    take) <
           save.find("std::lock_guard lock(g_mutex);", take));
     CHECK(save.find("if (fresh && !open) g_save_request_due.store(true, std::memory_order_release);") !=
           std::string::npos);
@@ -1216,11 +1925,11 @@ TEST_CASE("hookshot: patch 0018's screens' tracker and menu state build on Linux
 
 TEST_CASE("hookshot: every patch touches only what Longshot's Linux AppImage ships, so the Linux kit applies it") {
     // tools/release/kit/linux-longshot/scripts/build.sh applies every hookshot/patches/*.patch to a copy of the
-    // AppImage's usr/share/longshot, which holds only what Longshot's scripts/linux/appimage.sh copies (v3.1.1, the same as v3.1.0):
+    // AppImage's usr/share/longshot, which holds only what Longshot's scripts/linux/appimage.sh copies (v3.2.0, the same folders as v3.1.1):
     // no tests/, docs/, .forgejo/, most of third_party/. A hunk on anything else applies on Windows' full source and
     // stops every Linux build. Keep this list to appimage.sh's when the pin moves: the list is for kShippedFor, and
     // the test fails on any other tag in hookshot/LINUX.txt until the list is re-checked and kShippedFor moved.
-    const std::string kShippedFor = "v3.1.1";
+    const std::string kShippedFor = "v3.2.0";
     const std::string linux_pin = ReadFile(kRepo / "hookshot" / "LINUX.txt");
     const auto tag_at = linux_pin.find("\ntag=");
     REQUIRE(tag_at != std::string::npos);
@@ -1355,6 +2064,11 @@ TEST_CASE("hookshot: a co-op build sends nothing to Longshot and is never a Long
     CHECK(std::string(HOS_COOP_CRASH_REPORT_PAGE).rfind("https://github.com/daurosk/oot-remake-multiplayer/", 0) == 0);
     CHECK(patch.find("+                           \"your browser (this is a co-op build: not Longshot's to fix). %s\",") !=
           std::string::npos);
+    // (a player, 2026-11-24, took Report manually for a sent report) Both endings say nothing was sent and how
+    // to send it: /bugreport with the kit's collect-logs zip.
+    CHECK(patch.find("+        opened ? \"Nothing has been sent: send it yourself, as the page") != std::string::npos);
+    CHECK(patch.find("+        opened ? \"\" : \". Nothing has been sent: send it yourself as that page says (/bugreport") !=
+          std::string::npos);
 }
 
 TEST_CASE("hookshot: no patch logs a microphone, pad, player or server name outside co-op's own lines") {
@@ -1466,6 +2180,31 @@ TEST_CASE("hookshot: every switch of the save folder marks the game's save list 
     const auto apply = save.find("std::string ApplySaveSetLocked() {");
     REQUIRE(apply != std::string::npos);
     CHECK(save.find("if (!RemountLocked(want)) {", apply) != std::string::npos);
+    // rejoin-host-273-2: Longshot 3.1 copies a folder into its work copy at the mount, so the slot fixes go in
+    // before it, and a host's next save for the co-op folder already mounted is never written under the game: it
+    // waits for the title, where the folder is left and mounted anew with it (save::old_coop_first).
+    const auto fix = save.find("FixSlotsLocked(dir);", helper);
+    REQUIRE(fix != std::string::npos);
+    CHECK(fix < first);
+    // ... and the first title's fixes (into the folder mounted at boot) mount it again at the title's idle step.
+    CHECK(save.find("if (FixSlotsLocked(g_dir) > 0 && g_remount) g_restage_due = true;") != std::string::npos);
+    const auto restage = save.find("void RestageSaveFolder() {");
+    REQUIRE(restage != std::string::npos);
+    CHECK(save.find("if (!g_restage_due || !g_title_up || g_in_game || g_dir.empty()) return;", restage) <
+          save.find("RemountLocked(g_dir)", restage));
+    const std::string title_step = ReadFile(kRepo / "hookshot" / "src" / "coop_title.cpp");
+    const auto due = title_step.find("if (found && CoopSave::RestageDue()) {");
+    REQUIRE(due != std::string::npos);
+    CHECK(due < title_step.find("in.stale = CoopSave::TakeSaveListStale();"));
+    CHECK(title_step.find("if (busy && (*busy & 1) == 0) CoopSave::RestageSaveFolder();", due) != std::string::npos);
+    // Patch 0008: a remount of the folder already mounted copies it again when nothing is open or unpublished.
+    const std::string p0008 = ReadFile(kRepo / "hookshot" / "patches" / "0008-coop-host-save.patch");
+    CHECK(p0008.find("+    if (coop_restage && live && s && coop_same_dir(s->committed, committed)) {") != std::string::npos);
+    CHECK(p0008.find("+        if (!s->handles && !s->writers && !s->notes && !s->deleted && !s->lost) {") !=
+          std::string::npos);
+    const auto later = save.find("if (g_root && g_remount && save::is_coop_dir(g_dir)) {");
+    REQUIRE(later != std::string::npos);
+    CHECK(save.find("g_pending = g_dir;", later) < save.find("WriteSlot(*slot);", later));
     const std::string title = ReadFile(kRepo / "hookshot" / "src" / "coop_title.cpp");
     CHECK(title.find("constexpr std::uint64_t kCaptionReload = 0xf6da40;") != std::string::npos);
     CHECK(title.find("constexpr std::uint64_t kCaptionBusy = 0x33ad380;") != std::string::npos);
@@ -1560,4 +2299,216 @@ TEST_CASE("hookshot: SDL's audio is started once for the microphones, not at eve
             }
         }
     }
+}
+
+TEST_CASE("hookshot: F1 in free play opens co-op's - menu, elsewhere Longshot's F1 menu with co-op's tabs") {
+    // (menu-polish-01113, A #100: co-op's home is the game's - menu; the F1 tabs are Longshot's ImGui menu, not the game's)
+    const std::string module = ReadFile(kRepo / "hookshot" / "src" / "coop_hookshot.cpp");
+    // (f1-event-c31: by NOW, not by pack: where the - menu cannot open, Longshot's menu has co-op's tabs, F1 opens it on
+    // Multiplayer; coop_menu_tabs_rule.h, menu_tabs_rule_test.cpp)
+    CHECK(module.find("if (vk == 0x70 /* F1 */ && !repeat && g_on) {") != std::string::npos);
+    CHECK(module.find("CoopMenuTabsRule::F1 route = CoopMenuTabsRule::OnF1(now);") != std::string::npos);
+    CHECK(module.find("CoopPause::WantClose();") != std::string::npos);
+    CHECK(module.find("CoopPause::WantMultiplayerTab();") != std::string::npos);
+    CHECK(module.find("const int tabs = CoopMenuTabsRule::LongshotTabs(MenuNow(), CoopPause::Tabs());") != std::string::npos);
+    CHECK(module.find("now.minus_now = now.minus_tabs && CoopPauseTab::MinusMenuNow();") != std::string::npos);
+    CHECK(module.find("!CoopTitle::Up() && CoopPauseTab::OpenMultiplayer()") == std::string::npos);   // (the title too)
+    CHECK(module.find("if (!g_on) return g_original_on ? 1 : 0;") != std::string::npos);   // (original game: its tab)
+    const std::string tab = ReadFile(kRepo / "hookshot" / "src" / "coop_pause_tab_module.cpp");
+    CHECK(tab.find("if (g_players_to_main.load()) OpenLongshotMenu();") != std::string::npos);   // (old pack: as before)
+    CHECK(tab.find("ShowRunPage(g_run_page.exchange(-1));") != std::string::npos);   // (F1: main, or a test's page)
+    CHECK(tab.find("default: SetView(View::kMain); break;") != std::string::npos);
+    CHECK(tab.find("SetView(View::kPlayers);") != std::string::npos);                     // (F6)
+}
+
+TEST_CASE("hookshot: the bridge's menu pages open where a player has them: F1's rule (C #145, f9f3b9c26 gate)") {
+    // host170's `menu main` and test_menu_pages' `menu open PAGE` in free play wanted Longshot's co-op tab, which
+    // Longshot's menu does not carry then (LongshotTabs 0) and whose want it drops (vk_menu.cpp coop_want < coop_tabs):
+    // the page never came. Every page word now goes by OnF1: free play = the - menu's Multiplayer tab on that view.
+    const std::string pause = ReadFile(kRepo / "hookshot" / "src" / "coop_pause.cpp");
+    CHECK(pause.find("CoopMenuTabsRule::OnF1(now) == CoopMenuTabsRule::F1::kMinusMenu && "
+                     "CoopPauseTab::OpenMultiplayerOn(page)") != std::string::npos);
+    const std::size_t at = pause.find("bool TestMenu(const std::string& page) {");
+    REQUIRE(at != std::string::npos);
+    const std::size_t end = pause.find("    if (page == \"close\") {", at);
+    REQUIRE(end != std::string::npos);
+    const std::string body = pause.substr(at, end - at);
+    CHECK(body.find("OpenAsPlayer(CoopPauseMenu::Page::kMain);") != std::string::npos);
+    CHECK(body.find("OpenAsPlayer(CoopPauseMenu::Page::kCustomize);") != std::string::npos);
+    CHECK(body.find("OpenAsPlayer(at);") != std::string::npos);
+    CHECK(body.find(" Open(") == std::string::npos);   // (no page word goes to Longshot's tab past the rule)
+    const std::string tab = ReadFile(kRepo / "hookshot" / "src" / "coop_pause_tab_module.cpp");
+    for (const char* view : {"case P::kJoin: SetView(View::kJoin)", "case P::kHost: SetView(View::kHost)",
+                             "SetView(View::kLan);", "if (MenuTabPage(tab) != static_cast<P>(page)) continue;"}) {
+        CHECK(tab.find(view) != std::string::npos);
+    }
+}
+
+TEST_CASE("hookshot: party-hud-crash-c126: the map page and the pause tab call into no screen that is not live") {
+    // review-c123-5: CoopMapPage::Frame looked in other screens' layouts with the game's FindPane during a load
+    // (Search, SearchStatus, the anew walk): it stops at CoopNativeUi::SceneLoading before any of it. The pause tab's
+    // strip update calls into the pages' kept layout: only while that screen is live (CoopNativeUi::ScreenLive). Its
+    // own screen's update is NOT gated on the load flag (party-hud-crash-c126-4: Sequence_IsLoadingBanc is on through
+    // the whole title, where Character Select's Customize screen runs in SnailScreen).
+    const std::string page = ReadFile(kRepo / "hookshot" / "src" / "coop_map_page.cpp");
+    const std::size_t frame = page.find("void Frame(void* ctx, const HosCoopApi* api) {");
+    REQUIRE(frame != std::string::npos);
+    const std::size_t gate = page.find("if (CoopNativeUi::PlayUiDown()) {", frame);   // (c126-6: a load or the title)
+    REQUIRE(gate != std::string::npos);
+    CHECK(gate < page.find("SearchStatus(ctx, api, *menu);", frame));
+    CHECK(gate < page.find("Search(ctx, api, menu->hud_screen, \"HUD\");", frame));
+    CHECK(gate < page.find("Search(ctx, api, menu->panel_screen, \"panel's\");", frame));
+    CHECK(page.find("ForgetStatus();", gate) < page.find("const auto menu = MenuState();", gate));
+    CHECK(page.find("g_hud_at = {}, g_panel_at = {};", gate) != std::string::npos);
+    // party-hud-crash-c126-6: patch 0018's HUD and panel screens are looked in only while they run (a freed one at the
+    // title had its layout word changed: the anew walk called FindPane into it), and the frame site sets the title.
+    // GitHub #340 (issue-340-0121): and only while each still is its class (patch 0018 knows a screen by its address:
+    // another screen made there ran as 'the HUD'); draw_test pins HudSearchDue/PanelSearchDue's cases.
+    CHECK(page.find("if (HudSearchDue(g_hud_at, *menu, main, now, Read64)) {", frame) != std::string::npos);
+    CHECK(page.find("if (PanelSearchDue(g_panel_at, *menu, main, now, Read64)) {", frame) != std::string::npos);
+    const std::string page_h = ReadFile(kRepo / "hookshot" / "src" / "coop_map_page.h");
+    CHECK(page_h.find("return SearchDue(at, menu.hud_screen, menu.HudRuns(), main + kHudVtable, now_ms, read);") !=
+          std::string::npos);
+    CHECK(page_h.find("return SearchDue(at, menu.panel_screen, menu.Runs(menu.panel_screen), main + kPanelVtable, "
+                      "now_ms, read);") != std::string::npos);
+    CHECK(page.find("if (g_status_screen.load() != 0 || !menu.HudRuns() || menu.screen_count == 0) {") !=
+          std::string::npos);
+    const std::string site = ReadFile(kRepo / "hookshot" / "src" / "coop_hookshot.cpp");
+    const std::size_t loading = site.find("CoopNativeUi::SetSceneLoading(loading);");
+    REQUIRE(loading != std::string::npos);
+    const std::size_t title = site.find("CoopNativeUi::SetTitleUp(title);", loading);
+    REQUIRE(title != std::string::npos);
+    CHECK(title < site.find("CoopNativeUi::SetRunningScreens(std::move(running), hud_runs);", loading));
+    CHECK(title < site.find("RunFlagSetters(ctx);", loading));
+    const std::string tab = ReadFile(kRepo / "hookshot" / "src" / "coop_pause_tab_module.cpp");
+    const std::size_t on = tab.find("void OnScreen(void* ctx, std::uint64_t screen) noexcept {");
+    REQUIRE(on != std::string::npos);
+    const std::size_t next = tab.find("\n}\n", on);   // (OnScreen's end)
+    REQUIRE(next != std::string::npos);
+    const std::string body = tab.substr(on, next - on);
+    CHECK(body.find("if (CoopNativeUi::SceneLoading()) return;") == std::string::npos);
+    const std::size_t early = body.find("CoopNativeUi::ScreenLive(g_pages_screen) &&");
+    REQUIRE(early != std::string::npos);
+    CHECK(early < body.find("ApplyPages(ctx, pages, page_only);"));
+    const std::size_t live = body.find("LiveDue(g_pages_gen) && CoopNativeUi::ScreenLive(g_pages_screen)) {");
+    REQUIRE(live != std::string::npos);
+    CHECK(live < body.find("LiveRows(ctx, g_pages_layout, g_pages_gen, ViewNow(ViewShown()));"));
+}
+
+TEST_CASE("hookshot: chartab-0121: Character Select's Customize keys get their texts from the module before they count as shown") {
+    // Owner, v0.12.0: the Characters tab's Customize screen showed neither the page key nor the exact-hue key. The
+    // kit's copies of PaGuideKey_00 are not given their "<part>-<pane>" labels by the game (as the - tabs' copies,
+    // which ApplyMinus sets), so SnailKeysLookUp sets each pane's text and shows the keys only when all took it.
+    const std::string tab = ReadFile(kRepo / "hookshot" / "src" / "coop_pause_tab_module.cpp");
+    const std::size_t at = tab.find("void SnailKeysLookUp(void* ctx, std::uint64_t layout) {");
+    REQUIRE(at != std::string::npos);
+    const std::size_t end = tab.find("\n}\n", at);
+    REQUIRE(end != std::string::npos);
+    const std::string body = tab.substr(at, end - at);
+    CHECK(body.find("for (const char* key : CoopSnailCustom::kKeyParts)") != std::string::npos);
+    CHECK(body.find("for (const char* pane : CoopSnailCustom::kKeyPanes)") != std::string::npos);
+    CHECK(body.find("SetTextCount(ctx, layout, path, \"LayoutMsg/CharacterCustomize_00\", label)") != std::string::npos);
+    CHECK(body.find("texts = n.value_or(0) != 0;") != std::string::npos);
+    CHECK(body.find("g_snail.SetKeysShown(CoopSnailCustom::KeysShownFrom(") != std::string::npos);
+    // (the 0.12.0 line, which took the parts alone for shown keys, is gone)
+    CHECK(body.find("g_snail.SetKeysShown(g_snail_key_page != 0 && g_snail_key_mix != 0);") == std::string::npos);
+    CHECK(body.find("if (!texts) g_snail_key_page = g_snail_key_mix = 0;") != std::string::npos);
+}
+
+TEST_CASE("hookshot: row 325: local co-op's Field of view, one value for the kit's games and the page's game 1") {
+    // The kit's local co-op start gives each game it starts HOS_FOV_DEFAULT (local-coop.ps1 $script:KitLocalFov);
+    // the game whose Local co-op page starts the others already runs, so the module asks it for the same value through
+    // HosCoopApi::setting_set's "field_of_view_default" (patch 0048: fov_default, this run only, over the row's 100%).
+    const std::string kit = ReadFile(kRepo / "tools" / "release" / "kit" / "scripts" / "local-coop.ps1");
+    const std::string head = ReadFile(kRepo / "hookshot" / "src" / "coop_local_start.h");
+    const std::string pause = ReadFile(kRepo / "hookshot" / "src" / "coop_pause.cpp");
+    const std::string patch = ReadFile(kRepo / "hookshot" / "patches" / "0048-coop-local-fov.patch");
+    CHECK(kit.find("$script:KitLocalFov = 150") != std::string::npos);
+    CHECK(kit.find("$env:HOS_FOV_DEFAULT = \"$script:KitLocalFov\"") != std::string::npos);
+    CHECK(head.find("inline constexpr int kLocalFov = 150;") != std::string::npos);
+    CHECK(head.find("inline constexpr const char* kFovDefaultKey = \"field_of_view_default\";") != std::string::npos);
+    CHECK(patch.find("getenv(\"HOS_FOV_DEFAULT\"); e && *e) fov_default(atoi(e));") != std::string::npos);
+    CHECK(patch.find("if (key && !strcmp(key, \"field_of_view_default\")) {") != std::string::npos);
+    // (LocalAct: only once the launcher started, before the page's note is cleared)
+    const auto act = pause.find("void LocalAct(const LocalOrder& order) {");
+    REQUIRE(act != std::string::npos);
+    const std::string body = pause.substr(act, pause.find("\n}\n", act) - act);
+    const auto launched = body.find("if (note.empty()) {");
+    const auto set =
+        body.find("CoopLongshotSettings::Set(CoopLocalStart::kFovDefaultKey, CoopLocalStart::kLocalFov, &code)");
+    REQUIRE(launched != std::string::npos);
+    REQUIRE(set != std::string::npos);
+    CHECK(set > launched);
+    CHECK(set < body.find("return;", launched));
+}
+
+TEST_CASE("hookshot: map-icons-255-4: the bridge's map change warps run with no session (the --solo boot)") {
+    // test_map_turn_probe SETUP-FAIL 2026-11-28 00:08: 'warp InsideTheDekuTree Entrance' in a --solo boot timed out
+    // (57 s, no 'coop: teleport: map change' line): MapChange only stores the ask, CoopTeleport::Frame carries it
+    // out, and only the session's frame called Frame. The solo frame now calls it while one is under way.
+    const std::string hook = ReadFile(kRepo / "lichii" / "hook" / "coop_hook.cpp");
+    const auto off = hook.find("void LocalFrameOff(Core::System& system, bool writes) {");
+    REQUIRE(off != std::string::npos);
+    const auto off_end = hook.find("\n}\n", off);
+    REQUIRE(off_end != std::string::npos);
+    const std::string solo = hook.substr(off, off_end - off);
+    const auto wants = solo.find("if (CoopTeleport::WantsSoloFrame()) {");
+    REQUIRE(wants != std::string::npos);
+    CHECK(solo.find("CoopTeleport::Frame(system, base, full ? full : reader.read(), nullptr);", wants) !=
+          std::string::npos);
+    CHECK(wants > solo.find("if (!writes) {"));   // (a code mod's read-only frame writes nothing: no warp)
+    CHECK(wants < solo.find("if (!step.Publish(CoopLocalGame::HasSeats())) return;"));  // (before the early return)
+    const auto solo_case = hook.find("case CoopSessionEnd::Path::solo:");
+    REQUIRE(solo_case != std::string::npos);
+    CHECK(hook.find("LocalFrameOff(system, true);", solo_case) < hook.find("case CoopSessionEnd::Path::read_only:"));
+    // Every warp the bridge sends by the map change event (an entrance, a boss stage, the other age) goes through
+    // MapChange's want_map, which WantsSoloFrame reads, with the window and the starter Frame keeps after it.
+    const std::string tp = ReadFile(kRepo / "lichii" / "hook" / "coop_teleport_game.cpp");
+    const auto at = tp.find("bool WantsSoloFrame() {");
+    REQUIRE(at != std::string::npos);
+    const std::string body = tp.substr(at, tp.find("\n}\n", at) - at);
+    for (const char* part : {"g.starter.active()", "g.trip.phase() != Trip::Phase::idle", "if (g.want_map) return true;",
+                             "g.events_open || g.underway || g.entrance_until_us != 0"}) {
+        CHECK(body.find(part) != std::string::npos);
+    }
+    const std::string bridge = ReadFile(kRepo / "hookshot" / "src" / "coop_playtest.cpp");
+    CHECK(bridge.find("if (!CoopTeleport::MapChange(r.scene, r.entrance)) {") != std::string::npos);
+}
+
+TEST_CASE("hookshot: chat-box-340 (B #185): the unread notice counts only the lines H shows again") {
+    const std::string module = ReadFile(kRepo / "hookshot" / "src" / "coop_hookshot.cpp");
+    CHECK(module.find("const std::size_t shown = std::min<std::size_t>(g_native.missed, kReplay);") != std::string::npos);
+    CHECK(module.find("const std::string n = std::to_string(g_native.missed);") == std::string::npos);
+    const std::string ui = ReadFile(kRepo / "hookshot" / "src" / "coop_native_ui.cpp");
+    CHECK(ui.find("if (unshown > lines.size()) dropped_") == std::string::npos);   // (H's replay adds no count)
+}
+
+TEST_CASE("hookshot: the native guard (patch 0053, row 11 G1) guards the five Player-component contact loads with the module's copy list") {
+    const std::string patch = ReadFile(kRepo / "hookshot" / "patches" / "0053-coop-native-guard.patch");
+    CHECK(NewFile(patch, "host/hos_coop_native_guard.h") ==
+          ReadFile(kRepo / "hookshot" / "src" / "hos_coop_native_guard.h"));
+    const std::string py = NewFile(patch, "nx2/coop_native_guard.py");
+    // The sites (dump/main.plain of e0f3ccfa: the load, its register, the word before it), as the header lists them.
+    for (const char* row : {"(0x2aad4d4, 0xf941ad08, 8, 0xb4000748,", "(0x2a0be38, 0xf941ad08, 8, 0xb4000088,",
+                            "(0x2a2c054, 0xf941ad08, 8, 0xb4000088,", "(0x2ac967c, 0xf941ad08, 8, 0xf9413908,",
+                            "(0x2ae9cfc, 0xf941ad09, 9, 0xf9413908,"}) {
+        CHECK_MESSAGE(py.find(row) != std::string::npos, row);
+    }
+    CHECK(py.find("lifter.unless[MAIN + off] = text(off, rt, query)") != std::string::npos);
+    CHECK(py.find("if MAIN + off in lifter.unless:") != std::string::npos);  // never over another guard
+    CHECK(py.find("if build_id != BUILD_ID:") != std::string::npos);
+    // Each load word is `ldr x<rt>, [x8, #0x358]` (base x8, imm12 0x358 / 8).
+    for (const std::uint32_t rt : {8u, 9u}) {
+        const std::uint32_t word = 0xf9400000u | ((0x358u / 8u) << 10) | (8u << 5) | rt;
+        CHECK(word == (rt == 8 ? 0xf941ad08u : 0xf941ad09u));
+    }
+    const std::string c = NewFile(patch, "host/coop_native_guard.c");
+    CHECK(c.find("if (!hos_coop_world_on()) return NULL;") != std::string::npos);  // a refused module is unloaded
+    CHECK(c.find("\"hos_coop_native_copies\"") != std::string::npos);
+    CHECK(c.find("i < HOS_COOP_NATIVE_GUARD_SLOTS") != std::string::npos);
+    CHECK(patch.find("+int hos_coop_world_on(void) { return find(); }") != std::string::npos);
+    CHECK(patch.find("+    import coop_native_guard") != std::string::npos);
+    const std::string module = ReadFile(kRepo / "hookshot" / "src" / "coop_hookshot.cpp");
+    CHECK(module.find("COOP_HOOKSHOT_EXPORT const uint64_t* hos_coop_native_copies(void) {") != std::string::npos);
+    CHECK(module.find("return CoopNativeGuard::Words();") != std::string::npos);
 }

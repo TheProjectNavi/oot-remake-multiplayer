@@ -5,13 +5,30 @@
 #include <array>
 #include <cmath>
 #include <cstdio>
+#include <string>
 #include <iterator>
 #include <string_view>
 #include <utility>
 
+#include "coop_objects_sync.h"
 #include "coop_pose.h"
 
 namespace CoopFairy {
+
+std::string FairyActorFor(const Settings& settings, std::optional<std::size_t> copy) {
+    if (settings.look_copies == 0) {
+        return settings.actor;   // no copies: the game's actor, as before row 316
+    }
+    if (copy && *copy >= 1 && *copy <= settings.look_copies) {
+        return CoopPuppet::LookItemName(settings.actor, *copy);   // her player's colours
+    }
+    if (settings.look_neutral > settings.look_copies) {
+        // No copy of her player's yet (not painted, more players than slots): the neutral copy, never the game's
+        // actor, whose textures your own Navi's colours are drawn on.
+        return CoopPuppet::LookItemName(settings.actor, settings.look_neutral);
+    }
+    return settings.actor;
+}
 
 namespace {
 
@@ -22,12 +39,175 @@ float Distance(const Vec3& a, const Vec3& b) {
     return std::sqrt(x * x + y * y + z * z);
 }
 
+using CoopPuppet::Mat3;
+constexpr Mat3 kIdentity{1, 0, 0, 0, 1, 0, 0, 0, 1};
+
+// Rows of 3, as the actors hold their matrices.
+Vec3 Apply(const Mat3& m, const Vec3& v) {
+    return {m[0] * v[0] + m[1] * v[1] + m[2] * v[2], m[3] * v[0] + m[4] * v[1] + m[5] * v[2],
+            m[6] * v[0] + m[7] * v[1] + m[8] * v[2]};
+}
+
+Mat3 Transpose(const Mat3& m) {
+    return {m[0], m[3], m[6], m[1], m[4], m[7], m[2], m[5], m[8]};
+}
+
+Mat3 Mul(const Mat3& a, const Mat3& b) {
+    Mat3 out{};
+    for (int r = 0; r < 3; ++r) {
+        for (int k = 0; k < 3; ++k) {
+            out[r * 3 + k] = a[r * 3] * b[k] + a[r * 3 + 1] * b[3 + k] + a[r * 3 + 2] * b[6 + k];
+        }
+    }
+    return out;
+}
+
+template <std::size_t N>
+bool Finite(const std::array<float, N>& v) {
+    return std::all_of(v.begin(), v.end(), [](float f) { return std::isfinite(f); });
+}
+
 } // namespace
 
-Vec3 Follower::Goal(const CoopPuppet::Target& puppet, float t, std::uint8_t number) const {
+// ---------------------------------------------------------------- row 316: our Navi, sent
+
+std::optional<coop::protocol::NaviSample> NaviSender::Tick(const NaviSeen& navi,
+                                                           const std::optional<Vec3>& link_position,
+                                                           const std::optional<CoopPuppet::Quat>& link_rotation,
+                                                           std::uint64_t now_ms) {
+    namespace proto = coop::protocol;
+    if (!link_position || !Finite(*link_position)) {
+        return std::nullopt;
+    }
+    proto::NaviSample m;
+    if (navi.present && Finite(navi.position) && Finite(navi.rotation)) {
+        // Her place and turn in our Link's own frame: the others turn them with our puppet, so she stays where
+        // she is beside us whatever the network delay.
+        const Mat3 frame = link_rotation && Finite(*link_rotation) ? CoopPuppet::QuatToMatrix(*link_rotation)
+                                                                    : kIdentity;
+        m.offset = Apply(Transpose(frame), {navi.position[0] - (*link_position)[0],
+                                            navi.position[1] - (*link_position)[1],
+                                            navi.position[2] - (*link_position)[2]});
+        m.rotation = CoopObjects::QuatOf(Mul(Transpose(frame), navi.rotation));
+        if (Finite(m.offset) && Finite(m.rotation)) {
+            m.flags = proto::kNaviShown;
+            for (float& f : m.offset) {
+                f = std::fmax(-proto::kMaxNaviOffset, std::fmin(proto::kMaxNaviOffset, f));
+            }
+        } else {
+            m = proto::NaviSample{};  // not readable as a turn: sent as not out, never a bad message
+        }
+    }
+    const bool changed = !sent_ || m.flags != last_.flags;
+    const bool moved = Distance(*link_position, link_at_) > kStillM || Distance(m.offset, last_.offset) > kStillM;
+    const std::uint64_t every = moved ? kEveryMs : kStillEveryMs;
+    if (!changed && now_ms < last_ms_ + every) {
+        return std::nullopt;
+    }
+    sent_ = true;
+    last_ms_ = now_ms;
+    last_ = m;
+    link_at_ = *link_position;
+    return m;
+}
+
+// ---------------------------------------------------------------- row 316: theirs, kept
+
+void NaviSamples::Receive(const coop::protocol::NaviSample& m, std::uint64_t now_ms) {
+    if (m.player_number == coop::protocol::kPlayerSelf) {
+        return;  // only relayed ones name a player
+    }
+    std::lock_guard lock(mutex_);
+    auto& kept = kept_[m.player_number];
+    if (!kept.empty() && now_ms < kept.back().ms) {
+        kept.clear();  // the clock went back: start afresh
+    }
+    kept.push_back(Kept{m, now_ms});
+    while (kept.size() > kKeepMax || (kept.size() > 1 && now_ms - kept.front().ms > kKeepMs)) {
+        kept.pop_front();
+    }
+}
+
+void NaviSamples::Forget(std::uint8_t number) {
+    std::lock_guard lock(mutex_);
+    kept_.erase(number);
+}
+
+namespace {
+
+// Between two samples: the offset straight, the turn by the shorter way (normalised), the shown flag of the nearer.
+coop::protocol::NaviSample Between(const coop::protocol::NaviSample& a, const coop::protocol::NaviSample& b, float t) {
+    if (a.flags != b.flags) {
+        return t < 0.5f ? a : b;  // put away or out: no place between
+    }
+    coop::protocol::NaviSample m = b;
+    for (std::size_t i = 0; i < 3; ++i) m.offset[i] = a.offset[i] + (b.offset[i] - a.offset[i]) * t;
+    const float dot = a.rotation[0] * b.rotation[0] + a.rotation[1] * b.rotation[1] + a.rotation[2] * b.rotation[2] +
+                      a.rotation[3] * b.rotation[3];
+    const float sign = dot < 0.0f ? -1.0f : 1.0f;
+    float len2 = 0.0f;
+    for (std::size_t i = 0; i < 4; ++i) {
+        m.rotation[i] = a.rotation[i] + (sign * b.rotation[i] - a.rotation[i]) * t;
+        len2 += m.rotation[i] * m.rotation[i];
+    }
+    if (!(len2 > 1e-12f) || !std::isfinite(len2)) return t < 0.5f ? a : b;
+    const float inv = 1.0f / std::sqrt(len2);
+    for (float& f : m.rotation) f *= inv;
+    return m;
+}
+
+} // namespace
+
+std::map<std::uint8_t, coop::protocol::NaviSample> NaviSamples::Fresh(std::uint64_t now_ms, const DelayMs& delay) const {
+    std::map<std::uint8_t, coop::protocol::NaviSample> out;
+    std::lock_guard lock(mutex_);
+    for (const auto& [number, kept] : kept_) {
+        if (kept.empty() || now_ms >= kept.back().ms + kStaleMs) {
+            continue;
+        }
+        const std::uint64_t late = delay ? delay(number) : 0;
+        const std::uint64_t at = now_ms > late ? now_ms - late : 0;
+        if (at >= kept.back().ms) {
+            out.emplace(number, kept.back().m);
+            continue;
+        }
+        if (at <= kept.front().ms) {
+            out.emplace(number, kept.front().m);
+            continue;
+        }
+        // The first one after `at`, and the one before it.
+        const auto after = std::upper_bound(kept.begin(), kept.end(), at,
+                                            [](std::uint64_t x, const Kept& k) { return x < k.ms; });
+        const auto before = std::prev(after);
+        const std::uint64_t span = after->ms - before->ms;
+        const float t = span == 0 ? 1.0f : static_cast<float>(at - before->ms) / static_cast<float>(span);
+        out.emplace(number, Between(before->m, after->m, t));
+    }
+    return out;
+}
+
+Vec3 Follower::SampledGoal(const CoopPuppet::Target& puppet, const coop::protocol::NaviSample& m) {
+    const Vec3 d = Apply(puppet.rotation, m.offset);
+    return {puppet.position[0] + d[0], puppet.position[1] + d[1], puppet.position[2] + d[2]};
+}
+
+CoopPuppet::Mat3 Follower::SampledTurn(const CoopPuppet::Target& puppet, const coop::protocol::NaviSample& m) {
+    return Mul(puppet.rotation, CoopObjects::MatOf(m.rotation));
+}
+
+void Follower::Call(std::uint8_t number, std::uint64_t now_ms) {
+    calls_[number] = now_ms + settings_.call_ms;
+}
+
+bool Follower::Calling(std::uint8_t number, std::uint64_t now_ms) const {
+    const auto it = calls_.find(number);
+    return it != calls_.end() && now_ms < it->second;
+}
+
+Vec3 Follower::Goal(const CoopPuppet::Target& puppet, float t, std::uint8_t number, bool calling) const {
     // Each player's fairy is a little out of step with the others.
     const float phase = static_cast<float>(number) * 1.7f;
-    Vec3 local = settings_.offset;
+    Vec3 local = calling ? settings_.call_offset : settings_.offset;
     const std::string_view actor = puppet.actor;
     // CoopPuppet_Adult, or a tunic colour of it (CoopPuppet_Adult_Red).
     if (actor.size() >= 6 && (actor.substr(actor.size() - 6) == "_Adult" ||
@@ -38,7 +218,8 @@ Vec3 Follower::Goal(const CoopPuppet::Target& puppet, float t, std::uint8_t numb
     }
     local[0] += settings_.circle * std::cos(kTwoPi * settings_.circle_hz * t + phase);
     local[2] += settings_.circle * std::sin(kTwoPi * settings_.circle_hz * t + phase);
-    local[1] += settings_.bob * std::sin(kTwoPi * settings_.bob_hz * t + phase);
+    local[1] += calling ? settings_.call_bob * std::sin(kTwoPi * settings_.call_bob_hz * t + phase)
+                        : settings_.bob * std::sin(kTwoPi * settings_.bob_hz * t + phase);
     const auto& m = puppet.rotation;  // rows
     Vec3 out = puppet.position;
     for (int i = 0; i < 3; ++i) {
@@ -48,7 +229,8 @@ Vec3 Follower::Goal(const CoopPuppet::Target& puppet, float t, std::uint8_t numb
 }
 
 CoopPuppet::Input Follower::Follow(const CoopPuppet::Input& puppets, std::uint64_t now_ms,
-                                   std::uint32_t live, const std::optional<Vec3>& local) {
+                                   std::uint32_t live, const std::optional<Vec3>& local,
+                                   const std::map<std::uint8_t, coop::protocol::NaviSample>& navis) {
     CoopPuppet::Input out;
     out.main_base = puppets.main_base;
     out.scene = puppets.scene;
@@ -62,6 +244,7 @@ CoopPuppet::Input Follower::Follow(const CoopPuppet::Input& puppets, std::uint64
         tracks_.clear();
         rooms_.Clear();
         room_parked_.clear();
+        live_ms_.clear();
     }
     // Rooms, if this scene is a dungeon the table knows (issue 145). Every
     // player is tracked each frame, so no kept room goes stale.
@@ -79,10 +262,49 @@ CoopPuppet::Input Follower::Follow(const CoopPuppet::Input& puppets, std::uint64
     });
     const float t = static_cast<float>(now_ms % 3600000ULL) / 1000.0f;
     std::map<std::uint8_t, Track> kept;
-    for (const auto& p : puppets.targets) {
-        const Vec3 goal = Goal(p, t, p.number);
+    for (auto it = calls_.begin(); it != calls_.end();) {
+        it = now_ms < it->second ? std::next(it) : calls_.erase(it);  // a call over
+    }
+    for (const auto& planned : puppets.targets) {
+        // carry-fable: a player whose copy our Link holds is drawn in our Link's hands (left to the game), not at the
+        // planner's target: her fairy goes beside the copy as the game has it (SetHeldPlace).
+        CoopPuppet::Target in_hands;
+        const CoopPuppet::Target* shown = &planned;
+        if (held_place_) {
+            if (const auto at = held_place_(planned.number)) {
+                in_hands = planned;
+                in_hands.position = *at;
+                shown = &in_hands;
+            }
+        }
+        const CoopPuppet::Target& p = *shown;
+        const bool calling = Calling(p.number, now_ms);
+        if (calling && log_ && called_logged_.insert(p.number).second) {
+            log_("call: P" + std::to_string(p.number) + "'s Navi flies up over their head");
+        } else if (!calling) {
+            called_logged_.erase(p.number);
+        }
+        // Row 316: her player's game says where she is (a call still flies her up over their head).
+        const auto navi = navis.find(p.number);
+        const bool sampled = navi != navis.end() && !calling;
+        // The log: her first sample, and each change after it. A player who never sent one (an older build or
+        // server, or a load not over yet) is the shoulder place as before, said nothing about.
+        if (!calling) {
+            const auto was = sampled_logged_.find(p.number);
+            const bool first = was == sampled_logged_.end();
+            if ((first && sampled) || (!first && was->second != sampled)) {
+                if (log_) {
+                    log_(sampled ? "P" + std::to_string(p.number) + "'s Navi placed from their game (NAVI_SAMPLE)"
+                                 : "no fresh NAVI_SAMPLE from P" + std::to_string(p.number) +
+                                       " for 0.6 s: their Navi hovers by the shoulder");
+                }
+            }
+            sampled_logged_[p.number] = sampled;
+        }
+        const Vec3 goal = sampled ? SampledGoal(p, navi->second) : Goal(p, t, p.number, calling);
         Track track{goal, now_ms};
-        if (const auto it = tracks_.find(p.number); it != tracks_.end()) {
+        // A sampled place is already where she trails in her own game: drawn there, at the puppet as it is now.
+        if (const auto it = tracks_.find(p.number); !sampled && it != tracks_.end()) {
             const Track& was = it->second;
             const float dt =
                 now_ms > was.ms ? static_cast<float>(now_ms - was.ms) / 1000.0f : 0.0f;
@@ -96,15 +318,32 @@ CoopPuppet::Input Follower::Follow(const CoopPuppet::Input& puppets, std::uint64
         kept[p.number] = track;
         CoopPuppet::Target f;
         f.number = p.number;
-        f.actor = settings_.actor;
+        f.actor = FairyActorFor(settings_, settings_.copy_of ? settings_.copy_of(p.number) : std::nullopt);
         f.position = track.at;
-        f.rotation = p.rotation;
+        f.rotation = sampled ? SampledTurn(p, navi->second) : p.rotation;
         f.show = p.show;  // hidden, held or shown with her puppet
         f.why = p.why;
+        // Row 316: their Navi is not out (a cutscene, the C-up view, no Navi yet): neither is ours of them.
+        if (sampled && (navi->second.flags & coop::protocol::kNaviShown) == 0 && f.show != CoopPuppet::Show::hide) {
+            f.show = CoopPuppet::Show::hide;
+            f.why = "her player's Navi is not out";
+        }
         // Issue 145: never without her puppet. Placed from the puppet's
         // current spot either way (parked under it), so she shows there
         // when she may.
-        if (p.show != CoopPuppet::Show::hide && !(p.number < 32 && (live >> p.number & 1u) != 0)) {
+        // Row 395: her player's body made again (the stand-in donor deleted and made anew, ~170 ms in the owner's
+        // rc4 log) is not her puppet gone: while it is still wanted shown she stays out for remake_hold_ms after its
+        // last live frame, not hidden and shown again (the blink). A plan's hide ends the hold at once.
+        const bool body_live = p.number < 32 && (live >> p.number & 1u) != 0;
+        if (p.show == CoopPuppet::Show::hide) {
+            live_ms_.erase(p.number);
+        } else if (body_live) {
+            live_ms_[p.number] = now_ms;
+        }
+        const auto last_live = live_ms_.find(p.number);
+        const bool remade = !body_live && last_live != live_ms_.end() && now_ms >= last_live->second &&
+                            now_ms - last_live->second <= settings_.remake_hold_ms;
+        if (p.show != CoopPuppet::Show::hide && !body_live && !remade) {
             f.show = CoopPuppet::Show::hide;
             f.why = "her puppet is not shown";
         }
@@ -137,6 +376,12 @@ CoopPuppet::Input Follower::Follow(const CoopPuppet::Input& puppets, std::uint64
     tracks_ = std::move(kept);
     for (auto it = room_parked_.begin(); it != room_parked_.end();) {
         it = tracks_.count(it->first) != 0 ? std::next(it) : room_parked_.erase(it);
+    }
+    for (auto it = live_ms_.begin(); it != live_ms_.end();) {   // (row 395: players gone)
+        it = tracks_.count(it->first) != 0 ? std::next(it) : live_ms_.erase(it);
+    }
+    for (auto it = sampled_logged_.begin(); it != sampled_logged_.end();) {
+        it = tracks_.count(it->first) != 0 ? std::next(it) : sampled_logged_.erase(it);
     }
     return out;
 }
@@ -215,8 +460,34 @@ bool Wings::StillNavi(CoopPuppet::Guest& guest) {
 }
 
 void Wings::Frame(CoopPuppet::Guest& guest, std::uint64_t main_base,
-                  const std::vector<std::uint64_t>& fairies, std::uint64_t now_ms) {
+                  const std::vector<std::pair<std::uint8_t, std::uint64_t>>& fairies, std::uint64_t now_ms) {
     if (main_base == 0 || fairies.empty()) {
+        return;
+    }
+    if (notes_.size() > 16) {
+        notes_.clear();  // fairies come and go; a fresh map logs each again once
+    }
+    const auto note = [this](std::uint64_t fairy, const std::string& line) {
+        std::string& last = notes_[fairy];
+        if (line != last) {
+            last = line;
+            Say("wings: fairy " + Hex(fairy) + " " + line);
+        }
+    };
+    // Row 316: her player's own Navi pose first; the rest take the local Navi's beat.
+    std::vector<std::uint64_t> fallback;
+    for (const auto& [number, fairy] : fairies) {
+        if (fairy == 0) {
+            continue;
+        }
+        if (CoopPose::WriteNavi(guest, number, fairy, now_ms)) {
+            ++theirs_;
+            note(fairy, "in P" + std::to_string(number) + "'s own Navi pose (from their game)");
+        } else {
+            fallback.push_back(fairy);
+        }
+    }
+    if (fallback.empty()) {
         return;
     }
     if (navi_ != 0 && !StillNavi(guest)) {
@@ -235,21 +506,13 @@ void Wings::Frame(CoopPuppet::Guest& guest, std::uint64_t main_base,
         }
         Say("wings: copying " + source_ + " " + Hex(navi_) + " onto the fairies");
     }
-    if (notes_.size() > 16) {
-        notes_.clear();  // fairies come and go; a fresh map logs each again once
-    }
-    for (const std::uint64_t fairy : fairies) {
-        std::string note;
-        const bool copied = fairy != 0 && CoopPose::CopySkeleton(guest, navi_, fairy, &note);
+    for (const std::uint64_t fairy : fallback) {
+        std::string why;
+        const bool copied = CoopPose::CopySkeleton(guest, navi_, fairy, &why);
         if (copied) {
             ++copies_;
         }
-        std::string& last = notes_[fairy];
-        const std::string line = (copied ? "copied " : "not copied: ") + note;
-        if (line != last) {
-            last = line;
-            Say("wings: fairy " + Hex(fairy) + " " + line);
-        }
+        note(fairy, (copied ? "copied " : "not copied: ") + why);
     }
 }
 
@@ -258,6 +521,7 @@ void Wings::Frame(CoopPuppet::Guest& guest, std::uint64_t main_base,
 #ifdef LICHII_COOP
 
 #include <atomic>
+#include <mutex>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
@@ -265,11 +529,24 @@ void Wings::Frame(CoopPuppet::Guest& guest, std::uint64_t main_base,
 #include <memory>
 #include <vector>
 
+#include <fmt/format.h>
+
 #include "common/fs/path_util.h"
 #include "common/logging.h"
 #include "coop/host/session.hpp"
+#include "coop/net/client.hpp"
 #include "coop/presence/presence.hpp"
+#include "core/core.h"
+#include "core/memory.h"
+#include "coop_emote_game.h"
+#include "coop_form_copies_game.h"
+#include "coop_navi_probe.h"
+#include "coop_show_delay.h"
+#include "coop_core_switches.h"
 #include "coop_svc.h"
+#include "coop_link_sound.h"
+#include "coop_look_share.h"
+#include "coop_puppet_config.h"
 
 namespace CoopFairy {
 
@@ -304,7 +581,9 @@ CoopRooms::Table LoadRooms() {
     int bad_all = 0;
     std::error_code ec;
     const auto title = Common::FS::GetEdenPath(Common::FS::EdenPath::LoadDir) / "0400486024DEC000";
-    for (const auto& mod : std::filesystem::directory_iterator(title, ec)) {
+    // ++ with an error_code: a folder gone or denied mid-scan ends the scan instead of throwing.
+    for (std::filesystem::directory_iterator it(title, ec), end; !ec && it != end; it.increment(ec)) {
+        const auto& mod = *it;
         std::ifstream in(mod.path() / "coop_rooms.txt", std::ios::binary);
         if (!in) {
             continue;
@@ -333,10 +612,62 @@ struct Glue {
     std::unique_ptr<Follower> follower;            // the present thread only
     std::unique_ptr<Wings> wings;                  // the calc thread only
     std::atomic<std::uint64_t> main_base{0};       // as last published
+    // Row 316 probe (coop_navi_probe.h): our Npc_Navi as last found, the calc thread only.
+    std::uint64_t probe_navi = 0;
+    std::uint64_t probe_ms = 0;
+    std::uint64_t probe_search_ms = 0;
+    std::uint64_t probe_frames = 0;
+    std::uint64_t red_ms = 0;
+
+    // Row 316 (Status_Red): the calc thread, at a frame's start, every CoopLinkSound::kTrackEveryMs: whether our own
+    // Navi (CoopPose::OurNavi, 0 while put away) plays her red on an AS slot (the game's OneShotASPlay of
+    // Mat_Status_Red on her MaterialAnim partial at low life); CoopLinkSound sends it to the others as her key.
+    void NoteNaviRed(CoopPuppet::Guest& guest, std::uint64_t now_ms) {
+        if (red_ms != 0 && now_ms - std::min(now_ms, red_ms) < CoopLinkSound::kTrackEveryMs) {
+            return;
+        }
+        red_ms = now_ms;
+        bool red = false;
+        if (const std::uint64_t navi = CoopPose::OurNavi(); navi != 0) {
+            for (const auto& slot : CoopNaviProbe::ReadActor(guest, navi).slots) {
+                red = red || CoopLinkSound::IsNaviRed(slot.name);
+            }
+        }
+        CoopLinkSound::NoteOurNaviRed(red, now_ms);
+    }
+
+    // The calc thread, at a frame's start: our Navi and the live fairies, read only, for the bridge's `navi` member.
+    // Only after a bridge `state` asked (CoopNaviProbe::Wanted), at most every kEveryMs; the Navi re-looked for at most
+    // every Wings::kSearchMs while not found. She is kept while the actor still has her name (present or not: P3).
+    void ProbeNavi(CoopPuppet::Guest& guest, std::uint64_t now_ms) {
+        const std::uint64_t base = main_base.load();
+        if (!CoopNaviProbe::Wanted() || base == 0 ||
+            (probe_ms != 0 && now_ms - std::min(now_ms, probe_ms) < CoopNaviProbe::kEveryMs)) {
+            return;
+        }
+        probe_ms = now_ms;
+        if (probe_navi != 0 && !ActorNamed(guest, probe_navi, "Npc_Navi")) {
+            probe_navi = 0;
+        }
+        if (probe_navi == 0 && now_ms - std::min(now_ms, probe_search_ms) >= Wings::kSearchMs) {
+            probe_search_ms = now_ms;
+            probe_navi = FindActor(guest, base, "Npc_Navi");
+        }
+        CoopNaviProbe::Sample s;
+        s.ms = now_ms;
+        s.frames = ++probe_frames;
+        s.navi = CoopNaviProbe::ReadActor(guest, probe_navi);
+        for (const auto& slot : director->Slots()) {
+            if (slot.phase == CoopPuppet::Phase::live && slot.actor != 0) {
+                s.fairies.push_back(CoopNaviProbe::ReadActor(guest, slot.actor, slot.number));
+            }
+        }
+        CoopNaviProbe::Store(std::move(s));
+    }
 
     Glue() {
         // The cave is there only with the puppets; the fairy follows them.
-        const bool puppets = EnvOn("LICHII_COOP_PUPPET") || EnvOn("LICHII_COOP_DEBUG_PUPPET");
+        const bool puppets = CoopCoreSwitches::Puppets() || EnvOn("LICHII_COOP_DEBUG_PUPPET");
         if (!puppets || Env("LICHII_COOP_FAIRY") == "0") {
             LOG_INFO(Core, "coop: fairies off");
             return;
@@ -345,22 +676,44 @@ struct Glue {
         if (const auto actor = Env("LICHII_COOP_FAIRY_ACTOR"); !actor.empty()) {
             settings.actor = actor;
         }
+        // Row 316: the pack's copies of her actor, each painted in its player's Navi colours (CoopLookShare).
+        if (const CoopPuppet::LookItems look = CoopPuppetConfig::LookItems();
+            std::find(look.actors.begin(), look.actors.end(), settings.actor) != look.actors.end()) {
+            settings.look_copies = look.copies;
+            settings.look_neutral = look.neutral;
+            settings.copy_of = [](std::uint8_t number) { return CoopLookShare::CopyOf(number); };
+        }
         settings.rooms = Env("LICHII_COOP_FAIRY_ROOMS") != "0";  // issue 145
         // The same plan as the puppets' (CoopSvc's ConfigurePuppets); the
         // actor name is not used, the fairy has its own.
         CoopPuppet::PlannerSettings puppet_settings;
         puppet_settings.debug = EnvOn("LICHII_COOP_TEST_PUPPET");
-        LOG_INFO(Core, "coop: fairies on, actor {}, rooms {}", settings.actor, settings.rooms ? "on" : "off");
+        LOG_INFO(Core, "coop: fairies on, actor {}{}, rooms {}", settings.actor,
+                 settings.look_copies > 0 ? fmt::format(" (her player's copy of {}, neutral {})", settings.look_copies,
+                                                        settings.look_neutral)
+                                          : std::string(" (no copies in the pack: the game's colours)"),
+                 settings.rooms ? "on" : "off");
         director = std::make_unique<CoopPuppet::Director>(
             [](const std::string& line) { LOG_INFO(Core, "fairy {}", line); },
             EnvOn("LICHII_COOP_DEBUG_PUPPET"));
         // Navi has a physics body: a plain write of her place is undone.
         director->SetMatrixCall(true);
+        director->SetAfterLift(false);  // sweep-fix-a A1: never lifted; no remake of Navi after her player's lift
+        CoopPuppet::SetFairyOf(&FairyActor);  // row 316: the puppets' director plays their Navi's effects on her
         planner = std::make_unique<CoopPuppet::Planner>(puppet_settings);
         CoopRooms::Table rooms = settings.rooms ? LoadRooms() : CoopRooms::Table{};
         follower = std::make_unique<Follower>(
             std::move(settings), std::move(rooms),
             [](const std::string& line) { LOG_INFO(Core, "fairy coop: {}", line); });
+        // carry-fable: the fairy of a player whose copy our Link holds stays beside that copy, in our Link's hands
+        // (the place the game has it: CoopPuppet::GamePlaces, the copy our Link's lift holds: GameHolds).
+        follower->SetHeldPlace([](std::uint8_t number) -> std::optional<Vec3> {
+            if (number == 0 || CoopPuppet::GameHolds() != number) return std::nullopt;
+            for (const auto& place : CoopPuppet::GamePlaces()) {
+                if (place.number == number && place.game) return place.game;
+            }
+            return std::nullopt;
+        });
         // LICHII_COOP_FAIRY_WINGS=0: no wing beat (the fairies hang still).
         if (Env("LICHII_COOP_FAIRY_WINGS") != "0") {
             wings = std::make_unique<Wings>(
@@ -369,13 +722,17 @@ struct Glue {
         CoopSvc::AddCaller(kCallerOrder, [this](CoopPuppet::Guest& guest, bool after_call,
                                                 std::uint64_t result, std::uint64_t now_ms) {
             auto call = director->Step(guest, after_call, result, now_ms);
+            if (!after_call) {
+                ProbeNavi(guest, now_ms);
+                NoteNaviRed(guest, now_ms);
+            }
             if (!after_call && wings) {
                 // The start of a frame: the director has just found its live
                 // fairies, and the copy is made before any call of ours.
-                std::vector<std::uint64_t> fairies;
+                std::vector<std::pair<std::uint8_t, std::uint64_t>> fairies;
                 for (const auto& slot : director->Slots()) {
                     if (slot.phase == CoopPuppet::Phase::live && slot.actor != 0) {
-                        fairies.push_back(slot.actor);
+                        fairies.emplace_back(CoopPuppet::PlayerOf(slot.number), slot.actor);
                     }
                 }
                 wings->Frame(guest, main_base.load(), fairies, now_ms);
@@ -390,6 +747,44 @@ Glue& TheGlue() {
     static Glue glue;  // kept for the whole run: the cave holds its director
     return glue;
 }
+
+std::uint64_t SteadyMs() {
+    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                          std::chrono::steady_clock::now().time_since_epoch())
+                                          .count());
+}
+
+// Row 316: our Navi sent, theirs kept. Apart from Glue: sent and kept with the fairies off too.
+struct NaviShare {
+    NaviSender sender;           // the present thread
+    NaviSamples samples;         // Receive: the network thread; Fresh: the present thread
+    std::uint64_t navi = 0;      // our Npc_Navi as last found (the present thread)
+    std::uint64_t search_ms = 0;
+    bool searched = false;
+    std::optional<bool> logged_out;  // her out / not out, as last logged
+};
+
+NaviShare& TheShare() {
+    static NaviShare share;
+    return share;
+}
+
+// The application memory as a CoopPuppet::Guest, read only (as coop_ride.cpp reads it on this thread).
+class MemoryGuest final : public CoopPuppet::Guest {
+public:
+    explicit MemoryGuest(Core::Memory::Memory& memory) : memory_(memory) {}
+    bool Read(std::uint64_t address, void* out, std::size_t size) override {
+        if (address < 0x1000 || !memory_.IsValidVirtualAddressRange(address, size)) {
+            return false;
+        }
+        memory_.ReadBlockUnsafe(address, out, size);
+        return true;
+    }
+    bool Write(std::uint64_t, const void*, std::size_t) override { return false; }
+
+private:
+    Core::Memory::Memory& memory_;
+};
 
 } // namespace
 
@@ -406,11 +801,93 @@ void Publish(std::uint64_t main_base, const std::optional<std::string>& scene,
         std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch())
             .count());
+    // Calls heard since the last frame (/here): the caller's Navi is the marker.
+    for (const std::uint8_t number : CoopEmote::TakeCalls()) {
+        glue.follower->Call(number, now_ms);
+    }
     glue.main_base.store(main_base);
     auto puppets = glue.planner->Plan(main_base, scene, position, local_event, remotes, now_ms);
+    // Row 342 P3: a player shown as the enemy of their form (coop_form_copies_game.h) has no Link copy too.
+    if (const std::set<std::uint8_t> formed = CoopFormCopiesGame::HideLinkOf(); !formed.empty()) {
+        for (CoopPuppet::Target& p : puppets.targets) {
+            if (formed.contains(CoopPuppet::PlayerOf(p.number))) {
+                p.show = CoopPuppet::Show::hide;
+            }
+        }
+    }
     CoopPuppet::StampDrawing(puppets, now_ms);
-    glue.director->SetInput(
-        glue.follower->Follow(puppets, now_ms, CoopPuppet::LivePuppets(), position));
+    glue.director->SetInput(glue.follower->Follow(puppets, now_ms, CoopPuppet::LivePuppets(), position,
+                                                  TheShare().samples.Fresh(SteadyMs(), [](std::uint8_t number) {
+                                                      return CoopShowDelay::Us(number) / 1000;  // the puppet's lateness
+                                                  })));
+}
+
+void ShareNavi(Core::System& system, std::uint64_t main_base, coop::host::Session* session,
+               const std::optional<Vec3>& link_position, const std::optional<CoopPuppet::Quat>& link_rotation) {
+    static const bool off = Env("LICHII_COOP_NAVI_SHARE") == "0";
+    NaviShare& s = TheShare();
+    if (off || session == nullptr || main_base == 0) {
+        s.sender.Reset();
+        s.navi = 0;
+        return;
+    }
+    MemoryGuest guest(system.ApplicationMemory());
+    const std::uint64_t now_ms = SteadyMs();
+    if (s.navi != 0 && !ActorNamed(guest, s.navi, "Npc_Navi")) {
+        s.navi = 0;  // a load made a new one (or none)
+    }
+    if (s.navi == 0 && (!s.searched || now_ms - std::min(now_ms, s.search_ms) >= Wings::kSearchMs)) {
+        s.searched = true;
+        s.search_ms = now_ms;
+        s.navi = FindActor(guest, main_base, "Npc_Navi");
+    }
+    NaviSeen seen;
+    if (s.navi != 0) {
+        namespace pa = CoopPuppet::addr;
+        seen.present = ActorPresent(guest, s.navi) &&
+                       guest.Read(s.navi + pa::kActorPosition, seen.position.data(), sizeof seen.position) &&
+                       guest.Read(s.navi + pa::kActorRotation, seen.rotation.data(), sizeof seen.rotation);
+    }
+    const auto m = s.sender.Tick(seen, link_position, link_rotation, now_ms);
+    if (!m) {
+        return;
+    }
+    const bool sent = session->with_client([&](coop::net::Client& c) { return c.send(*m); });
+    const bool out = (m->flags & coop::protocol::kNaviShown) != 0;
+    if (s.logged_out != out) {
+        s.logged_out = out;
+        LOG_INFO(Core, "coop: navi: our Npc_Navi {}, sending NAVI_SAMPLE{}",
+                 out ? fmt::format("is out at {:.2f} {:.2f} {:.2f} from our Link", m->offset[0], m->offset[1],
+                                   m->offset[2])
+                     : std::string(s.navi != 0 ? "is not out" : "is not on the actor list"),
+                 sent ? "" : " (not sent)");
+    }
+}
+
+void OnEvent(const coop::net::Event& event) {
+    if (event.kind == coop::net::EventKind::player_left) {
+        TheShare().samples.Forget(event.player);
+        return;
+    }
+    if (event.kind != coop::net::EventKind::message) {
+        return;
+    }
+    if (const auto* m = std::get_if<coop::protocol::NaviSample>(&event.message)) {
+        TheShare().samples.Receive(*m, SteadyMs());
+    }
+}
+
+std::uint64_t FairyActor(std::uint8_t number) {
+    Glue& glue = TheGlue();
+    if (!glue.on) {
+        return 0;
+    }
+    for (const auto& slot : glue.director->Slots()) {
+        if (slot.number == number && slot.phase == CoopPuppet::Phase::live) {
+            return slot.actor;
+        }
+    }
+    return 0;
 }
 
 CoopRooms::Table RoomTable() {

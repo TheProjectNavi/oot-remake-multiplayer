@@ -7,9 +7,9 @@
 # ootrr.exe); the plain windows-x64 zip is gone from the release.
 # Move release= and the four lines below together, to a release (a prerelease only on the owner's word; v0.8.2 is a
 # full release, named by the owner for 0.11.11 (v0.8.1 was in 0.11.9; v0.8.0 was in 0.11.8; 0.7.3 in 0.11.5 to 0.11.7; 0.11.4 had v0.6.2).
-release=v0.8.2
-url=https://github.com/ootrando/ootrr/releases/download/v0.8.2
-windows=OOTRR-0.8.2-windows-x64-portable.zip
-windows_sha256=0598aa5f7e3fe93e690437d936456a92c00e6d20b59a9bcd24fb2948afb6fbae
-linux=OOTRR-0.8.2-linux-x86_64.tar.gz
-linux_sha256=715ee19e1c6e2e487e1800106f8694fc7a756ebc725bd1b501e1256959c79136
+release=v0.9.0
+url=https://github.com/ootrando/ootrr/releases/download/v0.9.0
+windows=OOTRR-0.9.0-windows-x64-portable.zip
+windows_sha256=3bbf4adaf8c746592e28acfd32f15448830ead923f1e1a9c2a087e2face46f1d
+linux=OOTRR-0.9.0-linux-x86_64.tar.gz
+linux_sha256=cf19121c0fd55cf538c5e24b3170ec1d91a413dcf33925c67a46dcbf1d41e8e7

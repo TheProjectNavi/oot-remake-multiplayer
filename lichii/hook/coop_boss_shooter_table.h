@@ -1,0 +1,245 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// The owner's game decides a boss's shots (rows 222, 286): the part with game memory. coop_boss_shooter.h says what
+// is sent and why; this table holds it per boss part, answers the wrap of the game's three Shooter verbs and makes
+// the owner's shots on our copies through the same verbs, called by our caller on the game's thread.
+//
+// - Ours (owner): each call the game took (prepare: a record, shoot and sleep: true) is added to the part's list and
+//   goes out in its samples. A shot stays in the list kKeepMs, then only its count is sent.
+// - A copy: until the owner's first list comes (an older owner) its own AI's calls run, as before. From then on
+//   they are answered "nothing free" and not run, and the owner's are made here, in order, each once.
+// - A copy's own AI goes on with the owner's shots (rows 222, 286, twinrova-fix-222). Its Prepare node
+//   (ExecuteShooterPrepareWithTarget, main+0x28500cc) stores the record only when prepare answers >= 0, and the
+//   attack's Shoot node comes after it. Answered "nothing free" every frame, a copy's sister held her attack pose and
+//   never reached her Shoot node, so no shoot block was kept and the owner's shoots were not made (no template).
+//   Now its own prepare is answered with a record we prepared for the owner (each once); its own shoot carries the
+//   owner's next shoot of that key in its own call (the owner's key, our record, the owner's place written into the
+//   node's own params: no template needed), or is answered true when we already shot that record for the owner.
+// - Every call of a part's own AI (owner or copy) leaves its params block here (Template), so a copy has the block
+//   of the node that would have shot. An owner's shot whose block this game's AI has not built yet waits kWaitMs
+//   for it, then is counted as missed (nothing is guessed).
+// - Hand-over, a new owner, or a gap in the owner's list: the records this game prepared for the old owner and did
+//   not shoot are put back with the game's own sleep, and the copy goes on from the owner's newest shot.
+//   Who still holds a record decides (twinrova-222, main+0x2850170): a Prepare node that has a record waits until the
+//   game's ready check (main+0x2eb4460 -> main+0x3036770: the record's state +0xde == 1) is true and never asks
+//   again, and the sleep ends that state. So a record our own AI was given stays with it when the part is made ours
+//   (its node goes on and its own Shoot node shoots it; put back, the sister held her attack pose for good: row 222
+//   after a hand-over), and is then counted as our own. Ours handed to another player: what our own AI
+//   prepared and did not shoot or sleep waits as an orphan for the new owner's prepare of that key, and is put back
+//   when unclaimed (boss-3p G3 below; kept awake for good, they used up the part's records, so the owner's
+//   prepares found none free later).
+// - Twinrova-286 (attacks not seen on a copy, with or without a hand-over):
+//   - A copy that starts again (its first list, a new owner, a gap) makes the owner's open prepares (Plan): the
+//     owner's next shoot is of a record held awake since before, and without our prepare of it that shoot found no
+//     record here (not prepared) and was never shown. A new owner's list from its first shot on is made whole.
+//   - Made ours with a record our own AI holds: the old owner's prepare of it goes into our first list (our record,
+//     the old owner's place), so the copies make it and our own AI's shoot of it is shown there too.
+//   - A copy's own prepare carries the owner's queued prepare of that key (the owner's asked record and place
+//     written into the node's own params, the game's prepare runs, the node holds the answer): no block needed, and
+//     the queue is not held up kWaitMs behind it.
+//   - An owner's shoot with no shoot block here, of a record we hold: after kWaitMs it waits off the queue (parked,
+//     kKeepMs more) for our own AI's Shoot node to carry it, so later shots of the part are not held up behind it.
+// - boss-3p G3 (3+ players; also a gap in the owner's list, and ours handed on): a record our own AI's Prepare node
+//   holds is never slept while we stay or become a copy. Slept, the node waited for good (nothing re-enters it: the
+//   native re-choice sets the SAME brain verb, which makes no phase transition, crash-325), and a later "made ours"
+//   whose plan is resume went on with it stuck: row 222's hang, after A->B then B leaves or goes down and C gets it.
+//   Such a record (a `given` one at a new owner or a gap; our own AI's open one when ours is handed on) stays awake
+//   as an orphan: the owner's next prepare of that key takes it (no prepare call: the owner's shoot of that record
+//   is then carried by our node's own shoot, as any given record), made ours it is kept for our AI as before. It is
+//   put back with the game's sleep only when our own AI asks prepare of that key again (its node holds no record
+//   any more) or after kOrphanMs unclaimed (so no record stays awake for good).
+// Solo, or a maker that is no synced boss part: nothing is read, kept or skipped.
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <map>
+#include <mutex>
+#include <optional>
+#include <set>
+#include <span>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "coop_boss_shooter.h"
+#include "coop_caller_orders.h"
+#include "coop_puppet.h"
+
+namespace CoopBossShooter {
+
+namespace addr {
+inline constexpr std::uint64_t kMalloc = 0x14c6c90;         // main+, as coop_boss_orders.h
+inline constexpr std::uint64_t kActorComponents = 0x270;    // an actor's shooter: [[actor + 0x270] + 0x3d8]
+inline constexpr std::uint64_t kComponentShooter = 0x3d8;   // (coop_shooter_probe.h)
+inline constexpr std::uint64_t kShooterOwner = 0x18;        // the shooter's actor (main+0x2eb1ef4)
+}  // namespace addr
+
+// Our block in guest memory (the game's malloc, once): the prepare params, then the shoot params.
+inline constexpr std::size_t kBlockSize = addr::kPrepareSize + addr::kShootSize;
+
+// Guest memory on the wrap's thread; false: not read / not written.
+using Reader = std::function<bool(std::uint64_t address, void* out, std::size_t size)>;
+using Writer = std::function<bool(std::uint64_t address, const void* in, std::size_t size)>;
+
+// A boss part the walk saw this round (coop_objects.cpp, with the native boss list). role: owner or copy.
+struct Member {
+    std::uint64_t actor = 0;
+    Role role = Role::owner;
+    std::uint8_t owner = 0;
+    std::string name;
+};
+
+struct Counts {
+    std::uint64_t owner_kept = 0;     // our parts' calls the game took (sent)
+    std::uint64_t owner_refused = 0;  // our parts' calls the game refused (not sent)
+    std::uint64_t copy_skipped = 0;   // a copy's own AI calls not run (the owner's come)
+    std::uint64_t copy_own_ran = 0;   // a copy's own calls run before the owner's first list came
+    std::uint64_t made = 0;           // owner's calls made on a copy and taken by the game
+    std::uint64_t refused = 0;        // made, and the game refused
+    std::uint64_t no_template = 0;    // not made: this game's AI never built that key's block
+    std::uint64_t not_prepared = 0;   // not made: a shoot or sleep of a record we never prepared
+    std::uint64_t dropped = 0;        // not made: too many queued, or the part's shooter is gone
+    std::uint64_t restarts = 0;       // a copy went on from the owner's newest (new owner, or a gap)
+    std::uint64_t put_back = 0;       // prepared and never shot records put back with the game's sleep
+    std::uint64_t own_given = 0;      // a copy's own prepare answered with a record we prepared for the owner
+    std::uint64_t own_carried = 0;    // a copy's own shoot that carried the owner's (taken by the game)
+    std::uint64_t own_shot = 0;       // a copy's own shoot answered true: we shot that record for the owner
+    std::uint64_t kept_given = 0;     // made ours: a record our own AI holds kept for it, not put back
+    std::uint64_t own_put_back = 0;   // handed on: our own AI's prepared, never shot records put back
+    std::uint64_t session_end_put_back = 0;  // boss-3p G2: records put back as the session ended
+    std::uint64_t open_made = 0;      // started again: the owner's open prepares queued (twinrova-286)
+    std::uint64_t kept_sent = 0;      // made ours: a kept record's prepare put in our first list
+    std::uint64_t prepare_carried = 0;  // a copy's own prepare that carried the owner's (taken by the game)
+    std::uint64_t parked = 0;         // an owner's shoot with no block here waiting for our own AI's shoot
+    std::uint64_t orphan_kept = 0;    // boss-3p G3: a record our node holds kept awake at a copy change
+    std::uint64_t orphan_taken = 0;   // boss-3p G3: an owner's prepare that took such a record (no call made)
+    std::uint64_t orphan_put_back = 0;  // boss-3p G3: such a record put back (our AI asked again, or unclaimed)
+};
+
+// A game's own call as phase 0 saw it, for phase 1 (same thread).
+struct Seen {
+    bool valid = false;
+    Kind kind = Kind::prepare;
+    std::uint64_t actor = 0;
+    std::uint32_t key = 0;
+    std::int32_t asked = -1;
+    std::array<std::uint8_t, kTailSize> tail{};
+    // A copy's own shoot that carries the owner's (the owner's seq; local: our record it shoots).
+    bool carry = false;
+    Shot owner{};
+    std::int32_t local = -1;
+};
+
+class Table {
+public:
+    static constexpr int kCallerOrder = CoopCallerOrders::kBossShooter;
+    static constexpr std::size_t kMaxQueued = 16;
+    static constexpr std::uint64_t kKeepMs = 3000;  // an owner's shot stays in its list this long
+    static constexpr std::uint64_t kWaitMs = 1500;  // a copy waits this long for its own AI's block
+    static constexpr std::uint64_t kOrphanMs = 5000;  // boss-3p G3: an orphan waits this long for the owner's prepare
+
+    void SetOn(bool on);
+    bool On() const;
+
+    // now_ms: when (a kept record's prepare put in our first list is timed by it).
+    void Publish(std::span<const Member> members, std::uint64_t now_ms = 0);
+    // boss-3p G2: the session ended with our game still in its scene. Each copy part is made ours as a hand-over to
+    // us would (Restart): a record our own AI's Prepare node holds is kept for it, every other record prepared for
+    // the old owner goes back by the game's own sleep (awake for good, they used up the part's records: our own AI
+    // found none free and the boss stopped shooting). The part stays a put-back-only leftover (no synced shooter any
+    // more: OnCall leaves its calls to the game) until those sleeps are made; Publish keeps it meanwhile.
+    void EndSession();
+
+    // The wrap, phase 0, of prepare (x1 the params), shoot (x1 the params) and sleep (x1 the key, x2 the index):
+    // x0 is the shooter. `module_call`: the thread runs one of the module's game calls. skip: the game's function
+    // does not run and answers x0. `seen` is for OnDone when the function runs. `write` (a copy's shoot that
+    // carries the owner's) writes the owner's fields into the node's own params at x1; empty: never carried.
+    Answer OnCall(const Reader& read, Kind kind, std::uint64_t x0, std::uint64_t x1, std::uint64_t x2,
+                  bool module_call, Seen* seen, const Writer& write = {});
+    // Phase 1: what the game answered a call that ran.
+    void OnDone(const Seen& seen, std::uint64_t x0, std::uint64_t now_ms);
+
+    // Ours: the part's list for its samples (nothing: not ours). A list with seq 0 is sent too.
+    std::optional<Shots> OwnerShots(std::uint64_t actor, std::uint64_t now_ms) const;
+    // A copy's: the owner's list from its samples.
+    void Receive(std::uint64_t actor, const Shots& shots);
+
+    // The caller (coop_callers.h contract).
+    std::optional<CoopPuppet::Call> Step(CoopPuppet::Guest& guest, bool after_call, std::uint64_t result,
+                                         std::uint64_t main_base, std::uint64_t now_ms);
+
+    void Reset();
+    Counts GetCounts() const;
+    std::vector<std::string> TakeNotes();
+
+private:
+    struct Todo {
+        Shot shot;
+        bool put_back = false;      // our own sleep of a record prepared for an old owner (local is the record)
+        std::int32_t local = -1;
+        std::uint64_t since_ms = 0;  // waiting for a template since (0: not yet)
+    };
+    struct Kept {
+        Template block;
+        std::uint64_t shooter = 0;  // the shooter it was built for
+    };
+    using RecordKey = std::pair<std::uint32_t, std::int32_t>;  // key, the owner's index
+    struct Held {
+        std::int32_t local = -1;  // our record
+        Shot prepare{};           // the owner's prepare of it (its place: sent again if the part is made ours)
+    };
+    // boss-3p G3: a record our own AI's Prepare node holds, kept awake at a copy change (header).
+    struct Orphan {
+        std::uint32_t key = 0;
+        std::int32_t local = -1;
+        std::optional<Shot> prepare;  // its prepare's place (sent again if the part is made ours)
+        bool own = false;             // our own AI's open record (ours handed on), else a given one
+        std::uint64_t since_ms = 0;   // (0: not yet stamped by Step)
+    };
+    struct Entry {
+        Member member;
+        Shots mine;                           // ours
+        std::deque<std::uint64_t> mine_at;    // when each of mine.recent was taken
+        bool started = false;                 // a copy: the owner's list has come
+        std::uint32_t planned = 0;            // a copy: the newest owner seq queued
+        std::deque<Todo> queue;
+        std::deque<Todo> parked;              // a copy: owner's shoots waiting for our own AI's shoot to carry them
+        IndexMap records;                     // a copy: the owner's records -> ours
+        std::map<RecordKey, Held> held;       // prepared for the owner and not shot yet -> our record
+        std::set<std::int32_t> given;         // records of `held` already answered to our own AI's prepare
+        std::set<RecordKey> own_open;         // ours: (key, record) our own AI prepared and has not shot or slept
+        std::map<std::pair<std::uint32_t, std::int32_t>, std::uint64_t> shot_for_owner;  // (key, our record) -> ms
+        std::map<std::pair<Kind, std::uint32_t>, Kept> templates;  // by kind and key, the newest
+        std::vector<Orphan> orphans;          // boss-3p G3: a copy: records our node holds, no owner's yet
+        bool leftover = false;  // boss-3p G2: the session ended: only its put-backs are left to make (EndSession)
+    };
+    void Note(std::string text);   // (mutex_ held)
+    // `next`: the part's role from now on (a gap in the owner's list: still a copy). Made ours: the kept records'
+    // prepares, for our first list (Publish adds them after the list is emptied).
+    std::vector<Shot> Restart(Entry& e, Role next);  // (mutex_ held)
+    void EraseHeld(Entry& e, RecordKey record);      // shot or slept (mutex_ held)
+    // boss-3p G3 (mutex_ held): a copy's orphans each Step (taken by the owner's prepare, or put back unclaimed).
+    void TakeOrphans(Entry& e, std::uint64_t now_ms);
+    void PutBackOrphan(Entry& e, const Orphan& o);
+    void DropGame();               // (mutex_ held)
+
+    mutable std::mutex mutex_;
+    bool on_ = false;
+    std::map<std::uint64_t, Entry> entries_;  // by actor
+    Counts counts_{};
+    std::vector<std::string> notes_;
+    std::uint64_t main_base_ = 0;
+    std::uint64_t block_ = 0;
+    bool allocating_ = false;
+    bool malloc_failed_ = false;
+    enum class Pending : std::uint8_t { none, malloc, call } pending_ = Pending::none;
+    std::uint64_t pending_actor_ = 0;
+    std::uint64_t in_flight_ = 0;  // the shooter our caller's call is for (0: none): that call runs
+};
+
+Table& TheTable();
+
+}  // namespace CoopBossShooter

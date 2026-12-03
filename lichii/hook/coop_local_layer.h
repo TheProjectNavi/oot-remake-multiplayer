@@ -61,13 +61,14 @@ inline constexpr std::size_t kBindSize = 0x180;
 template <class T> void Put(std::vector<std::uint8_t>& b, std::size_t at, T v) { std::memcpy(b.data() + at, &v, sizeof v); }
 
 // The maker's descriptor at guest address `at` (its 0x100-byte part right after it), as main+0x11744a8.. builds it.
-inline std::vector<std::uint8_t> MakerDescriptor(std::uint64_t at, std::uint64_t main, std::uint64_t heap) {
+inline std::vector<std::uint8_t> MakerDescriptor(std::uint64_t at, std::uint64_t main, std::uint64_t heap,
+                                                 std::uint64_t name = kName, std::uint8_t id = kId) {
     std::vector<std::uint8_t> b(kMakerSize, 0);
     Put<std::uint64_t>(b, 0x00, heap);
     Put<std::uint64_t>(b, 0x08, at + 0x28);
     Put<std::uint32_t>(b, 0x10, 1);
-    Put<std::uint64_t>(b, 0x18, main + kName);
-    Put<std::uint8_t>(b, 0x20, kId);
+    Put<std::uint64_t>(b, 0x18, main + name);
+    Put<std::uint8_t>(b, 0x20, id);
     Put<std::uint64_t>(b, 0x28, main + kSceneMain);   // (the part: the scene name, then zeros)
     return b;
 }
@@ -85,27 +86,8 @@ inline std::vector<std::uint8_t> BindDescriptor(std::uint64_t at) {
     return b;
 }
 
-struct Vec3 {
-    double x = 0, y = 0, z = 0;
-};
-
-// A view matrix (3 rows of 4 floats: right, up, back; translation -axis.eye) for a camera at `eye` looking at
-// `target`, as Hookshot's free view builds it.
-inline std::array<float, 12> LookAt(const Vec3& eye, const Vec3& target) {
-    const double dx = eye.x - target.x, dy = eye.y - target.y, dz = eye.z - target.z;
-    const double yaw = std::atan2(dx, dz), pitch = std::atan2(dy, std::hypot(dx, dz));
-    const double sy = std::sin(yaw), cy = std::cos(yaw), sp = std::sin(pitch), cp = std::cos(pitch);
-    const double axes[3][3] = {{cy, 0, -sy}, {-sp * sy, cp, -sp * cy}, {cp * sy, sp, cp * cy}};
-    std::array<float, 12> m{};
-    for (int r = 0; r < 3; r++) {
-        const double* a = axes[r];
-        m[r * 4 + 0] = static_cast<float>(a[0]);
-        m[r * 4 + 1] = static_cast<float>(a[1]);
-        m[r * 4 + 2] = static_cast<float>(a[2]);
-        m[r * 4 + 3] = static_cast<float>(-(a[0] * eye.x + a[1] * eye.y + a[2] * eye.z));
-    }
-    return m;
-}
+using CoopLocalView::LookAt;
+using CoopLocalView::Vec3;
 
 struct Game {
     std::function<std::uint64_t()> main_base;
@@ -208,7 +190,9 @@ private:
     void Follow(const std::array<float, 3>& p) {
         CoopLocalView::Rect whole{};
         const std::uint64_t first = LayerAt(0);
-        if (!first || !g_.read(first + 0x58, &whole, sizeof whole) || !CoopLocalView::Usable(whole)) return;
+        if (!first || !g_.read(first + CoopLocalView::kLayerWhole, &whole, sizeof whole) ||
+            !CoopLocalView::Usable(whole))
+            return;
         const float half = whole.min_x + whole.W() / 2.0f;
         const CoopLocalView::Rect right{half, whole.min_y, whole.max_x, whole.max_y};
         g_.write(layer_ + CoopLocalView::kLayerRect, &right, sizeof right);
@@ -237,5 +221,146 @@ private:
     int frames_in_play_ = 0;
     std::uint64_t follows_ = 0;
 };
+
+// ---- Split screen's views, the game's own way (patch 0052, wrap 34 on main+0xc5aa20) ----
+//
+// Why the research layer was never drawn (11-14): main+0x336f5a0 only fills the set-up's descriptor; the scene is set
+// up by main+0xc5aa20 (system, descriptor), ONCE, from the descriptor's layer list (u32 +0x8 how many, up to 16, at
+// +0xd8): each listed layer gets its draw steps (main+0xc5b000, steps 4 and 5) and its camera's index
+// (main+0xc5a9a0), and the ModelScene is made for that many views (+0x8 goes into its create, main+0xc5ac5c). The
+// world set-up (main+0xe35a50) lists Main_3D_0 alone, and runs main+0xc5aa20 only while the scene has none yet. A
+// layer made later is in no scene. So for a split-screen start the other players' layers are made right before that
+// set-up, the way the game's creator main+0x1174420 makes one (its descriptor on its own stack; the maker copies), and
+// put in Main's list: the game then makes the N views itself.
+inline constexpr std::uint64_t kSceneSetUp = 0xc5aa20;
+inline constexpr std::uint64_t kDescCount = 0x8;    // u32: the layers (views) in the list
+inline constexpr std::uint64_t kDescScene = 0xc;    // u32: the scene's index, 0 = Main
+inline constexpr std::uint64_t kDescLayers = 0xd8;  // the list, 8 bytes each
+inline constexpr std::uint64_t kMalloc = 0x14c6c90; // main+, as coop_puppet.h
+inline constexpr std::uint32_t kMaxPlayers = 4;
+// Each extra layer's name: a tail of the game's own "Main_3D_0" (main+0x3f085b0), so it lives as long as the game and
+// is no other layer's name: player 2 "3D_0" (the research's), 3 "D_0", 4 "_0".
+inline constexpr std::uint64_t NameOf(std::uint32_t player) { return 0x3f085b0 + 3 + player; }
+
+// What a split-screen start got: Off (not asked), On (that many views), or Failed (why; the game keeps its one view).
+struct SetUpResult {
+    enum class State { Off, On, Failed } state = State::Off;
+    std::uint32_t views = 1;
+    std::string why;
+    std::vector<std::uint64_t> layers;   // the extra players' layers, player 2 first
+};
+
+class SetUp {
+public:
+    // `players`: 2 to 4 for a split-screen start; anything else asks for nothing (the game's own set-up, untouched).
+    SetUp(Game game, std::uint32_t players)
+        : g_(std::move(game)), players_(players >= 2 && players <= kMaxPlayers ? players : 0) {}
+
+    // Phase 0 of wrap 34 (x1 = `desc`), with a call() that may run game functions now. Acts once, for Main only; on
+    // any failure the list is left as the game made it (one view) and Result() says why.
+    void AtSetUp(std::uint64_t desc) {
+        if (players_ == 0 || desc == 0 || !g_.call) return;
+        std::uint32_t scene = 0, count = 0;
+        if (!g_.read(desc + kDescScene, &scene, 4) || scene != 0) return;   // (UI_3D and others: not ours)
+        if (done_) return Again(desc);
+        done_ = true;
+        if (!g_.read(desc + kDescCount, &count, 4) || count != 1)
+            return Fail("the game's Main scene lists " + std::to_string(count) + " layers, not 1");
+        if (R64(desc + kDescLayers) == 0) return Fail("the game's Main scene has no world layer");
+        const std::uint64_t main = g_.main_base();
+        const std::uint64_t owner = Field(main + kOwnerSlot, 0x38), heap = Field(main + kHeapSlot, 0x200);
+        if (owner == 0 || heap == 0) return Fail("no layer owner or heap");
+        for (std::uint32_t id = 1; id < players_; id++)
+            if (LayerAt(id) != 0) return Fail("layer id " + std::to_string(id) + " is taken");
+        const std::optional<std::uint64_t> buf = g_.call(main + kMalloc, {kMakerSize, 0, 0, 0, 0, 0, 0, 0});
+        if (!buf || *buf == 0) return Fail("no memory for the layer descriptor");
+        std::vector<std::uint64_t> made;
+        for (std::uint32_t player = 2; player <= players_; player++) {
+            const auto id = static_cast<std::uint8_t>(player - 1);
+            const std::vector<std::uint8_t> d = MakerDescriptor(*buf, main, heap, NameOf(player), id);
+            if (!g_.write(*buf, d.data(), d.size())) break;
+            const std::optional<std::uint64_t> layer = g_.call(main + kMaker, {owner, *buf, 0, 0, 0, 0, 0, 0});
+            if (!layer || *layer == 0) break;
+            g_.call(main + kSetShown, {*layer, 0, 0, 0, 0, 0, 0, 0});   // (as the game's creator does after its maker)
+            made.push_back(*layer);
+        }
+        if (made.size() + 1 != players_) {
+            // (a layer the maker made stays in the renderer unused: no list holds it, so nothing draws it)
+            return Fail("the game's maker made " + std::to_string(made.size()) + " of " + std::to_string(players_ - 1) +
+                        " layers");
+        }
+        // (a list entry past the count is never read: on a failure here the game still reads its one layer)
+        for (std::size_t i = 0; i < made.size(); i++) {
+            if (!g_.write(desc + kDescLayers + 8 * (i + 1), &made[i], 8)) return Fail("the list was not written");
+        }
+        const std::uint32_t views = players_;
+        if (!g_.write(desc + kDescCount, &views, 4)) return Fail("the count was not written");
+        r_.state = SetUpResult::State::On;
+        r_.views = views;
+        r_.layers = made;
+        Say("split screen: the game's Main scene is set up with " + std::to_string(views) + " views");
+    }
+    const SetUpResult& Result() const { return r_; }
+    bool Asked() const { return players_ != 0; }
+
+private:
+    // A later set-up of a Main scene (the game made its scene again): the same layers go into its list again, while the
+    // renderer still holds them under their ids. Nothing is made again; anything else keeps the game's one view.
+    void Again(std::uint64_t desc) {
+        if (r_.state != SetUpResult::State::On) return;
+        std::uint32_t count = 0;
+        if (!g_.read(desc + kDescCount, &count, 4) || count != 1 || R64(desc + kDescLayers) == 0) return;
+        for (std::size_t i = 0; i < r_.layers.size(); i++) {
+            if (LayerAt(static_cast<std::uint32_t>(i + 1)) != r_.layers[i]) {
+                if (!again_failed_said_)
+                    Say("split screen: a new Main scene, but the other players' layers are gone: one view");
+                again_failed_said_ = true;
+                return;
+            }
+        }
+        for (std::size_t i = 0; i < r_.layers.size(); i++)
+            if (!g_.write(desc + kDescLayers + 8 * (i + 1), &r_.layers[i], 8)) return;
+        const std::uint32_t views = r_.views;
+        if (!g_.write(desc + kDescCount, &views, 4)) return;
+        if (++agains_ <= 3) Say("split screen: a new Main scene set up with " + std::to_string(views) + " views again");
+    }
+    void Fail(const std::string& why) {
+        r_ = SetUpResult{};
+        r_.state = SetUpResult::State::Failed;
+        r_.why = why;
+        Say("split screen not set up: " + why + "; local co-op plays in its own windows");
+    }
+    std::uint64_t R64(std::uint64_t a) const {
+        std::uint64_t v = 0;
+        return g_.read(a, &v, 8) ? v : 0;
+    }
+    std::uint64_t Field(std::uint64_t slot, std::uint64_t field) const {
+        const std::uint64_t global = R64(slot);
+        const std::uint64_t object = global ? R64(global) : 0;
+        return object ? R64(object + field) : 0;
+    }
+    std::uint64_t LayerAt(std::uint32_t id) const {
+        const std::uint64_t r = R64(g_.main_base() + CoopLocalView::kRenderer);
+        const std::uint64_t array = r ? R64(r + CoopLocalView::kLayerArray) : 0;
+        return array ? R64(array + 8ull * id) : 0;
+    }
+    void Say(const std::string& s) const {
+        if (g_.log) g_.log("local co-op: " + s);
+    }
+    Game g_;
+    std::uint32_t players_ = 0;
+    bool done_ = false;
+    bool again_failed_said_ = false;
+    int agains_ = 0;
+    SetUpResult r_;
+};
+
+// The kit's answer file beside the game (the launcher's fallback reads it): "on <views>" or "failed: <why>".
+inline constexpr const char* kResultFile = "coop-local-split.txt";
+inline std::string ResultLine(const SetUpResult& r) {
+    if (r.state == SetUpResult::State::On) return "on " + std::to_string(r.views) + "\n";
+    if (r.state == SetUpResult::State::Failed) return "failed: " + r.why + "\n";
+    return "";
+}
 
 }  // namespace CoopLocalLayer

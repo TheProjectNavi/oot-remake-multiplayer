@@ -173,9 +173,9 @@ TEST_CASE("command line: --dbno on or off, on by default") {
   }
 }
 
-TEST_CASE("command line: --pvp on or off, off by default") {
+TEST_CASE("command line: --pvp on or off, on by default") {
   std::string error;
-  CHECK_FALSE(parse_command_line({}, error)->pvp);
+  CHECK(parse_command_line({}, error)->pvp);   // (defaults-show-0130: a bare coop_server's session had PvP off)
   for (const char* on : {"on", "1", "yes"}) {
     auto line = parse_command_line({"--pvp", on}, error);
     REQUIRE(line.has_value());
@@ -191,6 +191,52 @@ TEST_CASE("command line: --pvp on or off, off by default") {
     CHECK(!parse_command_line(bad, error).has_value());
     CHECK(!error.empty());
   }
+}
+
+TEST_CASE("command line: --party-wait on or off, on by default") {
+  // defaults-show-0130: coop_server had no --party-wait, so Host.bat's and every bare server's session had Wait for
+  // the party off while the game's own Host had it on.
+  std::string error;
+  CHECK(parse_command_line({}, error)->party_wait);
+  for (const char* on : {"on", "1", "yes"}) {
+    auto line = parse_command_line({"--party-wait", on}, error);
+    REQUIRE(line.has_value());
+    CHECK(line->party_wait);
+  }
+  auto off = parse_command_line({"--party-wait", "off", "--port", "4000"}, error);
+  REQUIRE(off.has_value());
+  CHECK_FALSE(off->party_wait);
+  CHECK(off->port == 4000);
+  for (std::vector<std::string> bad : std::vector<std::vector<std::string>>{
+           {"--party-wait"}, {"--party-wait", "maybe"}, {"--party-wait", ""}}) {
+    error.clear();
+    CHECK(!parse_command_line(bad, error).has_value());
+    CHECK(!error.empty());
+  }
+}
+
+TEST_CASE("command line: --difficulty, the lobby's from the start, automatic by default") {
+  using coop::protocol::DifficultyPreset;
+  std::string error;
+  CHECK(parse_command_line({}, error)->difficulty == coop::protocol::DifficultyChoice{});
+  auto hard = parse_command_line({"--difficulty", "hard"}, error);
+  REQUIRE(hard.has_value());
+  CHECK_FALSE(hard->difficulty.auto_scale);
+  CHECK(hard->difficulty.preset == DifficultyPreset::hard);
+  auto custom = parse_command_line({"--difficulty", "custom:150,125,200"}, error);
+  REQUIRE(custom.has_value());
+  CHECK(custom->difficulty.preset == DifficultyPreset::custom);
+  CHECK(custom->difficulty.custom == coop::protocol::DifficultyValues{150, 125, 200, 150, 125});
+  CHECK(parse_difficulty("auto") == coop::protocol::DifficultyChoice{});
+  for (const char* bad : {"", "medium", "custom:", "custom:150,125", "custom:150,125,200,1", "custom:160,125,200",
+                          "custom:600,100,100", "custom:100,100,50", "custom:a,b,c"}) {
+    INFO(bad);
+    CHECK_FALSE(parse_difficulty(bad).has_value());
+  }
+  error.clear();
+  CHECK_FALSE(parse_command_line({"--difficulty", "medium"}, error).has_value());
+  CHECK(!error.empty());
+  CHECK_FALSE(parse_command_line({"--difficulty"}, error).has_value());
 }
 
 TEST_CASE("command line: --approve-joins, off by default (docs/protocol.md, Host approval)") {

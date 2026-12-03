@@ -62,6 +62,24 @@ float Wrapped(float frame, float length);
 // How many frames `now` is from `want`, the short way round the loop.
 float FrameGap(float now, float want, float length);
 
+// Row 413 (owner rc9: "moving NPCs can still get stuck in a frozen frame while moving and jitter like crazy").
+// +0x10c is the slot's timer since its animation was played, not a place in the animation: the game never wraps
+// it for a looping walk or run (rc9 game-out-A: 'copied from P1 ... plays 'Walk' frame 1247.3', 'plays 'Run' at
+// frame 2221.5'), and the frame set (0x37b5d70) seeks the slot's animation player and never writes it
+// (epona-npc-proof-b). So with no loop learned (Loop: the timer never dropped) a copy was set to the owner's
+// timer, past its animation's end: one frozen pose while it slid along, set again each second (the pose jumping)
+// until 'its frame sets do not take' (45 copies in rc9 game-out-A, 'Walk' 667.7 and 789.1 frames off). Only the
+// cucco escaped: its owner changes animation every few steps, so its timer stays small.
+// A copy's frame is put only where it is a place in the animation: inside a loop learned from the samples, or
+// near the animation's start (at most kStartWindow frames in: a one-shot such as 'Lifted' starts with its
+// owner's, row 386). Past that with no loop known, the copy runs its own playback from where it began.
+inline constexpr float kStartWindow = 20.0f;
+std::optional<float> FrameToSet(float frame, float loop);
+
+// How far a copy whose slot timer reads `now` is from `want` (FrameToSet's), the short way round the loop. Its own
+// timer is unbounded too: taken inside the loop first.
+float CopyGap(float now, float want, float loop);
+
 // The Mover's book for the copies that play the owner's animation while
 // their slot names the one their own AI asked for. The game's play request
 // skips a name the slot already shows, so the AI's request of every frame

@@ -325,6 +325,7 @@ struct Glue {
         if (scene) {
             if (const Room* room = RoomOfScene(*scene)) {
                 local.boss_alive = CoopObjects::LastBossAlive(Bodies(*room));
+                local.boss_made = CoopObjects::LastBossAlive(AppearBodies(*room));  // row 361
                 local.boss_read_dead = CoopObjects::LastBossReadDead(Bodies(*room));
                 local.boss_hurt = CoopObjects::LastBossHurt(Bodies(*room));
                 // A Game Over here is no boss's death (boss-gameover-b): Link's own Life at 0.
@@ -350,9 +351,18 @@ struct Glue {
                 // Dodongo in his pit, Gohma in her intro animations). The server then gives the boss to a game in
                 // the fight (boss_to_ready); with every game in the intro the owner keeps it, as before.
                 const bool in_intro = sync.InIntro(event, now_us);
+                // Dodongo-roll-0131 (Arc: King Dodongo rolling in the centre for good, a fight begun while one
+                // player came in late): our copy of the boss runs its own because of our event (a late arrival's
+                // own intro, skipped, and kAfterEventSteps after it, or any event of ours mid-fight). Its body is
+                // the event's, not the fight's, so it is no owner now. InIntro alone said ready the tick our late
+                // intro's event fell, while the copy still stood at its appear place with its own AI for 2 s, and
+                // a hand-over then (a turn at the owner's attack end) took it as it was: the fight went on from
+                // there on every screen. Only a copy's: our own boss in our event is the cutscene rule's (server).
+                const bool copy_in_event = CoopBossNative::TheTable().CopyInOwnEvent(Bodies(*room));
                 const bool ready =
                     readiness.Step(room->index, intro, CoopObjects::LastBossPreBattle(Bodies(*room)), in_intro,
-                                   CoopObjects::LastBossHurt(Bodies(*room)));
+                                   CoopObjects::LastBossHurt(Bodies(*room))) &&
+                    !copy_in_event;
                 if (readiness.TakeFoughtNews() && intro.has_value() && !*intro) {
                     LOG_INFO(Core, "coop: boss: our boss left its pre-battle phase or lost life here: ready to own it "
                                    "without our intro");
@@ -366,6 +376,7 @@ struct Glue {
                     LOG_INFO(Core, "coop: boss: {} ({})",
                              unready.empty() ? "ready to own the boss"
                              : in_intro      ? "not ready to own the boss: our game plays its intro now"
+                             : copy_in_event ? "not ready to own the boss: our copy of it runs our event"
                                              : "not ready to own the boss: its intro is not played here",
                              room->intro);
                 }
@@ -497,6 +508,7 @@ bool Glue::Scenes(Core::System& system, std::uint64_t main, const Local& local, 
             if (room.scene == *local.scene) {
                 here.boss_ours = CoopObjects::LastBossOurs(CoopBoss::Bodies(room));
                 here.boss_alive = CoopObjects::LastBossAlive(CoopBoss::Bodies(room));
+                here.boss_made = CoopObjects::LastBossAlive(CoopBoss::AppearBodies(room));  // row 361
                 break;
             }
         }

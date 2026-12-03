@@ -2,31 +2,37 @@
 
 A puppet's shield, sword, boots and gauntlets are the game's own item actors, and every Link on
 screen draws the same item with the same textures. So colouring one player's shield would colour
-everyone's. The pack therefore makes SLOTS copies of each coloured item, each with textures of its
-own:
+everyone's. The pack therefore makes COPIES copies of each coloured item (a pool: one per other player of a
+full game), and one more, the neutral copy, each with textures of its own:
 
-- the actor `<item>_Look<k>` (k = 1..SLOTS): the game's pack of the item with its ActorParam under
+- the actor `<item>_Look<k>` (k = 1..COPIES + 1): the game's pack of the item with its ActorParam under
   the new name and a ModelInfo naming the model project `<item>_Look<k>`; its ActorInfo and
   GameActorInfo rows are the item's, renamed;
 - that project's models: the item's model files with every gear texture name (look_live.GEAR)
-  changed to the slot's (`Mt_...` -> `C<k>_...`, as long, so nothing in the file moves);
-- the slot's textures `Tex/C<k>_....bntx`: the game's texture under the slot's name, the game's own
+  changed to the copy's (`Mt_...` -> `C<k>_...`, <k> one character of COPY_CHARS, as long, so nothing in the
+  file moves);
+- the copy's textures `Tex/C<k>_....bntx`: the game's texture under the copy's name, the game's own
   texels.
 
-Each slot has two copies (COPIES_PER_SLOT; copy k = 2 * slot - 1 or 2 * slot). A player who colours
-a part gets a slot (lichii/hook/coop_look_share.h); the co-op module paints the slot's copy that is
-not worn in their look and Longshot's texture overrides (patch 0020) draw that copy's textures in
+Every player whose look arrives gets a copy of the pool (lichii/hook/coop_look_share.h); a new look is
+painted into a second, free copy while the puppet keeps its own (the neutral copy meanwhile only when
+every copy is worn). The co-op module paints the copy in their look and Longshot's texture overrides (patch 0020) draw that copy's textures in
 it (hookshot/src/coop_look_live.cpp, nothing of the game is written); then their puppet wears
 that copy (lichii/hook/coop_puppet.cpp).
 Nothing from the game is kept in the tool: everything is made from the user's own romfs.
 """
+import struct
+
 from . import byml, sarc
 from .look_live import GEAR, mark_bntx
-from .tunic import COLORS, TunicError, rename
+from .tunic import COLORS, TunicError, rename, renamed_bntx
 
-SLOTS = 4
-COPIES_PER_SLOT = 2
-MAX_SLOTS = 4  # copies 1..8: the texture prefix C<k>_ has one digit
+# G5 (0.13.0): 15 copies, one per other player of a full game (coop::protocol::kMaxPlayers 16), then the neutral
+# copy. 0.12.x had 4 slots of 2 (8 copies + the neutral 9th). A copy's name has one character for its number
+# (`C<k>_`, `C<k>n_`, `L<k>`: as long as the game's names), from COPY_CHARS (CoopLookParts::kCopyChars).
+COPIES = 15
+MAX_COPIES = 15
+COPY_CHARS = "123456789abcdefg"  # copy k = COPY_CHARS[k - 1]: the pool's 15, the neutral 16th
 
 # The coloured items (hookshot/src/coop_look_parts.cpp names their textures). The Kokiri boots are
 # in the player's own model, not an item: see BODY_BOOTS.
@@ -48,9 +54,23 @@ ITEMS = (
     "Armor_Adult_Gauntlet_Gold",
     "Armor_Adult_Goron",
     "Armor_Adult_Zora",
+    # Row 316: the puppets' fairy (lichii/hook/coop_fairy.cpp: the cutscene Navi, Dm_Npc_Navi). Her wing textures are
+    # your own Navi's (one texture per name in the game), so your Navi's colours would show on every fairy: each
+    # puppet's fairy wears its player's copy, or the neutral one (the game's colours, marked).
+    "Dm_Npc_Navi",
 )
 
 PREFIX = "Mt_"
+# Row 316: Navi's own textures (Npc_Navi_...): `Npc_` -> `C<k>n_`, as long.
+NAVI_PREFIX = "Npc_"
+# Row 316 (Status_Red, reports/navi-red-316.md): the game's Dm_Npc_Navi AS (AS/Dm_Npc_Navi.root.asb) has no
+# commands at all, only its partials Upper and MaterialAnim, so the fairy cannot play Navi's red. Her copies name
+# Navi's own AS file as the game ships it (romfs AS/, not in a pack: 40 commands, the same two partials), whose
+# command Mat_Status_Red plays the clip Status_Red of Npc_Navi_Color (in the copies' anim bfres already, ModelInfo
+# ModelVariationAnims). The fairy's AI plays no AS outside events, so nothing else changes. The game's own
+# Dm_Npc_Navi (cutscenes) keeps its file.
+NAVI_ITEM = "Dm_Npc_Navi"
+NAVI_COPY_AS = "?AS/Npc_Navi.root.asb"
 
 # Wearer copies (held-piece). The weapon component (an ActorParam's `WeaponRef`; its update
 # f_710093e720, read from the game's code) writes shader values into the item's model by name
@@ -146,10 +166,14 @@ def actor_name(item, slot):
 
 
 def tex_name(name, slot):
-    """The slot's name of a gear texture: `Mt_` -> `C<k>_` (as long)."""
-    if not name.startswith(PREFIX) or not 1 <= slot <= 9:
-        raise TunicError(f"{name}: no slot name for slot {slot}")
-    return f"C{slot}_" + name[len(PREFIX):]
+    """Copy `slot`'s name of a gear texture: `Mt_` -> `C<k>_`, `Npc_` -> `C<k>n_` (as long; the module's
+    CoopLookParts::SlotName)."""
+    k = copy_char(slot)
+    if name.startswith(PREFIX):
+        return f"C{k}_" + name[len(PREFIX):]
+    if name.startswith(NAVI_PREFIX):
+        return f"C{k}n_" + name[len(NAVI_PREFIX):]
+    raise TunicError(f"{name}: no slot name for slot {slot}")
 
 
 def model_for(model, slot):
@@ -257,21 +281,129 @@ def copy_model_info(members, item, actor, project_name=None):
     return info
 
 
+# Row 320 (0.12.0, the row 184 back-hang seen as "a Deku Shield"): the child's Hylian Shield copy hung turned on a
+# puppet's back, its wooden back face out. The game plays an item's animation project on the model project it was
+# made for; a copy under a model project of its own (`<item>_Look<k>`) plays it only retargeted, and a retargeted
+# resource needs `<anim project>.Skeleton.bfres`, which these projects lack (row 198: the game refused such copies).
+# So a copy of an item whose AnimationParam names resources keeps the item's OWN model project and gets a model of
+# its own in it, as the game's own doors and masks do (Obj_Base_Door_A_01/_02 and Armor_Child_Mask_Bunny_NPC are
+# FmdbNames in another actor's project): `Model/<project>.<copy fmdb>.bfres`, the item's model with its gear texture
+# names changed (as before) and its model name changed to the copy's FmdbName. A copy FmdbName is as long as the
+# item's and keeps its dictionary bit (tunic._dict_bit), so the file's model dictionary stays as it is: the item's
+# FmdbName with its first three characters changed to the copy's tag (`L<k>_` a Look slot, `B<letter>_` a player
+# number). Items with no animation resources (swords, boots, gauntlets) keep the copies they had.
+# The fallback (row 320, zero regressions): the in-project copy is a TWIN, `<copy>_A` (`Weapon_Shield_Hylian_Look1_A`,
+# `Weapon_DekuStick_Blade3_A`), beside the copy exactly as 0.12.0 made it. The manifest lists the items that have twins
+# ("twins"); the co-op module dresses a puppet in the twin and, when the game does not make a twin (the piece in its
+# slot is another actor, or none), wears the 0.12.0 copy instead (lichii/hook/coop_puppet.cpp TwinCheck).
+TWIN_SUFFIX = "_A"
+
+
+def twin_name(copy):
+    return copy + TWIN_SUFFIX
+
+
+def keeps_project(members, item):
+    """True when `item`'s copies keep its model project (row 320): its AnimationParam names resources.
+    (COPY_RETARGET on: never, the copies get row 184's retargeted param instead.)"""
+    if COPY_RETARGET:
+        return False
+    found = item_animation_param(members, item)
+    res = found[1].get("AnimationResources") if found else None
+    return isinstance(res, list) and any(isinstance(r, dict) for r in res)
+
+
+def copy_char(copy):
+    """Copy `copy`'s one character (1..16)."""
+    if not isinstance(copy, int) or not 1 <= copy <= len(COPY_CHARS):
+        raise TunicError(f"no copy name for copy {copy}")
+    return COPY_CHARS[copy - 1]
+
+
+def look_tag(slot):
+    return f"L{copy_char(slot)}"
+
+
+def blade_tag(number):
+    if not 1 <= number <= BLADE_COPIES:
+        raise TunicError(f"no copy tag for number {number}")
+    return f"B{chr(ord('a') + number - 1)}"
+
+
+def copy_fmdb(fmdb, tag):
+    """A copy's FmdbName in the item's own project (row 320): as long as `fmdb`, its first three characters the
+    copy's `tag` + `_`, with the same one-entry dictionary bit."""
+    from .tunic import _dict_bit
+    new = f"{tag}_" + fmdb[3:]
+    if len(tag) != 2 or len(fmdb) <= 3 or len(new) != len(fmdb) or new == fmdb:
+        raise TunicError(f"{fmdb}: no copy name for tag {tag}")
+    if _dict_bit(new) != _dict_bit(fmdb):
+        raise TunicError(f"'{new}' would need another dictionary bit than '{fmdb}'")
+    return new
+
+
+def own_fmdbs(members, item):
+    """The FmdbNames `item`'s ModelInfo names in its own model project (its model, then its SubModels')."""
+    _, project, path = model_info(members, item)
+    info = _resolved(members, item, path)
+    out = [info["FmdbName"]]
+    for m in info.get("SubModels") or []:
+        if isinstance(m, dict) and m.get("ModelProjectName") == project and isinstance(m.get("FmdbName"), str) \
+                and m["FmdbName"] not in out:
+            out.append(m["FmdbName"])
+    return out
+
+
+def copy_model_info_in_project(members, item, tag):
+    """The ModelInfo of a copy that keeps the item's model project (row 320): the item's whole ModelInfo with
+    every FmdbName in that project changed to the copy's (copy_fmdb)."""
+    _, project, path = model_info(members, item)
+    info = _resolved(members, item, path)
+    info["FmdbName"] = copy_fmdb(info["FmdbName"], tag)
+    subs = info.get("SubModels")
+    if isinstance(subs, list):
+        info["SubModels"] = [dict(m, FmdbName=copy_fmdb(m["FmdbName"], tag))
+                             if isinstance(m, dict) and m.get("ModelProjectName") == project
+                             and isinstance(m.get("FmdbName"), str) else m
+                             for m in subs]
+    return info
+
+
+def model_in_project(model, project, fmdb, tag):
+    """The item's model `Model/<project>.<fmdb>.bfres` as a copy's (row 320): its model name (the one u16
+    length-prefixed `fmdb` string) and its file name (`<project>.<fmdb>`) changed to the copy FmdbName's."""
+    new = copy_fmdb(fmdb, tag)
+    out = model
+    for old_s, new_s in ((fmdb, new), (f"{project}.{fmdb}", f"{project}.{new}")):
+        a = struct.pack("<H", len(old_s)) + old_s.encode() + b"\0"
+        b = struct.pack("<H", len(new_s)) + new_s.encode() + b"\0"
+        n = out.count(a)
+        if n > 1 or (n == 0 and old_s == fmdb):
+            raise TunicError(f"expected one '{old_s}' name in the model, found {n}")
+        out = out.replace(a, b)
+    return out
+
+
 def copy_pack(members, item, slot):
     """(pack bytes, actor param bytes, model info bytes) of the slot's copy of `item`: the game's
     pack, its ActorParam under the copy's name naming a ModelInfo of the copy's own project."""
     return copy_pack_as(members, item, actor_name(item, slot))
 
 
-def copy_pack_as(members, item, actor, project_name=None):
+def copy_pack_as(members, item, actor, project_name=None, tag=None):
     """copy_pack for any copy name (a Look slot's or a blade copy's); `project_name`: the model
-    project it names, if not one of its own name (blade copies share one per model project)."""
+    project it names, if not one of its own name (blade copies share one per model project).
+    `tag` (row 320, an item that keeps_project): the copy keeps the item's model project and names
+    its own FmdbName in it (copy_model_info_in_project); `project_name` is not used then."""
     doc = byml.loads(members[actor_param_path(item)])
     doc["Components"]["ModelInfoRef"] = "?" + model_info_path(actor)
-    anim = copy_animation_param(members, item, actor)
+    if item == NAVI_ITEM:
+        doc["Components"]["ASRef"] = NAVI_COPY_AS
+    anim = copy_animation_param(members, item, actor) if tag is None else None   # (its own project: no retarget)
     if anim is not None:
         doc["Components"]["AnimationRef"] = "?" + anim[0]
-    info = byml.dumps(copy_model_info(members, item, actor, project_name))
+    info = byml.dumps(copy_model_info_in_project(members, item, tag) if tag is not None
+                      else copy_model_info(members, item, actor, project_name))
     ap = byml.dumps(doc)
     files = {k: v for k, v in members.items() if k != actor_param_path(item)}
     files[actor_param_path(actor)] = ap
@@ -354,12 +486,16 @@ def info_row(row, item, slot):
     return info_row_as(row, actor_name(item, slot))
 
 
-def info_row_as(row, actor, project_name=None):
-    """info_row for any copy name."""
+def info_row_as(row, actor, project_name=None, fmdb=None):
+    """info_row for any copy name. `fmdb` (row 320, a copy that keeps the item's model project): the row keeps
+    the item's ModelProjectName and names the copy's FmdbName."""
     out = dict(row)
     out["__RowId"] = actor
     if "ActorName" in out:
         out["ActorName"] = actor
+    if fmdb is not None:
+        out["FmdbName"] = fmdb
+        return out
     out["ModelProjectName"] = project_name or actor
     return out
 
@@ -373,7 +509,28 @@ def info_row_as(row, actor, project_name=None):
 BODY_BOOTS = (
     "Mt_Boots_Player_Adult_Alb",
     "Mt_Leather_Player_Child_Alb",
+    # leather-link: the adult's gloves and upper leather (the Leather colour, part 28): a copy per colour too, so
+    # your Leather never paints the puppets' (the game's names are your own Link's).
+    "Mt_Glove_Player_Adult_Alb",
+    "Mt_Leater_Upper_Player_Adult_Alb",
+    "Mt_Hairs_Player_Adult_Alb",   # hair-link: Link's hair (the module paints it in the hair colour)
 )
+# hair-link: the child's model names its hair "Player_Child_Hairs_Alb", which has no file (the game's
+# System/Gfx/UnifyTex gives it the adult's). Each colour's child model names a copy of its own (as
+# long), the adult's texels under that name, marked with the letter in lower case so no two copies hold
+# the same texels (hookshot/src/coop_look_parts.cpp ChildHairName, BootsTexels: same names and marks).
+HAIR = "Mt_Hairs_Player_Adult_Alb"
+CHILD_HAIR = "Player_Child_Hairs_Alb"
+
+
+def child_hair_name(color):
+    if color not in COLORS:
+        raise TunicError(f"no child hair name for colour {color}")
+    return f"Coop_{COLORS[color][0]}_Child_Hairs_Alb"
+
+
+def child_hair_mark(color):
+    return ord(COLORS[color][0].lower())
 
 
 def boots_name(name, color):
@@ -388,13 +545,21 @@ def boots_mark(color):
     return ord(COLORS[color][0])
 
 
-def body_model_for(model, color):
-    """A body model naming the colour's boots copies instead of the game's boots (those it names)."""
-    for name in BODY_BOOTS:
+def body_model_for(model, color, names=BODY_BOOTS):
+    """A body model naming the colour's boots copies instead of the game's boots (those it names), of
+    the BODY_BOOTS in `names` (the ones the pack has copies of); the child's hair with the adult's."""
+    for name in names:
         model = rename(model, name, boots_name(name, color), at_least=0)
+    if HAIR in names:
+        model = rename(model, CHILD_HAIR, child_hair_name(color), at_least=0)
     return model
 
 
 def boots_texture_for(bntx, name, color):
     """The game's boots texture under the colour's name, its texels marked with the colour's mark."""
     return mark_bntx(rename(bntx, name, boots_name(name, color), at_least=1), boots_mark(color))
+
+
+def child_hair_texture_for(bntx, color):
+    """The game's (adult) hair texture under the colour's child hair name, marked with its mark."""
+    return mark_bntx(renamed_bntx(bntx, HAIR, child_hair_name(color)), child_hair_mark(color))

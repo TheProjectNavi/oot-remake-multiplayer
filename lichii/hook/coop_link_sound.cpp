@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <cstring>
 #include <mutex>
 #include <set>
 #include <utility>
@@ -17,10 +19,34 @@ static_assert(kNameMax == coop::protocol::kMaxLinkSoundChars);
 static_assert(CoopPuppetSound::block::kText + CoopPuppetSound::block::kTextCapacity == block::kHandle);
 static_assert(kNameMax + 1 == CoopPuppetSound::block::kTextCapacity);
 static_assert(block::kHandle + 8 * block::kHandleSlots <= CoopPuppet::block::kSize);
+static_assert(block::kSoundAsset == CoopPuppetSound::block::kAsset);
+static_assert(block::kSoundText == CoopPuppetSound::block::kText);
+static_assert(block::kEffectAsset >= CoopPuppet::block::kDress + 0x100);  // after CoopCharColours::kCellBytes
+static_assert(block::kEffectText == block::kEffectAsset + 8);
+static_assert(block::kEffectText + kNameMax + 1 <= block::kEffectHandle);
+static_assert(block::kEffectHandle + 8 * block::kHandleSlots == block::kEffectEnd);
+static_assert(block::kPieceText == block::kPieceAsset + 8 && block::kPieceAsset == block::kEffectEnd);
+static_assert(block::kPieceText + kNameMax + 1 <= block::kPieceHandle);
+static_assert(block::kPieceHandle + 8 * block::kHandleSlots == block::kPieceEnd);
+static_assert(block::kPieceEnd <= CoopPuppet::block::kSize);
+static_assert(kPieces == coop::protocol::kLinkEffectPieces);
+static_assert(kNaviPiece == coop::protocol::kLinkEffectNavi);
+static_assert(block::kNaviAsset == CoopPuppet::block::kNativeLook + 0x10);  // CoopNativeLook::kCellBytes
+static_assert(block::kNaviText == block::kNaviAsset + 8 && block::kNaviText + kNameMax + 1 <= block::kNaviHandle);
+static_assert(block::kNaviHandle + 8 * block::kHandleSlots == block::kNaviEnd);
+static_assert(block::kNaviEnd <= CoopPuppet::block::kSize);
+static_assert(block::kEffectEnd <= CoopPuppet::block::kSize);
+static_assert(block::kNaviRedText == block::kNaviEnd && block::kNaviRedRequest == block::kNaviRedText + 0x20);
+static_assert(kNaviRedCommand.size() + 1 <= 0x20);
+static_assert(block::kNaviRedEnd == block::kNaviRedRequest + 0x30 && block::kNaviRedEnd <= CoopPuppet::block::kSize);
+static_assert(block::kNaviRedEnd <= CoopPuppet::block::kThirdLink);  // the third-game hold's cells (lift-hot-model-b) follow her Navi's
 
 namespace {
 
 std::atomic<std::uint64_t> g_our_user{0};
+std::atomic<std::uint64_t> g_our_effect_user{0};
+std::array<std::atomic<std::uint64_t>, kPieces> g_our_piece_users{};
+std::atomic<std::uint64_t> g_our_navi_user{0};
 std::atomic<bool> g_probe{false};
 
 std::mutex& CaughtMutex() {
@@ -39,7 +65,48 @@ std::vector<std::string>& ProbeLines() {  // under CaughtMutex
     static std::vector<std::string> v;
     return v;
 }
+std::vector<EffectOut>& CaughtEffects() {  // under CaughtMutex
+    static std::vector<EffectOut> v;
+    return v;
+}
+EffectEnds& OurEnds(std::uint8_t piece = 0) {  // under CaughtMutex; piece 0 the Link's, slot + 1 a held piece's,
+    static std::array<EffectEnds, kNaviPiece + 1> e;  // kNaviPiece our Navi's
+    return e[piece <= kNaviPiece ? piece : 0];
+}
 inline constexpr std::size_t kProbePairsMax = 512;
+
+std::uint64_t SteadyMs() {
+    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                          std::chrono::steady_clock::now().time_since_epoch())
+                                          .count());
+}
+
+// The user's resource name ([[user + 0x58] + 0x10]: Player, Weapon_Sword_*, Item_*), for the probe; "" unknown.
+std::string OwnerOf(std::uint64_t user, const Read& read) {
+    std::uint64_t resource = 0;
+    std::uint64_t text = 0;
+    if (!read(user + addr::kUserResource, &resource, sizeof resource) || resource == 0 ||
+        !read(resource + 0x10, &text, sizeof text) || text == 0) {
+        return {};
+    }
+    std::string out;
+    std::uint64_t at = text;
+    while (out.size() < 48) {
+        std::array<char, 8> step{};
+        const std::size_t count = 8 - static_cast<std::size_t>(at % 8);  // never past a page end the text does not reach
+        if (!read(at, step.data(), count)) {
+            return out;
+        }
+        for (std::size_t i = 0; i < count; ++i) {
+            if (step[i] == '\0') {
+                return out;
+            }
+            out += (step[i] >= 0x20 && step[i] < 0x7f) ? step[i] : '?';
+        }
+        at += count;
+    }
+    return out;
+}
 
 std::uint64_t Pointer(CoopPuppet::Guest& guest, std::uint64_t address) {
     std::uint64_t v = 0;
@@ -63,8 +130,8 @@ void Drop(std::deque<std::uint64_t>& times, std::uint64_t now_ms) {
 }
 
 // The emit call for player.name with its asset.
-std::uint64_t HandleCell(std::uint64_t block, std::size_t slot) {
-    return block + block::kHandle + 8 * slot;
+std::uint64_t HandleCell(const Player& player, std::uint64_t block, std::size_t slot) {
+    return block + player.cells.handle + 8 * slot;
 }
 
 // The game's own handle kill on one started sound; its slot is free once it ran (Finish).
@@ -72,7 +139,7 @@ CoopPuppet::Call Kill(Player& player, std::uint64_t main_base, std::uint64_t blo
     player.killing = slot;
     CoopPuppet::Call c;
     c.function = main_base + CoopPuppetSound::addr::kKill;
-    c.x[0] = HandleCell(block, slot);
+    c.x[0] = HandleCell(player, block, slot);
     player.pending = Player::Step::kill;
     return c;
 }
@@ -81,7 +148,7 @@ CoopPuppet::Call Kill(Player& player, std::uint64_t main_base, std::uint64_t blo
 std::optional<std::size_t> Expired(const Player& player, std::uint64_t now_ms) {
     for (std::size_t i = 0; i < player.started.size(); ++i) {
         const auto& s = player.started[i];
-        if (!s.name.empty() && now_ms >= s.at_ms && now_ms - s.at_ms >= kLongestMs) {
+        if (!s.name.empty() && now_ms >= s.at_ms && now_ms - s.at_ms >= player.cells.longest_ms) {
             return i;
         }
     }
@@ -115,20 +182,20 @@ std::optional<CoopPuppet::Call> Emit(Player& player, CoopPuppet::Guest& guest, s
                                      const std::string& who, const Say& say, bool debug) {
     // The handle as the game's own node starts one: u8 0xff, u16 0xffff, u32 0.
     const std::array<std::uint8_t, 8> handle{0xff, 0, 0xff, 0xff, 0, 0, 0, 0};
-    if (asset == 0 || !guest.Write(block + CoopPuppetSound::block::kAsset, &asset, sizeof asset) ||
-        !guest.Write(HandleCell(block, slot), handle.data(), handle.size())) {
+    if (asset == 0 || !guest.Write(block + player.cells.asset, &asset, sizeof asset) ||
+        !guest.Write(HandleCell(player, block, slot), handle.data(), handle.size())) {
         return std::nullopt;
     }
     player.started[slot] = {player.name, now_ms};
     CoopPuppet::Call c;
     c.function = main_base + addr::kEmit;
     c.x[0] = user;
-    c.x[1] = block + CoopPuppetSound::block::kAsset;
-    c.x[2] = HandleCell(block, slot);
+    c.x[1] = block + player.cells.asset;
+    c.x[2] = HandleCell(player, block, slot);
     c.x[3] = 0;
     player.pending = Player::Step::emit;
     if (debug) {
-        say(who + " sound '" + player.name + "'");
+        say(who + " " + player.cells.what + " '" + player.name + "'");
     }
     return c;
 }
@@ -141,6 +208,91 @@ void SetOurUser(std::uint64_t user) {
 
 std::uint64_t OurUser() {
     return g_our_user.load(std::memory_order_relaxed);
+}
+
+void SetOurEffectUser(std::uint64_t user) {
+    g_our_effect_user.store(user, std::memory_order_relaxed);
+}
+
+std::uint64_t OurEffectUser() {
+    return g_our_effect_user.load(std::memory_order_relaxed);
+}
+
+void SetOurPieceEffectUsers(const std::array<std::uint64_t, kPieces>& users) {
+    for (std::size_t s = 0; s < kPieces; ++s) {
+        g_our_piece_users[s].store(users[s], std::memory_order_relaxed);
+    }
+}
+
+std::uint64_t OurPieceEffectUser(std::size_t slot) {
+    return slot < kPieces ? g_our_piece_users[slot].load(std::memory_order_relaxed) : 0;
+}
+
+void SetOurNaviEffectUser(std::uint64_t user) {
+    g_our_navi_user.store(user, std::memory_order_relaxed);
+}
+
+std::uint64_t OurNaviEffectUser() {
+    return g_our_navi_user.load(std::memory_order_relaxed);
+}
+
+void EffectEnds::Started(std::string_view name, std::uint64_t now_ms) {
+    if (const auto it = started_.find(name); it != started_.end()) {
+        it->second = now_ms;  // started again: its end is counted from now
+        return;
+    }
+    if (started_.size() >= kTrackedMax) {
+        auto oldest = started_.begin();
+        for (auto i = started_.begin(); i != started_.end(); ++i) {
+            if (i->second < oldest->second) {
+                oldest = i;
+            }
+        }
+        started_.erase(oldest);  // its end is not sent: the receiver's kEffectLongestMs stops it
+    }
+    started_.emplace(std::string(name), now_ms);
+}
+
+std::vector<std::string> EffectEnds::Check(std::string_view playing, std::uint64_t now_ms) {
+    std::vector<std::string> out;
+    for (auto i = started_.begin(); i != started_.end();) {
+        if (now_ms >= i->second && now_ms - i->second >= kEndAfterMs && !AlreadyPlaying(playing, i->first)) {
+            out.push_back(i->first);
+            i = started_.erase(i);
+        } else {
+            ++i;
+        }
+    }
+    return out;
+}
+
+std::vector<EffectOut> TakeCaughtEffects() {
+    std::lock_guard lock(CaughtMutex());
+    return std::exchange(CaughtEffects(), {});
+}
+
+bool NoteOurCastField(std::string name, bool end) {
+    if (!coop::protocol::valid_link_sound_name(name)) {
+        return false;
+    }
+    std::lock_guard lock(CaughtMutex());
+    if (CaughtEffects().size() >= kCaughtMax) {
+        return false;
+    }
+    CaughtEffects().push_back(EffectOut{std::move(name), end, 0});
+    return true;
+}
+
+void TrackOurEffects(std::string_view playing, std::uint64_t now_ms, std::uint8_t piece) {
+    if (piece > kNaviPiece) {
+        return;
+    }
+    std::lock_guard lock(CaughtMutex());
+    for (auto& name : OurEnds(piece).Check(playing, now_ms)) {
+        if (CaughtEffects().size() < kCaughtMax) {
+            CaughtEffects().push_back(EffectOut{std::move(name), true, piece});
+        }
+    }
 }
 
 bool OwnOnly(std::string_view name) {
@@ -181,8 +333,21 @@ std::string NameAt(std::uint64_t asset_cell, const Read& read) {
 
 bool OnEmit(std::uint64_t user, std::uint64_t asset_cell, const Read& read) {
     const std::uint64_t ours = OurUser();
+    const std::uint64_t our_effects = OurEffectUser();
     const bool probe = g_probe.load(std::memory_order_relaxed);
-    if (user == 0 || (!probe && user != ours)) {
+    std::uint8_t piece = 0;  // slot + 1 when `user` is a held piece's ELink user
+    if (user != 0 && user != ours && user != our_effects) {
+        for (std::size_t s = 0; s < kPieces; ++s) {
+            if (OurPieceEffectUser(s) == user) {
+                piece = static_cast<std::uint8_t>(s + 1);
+                break;
+            }
+        }
+        if (piece == 0 && OurNaviEffectUser() == user) {
+            piece = kNaviPiece;  // row 316: our own Navi's (her lock-on, talk)
+        }
+    }
+    if (user == 0 || (!probe && user != ours && user != our_effects && piece == 0)) {
         return false;  // nearly every call: not our Link
     }
     std::string name = NameAt(asset_cell, read);
@@ -190,9 +355,24 @@ bool OnEmit(std::uint64_t user, std::uint64_t asset_cell, const Read& read) {
     if (probe) {
         auto& seen = ProbeSeen();
         if (seen.size() < kProbePairsMax && seen.emplace(user, name).second) {
-            ProbeLines().push_back("coop: sound probe: user " + Hex(user) + (user == ours ? " (our Link)" : "") +
-                                   " emits '" + (name.empty() ? std::string("?") : name) + "'");
+            const std::string owner = OwnerOf(user, read);
+            ProbeLines().push_back("coop: sound probe: user " + Hex(user) +
+                                   (user == ours ? " (our Link)" : user == our_effects ? " (our Link's effects)"
+                                    : piece == kNaviPiece ? std::string(" (our Navi)")
+                                    : piece != 0 ? " (our Link's held piece " + std::to_string(piece - 1) + ")" : "") +
+                                   (owner.empty() ? std::string() : " of '" + owner + "'") + " emits '" +
+                                   (name.empty() ? std::string("?") : name) + "'");
         }
+    }
+    if ((user == our_effects || piece != 0) && user != ours) {
+        // Our Link's effect (row 310), or one of a piece it holds (the sword trail): sent as LINK_EFFECT, and
+        // watched for its end on that user.
+        if (name.empty() || CaughtEffects().size() >= kCaughtMax) {
+            return false;
+        }
+        OurEnds(piece).Started(name, SteadyMs());
+        CaughtEffects().push_back(EffectOut{std::move(name), false, piece});
+        return true;
     }
     if (user != ours || name.empty() || OwnOnly(name)) {
         return false;  // OwnOnly: only this player hears it (row 163)
@@ -252,7 +432,7 @@ void Heard::Push(std::string name, std::uint64_t now_ms) {
     if (queue_.size() >= kHeardMax) {
         queue_.pop_front();
     }
-    queue_.push_back(Sound{std::move(name), now_ms});
+    queue_.push_back(Sound{std::move(name), now_ms, false, false});
 }
 
 void Heard::PushFront(Sound sound) {
@@ -260,6 +440,10 @@ void Heard::PushFront(Sound sound) {
         queue_.pop_back();
     }
     queue_.push_front(std::move(sound));
+}
+
+void Heard::Remove(std::string_view name) {
+    std::erase_if(queue_, [name](const Sound& s) { return s.name == name; });
 }
 
 std::optional<Sound> Heard::Pop(std::uint64_t now_ms) {
@@ -299,6 +483,10 @@ bool AlreadyPlaying(std::string_view playing, std::string_view name) {
     return false;
 }
 
+void MadeAgain(Player& player) {
+    player.actor = 0;  // Next: 'actor != player.actor' -> the assets, found and started are cleared
+}
+
 std::optional<CoopPuppet::Call> Next(Player& player, Budget& budget, CoopPuppet::Guest& guest,
                                      std::uint64_t main_base, std::uint64_t actor,
                                      std::uint64_t user, std::uint64_t block, std::uint64_t now_ms,
@@ -319,6 +507,18 @@ std::optional<CoopPuppet::Call> Next(Player& player, Budget& budget, CoopPuppet:
     if (main_base == 0 || actor == 0 || block == 0) {
         return std::nullopt;
     }
+    while (!player.ended.empty()) {
+        const std::string name = std::move(player.ended.front());
+        player.ended.pop_front();
+        for (std::size_t i = 0; i < player.started.size(); ++i) {
+            if (player.started[i].name == name) {
+                if (debug) {
+                    say(who + " " + player.cells.what + " '" + name + "' ended");
+                }
+                return Kill(player, main_base, block, i);  // the sender's game no longer plays it
+            }
+        }
+    }
     if (const auto old = Expired(player, now_ms)) {
         return Kill(player, main_base, block, *old);  // not counted in the budget: it starts nothing
     }
@@ -329,7 +529,8 @@ std::optional<CoopPuppet::Call> Next(Player& player, Budget& budget, CoopPuppet:
         player.heard.Clear();
         if (!player.missing_said) {
             player.missing_said = true;
-            say(who + " has no sound user: the player's sounds are not played");
+            say(who + " has no " + player.cells.what + " user: the player's " + player.cells.what +
+                "s are not played");
         }
         return std::nullopt;
     }
@@ -373,14 +574,14 @@ std::optional<CoopPuppet::Call> Next(Player& player, Budget& budget, CoopPuppet:
             text[i] = player.name[i];
         }
         const std::uint64_t zero = 0;
-        if (accessor == 0 || !guest.Write(block + CoopPuppetSound::block::kText, text.data(), text.size()) ||
-            !guest.Write(block + CoopPuppetSound::block::kAsset, &zero, sizeof zero)) {
+        if (accessor == 0 || !guest.Write(block + player.cells.text, text.data(), text.size()) ||
+            !guest.Write(block + player.cells.asset, &zero, sizeof zero)) {
             return std::nullopt;
         }
         c.function = main_base + addr::kSearchAsset;
         c.x[0] = accessor;
-        c.x[1] = block + CoopPuppetSound::block::kAsset;
-        c.x[2] = block + CoopPuppetSound::block::kText;
+        c.x[1] = block + player.cells.asset;
+        c.x[2] = block + player.cells.text;
         player.pending = Player::Step::search;
         return c;
     }
@@ -391,6 +592,120 @@ std::optional<CoopPuppet::Call> Next(Player& player, Budget& budget, CoopPuppet:
         return Kill(player, main_base, block, slot);
     }
     return Emit(player, guest, main_base, user, block, known->second, slot, now_ms, who, say, debug);
+}
+
+namespace {
+inline constexpr std::size_t kCastPlayers = 17;  // player numbers 1 to 16
+std::mutex& CastMutex() {
+    static std::mutex m;
+    return m;
+}
+std::array<std::vector<Cast>, kCastPlayers>& Casts() {  // under CastMutex
+    static std::array<std::vector<Cast>, kCastPlayers> a;
+    return a;
+}
+void DropOldCasts(std::vector<Cast>& casts, std::uint64_t now_ms) {
+    std::erase_if(casts, [now_ms](const Cast& c) { return now_ms >= c.at_ms && now_ms - c.at_ms >= kEffectLongestMs; });
+}
+}  // namespace
+
+void NoteEffect(std::uint8_t player, std::string_view name, bool end, std::uint64_t now_ms) {
+    if (player == 0 || player >= kCastPlayers) {
+        return;
+    }
+    std::lock_guard lock(CastMutex());
+    auto& casts = Casts()[player];
+    DropOldCasts(casts, now_ms);
+    std::erase_if(casts, [name](const Cast& c) { return c.name == name; });
+    if (!end && casts.size() < kTrackedMax) {
+        casts.push_back(Cast{std::string(name), now_ms});
+    }
+}
+
+std::vector<Cast> Casting(std::uint8_t player, std::uint64_t now_ms) {
+    if (player == 0 || player >= kCastPlayers) {
+        return {};
+    }
+    std::lock_guard lock(CastMutex());
+    DropOldCasts(Casts()[player], now_ms);
+    return Casts()[player];
+}
+
+Player::Cells EffectCells() {
+    Player::Cells c;
+    c.asset = block::kEffectAsset;
+    c.text = block::kEffectText;
+    c.handle = block::kEffectHandle;
+    c.longest_ms = kEffectLongestMs;
+    c.what = "effect";
+    return c;
+}
+
+Player EffectPlayer() {
+    Player p;
+    p.cells = EffectCells();
+    return p;
+}
+
+std::optional<CoopPuppet::Call> Leave(Player& player, std::uint64_t main_base, std::uint64_t block) {
+    if (player.want == player.piece || player.pending != Player::Step::none) {
+        return std::nullopt;
+    }
+    if (main_base != 0 && block != 0) {
+        for (std::size_t i = 0; i < player.started.size(); ++i) {
+            if (!player.started[i].name.empty()) {
+                return Kill(player, main_base, block, i);  // the old piece's key: stopped before the move
+            }
+        }
+    }
+    player.piece = player.want;  // Next then sees the new piece's actor and user
+    return std::nullopt;
+}
+
+Player NaviEffectPlayer() {
+    Player p;
+    p.cells = EffectCells();
+    p.cells.asset = block::kNaviAsset;
+    p.cells.text = block::kNaviText;
+    p.cells.handle = block::kNaviHandle;
+    p.cells.what = "Navi effect";
+    return p;
+}
+
+Player PieceEffectPlayer() {
+    Player p;
+    p.cells = EffectCells();
+    p.cells.asset = block::kPieceAsset;
+    p.cells.text = block::kPieceText;
+    p.cells.handle = block::kPieceHandle;
+    p.cells.what = "piece effect";
+    return p;
+}
+
+void End(Player& player, std::string name) {
+    if (player.found && player.name == name) {
+        player.found = false;  // found but not started yet: it is not started
+    }
+    player.heard.Remove(name);  // still waiting: it is not started
+    if (std::find(player.ended.begin(), player.ended.end(), name) != player.ended.end()) {
+        return;  // already waiting to end: once is enough
+    }
+    if (player.ended.size() >= kEndedMax) {
+        // An end for a key not started stops nothing: it goes first; else the oldest.
+        const auto useless = std::find_if(player.ended.begin(), player.ended.end(), [&player](const std::string& n) {
+            return std::none_of(player.started.begin(), player.started.end(),
+                                [&n](const auto& s) { return s.name == n; });
+        });
+        player.ended.erase(useless != player.ended.end() ? useless : player.ended.begin());
+    }
+    player.ended.push_back(std::move(name));
+}
+
+void MakeRoom(std::vector<Sound>& queue, std::size_t max) {
+    while (!queue.empty() && queue.size() >= max) {
+        const auto drop = std::find_if(queue.begin(), queue.end(), [](const Sound& s) { return !(s.effect && s.end); });
+        queue.erase(drop != queue.end() ? drop : queue.begin());
+    }
 }
 
 void Dropped(Player& player) {
@@ -411,16 +726,172 @@ void Finish(Player& player, std::uint64_t result, CoopPuppet::Guest& guest, std:
         return;
     }
     std::uint64_t asset = 0;
-    if ((result & 1) == 0 || !guest.Read(block + CoopPuppetSound::block::kAsset, &asset, sizeof asset) ||
+    if ((result & 1) == 0 || !guest.Read(block + player.cells.asset, &asset, sizeof asset) ||
         asset == 0) {
         player.assets[player.name] = 0;
         if (debug) {
-            say(who + ": the sound '" + player.name + "' is not in its sound user");
+            say(who + ": the " + std::string(player.cells.what) + " '" + player.name + "' is not in its " +
+                player.cells.what + " user");
         }
         return;
     }
     player.assets[player.name] = asset;
     player.found = true;  // it plays as the next call
+}
+
+// --- Row 316: her Navi's red ------------------------------------------------------------------------------------
+
+bool IsNaviRed(std::string_view slot_command) {
+    // The slot keeps the command's name; its clip's name is accepted too (which one the slot holds is not proven).
+    return slot_command == kNaviRedCommand || slot_command == kNaviRedKey;
+}
+
+std::optional<EffectOut> NaviRedSender::Step(bool red, std::uint64_t now_ms) {
+    if (red) {
+        if (sent_ && now_ms >= sent_ms_ && now_ms - sent_ms_ < kNaviRedRepeatMs) {
+            return std::nullopt;
+        }
+        sent_ = true;
+        sent_ms_ = now_ms;
+        return EffectOut{std::string(kNaviRedKey), false, kNaviPiece};
+    }
+    if (!sent_) {
+        return std::nullopt;
+    }
+    sent_ = false;
+    return EffectOut{std::string(kNaviRedKey), true, kNaviPiece};
+}
+
+void NoteOurNaviRed(bool red, std::uint64_t now_ms) {
+    std::lock_guard lock(CaughtMutex());
+    static NaviRedSender sender;  // under CaughtMutex
+    if (auto out = sender.Step(red, now_ms)) {
+        if (CaughtEffects().size() < kCaughtMax) {
+            CaughtEffects().push_back(std::move(*out));
+        } else if (!out->end) {
+            sender = NaviRedSender{};  // not kept: the start goes again next time
+        }
+    }
+}
+
+void HeardNaviRed(NaviRed& red, bool end, std::uint64_t now_ms) {
+    red.until_ms = end ? 0 : now_ms + kNaviRedHoldMs;
+}
+
+namespace {
+template <typename T>
+bool GuestValue(CoopPuppet::Guest& guest, std::uint64_t at, T& out) {
+    return guest.Read(at, &out, sizeof out);
+}
+}  // namespace
+
+std::uint64_t AsController(CoopPuppet::Guest& guest, std::uint64_t actor) {
+    std::uint64_t at = actor;
+    for (const std::uint64_t step : CoopPuppet::addr::kControllerPath) {
+        std::uint64_t next = 0;
+        if (at == 0 || !GuestValue(guest, at + step, next) || next == 0) {
+            return 0;
+        }
+        at = next;
+    }
+    return at;
+}
+
+std::int32_t PartialSlot(CoopPuppet::Guest& guest, std::uint64_t controller, std::string_view partial) {
+    std::uint64_t res = 0, r = 0, file = 0, names = 0;
+    std::uint32_t commands = 0, pool = 0;
+    std::int32_t count = 0;
+    if (controller == 0 || !GuestValue(guest, controller + addr::kAsResource, res) || res == 0 ||
+        !GuestValue(guest, res + addr::kAsResourceInner, r) || r == 0 || !GuestValue(guest, r + addr::kAsFile, file) ||
+        file == 0 || !GuestValue(guest, file + addr::kAsbCommandCount, commands) ||
+        !GuestValue(guest, file + addr::kAsbPartialCount, count) || !GuestValue(guest, file + addr::kAsbPool, pool) ||
+        !GuestValue(guest, r + addr::kAsPartials, names) || names == 0) {
+        return -1;
+    }
+    if (commands == 0) {
+        return -2;  // the game's own Dm_Npc_Navi file: nothing to play
+    }
+    for (std::int32_t i = 0; i < count && i < 16; ++i) {
+        std::int32_t offset = 0;
+        if (!GuestValue(guest, names + 16u * static_cast<std::uint64_t>(i), offset)) {
+            return -1;
+        }
+        std::array<char, 32> text{};
+        const std::uint64_t at = file + pool + static_cast<std::uint64_t>(static_cast<std::int64_t>(offset));
+        if (!guest.Read(at, text.data(), partial.size() + 1)) {
+            continue;
+        }
+        if (std::string_view(text.data(), partial.size()) == partial && text[partial.size()] == '\0') {
+            return i;
+        }
+    }
+    return -1;
+}
+
+std::optional<CoopPuppet::Call> NaviRedNext(NaviRed& red, CoopPuppet::Guest& guest, std::uint64_t main_base,
+                                            std::uint64_t fairy, std::uint64_t block, std::uint64_t now_ms) {
+    if (fairy != red.fairy) {
+        red.fairy = fairy;
+        red.shown = false;  // a new fairy (or none): her AS plays no red
+        red.unable = 0;
+    }
+    const bool want = now_ms < red.until_ms;
+    if (fairy == 0 || main_base == 0 || block == 0 || want == red.shown || fairy == red.unable) {
+        return std::nullopt;
+    }
+    const std::uint64_t controller = AsController(guest, fairy);
+    const std::int32_t slot = PartialSlot(guest, controller, kNaviRedPartial);
+    if (slot == -2) {
+        red.unable = fairy;  // the game's own file (no commands): the red cannot show on her, not asked again
+        return std::nullopt;
+    }
+    if (slot < 0) {
+        return std::nullopt;  // not readable yet (a fairy being made) or no such partial: asked again next frame
+    }
+    CoopPuppet::Call c;
+    if (want) {
+        std::array<char, 0x20> name{};
+        std::memcpy(name.data(), kNaviRedCommand.data(), kNaviRedCommand.size());
+        const std::uint64_t text = block + block::kNaviRedText;
+        // The play request (CoopPuppet::block::kPlayRequest's layout): +0 actor, +8 name, +0x10 slot, +0x14 rate,
+        // +0x18 and +0x1c -1.0, +0x20 skip-if-same (1, as OneShotASPlay's), +0x28 node 0.
+        std::array<std::uint8_t, 0x30> request{};
+        const float rate = 1.0f, unset = -1.0f;
+        std::memcpy(request.data() + 0x00, &fairy, 8);
+        std::memcpy(request.data() + 0x08, &text, 8);
+        std::memcpy(request.data() + 0x10, &slot, 4);
+        std::memcpy(request.data() + 0x14, &rate, 4);
+        std::memcpy(request.data() + 0x18, &unset, 4);
+        std::memcpy(request.data() + 0x1c, &unset, 4);
+        request[0x20] = 1;
+        const std::uint64_t at = block + block::kNaviRedRequest;
+        if (!guest.Write(text, name.data(), name.size()) || !guest.Write(at, request.data(), request.size())) {
+            return std::nullopt;
+        }
+        c.function = main_base + CoopPuppet::addr::kPlayAs;
+        c.x[0] = at;
+    } else {
+        std::uint8_t b = 0;
+        if (!GuestValue(guest, controller + addr::kAsBlendKind, b)) {
+            return std::nullopt;
+        }
+        const std::int32_t kind = b == 1 ? 3 : static_cast<std::int32_t>(static_cast<std::int8_t>(b));
+        c.function = main_base + addr::kRemoveAs;
+        c.x[0] = controller;
+        c.x[1] = static_cast<std::uint32_t>(slot);
+        c.x[2] = static_cast<std::uint32_t>(kind);
+        c.s0 = -1.0f;  // the controller's own blend
+    }
+    red.asked = want;
+    return c;
+}
+
+void NaviRedFinish(NaviRed& red) {
+    red.shown = red.asked;
+}
+
+void NaviRedDropped(NaviRed&) {
+    // shown is unchanged: the next Next asks again.
 }
 
 } // namespace CoopLinkSound
@@ -441,10 +912,26 @@ void Frame(coop::host::Session* session, std::uint64_t now_ms) {
         LOG_INFO(Core, "{}", line);
     }
     std::vector<std::string> names = TakeCaught();
-    if (names.empty() || session == nullptr) {
+    std::vector<EffectOut> effects = TakeCaughtEffects();
+    if ((names.empty() && effects.empty()) || session == nullptr) {
         return;
     }
+    static Limiter effect_limiter;  // the frame's thread only; an end always goes (one per start)
+    static std::uint64_t effects_sent = 0;
     session->with_client([&](coop::net::Client& c) {
+        for (auto& e : effects) {
+            if (!e.end && !effect_limiter.Allow(e.name, now_ms)) {
+                continue;
+            }
+            // The first ones, then every 200th: enough to see it work, no spam (the probe: every one, for the tests).
+            if (++effects_sent <= 20 || effects_sent % 200 == 0 || g_probe.load(std::memory_order_relaxed)) {
+                LOG_INFO(Core, "coop: link effect '{}'{}{} sent ({} sent)", e.name, e.end ? " end" : "",
+                         e.piece != 0 ? " of held piece " + std::to_string(e.piece - 1) : std::string(), effects_sent);
+            }
+            c.send(coop::protocol::LinkEffect{coop::protocol::kPlayerSelf,
+                                              e.end ? coop::protocol::kLinkEffectEnd : std::uint8_t{0},
+                                              std::move(e.name), e.piece});
+        }
         for (auto& name : names) {
             if (!limiter.Allow(name, now_ms)) {
                 ++dropped;

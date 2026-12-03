@@ -41,6 +41,30 @@ std::optional<CoopPuppet::Call> Next(CoopPuppet::Guest& guest, bool after_call,
 std::size_t RunFrame(CoopPuppet::Guest& guest, std::uint64_t now_ms, std::size_t max_calls,
                      const std::function<std::optional<std::uint64_t>(const CoopPuppet::Call&)>& invoke);
 
+// Looks G3: the guard a runtime puts directly around its game call for a call with Call::hold_one. It reads that
+// byte; when it is not 1 it writes 1, and on leaving the scope (the call returned, failed or threw) it writes back
+// the value it read. Nothing between the two writes but the game call itself on this thread; a call never made (the
+// frame's max_calls, a refused call) never sets it, and nothing is left set when the module stops. A byte that
+// cannot be read is left alone (`held()` false: the runtime does not make the call).
+class HoldOne {
+public:
+    HoldOne(CoopPuppet::Guest& guest, const CoopPuppet::Call& call);
+    ~HoldOne();
+    HoldOne(const HoldOne&) = delete;
+    HoldOne& operator=(const HoldOne&) = delete;
+    bool held() const { return ok_; }
+
+private:
+    CoopPuppet::Guest& guest_;
+    std::uint64_t at_ = 0;
+    std::uint8_t was_ = 0;
+    bool written_ = false;
+    bool ok_ = true;
+};
+// The runtimes' invoke with that guard: `raw` makes the game call (x0, or nothing when it could not), inside a
+// HoldOne for the call. A hold_one byte that cannot be read: not made, nothing (the frame ends there, as a failed call).
+std::optional<std::uint64_t> Invoke(CoopPuppet::Guest& guest, const CoopPuppet::Call& call,
+                                    const std::function<std::optional<std::uint64_t>(const CoopPuppet::Call&)>& raw);
 // Tests only: the callers added so far are dropped, and who is asked first is
 // `first` (the puppet director by default; a test sets a stand-in).
 void ResetForTest(Caller first = {});

@@ -37,6 +37,19 @@ std::string Hex(std::uint64_t v) {
 
 } // namespace
 
+std::array<std::optional<coop::protocol::Vec3>, 3> PlacesOf(const Request& r) {
+    using namespace addr;
+    std::array<std::optional<coop::protocol::Vec3>, 3> places{};
+    for (std::size_t i = 0; i < places.size(); ++i) {
+        const coop::protocol::Vec3 p{Get<float>(r, kReqPlaces + 12 * i), Get<float>(r, kReqPlaces + 12 * i + 4),
+                                     Get<float>(r, kReqPlaces + 12 * i + 8)};
+        if (std::isfinite(p[0]) && std::isfinite(p[1]) && std::isfinite(p[2])) {
+            places[i] = p;  // (a place whose first float is NaN is none: the game's rule)
+        }
+    }
+    return places;
+}
+
 std::optional<BossAction> ActionFromRequest(const Request& r, bool* plug) {
     using namespace addr;
     if (Get<std::uint32_t>(r, kReqKind) != kKind || Get<std::uint32_t>(r, kReqKind2) != kKind2) {
@@ -51,13 +64,7 @@ std::optional<BossAction> ActionFromRequest(const Request& r, bool* plug) {
         *plug = has_plug;
     }
     if (!has_plug) {
-        for (std::size_t i = 0; i < a.places.size(); ++i) {
-            const coop::protocol::Vec3 p{Get<float>(r, kReqPlaces + 12 * i), Get<float>(r, kReqPlaces + 12 * i + 4),
-                                         Get<float>(r, kReqPlaces + 12 * i + 8)};
-            if (std::isfinite(p[0]) && std::isfinite(p[1]) && std::isfinite(p[2])) {
-                a.places[i] = p;
-            }
-        }
+        a.places = PlacesOf(r);
     }
     const std::array<float, 2> extra{Get<float>(r, kReqExtra), Get<float>(r, kReqExtra + 4)};
     if (std::isfinite(extra[0]) && std::isfinite(extra[1])) {
@@ -91,15 +98,25 @@ Request RequestFromAction(const BossAction& a, std::uint64_t node) {
     return r;
 }
 
-Request RequestFromAction(const BossAction& a, const OwnAsk& ask) {
+Request RequestFromAction(const BossAction& a, const OwnAsk& ask, std::uint32_t kind) {
     using namespace addr;
     Request r = RequestFromAction(a, ask.node);
+    Put<std::uint32_t>(r, kReqKind3, kind);
     const bool placed = std::any_of(a.places.begin(), a.places.end(), [](const auto& p) { return p.has_value(); });
-    if (ask.has_plug && ask.plug != 0 && !placed) {
+    if (ask.has_plug && ask.plug != 0 && (ask.named || !placed)) {
         Put<std::uint64_t>(r, kReqPlug, ask.plug);
         r[kReqHasPlug] = 1;
     }
     return r;
+}
+
+std::uint32_t KindFor(const std::optional<std::uint32_t>& owner,
+                      const std::map<std::pair<std::int32_t, std::int32_t>, OwnAsk>& by_move, const BossAction& a) {
+    if (owner) {
+        return *owner;
+    }
+    const auto it = by_move.find({a.slot, a.verb});
+    return it != by_move.end() ? it->second.kind : addr::kKind3;
 }
 
 std::optional<OwnAsk> AskFor(const std::map<std::pair<std::int32_t, std::int32_t>, OwnAsk>& by_move,
@@ -112,6 +129,118 @@ std::optional<OwnAsk> AskFor(const std::map<std::pair<std::int32_t, std::int32_t
     }
     if (last != 0) {
         return OwnAsk{last};
+    }
+    return std::nullopt;
+}
+
+std::string_view AskRuleName(AskRule rule) {
+    switch (rule) {
+    case AskRule::own:
+        return "its node of this move";
+    case AskRule::slot:
+        return "its slot's last node";
+    case AskRule::last:
+        return "its last node";
+    case AskRule::other:
+        return "another node of its own";
+    case AskRule::all_conflict:
+        return "its node of this move, though it chose another variation (every node did)";
+    }
+    return "?";
+}
+
+std::optional<OwnAsk> AskFor(const std::map<std::pair<std::int32_t, std::int32_t>, OwnAsk>& by_move,
+                             const std::map<std::int32_t, OwnAsk>& by_slot, std::uint64_t last, const BossAction& a,
+                             const OwnVariants& own, const std::optional<std::string>& variant, AskRule* rule) {
+    const auto say = [&](AskRule r) {
+        if (rule != nullptr) {
+            *rule = r;
+        }
+    };
+    const std::optional<OwnAsk> plain = AskFor(by_move, by_slot, last, a);
+    const AskRule plain_rule = by_move.contains({a.slot, a.verb}) ? AskRule::own
+                               : by_slot.contains(a.slot)         ? AskRule::slot
+                                                                  : AskRule::last;
+    say(plain_rule);
+    if (!variant || !plain) {
+        return plain;
+    }
+    const auto conflicts = [&](std::uint64_t node) {
+        const auto it = own.choices.find({node, a.slot, a.verb});
+        return it != own.choices.end() && it->second != *variant;
+    };
+    if (!conflicts(plain->node)) {
+        return plain;
+    }
+    if (const auto it = by_slot.find(a.slot);
+        it != by_slot.end() && it->second.node != 0 && !conflicts(it->second.node)) {
+        say(AskRule::slot);
+        return OwnAsk{it->second.node};
+    }
+    if (last != 0 && !conflicts(last)) {
+        say(AskRule::last);
+        return OwnAsk{last};
+    }
+    for (const auto& [key, chose] : own.choices) {
+        const std::uint64_t node = std::get<0>(key);
+        if (node != 0 && !conflicts(node)) {
+            say(AskRule::other);
+            return OwnAsk{node};
+        }
+    }
+    say(AskRule::all_conflict);
+    return plain;  // (every node it has chose another variation of this move: the move's own, as before)
+}
+
+std::string OwnAskVariant(const Request& r, const std::optional<std::string>& plug_name) {
+    if (r[addr::kReqHasPlug] != 1) {
+        return {};
+    }
+    return plug_name && !plug_name->empty() ? *plug_name : std::string("?");
+}
+
+std::optional<std::string> VariantOf(const std::optional<BossVariants>& v, std::uint32_t seq) {
+    if (!v || seq == 0) {
+        return std::nullopt;
+    }
+    for (const BossVariant& x : v->recent) {
+        if (x.seq == seq) {
+            return x.name;
+        }
+    }
+    return std::nullopt;
+}
+
+namespace {
+
+// ActionVariantOf's entry (nothing: not known).
+const BossVariant* ActionVariantEntry(const BossBsa& state, const std::optional<BossVariants>& v) {
+    if (!state.action || !v) {
+        return nullptr;
+    }
+    for (auto it = state.recent.rbegin(); it != state.recent.rend(); ++it) {
+        if (std::holds_alternative<BossAction>(it->what)) {
+            // Its newest action change: the action now.
+            const auto x = std::find_if(v->recent.begin(), v->recent.end(),
+                                        [&](const BossVariant& b) { return b.seq == it->seq; });
+            return x == v->recent.end() ? nullptr : &*x;
+        }
+    }
+    // All of recent are brain changes: the owner sends its action now's variation older than recent (only that one).
+    const std::uint32_t front = state.recent.empty() ? state.seq + 1 : state.recent.front().seq;
+    for (auto it = v->recent.rbegin(); it != v->recent.rend(); ++it) {
+        if (it->seq < front) {
+            return &*it;
+        }
+    }
+    return nullptr;
+}
+
+} // namespace
+
+std::optional<std::string> ActionVariantOf(const BossBsa& state, const std::optional<BossVariants>& v) {
+    if (const BossVariant* x = ActionVariantEntry(state, v)) {
+        return x->name;
     }
     return std::nullopt;
 }
@@ -155,9 +284,78 @@ const Table::Entry* Table::FindActor(std::uint64_t actor) const {
     return nullptr;
 }
 
-void Table::ForgetOwnAsks(Entry& e) {
+void Table::SwitchOwnAsks(Entry& e, std::int32_t to) {
+    if (e.own_brain == to) {
+        return;
+    }
+    if (!e.own_brain) {
+        e.own_brain = to;  // (the first one read: those so far were learnt in it)
+        return;
+    }
+    // What its AI asked or waits to start in the old verb says nothing of the new one (PlanMadeOurs).
+    EndStartHold(e, "its brain verb changed");
+    e.own_last_verb.clear();
+    if ((e.own_by_brain.size() < kMaxOwnBrains || e.own_by_brain.contains(*e.own_brain))) {
+        Entry::OwnAskSet& away = e.own_by_brain[*e.own_brain];
+        away.asks = std::move(e.own_asks);
+        away.slot_asks = std::move(e.own_slot_asks);
+        away.variants.choices = std::move(e.own_variants.choices);
+    }
     e.own_asks.clear();
     e.own_slot_asks.clear();
+    e.own_variants.choices.clear();
+    if (const auto it = e.own_by_brain.find(to); it != e.own_by_brain.end()) {
+        e.own_asks = std::move(it->second.asks);
+        e.own_slot_asks = std::move(it->second.slot_asks);
+        e.own_variants.choices = std::move(it->second.variants.choices);
+        e.own_by_brain.erase(it);
+    }
+    e.own_brain = to;
+}
+
+void Table::LearnOwnAsk(Entry& e, const Request& request, const std::optional<std::string>& plug_name) {
+    // The node (and plug) its own AI names for this move, for the owner's same move (AskFor). The game's callers
+    // always name the asking node.
+    std::uint64_t node = 0;
+    std::memcpy(&node, request.data() + addr::kReqNode, sizeof node);
+    if (node == 0) {
+        return;
+    }
+    e.own_node = node;
+    const std::int32_t slot = Get<std::int32_t>(request, addr::kReqSlot);
+    const std::int32_t verb = Get<std::int32_t>(request, addr::kReqVerb);
+    const OwnAsk ask{node, Get<std::uint64_t>(request, addr::kReqPlug), request[addr::kReqHasPlug] == 1, false,
+                     Get<std::uint32_t>(request, addr::kReqKind3)};
+    if (e.own_asks.size() < kMaxOwnAsks || e.own_asks.contains({slot, verb})) {
+        e.own_asks[{slot, verb}] = ask;
+    }
+    if (e.own_slot_asks.size() < kMaxOwnAsks || e.own_slot_asks.contains(slot)) {
+        e.own_slot_asks[slot] = ask;
+    }
+    if (e.own_variants.choices.size() < kMaxOwnAsks || e.own_variants.choices.contains({node, slot, verb})) {
+        e.own_variants.choices[{node, slot, verb}] = OwnAskVariant(request, plug_name);
+    }
+}
+
+bool ContinuesChain(const BossBsa& ours, const BossBsa& theirs) {
+    if (theirs.seq < ours.seq || ours.recent.empty() || ours.recent.back().seq != ours.seq) {
+        return false;
+    }
+    bool newest = false;
+    for (const BossChange& c : theirs.recent) {
+        if (c.seq > ours.seq) {
+            continue;
+        }
+        const auto it = std::find_if(ours.recent.begin(), ours.recent.end(),
+                                     [&](const BossChange& x) { return x.seq == c.seq; });
+        if (it != ours.recent.end()) {
+            if (!(*it == c)) {
+                return false;
+            }
+            newest = newest || c.seq == ours.seq;
+        }
+    }
+    return newest;  // (their change at our newest seq is ours: nothing between is missing)
 }
 
 void Table::Note(std::string line) {
@@ -204,31 +402,78 @@ void Table::Publish(const std::vector<Boss>& bosses) {
                     // #238: ours was handed over during its own start: the start runs on here, then the owner's
                     // state (taking its verbs now skipped the appear and left it unseen).
                     e.react_until = std::max(e.react_until, steps_ + kStartSteps);
+                    e.place_until = std::max(e.place_until, e.react_until);  // row 347: its place is its own too
                     Note(b.name + ": made a copy during its own start (appear): it runs on, then the owner's state");
                 }
+                e.resumed_at.reset();
+                e.roll_rechoose = false;
+                // Row 361 (3-player Phantom Ganon idle in his phase-2 Fly, no light ball): "its own AI asked that same
+                // move" is its LAST ask in that slot as a copy (own_last_verb), not any ask ever learnt (own_asks
+                // keeps every move it asked in any copy time, for its nodes). A copy's other asks are skipped and
+                // answered as taken, so a brain whose last ask was another move (his 116 or 112 while the owner's Fly
+                // was put in) waits for that move's end, which its body never runs: resumed there, he hovered on.
+                const auto own_last =
+                    e.put_action ? e.own_last_verb.find(e.put_action->slot) : e.own_last_verb.end();
                 const bool own_ask_same =
-                    e.put_action && e.own_asks.contains({e.put_action->slot, e.put_action->verb});
+                    own_last != e.own_last_verb.end() && own_last->second == e.put_action->verb;
+                // Twinrova only (HoldsOwnStarts): its own AI's last ask as a copy in the put move's slot, a start held
+                // now included (answered busy, its AI waits there), named another move.
+                std::optional<std::int32_t> own_other_verb;
+                if (e.put_action && HoldsOwnStarts(b.name)) {
+                    const auto last = e.own_last_verb.find(e.put_action->slot);
+                    if (e.start_hold && !e.start_hold->capped && e.start_hold->slot == e.put_action->slot &&
+                        e.start_hold->verb != e.put_action->verb) {
+                        own_other_verb = e.start_hold->verb;
+                    } else if (last != e.own_last_verb.end() && last->second != e.put_action->verb) {
+                        own_other_verb = last->second;
+                    }
+                }
+                const bool own_ask_other = own_other_verb.has_value();
+                const bool in_ride = RideStartsInOwnGame(b.name, b.animation);
+                const bool in_roll = RollsOnToItsWall(b.name, b.animation);
                 const MadeOurs plan = PlanMadeOurs(turns_, b.attacking, actions_on_ && e.put_action.has_value(),
-                                                   own_ask_same, e.own_node != 0);
+                                                   own_ask_same, e.own_node != 0, own_ask_other, in_ride, in_roll);
                 if (e.role == Role::copy && b.role == Role::owner && e.wanted && !b.plain && !OwnTime(e) &&
+                    plan == MadeOurs::roll_on) {
+                    // Row 361: its old owner left, loaded or was handed past mid-roll: the roll goes on here to the
+                    // place it was heading for (carried, put in first), nothing chosen again or started over.
+                    ++counts_.made_ours_mid_roll;
+                    // Its brain is in the roll only if its own AI's last ask in that slot was the roll; else (another
+                    // move, skipped and answered as taken, or none) it may wait for a move its body never ran (row
+                    // 149's cause): it chooses again at the roll's end, from the wall.
+                    const auto last = e.own_last_verb.find(e.put_action->slot);
+                    e.roll_rechoose = last == e.own_last_verb.end() || last->second != e.put_action->verb;
+                    Note(b.name + ": made ours mid-roll ('" + b.animation + "', verb " +
+                         std::to_string(e.put_action->verb) +
+                         "): its roll goes on to its old owner's target place, nothing chosen again (row 361)" +
+                         (e.roll_rechoose ? "; its AI chooses again at the roll's end" : ""));
+                } else if (e.role == Role::copy && b.role == Role::owner && e.wanted && !b.plain && !OwnTime(e) &&
+                    plan == MadeOurs::resume && own_ask_other &&
+                    !(turns_ && b.attacking.has_value() && !*b.attacking)) {
+                    // Twinrova hand-over (NEXT49 A 9588): its own AI had left the owner's move: it goes on.
+                    ++counts_.made_ours_own_other;
+                    Note(b.name + ": made ours mid-move (verb " + std::to_string(e.put_action->verb) +
+                         "), its own AI already in verb " + std::to_string(*own_other_verb) +
+                         ": its AI goes on, nothing started over");
+                } else if (e.role == Role::copy && b.role == Role::owner && e.wanted && !b.plain && !OwnTime(e) &&
                     plan == MadeOurs::resume) {
                     // Boss turns, condition (1): handed to us between moves. Its body runs the owner's move (not an
                     // attack) and its own brain asked that same move, in the owner's brain verb: it goes on from here.
                     Note(b.name + ": made ours between moves (verb " + std::to_string(e.put_action->verb) +
                          ", no attack): its own AI goes on, nothing started over (boss turns)");
+                    e.resumed_at = steps_;  // (row 149: its AI chooses again if the old owner's move state differs)
                 } else if (e.role == Role::copy && b.role == Role::owner && e.wanted && !b.plain && !OwnTime(e)) {
                     if (plan == MadeOurs::restart_move) {
                         // Row 178: made ours in the middle of the owner's move (Phantom Ganon handed over mid
-                        // RushAttack when his owner went down): that move starts over as ours through the game's
-                        // own request, named by the node its own AI names for it (before ForgetOwnAsks below).
-                        BossAction again = *e.put_action;
-                        again.flags = static_cast<std::uint16_t>(again.flags | addr::kReqStartOver);
-                        again.changed = true;
-                        e.restart_ask =
-                            AskFor(e.own_asks, e.own_slot_asks, e.own_node, again).value_or(OwnAsk{e.own_node});
-                        e.restart_action = again;
-                        Note(b.name + ": made ours mid-move: its move (slot " + std::to_string(again.slot) +
-                             " verb " + std::to_string(again.verb) + ") starts over as ours (row 178)");
+                        // RushAttack when his owner went down): that move starts over as ours (SetRestart).
+                        SetRestart(e);
+                        Note(b.name + ": made ours mid-move: its move (slot " + std::to_string(e.put_action->slot) +
+                             " verb " + std::to_string(e.put_action->verb) + ") starts over as ours (row 178)");
+                    } else if (in_ride && turns_ && e.put_action && b.attacking.has_value() && !*b.attacking) {
+                        // Row 287: his ride's Disappear ran in the old owner's game only: started here by his AI.
+                        e.rechoose = true;
+                        Note(b.name + ": made ours in his painting ride ('" + b.animation +
+                             "'): its AI chooses again, so the ride starts in our game (row 287)");
                     } else if (turns_ && e.put_action && b.attacking.has_value() && !*b.attacking) {
                         // Row 325: mid-move, but no attack: its own cycle goes on from its body, nothing started over.
                         e.rechoose = true;
@@ -239,19 +484,32 @@ void Table::Publish(const std::vector<Boss>& bosses) {
                         Note(b.name + ": its AI did not run its body as a copy: it chooses again");
                     }
                 }
+                EndStartHold(e, "role changed");
+                e.own_last_verb.clear();
                 e.hold_since = steps_;
                 e.hold_asks = 0;
                 e.hold_rechoices = 0;
                 e.stall_rechoices = 0;  // (another game's turn since: judged anew)
-                ForgetOwnAsks(e);  // (row 177 review: learnt again as a copy from its own asks)
+                // (own asks kept across a role change: all learnt as a copy, the owner learns none; a brain
+                // change puts them away under its verb, as an owner too (SwitchOwnAsks). NEXT29 and NEXT36b: a copy that had them forgotten put
+                // its attacks in through another move's node, no bullet.)
                 if (b.role == Role::copy) {
+                    // Twinrova hand-over: the chain we held, so the new owner's changes after it are made in
+                    // order (Receive), not collapsed into a resync of its last move.
+                    if (e.role == Role::owner) {
+                        e.handover = e.have_mine ? std::optional<BossBsa>(e.mine) : std::nullopt;
+                    } else {
+                        e.handover = e.wanted;
+                    }
                     e.restart_action.reset();
                     // (put_action stays: our copy's body still runs that move; a new owner whose state names
                     // the same one, its old owner's, is not asked it again)
                     e.rechoose = false;
                 } else {
                     e.put_action.reset();
+                    e.put_variant.reset();
                     e.own_action_ran = false;
+                    e.put_taken = false;  // B3 (3.3)
                 }
                 // Ours from here: we go on from the old owner's last state
                 // and seq (changes still queued here are dropped; Step takes
@@ -259,21 +517,52 @@ void Table::Publish(const std::vector<Boss>& bosses) {
                 // send a phase our boss is not in). A copy: wait for the
                 // owner's state.
                 e.have_mine = e.have_mine || e.wanted.has_value();
+                e.mine_variants.clear();
+                e.mine_action_variant.reset();
                 if (e.wanted) {
                     e.mine = *e.wanted;
+                    if (b.role == Role::owner && e.wanted_variants) {
+                        // Row 222 part 2: the old owner's variations go on with its seqs (a copy's next resync).
+                        e.mine_variants = e.wanted_variants->recent;
+                        if (const BossVariant* x = ActionVariantEntry(*e.wanted, e.wanted_variants)) {
+                            e.mine_action_variant = *x;
+                        }
+                    }
                 }
                 e.wanted.reset();
-                e.due.clear();
-                e.asking = Entry::Asking::none;
+                e.wanted_variants.reset();
+                if (b.role == Role::owner || !e.handover) {
+                    // (a copy keeps the old owner's changes still queued: the new owner's state joins them, or
+                    // its resync drops them)
+                    e.due.clear();
+                    e.asking = Entry::Asking::none;
+                    e.handover.reset();
+                }
                 e.queued_seq = 0;
                 e.drift = 0;
                 e.drift_fixes = 0;
+                e.mine_asked = false;  // B3 (3.2): mine is the old owner's state: our first ask is a change
+                e.heal_tries = 0;      // B3 (3.3)
             }
         } else {
             e.actor = b.actor;
             e.seen_since = steps_;
             Note(b.name + ": native boss sync on (BSA " + Hex(b.bsa) + ", " +
                  (b.role == Role::owner ? "ours" : "a copy") + ")");
+            if (const auto early = early_.find(b.bsa); early != early_.end()) {
+                // B3 (3.4): its AI's asks before this entry: a copy learns their nodes now (the owner's first move
+                // then goes in at once); ours needs none. Only within kEarlySteps of its newest (Step ages them out).
+                if (b.role == Role::copy && steps_ - early->second.step <= kEarlySteps) {
+                    for (const EarlyAsk& x : early->second.asks) {
+                        if (x.brain) {
+                            SwitchOwnAsks(e, *x.brain);
+                        }
+                        LearnOwnAsk(e, x.request, x.plug_name);
+                        ++counts_.early_asks_learnt;
+                    }
+                }
+                early_.erase(early);
+            }
             if (b.role == Role::copy && RunsOwnStart(b.name)) {
                 // Issue 62 (seed N2BTEYKM, Dodongo's Cavern): a mid-boss copy
                 // made while its owner already fights (the second Lizalfos,
@@ -281,6 +570,7 @@ void Table::Publish(const std::vector<Boss>& bosses) {
                 // verbs at once, its own appear was skipped and it stayed
                 // unseen. Its own start runs first; then the owner's state.
                 e.react_until = steps_ + kStartSteps;
+                e.place_until = std::max(e.place_until, e.react_until);  // row 347: its place is its own too
                 Note(b.name + ": a new copy: its own start (appear) runs first, then the owner's state");
             }
         }
@@ -291,6 +581,7 @@ void Table::Publish(const std::vector<Boss>& bosses) {
                 Note(b.name + ": its start (appear) still plays: its own start runs on");
             }
             e.react_until = std::min(e.seen_since + kStartMaxSteps, steps_ + kStartSteps);
+            e.place_until = std::max(e.place_until, e.react_until);  // row 347: its place is its own too
         }
         e.role = b.role;
         e.name = b.name;
@@ -328,6 +619,7 @@ void Table::Publish(const std::vector<Boss>& bosses) {
                 }
             } else if (was_dying && !e.dying && b.role == Role::copy) {
                 e.react_until = std::max(e.react_until, steps_ + kAfterEventSteps);  // (a part back from life 0)
+                e.place_until = std::max(e.place_until, e.react_until);  // row 347: its place is its own too
             }
             if (b.role == Role::owner) {
                 Hold(e, b);
@@ -337,7 +629,26 @@ void Table::Publish(const std::vector<Boss>& bosses) {
             }
             Fall(e, b);
         }
+        if (e.roll_rechoose && (b.role != Role::owner || e.dying || e.plain)) {
+            e.roll_rechoose = false;  // (a copy again, or its death: nothing of ours to choose)
+        } else if (e.roll_rechoose && !RollsOnToItsWall(b.name, b.animation)) {
+            // Row 361: the roll carried on as ours is over (at its wall): its AI chooses from there.
+            e.roll_rechoose = false;
+            e.rechoose = true;
+            ++counts_.mid_roll_rechosen;
+            Note(b.name + ": its roll as ours is over ('" + b.animation +
+                 "'): its AI chooses again from there (row 361)");
+        }
+        e.seen_animation = b.animation;  // (boss-3p G1: EndSession's made-ours plan)
+        e.seen_attacking = b.attacking;
+        e.released = false;
         next.emplace(b.bsa, std::move(e));
+    }
+    // boss-3p G1: a copy left at the session's end keeps its entry (out of every walk now) until its call is made.
+    for (auto& [bsa, e] : by_bsa_) {
+        if (e.released && next.find(bsa) == next.end()) {
+            next.emplace(bsa, std::move(e));
+        }
     }
     by_bsa_ = std::move(next);
 
@@ -522,13 +833,61 @@ bool Table::OnBrainVerb(std::uint64_t bsa, std::int32_t verb, bool force, bool o
     return true;
 }
 
-bool Table::OnActionVerb(std::uint64_t bsa, const Request& request, bool changed, bool own) {
+void Table::KeepEarly(std::uint64_t bsa, const Request& request, const std::optional<std::string>& plug_name,
+                      std::optional<std::int32_t> brain) {
+    // B3 (design-b3-skulltula 3.4): a copy's AI may ask before its entry exists (hand-over 1 of the owner's rc0130 log:
+    // first read 'action verbs 40 0 0 0 0', then "native boss sync on"); that ask named the node the owner's moves need.
+    // Kept kEarlySteps (Step), for kMaxEarly BSAs: the wrap sees every actor's asks, an unsynced one's are evicted
+    // oldest first. Node 0 is not kept (LearnOwnAsk learns none).
+    std::uint64_t node = 0;
+    std::memcpy(&node, request.data() + addr::kReqNode, sizeof node);
+    if (node == 0) {
+        return;
+    }
+    auto it = early_.find(bsa);
+    if (it == early_.end()) {
+        if (early_.size() >= kMaxEarly) {
+            early_.erase(std::min_element(early_.begin(), early_.end(), [](const auto& a, const auto& b) {
+                return a.second.step < b.second.step;
+            }));
+        }
+        it = early_.emplace(bsa, EarlyAsks{}).first;
+    }
+    EarlyAsks& list = it->second;
+    list.step = steps_;
+    if (!list.asks.empty()) {
+        // Its AI's repeat of its newest ask (every frame): LearnOwnAsk would learn the same, so only the step moves.
+        const EarlyAsk& last = list.asks.back();
+        const auto same = [&](std::size_t at, std::size_t size) {
+            return std::memcmp(last.request.data() + at, request.data() + at, size) == 0;
+        };
+        if (last.brain == brain && last.plug_name == plug_name && same(addr::kReqSlot, 4) && same(addr::kReqVerb, 4) &&
+            same(addr::kReqNode, 8) && same(addr::kReqPlug, 8) && same(addr::kReqHasPlug, 1) &&
+            same(addr::kReqKind3, 4)) {
+            return;
+        }
+    }
+    list.asks.push_back(EarlyAsk{brain, request, plug_name});
+    if (list.asks.size() > kMaxOwnAsks) {
+        list.asks.pop_front();
+    }
+}
+
+bool Table::OnActionVerb(std::uint64_t bsa, const Request& request, bool changed, bool own,
+                         std::optional<std::string> plug_name, std::optional<Request>* renamed,
+                         std::uint64_t* answer, std::optional<std::int32_t> brain) {
+    if (answer != nullptr) {
+        *answer = addr::kActionTaken;
+    }
     std::lock_guard lock(mutex_);  // (waits: see the header, "The wraps")
     if (!actions_on_) {
         return false;
     }
     Entry* e = Find(bsa);
     if (e == nullptr) {
+        if (!own) {
+            KeepEarly(bsa, request, plug_name, brain);  // B3 (3.4): its node, for a copy made of it soon
+        }
         return false;
     }
     if (e->role == Role::owner) {
@@ -540,8 +899,45 @@ bool Table::OnActionVerb(std::uint64_t bsa, const Request& request, bool changed
             a->changed = changed;
             Stream(*e, "ours asks slot " + std::to_string(a->slot) + " verb " + std::to_string(a->verb) +
                            " (changed " + std::to_string(changed ? 1 : 0) + (plug ? ", by plug)" : ")"));
+            // Row 222 part 2: its variation (plain, or the plug's name), sent with this change (component 24). A
+            // plug we could not read as a name: not known (the copies name their own AI's, as before).
+            std::optional<std::string> variant;
+            if (!plug) {
+                variant = std::string{};
+            } else if (plug_name && !plug_name->empty() && coop::protocol::ValidVariantName(*plug_name)) {
+                variant = std::move(plug_name);
+            }
+            // B3 (design-b3-skulltula 3.2): its AI asks the move it is in again every frame (changed 0): not a
+            // change, nothing recorded or sent (the copies run that move already; the state now carries it). Only
+            // after our own game asked once as the owner: before that mine.action is the old owner's.
+            const bool repeat =
+                e->mine_asked && e->mine.action &&
+                IsRepeat(*e->mine.action,
+                         e->mine_action_variant ? std::optional<std::string>(e->mine_action_variant->name) : std::nullopt,
+                         *a, variant);
+            e->mine_asked = true;
+            if (repeat) {
+                ++counts_.owner_repeats;
+                ++e->hold_asks;  // (its AI is acting: the stall check, Hold)
+                return false;
+            }
             e->mine.action = *a;
             Record(*e, std::move(*a));
+            std::erase_if(e->mine_variants, [&](const BossVariant& v) {
+                return e->mine.recent.empty() || v.seq < e->mine.recent.front().seq;  // (gone from recent)
+            });
+            if (variant) {
+                BossVariant entry{e->mine.seq, std::move(*variant)};
+                if (!entry.name.empty()) {
+                    entry.places = PlacesOf(request);  // row 222: its places (bsa's action has none for a plug ask)
+                }
+                entry.kind = Get<std::uint32_t>(request, addr::kReqKind3);  // row 222: its places' kind (KindFor)
+                e->mine_variants.push_back(entry);
+                e->mine_action_variant = std::move(entry);
+                ++counts_.owner_variants;
+            } else {
+                e->mine_action_variant.reset();
+            }
             ++counts_.owner_action;
             ++e->hold_asks;  // (its AI is acting: the stall check, Hold)
             if (plug) {
@@ -557,26 +953,110 @@ bool Table::OnActionVerb(std::uint64_t bsa, const Request& request, bool changed
     // callers always name the asking node).
     std::uint64_t node = 0;
     std::memcpy(&node, request.data() + addr::kReqNode, sizeof node);
-    if (node != 0) {
-        e->own_node = node;
-        // Row 177: the node (and plug) its own AI names for this move, for the owner's same move (AskFor).
-        const std::int32_t slot = Get<std::int32_t>(request, addr::kReqSlot);
-        const std::int32_t verb = Get<std::int32_t>(request, addr::kReqVerb);
-        const OwnAsk ask{node, Get<std::uint64_t>(request, addr::kReqPlug), request[addr::kReqHasPlug] == 1};
-        if (e->own_asks.size() < kMaxOwnAsks || e->own_asks.contains({slot, verb})) {
-            e->own_asks[{slot, verb}] = ask;
-        }
-        if (e->own_slot_asks.size() < kMaxOwnAsks || e->own_slot_asks.contains(slot)) {
-            e->own_slot_asks[slot] = ask;
-        }
+    if (brain) {
+        SwitchOwnAsks(*e, *brain);  // (the verb it asks in, also in its own time or before an owner's state)
     }
+    LearnOwnAsk(*e, request, plug_name);  // row 177: its node (and plug) of this move, for the owner's (AskFor)
+    const std::int32_t ask_slot = Get<std::int32_t>(request, addr::kReqSlot);
+    const std::int32_t ask_verb = Get<std::int32_t>(request, addr::kReqVerb);
     if (!e->wanted) {
+        // No owner's state yet: the game runs its ask, so its brain and body are in that move (row 361's resume test).
+        if (node != 0) {
+            e->own_last_verb[ask_slot] = ask_verb;
+        }
         return false;
     }
     if (OwnTime(*e)) {
         ++counts_.copy_own_run;
         e->own_action_ran = true;  // its body leaves the owner's move: a resync asks that move again
+        if (node != 0) {
+            e->own_last_verb[ask_slot] = ask_verb;
+        }
+        EndStartHold(*e, "its own time, the game runs its asks");
         return false;
+    }
+    if (!changed && node != 0 && e->put_action && e->put_action->slot == ask_slot && e->put_action->verb == ask_verb) {
+        // Row 222: its own AI asks the owner's move on: the game runs it (see the header), with the owner's variation.
+        // A start of its own (changed 1: the AI asks the move again after it ended) is skipped: only the owner's
+        // starts go in, or the owner's next start would fire a second shot.
+        bool runs = !e->put_variant || *e->put_variant == OwnAskVariant(request, plug_name);
+        if (!runs && renamed != nullptr) {
+            Request r = request;
+            std::uint64_t plug = 0;
+            if (!e->put_variant->empty()) {
+                const auto at = std::find(pool_.begin(), pool_.end(), *e->put_variant);
+                if (at != pool_.end()) {
+                    plug = SlotAt(static_cast<std::size_t>(at - pool_.begin()));
+                }
+            }
+            if (e->put_variant->empty() || plug != 0) {
+                std::memcpy(r.data() + addr::kReqPlug, &plug, sizeof plug);
+                r[addr::kReqHasPlug] = plug != 0 ? 1 : 0;
+                *renamed = r;
+                ++counts_.own_move_renamed;
+                runs = true;
+            }
+        }
+        if (runs) {
+            e->own_moves[ask_slot] = {ask_verb, steps_};
+            e->own_last_verb[ask_slot] = ask_verb;
+            if (e->start_hold && e->start_hold->slot == ask_slot) {
+                if (e->start_hold->verb == ask_verb) {
+                    ++counts_.own_start_holds_met;
+                }
+                EndStartHold(*e, "its AI asks the owner's move on");
+            }
+            ++counts_.copy_own_move;
+            return false;
+        }
+    }
+    if (changed && answer != nullptr && node != 0 && HoldsOwnStarts(e->name) && e->put_action &&
+        e->put_action->slot == ask_slot) {
+        // Twinrova hand-over (see the header, `answer`): its own start of another move than the owner's waits.
+        auto& h = e->start_hold;
+        if (e->put_action->verb == ask_verb) {
+            if (h && h->slot == ask_slot && h->verb == ask_verb) {
+                ++counts_.own_start_holds_met;
+                EndStartHold(*e, "the owner's move reached it, taken");
+            }
+        } else {
+            if (!h || h->slot != ask_slot || h->verb != ask_verb) {
+                EndStartHold(*e, "its AI asked another start");
+                h = Entry::StartHold{ask_slot, ask_verb, steps_, steps_, 0, false};
+                ++counts_.own_starts_held;
+                if (hold_notes_ < kMaxStreamNotes) {
+                    ++hold_notes_;
+                    Note(e->name + ": own start of verb " + std::to_string(ask_verb) + " held (the owner's move: verb " +
+                         std::to_string(e->put_action->verb) + "): answered busy");
+                }
+            } else if (!h->capped) {
+                ++h->asks;
+                ++counts_.own_start_reasks;
+                if (h->asks <= 3 && hold_notes_ < kMaxStreamNotes) {
+                    ++hold_notes_;
+                    Note(e->name + ": own start of verb " + std::to_string(ask_verb) + " asked again after busy (" +
+                         std::to_string(steps_ - h->since) + " frames held, ask " + std::to_string(h->asks) + ")");
+                }
+            }
+            h->asked = steps_;
+            if (!h->capped && steps_ - h->since >= kOwnStartHoldSteps) {
+                h->capped = true;
+                ++counts_.own_start_holds_capped;
+                if (hold_notes_ < kMaxStreamNotes) {
+                    ++hold_notes_;
+                    Note(e->name + ": own start of verb " + std::to_string(ask_verb) + " held " +
+                         std::to_string(kOwnStartHoldSteps) + " frames, asked again " + std::to_string(h->asks) +
+                         " times: answered taken (cap)");
+                }
+            }
+            if (!h->capped) {
+                *answer = addr::kActionSlotBusy;
+                return true;
+            }
+        }
+    }
+    if (node != 0) {
+        e->own_last_verb[ask_slot] = ask_verb;
     }
     if (auto a = ActionFromRequest(request)) {
         a->changed = changed;
@@ -584,6 +1064,23 @@ bool Table::OnActionVerb(std::uint64_t bsa, const Request& request, bool changed
     }
     ++counts_.copy_skipped;
     return true;
+}
+
+bool HoldsOwnStarts(std::string_view name) {
+    return name == "Enemy_DungeonBoss_Twinrova";
+}
+
+void Table::EndStartHold(Entry& e, const char* why) {
+    if (!e.start_hold) {
+        return;
+    }
+    const Entry::StartHold& h = *e.start_hold;
+    if (hold_notes_ < kMaxStreamNotes) {
+        ++hold_notes_;
+        Note(e.name + ": own start of verb " + std::to_string(h.verb) + " held " + std::to_string(steps_ - h.since) +
+             " frames, asked again " + std::to_string(h.asks) + " times: " + why);
+    }
+    e.start_hold.reset();
 }
 
 bool RunsOwnStart(std::string_view name) {
@@ -616,6 +1113,76 @@ bool StallJudged(std::string_view animation, std::optional<std::int32_t> life) {
 
 bool Table::OwnTime(const Entry& e) const {
     return event_ || e.dying || steps_ < e.react_until;
+}
+
+void Table::SetRestart(Entry& e) {
+    // Row 178: the put move starts over as ours through the game's own request (kReqStartOver), named by the node
+    // its own AI names for it (before a brain change puts them away).
+    BossAction again = *e.put_action;
+    again.flags = static_cast<std::uint16_t>(again.flags | addr::kReqStartOver);
+    again.changed = true;
+    e.restart_ask = AskFor(e.own_asks, e.own_slot_asks, e.own_node, again, e.own_variants, e.put_variant)
+                        .value_or(OwnAsk{e.own_node});
+    e.restart_action = again;
+    e.restart_variant = e.put_variant;  // (row 222 part 2: the variation it was put in with)
+    e.restart_variant_places = e.put_variant_places;  // (row 222: a named ask's places)
+    e.restart_variant_kind = e.put_variant_kind;      // (row 222: and the places' kind)
+}
+
+void Table::EndSession() {
+    std::lock_guard lock(mutex_);
+    early_.clear();  // B3 (3.4): the table is emptied (its released entries aside)
+    std::map<std::uint64_t, Entry> kept;
+    for (auto& [bsa, e] : by_bsa_) {
+        // As Publish's hand-over to us: a copy that took the owner's state, no plain enemy, not in its death or its
+        // own time (our event, our hit, its start: its own AI ran its body).
+        if (e.role != Role::copy || !e.wanted || e.plain || e.dying || OwnTime(e)) {
+            continue;
+        }
+        const auto own_last = e.put_action ? e.own_last_verb.find(e.put_action->slot) : e.own_last_verb.end();
+        const bool own_ask_same = own_last != e.own_last_verb.end() && own_last->second == e.put_action->verb;
+        bool own_ask_other = false;
+        if (e.put_action && HoldsOwnStarts(e.name)) {
+            own_ask_other = (e.start_hold && !e.start_hold->capped && e.start_hold->slot == e.put_action->slot &&
+                             e.start_hold->verb != e.put_action->verb) ||
+                            (own_last != e.own_last_verb.end() && own_last->second != e.put_action->verb);
+        }
+        const bool in_ride = RideStartsInOwnGame(e.name, e.seen_animation);
+        const bool in_roll = RollsOnToItsWall(e.name, e.seen_animation);
+        const MadeOurs plan = PlanMadeOurs(turns_, e.seen_attacking, actions_on_ && e.put_action.has_value(),
+                                           own_ask_same, e.own_node != 0, own_ask_other, in_ride, in_roll);
+        std::string what;
+        if (plan == MadeOurs::resume || (plan == MadeOurs::roll_on && own_ask_same)) {
+            // Its own AI is in the move its body runs (or its roll goes on to its wall): nothing to do.
+            Note(e.name + ": the session ended: its own AI goes on (it last asked the move its body runs)");
+            continue;
+        }
+        if (plan == MadeOurs::restart_move) {
+            SetRestart(e);
+            what = "its move (verb " + std::to_string(e.put_action->verb) + ") starts over as ours (row 178)";
+        } else {
+            // (a roll whose own last ask was another move: no walk any more to wait for its wall, row 361)
+            e.rechoose = true;
+            what = "its AI chooses again (row 149)";
+        }
+        EndStartHold(e, "the session ended");
+        e.role = Role::owner;
+        e.released = true;
+        e.released_at = steps_;
+        e.roll_rechoose = false;
+        e.resumed_at.reset();
+        e.due.clear();
+        e.own_late.clear();
+        e.asking = Entry::Asking::none;
+        e.record_after_event = false;
+        ++counts_.session_end_copies;
+        Note(e.name + ": the session ended mid-fight: " + what);
+        kept.emplace(bsa, std::move(e));
+    }
+    by_bsa_ = std::move(kept);
+    for (auto& slot : held_life_) {
+        slot.store(0, std::memory_order_release);  // (no copies: nothing held for an owner, as Publish({}))
+    }
 }
 
 bool Table::Dying(std::string_view name) const {
@@ -689,6 +1256,7 @@ void Table::SetDying(std::vector<std::string> bodies) {
             Note(e.name + ": its death has begun: the copy runs all its own from now on (its Life not held)");
         } else {
             e.react_until = std::max(e.react_until, steps_ + kAfterEventSteps);
+            e.place_until = std::max(e.place_until, e.react_until);  // row 347: its place is its own too
         }
     }
 }
@@ -722,6 +1290,8 @@ void Table::SetEvent(bool running) {
             }
             if (!running) {
                 e.react_until = std::max(e.react_until, steps_ + kAfterEventSteps);
+                e.place_until = std::max(e.place_until, e.react_until);  // row 347: its place is its own too
+                e.event_until = steps_ + kAfterEventSteps;  // (not ready to own it meanwhile: CopyInOwnEvent)
             }
             Note(e.name + (running ? ": our event: the copy runs its own (the owner's wait)"
                                    : ": our event is over (its own still runs for a moment)"));
@@ -761,6 +1331,7 @@ void Table::NoteOwnStun(std::uint64_t actor) {
         Note(e->name + ": its own stun in our game (the owner's is not stunned): the copy runs its own");
     }
     e->react_until = std::max(e->react_until, steps_ + kReactSteps);
+    e->place_until = std::max(e->place_until, e->react_until);  // row 347: its place is its own too
 }
 
 void Table::NoteOwnDamage(std::uint64_t actor) {
@@ -814,6 +1385,7 @@ void Table::NoteOwnWake(std::uint64_t actor) {
         Note(e->name + ": its own wake for our Link: the copy's own brain runs for a moment");
     }
     e->react_until = std::max(e->react_until, steps_ + kWakeSteps);
+    e->place_until = std::max(e->place_until, e->react_until);  // row 347: its place is its own too
 }
 
 bool Table::RunsOwnMoveWhenOurs(std::uint64_t actor) const {
@@ -892,8 +1464,13 @@ void Table::Fall(Entry& e, const Boss& b) {
     const float below = *e.start_y - y;
     if (below <= kFallBelowStart) {
         e.fallen = false;  // (back in its room: a later fall counts again)
+        if (e.fall_rechoices > 0 && ++e.fall_calm >= kFallCalmWalks) {
+            e.fall_rechoices = 0;  // row 287: a calm stretch: the next falls are guarded as the first were
+            e.fall_calm = 0;
+        }
         return;
     }
+    e.fall_calm = 0;
     if (b.role != Role::owner || e.dying || event_ || std::exchange(e.fallen, true)) {
         return;
     }
@@ -909,6 +1486,25 @@ void Table::Fall(Entry& e, const Boss& b) {
     }
     Note(b.name + ": fell " + std::to_string(static_cast<int>(below)) +
          " m below its fight start (row 178): put back at its fight start, its AI chooses again");
+}
+
+bool Table::TestMove(std::string_view name, std::int32_t verb) {
+    std::lock_guard lock(mutex_);
+    for (auto& [bsa, e] : by_bsa_) {
+        if (e.name != name || e.role != Role::owner || e.plain || e.dying || e.own_node == 0) {
+            continue;
+        }
+        BossAction a;
+        a.verb = verb;
+        a.flags = static_cast<std::uint16_t>(addr::kReqStartOver);
+        e.restart_ask = AskFor(e.own_asks, e.own_slot_asks, e.own_node, a).value_or(OwnAsk{e.own_node});
+        e.restart_action = a;
+        e.restart_variant = {};
+        e.restart_variant_places = {};
+        e.restart_variant_kind = {};
+        return true;
+    }
+    return false;
 }
 
 bool Table::WakesOwnBrain(std::uint64_t actor) const {
@@ -954,13 +1550,29 @@ void Table::Resync(Entry& e, const BossBsa& state) {
     }
     e.due.push_back({BossChange{state.seq, BossBrain{state.brain_verb, true}}, true});
     if (actions_on_ && state.action) {
-        if (e.put_action && *e.put_action == *state.action && !e.own_action_ran) {
-            ++counts_.moves_kept;
+        // Row 222 part 2: the same action in another variation (Twinrova's feint after an Ice: both by plug, no
+        // places) is another move, asked again.
+        std::optional<std::string> variant = ActionVariantOf(state, e.wanted_variants);
+        const BossVariant* entry = ActionVariantEntry(state, e.wanted_variants);
+        if (e.put_action && *e.put_action == *state.action && e.put_variant == variant && !e.own_action_ran) {
+            ++counts_.moves_kept;  // (put_taken stays: B3's heal asks it again only when it was not taken)
         } else {
-            e.due.push_back({BossChange{state.seq, *state.action}, true});
+            e.put_taken = false;  // B3 (3.3): another move goes in; taken once the game says so
+            Entry::Due d{BossChange{state.seq, *state.action}, true};
+            d.variant = std::move(variant);
+            if (entry != nullptr && d.variant && *d.variant == entry->name) {
+                d.variant_places = entry->places;
+            }
+            if (entry != nullptr) {
+                d.variant_kind = entry->kind;  // (row 222: the owner's places' kind)
+            }
+            e.due.push_back(std::move(d));
         }
     }
     e.queued_seq = state.seq;
+    e.heal_tries = 0;  // B3 (3.3): the heal's count starts again
+    e.heal_seq = state.seq;
+    e.heal_step = steps_ + kHealSteps;
 }
 
 bool Table::CopyMakes(std::string_view maker) {
@@ -994,16 +1606,71 @@ std::vector<std::uint64_t> Table::CopiesRunningOwn() const {
     return out;
 }
 
-std::optional<BossBsa> Table::OwnerState(std::uint64_t actor) const {
+bool Table::CopyInOwnEvent(std::span<const std::string_view> names) const {
     std::lock_guard lock(mutex_);
+    if (!brain_on_) {
+        return false;
+    }
+    for (const auto& [bsa, e] : by_bsa_) {
+        if (e.role == Role::copy && e.wanted && (event_ || steps_ < e.event_until) &&
+            std::find(names.begin(), names.end(), e.name) != names.end()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::vector<std::uint64_t> Table::CopiesLeavingPlace() const {
+    std::lock_guard lock(mutex_);
+    std::vector<std::uint64_t> out;
+    if (!brain_on_) {
+        return out;
+    }
+    for (const auto& [bsa, e] : by_bsa_) {
+        if (e.role == Role::copy && (event_ || e.dying || steps_ < e.place_until)) {
+            out.push_back(e.actor);
+        }
+    }
+    return out;
+}
+
+std::optional<BossBsa> Table::OwnerState(std::uint64_t actor) const {
+    return OwnerState(actor, nullptr);
+}
+
+std::optional<BossBsa> Table::OwnerState(std::uint64_t actor, std::optional<BossVariants>* variants) const {
+    std::lock_guard lock(mutex_);
+    if (variants != nullptr) {
+        variants->reset();
+    }
     const Entry* e = FindActor(actor);
     if (e == nullptr || e->role != Role::owner || !e->have_mine) {
         return std::nullopt;
     }
+    if (variants != nullptr) {
+        // The names for its action changes still in recent, and (when older than recent) its action now's.
+        const std::uint32_t front = e->mine.recent.empty() ? e->mine.seq + 1 : e->mine.recent.front().seq;
+        BossVariants v;
+        if (e->mine_action_variant && e->mine_action_variant->seq < front) {
+            v.recent.push_back(*e->mine_action_variant);
+        }
+        for (const BossVariant& x : e->mine_variants) {
+            if (x.seq >= front && x.seq <= e->mine.seq && (v.recent.empty() || x.seq > v.recent.back().seq)) {
+                v.recent.push_back(x);
+            }
+        }
+        if (v.recent.size() > coop::protocol::kMaxBossVariants) {
+            v.recent.erase(v.recent.begin(),
+                           v.recent.end() - static_cast<std::ptrdiff_t>(coop::protocol::kMaxBossVariants));
+        }
+        if (!v.recent.empty()) {
+            *variants = std::move(v);
+        }
+    }
     return e->mine;
 }
 
-void Table::Receive(std::uint64_t actor, const BossBsa& state) {
+void Table::Receive(std::uint64_t actor, const BossBsa& state, const std::optional<BossVariants>& variants) {
     std::lock_guard lock(mutex_);
     if (!brain_on_) {
         return;
@@ -1012,14 +1679,26 @@ void Table::Receive(std::uint64_t actor, const BossBsa& state) {
     if (e == nullptr || e->role != Role::copy) {
         return;
     }
-    const bool first = !e->wanted;
+    bool first = !e->wanted;
     if (!first && state.seq <= e->wanted->seq) {
         // The same state again (every sample carries it), or an older sample
         // after a newer one. One owner's seq only rises: a new owner is seen
         // in Publish, which makes the next state a first one.
         return;
     }
+    if (first && e->handover) {
+        // Twinrova hand-over: the new owner's first state goes on from the chain we held: its changes after our
+        // newest are made in order (the old owner's still queued here stay); else a resync as before.
+        if (ContinuesChain(*e->handover, state)) {
+            first = false;
+            e->queued_seq = e->handover->seq;
+            Note(e->name + ": the new owner goes on from seq " + std::to_string(e->handover->seq) +
+                 ": its changes after it are made in order");
+        }
+        e->handover.reset();
+    }
     e->wanted = state;
+    e->wanted_variants = variants;
     // The changes after the newest one queued here, in the owner's order.
     // All of them are held when the oldest held is at most the one after ours.
     const auto next = std::find_if(state.recent.begin(), state.recent.end(),
@@ -1038,7 +1717,19 @@ void Table::Receive(std::uint64_t actor, const BossBsa& state) {
             if (!actions_on_ && std::holds_alternative<BossAction>(it->what)) {
                 continue;
             }
-            e->due.push_back({*it, false});
+            Entry::Due d{*it, false};
+            if (std::holds_alternative<BossAction>(it->what)) {
+                d.variant = VariantOf(variants, it->seq);  // row 222 part 2: the owner's variation of this move
+                if (variants) {
+                    for (const BossVariant& x : variants->recent) {
+                        if (x.seq == it->seq) {
+                            d.variant_places = x.places;  // row 222: a named ask's places (it aims as the owner's)
+                            d.variant_kind = x.kind;      // row 222: and its places' kind (KindFor)
+                        }
+                    }
+                }
+            }
+            e->due.push_back(std::move(d));
         }
         e->queued_seq = state.seq;
     }
@@ -1052,13 +1743,23 @@ void Table::Receive(std::uint64_t actor, const BossBsa& state) {
 
 bool Table::StepOne(CoopPuppet::Guest& guest, std::uint64_t bsa, Entry& e, std::uint64_t main_base,
                     std::optional<CoopPuppet::Call>& call) {
+    // The own asks follow the brain verb the game itself says (also one its own AI or an event set): a request of
+    // its AI's may be put off by the game (main+0x6733b0 keeps it at +0x2c), so the request alone says nothing.
+    std::int32_t now = 0;
+    const bool read = guest.Read(bsa + addr::kBsaBrainVerb, &now, sizeof now);
+    if (read) {
+        SwitchOwnAsks(e, now);
+    }
+    if (e.start_hold && steps_ - e.start_hold->asked > kOwnStartLapseSteps) {
+        EndStartHold(e, "its AI asks it no more");
+    }
     if (e.role == Role::owner) {
         // What we send as the brain now is what our game's boss is in
         // (also right after we took the boss over from a copy).
         // Not during our event: its verbs are the cutscene's; once it is
         // over the verb it left goes out as a change.
-        std::int32_t own = 0;
-        if (!event_ && guest.Read(bsa + addr::kBsaBrainVerb, &own, sizeof own)) {
+        const std::int32_t own = now;
+        if (!event_ && read) {
             e.mine.brain_verb = own;
             if (std::exchange(e.record_after_event, false)) {
                 Record(e, BossBrain{own, true});
@@ -1074,13 +1775,25 @@ bool Table::StepOne(CoopPuppet::Guest& guest, std::uint64_t bsa, Entry& e, std::
                     }
                     CoopPuppet::Call c;
                     c.function = main_base + addr::kMalloc;
-                    c.x[0] = addr::kRequestSize;
+                    c.x[0] = addr::kBlockSize;
                     allocating_ = true;
                     pending_ = Pending::malloc;
                     call = std::move(c);
                     return true;
                 }
-                const Request r = RequestFromAction(*e.restart_action, e.restart_ask);
+                OwnAsk ask = e.restart_ask;
+                if (WithVariant(guest, e.restart_variant, ask)) {  // row 222 part 2: the variation it ran as a copy
+                    call = PoolCall(main_base);  // (a new name pool first; asked again after it)
+                    return true;
+                }
+                // Row 222 (review-01112-h): a named ask restarts with its places, as it was put in (StepOne).
+                BossAction again = *e.restart_action;
+                if (ask.named &&
+                    std::none_of(again.places.begin(), again.places.end(), [](const auto& p) { return p.has_value(); })) {
+                    again.places = e.restart_variant_places;
+                }
+                const Request r =
+                    RequestFromAction(again, ask, KindFor(e.restart_variant_kind, e.own_asks, again));
                 if (guest.Write(block_, r.data(), r.size())) {
                     CoopPuppet::Call c;
                     c.function = main_base + addr::kRequestActionVerb;
@@ -1146,8 +1859,7 @@ bool Table::StepOne(CoopPuppet::Guest& guest, std::uint64_t bsa, Entry& e, std::
         Resync(e, *e.wanted);
         Note(e.name + ": the copy takes the owner's state again");
     }
-    std::int32_t now = 0;
-    const bool read = guest.Read(bsa + addr::kBsaBrainVerb, &now, sizeof now);
+    bool resynced = false;  // B3 (3.3): a copy with no node starts from the owner's state now at most once a step
     while (!e.due.empty()) {
         Entry::Due& d = e.due.front();
         if (const auto* brain = std::get_if<BossBrain>(&d.change.what)) {
@@ -1176,8 +1888,43 @@ bool Table::StepOne(CoopPuppet::Guest& guest, std::uint64_t bsa, Entry& e, std::
         if (e.busy_step == steps_) {
             break;  // row 211: its slot is busy this frame: asked again next frame
         }
+        if (!action.changed) {
+            // Row 222: its own AI runs this move now (asked it within kOwnMoveSteps): the owner's repeat is left out.
+            const auto own = e.own_moves.find(action.slot);
+            if (own != e.own_moves.end() && own->second.first == action.verb &&
+                steps_ - own->second.second <= kOwnMoveSteps) {
+                ++counts_.owner_move_left;
+                e.due.pop_front();
+                continue;
+            }
+        }
+        if (e.put_action && e.put_taken && !e.own_action_ran && IsRepeat(*e.put_action, e.put_variant, action, d.variant)) {
+            // B3 (design-b3-skulltula 3.3): the owner's repeat of the move the game took here (an older owner still
+            // sends them): not a change, its body runs that move already.
+            ++counts_.owner_repeat_left;
+            e.due.pop_front();
+            continue;
+        }
         if (e.own_node == 0) {
+            // B3 (3.3): its own AI has named no node yet: the changes would only queue up behind this one, so a
+            // queue holding an action change is the owner's state now (as a joiner's): the brain verb goes in at
+            // once (no node needed), the action waits for the node. Never a backlog of old moves.
+            if (!resynced && e.due.size() > 2 &&
+                std::any_of(e.due.begin(), e.due.end(),
+                            [](const Entry::Due& x) { return std::holds_alternative<BossAction>(x.change.what); })) {
+                resynced = true;
+                Resync(e, *e.wanted);
+                continue;
+            }
             ++counts_.action_waiting;  // (asked again next frame; the changes after it wait too)
+            if (e.wait_since == 0) {
+                e.wait_since = steps_;
+            }
+            if (steps_ - e.wait_since >= kWaitNoteSteps && steps_ - e.wait_noted >= kWaitNoteSteps) {
+                e.wait_noted = steps_;  // B3 (3.5): what is left of the wait (N1 of the design)
+                Note(e.name + ": the owner's move waits: its own AI has named no node for " +
+                     std::to_string(steps_ - e.wait_since) + " frames");
+            }
             break;
         }
         if (block_ == 0) {
@@ -1187,23 +1934,45 @@ bool Table::StepOne(CoopPuppet::Guest& guest, std::uint64_t bsa, Entry& e, std::
             }
             CoopPuppet::Call c;
             c.function = main_base + addr::kMalloc;
-            c.x[0] = addr::kRequestSize;
+            c.x[0] = addr::kBlockSize;
             allocating_ = true;
             pending_ = Pending::malloc;
             call = std::move(c);
             return true;
         }
-        const OwnAsk ask = AskFor(e.own_asks, e.own_slot_asks, e.own_node, action).value_or(OwnAsk{e.own_node});
-        const Request r = RequestFromAction(action, ask);
+        // Row 222: through a node whose own choice is not another variation of this move (OwnVariants).
+        AskRule rule = AskRule::last;
+        const std::optional<OwnAsk> asked =
+            AskFor(e.own_asks, e.own_slot_asks, e.own_node, action, e.own_variants, d.variant, &rule);
+        OwnAsk ask = asked.value_or(OwnAsk{e.own_node});
+        const bool moved = d.variant && asked && e.own_asks.contains({action.slot, action.verb}) &&
+                           rule != AskRule::own && rule != AskRule::all_conflict;
+        // Row 222 part 2: the owner's variation of this move (its plug name, or plain), not our own AI's last.
+        if (WithVariant(guest, d.variant, ask)) {
+            call = PoolCall(main_base);  // (a new name pool first; this change is asked again after it)
+            return true;
+        }
+        // Row 222: a named ask goes in with the owner's places (Twinrova's 'Ice' aims at the Link the owner's did).
+        BossAction put = action;
+        if (ask.named && std::none_of(put.places.begin(), put.places.end(), [](const auto& p) { return p.has_value(); })) {
+            put.places = d.variant_places;
+        }
+        const Request r = RequestFromAction(put, ask, KindFor(d.variant_kind, e.own_asks, action));
         if (!guest.Write(block_, r.data(), r.size())) {
             break;
         }
+        if (action.changed && moved) {
+            ++counts_.variant_node_moved;
+        }
+        if (action.changed && rule == AskRule::all_conflict) {
+            ++counts_.variant_node_conflict;
+        }
         Stream(e, "owner's put in: slot " + std::to_string(action.slot) + " verb " + std::to_string(action.verb) +
-                      " (changed " + std::to_string(action.changed ? 1 : 0) + ", our node " +
-                      (e.own_asks.contains({action.slot, action.verb}) ? "of this move"
-                       : e.own_slot_asks.contains(action.slot)        ? "of this slot"
-                                                                       : "last asked") +
-                      (r[addr::kReqHasPlug] == 1 ? ", our plug)" : ")"));
+                      " (changed " + std::to_string(action.changed ? 1 : 0) + ", node " + Hex(ask.node) + ": " +
+                      std::string(AskRuleName(rule)) +
+                      (!d.variant           ? std::string(r[addr::kReqHasPlug] == 1 ? ", our plug)" : ")")
+                       : d.variant->empty() ? std::string(", the owner's: plain)")
+                                            : ", the owner's: '" + *d.variant + "')"));
         CoopPuppet::Call c;
         c.function = main_base + addr::kRequestActionVerb;
         c.x[0] = bsa;
@@ -1215,6 +1984,38 @@ bool Table::StepOne(CoopPuppet::Guest& guest, std::uint64_t bsa, Entry& e, std::
         pending_bsa_ = bsa;
         call = std::move(c);
         return true;
+    }
+    if (e.due.empty() && actions_on_ && e.wanted->action && e.put_action && *e.put_action == *e.wanted->action &&
+        !e.put_taken) {
+        // B3 (design-b3-skulltula 3.3): the owner's move was put in but not taken (a busy slot, a refusal) and no
+        // change came after it (the owner's repeats are not sent any more): asked again every kHealSteps frames, at
+        // most kHealTries times per owner's state; then left until its next change.
+        if (e.heal_seq != e.wanted->seq) {
+            e.heal_seq = e.wanted->seq;
+            e.heal_tries = 0;
+            e.heal_step = steps_ + kHealSteps;
+        }
+        if (e.heal_tries == kHealTries) {
+            ++e.heal_tries;  // (said once)
+            ++counts_.heal_given_up;
+            Note(e.name + ": the owner's move (verb " + std::to_string(e.wanted->action->verb) + ") was asked again " +
+                 std::to_string(kHealTries) + " times, not taken: left until its next change");
+        } else if (e.heal_tries < kHealTries && steps_ >= e.heal_step) {
+            ++e.heal_tries;
+            e.heal_step = steps_ + kHealSteps;
+            ++counts_.heal_asks;
+            const BossBsa& state = *e.wanted;
+            Entry::Due d{BossChange{state.seq, *state.action}, true};  // (as Resync's)
+            d.variant = ActionVariantOf(state, e.wanted_variants);
+            const BossVariant* entry = ActionVariantEntry(state, e.wanted_variants);
+            if (entry != nullptr && d.variant && *d.variant == entry->name) {
+                d.variant_places = entry->places;
+            }
+            if (entry != nullptr) {
+                d.variant_kind = entry->kind;
+            }
+            e.due.push_back(std::move(d));
+        }
     }
     if (!e.due.empty() || !read || now == e.wanted->brain_verb) {
         e.drift = 0;
@@ -1243,11 +2044,12 @@ std::optional<CoopPuppet::Call> Table::Step(CoopPuppet::Guest& guest, bool after
     std::unique_lock lock(mutex_);
     if (!after_call) {
         ++steps_;  // once a frame (coop_callers.h)
+        std::erase_if(early_, [&](const auto& x) { return steps_ - x.second.step > kEarlySteps; });  // B3 (3.4)
     }
     if (!after_call && pending_ != Pending::none) {
         // Last frame's call was not made (the runtime could not, or the
         // frame's calls ran out): its change stays queued and is asked again.
-        if (pending_ == Pending::malloc) {
+        if (pending_ == Pending::malloc || pending_ == Pending::pool) {
             allocating_ = false;
         } else if (pending_ == Pending::rechoose || pending_ == Pending::restart) {
             pending_bsa_ = 0;  // (still asked: the next frame calls it again)
@@ -1262,7 +2064,16 @@ std::optional<CoopPuppet::Call> Table::Step(CoopPuppet::Guest& guest, bool after
             allocating_ = false;
             if (result != 0) {
                 block_ = result;
+                pool_.clear();  // (row 222 part 2: a new block: no names, its first pool after the request)
+                pools_.assign(1, result + addr::kRequestSize);
                 Note("native boss sync: request block at " + Hex(result));
+            }
+            break;
+        case Pending::pool:
+            allocating_ = false;
+            if (result != 0 && block_ != 0) {
+                pools_.push_back(result);  // (row 222 part 2: room for kVariantSlots more names)
+                Note("native boss sync: variation name pool " + std::to_string(pools_.size()) + " at " + Hex(result));
             }
             break;
         case Pending::brain:
@@ -1286,6 +2097,7 @@ std::optional<CoopPuppet::Call> Table::Step(CoopPuppet::Guest& guest, bool after
                 if (result == addr::kActionTaken) {
                     e->taken_step = steps_;
                 }
+                e->put_taken = result == addr::kActionTaken;  // B3 (3.3): of the move Made puts in put_action
             }
             ++counts_.action_applied;
             Made(true);
@@ -1320,7 +2132,20 @@ std::optional<CoopPuppet::Call> Table::Step(CoopPuppet::Guest& guest, bool after
         // A new game (or none): our block was its heap's (as the spawn director's).
         main_base_ = main_base;
         block_ = 0;
+        pool_.clear();
+        pools_.clear();
         allocating_ = false;
+    }
+    // boss-3p G1: a released entry (EndSession) goes once its call is made, or after kReleasedSteps (not made: its
+    // game may have left the scene).
+    for (auto it = by_bsa_.begin(); it != by_bsa_.end();) {
+        const Entry& e = it->second;
+        if (e.released && (pending_ == Pending::none || it->first != pending_bsa_) &&
+            ((!e.rechoose && !e.restart_action) || e.dying || steps_ > e.released_at + kReleasedSteps)) {
+            it = by_bsa_.erase(it);
+        } else {
+            ++it;
+        }
     }
     if (!brain_on_ || main_base == 0) {
         return std::nullopt;
@@ -1330,16 +2155,16 @@ std::optional<CoopPuppet::Call> Table::Step(CoopPuppet::Guest& guest, bool after
     const auto first = by_bsa_.upper_bound(served_);
     for (auto it = first; it != by_bsa_.end(); ++it) {
         if (StepOne(guest, it->first, it->second, main_base, call)) {
-            if (call && pending_ != Pending::malloc) {
-                served_ = it->first;  // (the block's allocation is nobody's turn)
+            if (call && pending_ != Pending::malloc && pending_ != Pending::pool) {
+                served_ = it->first;  // (the block's or a pool's allocation is nobody's turn)
             }
             return call;
         }
     }
     for (auto it = by_bsa_.begin(); it != first; ++it) {
         if (StepOne(guest, it->first, it->second, main_base, call)) {
-            if (call && pending_ != Pending::malloc) {
-                served_ = it->first;  // (the block's allocation is nobody's turn)
+            if (call && pending_ != Pending::malloc && pending_ != Pending::pool) {
+                served_ = it->first;  // (the block's or a pool's allocation is nobody's turn)
             }
             return call;
         }
@@ -1371,18 +2196,13 @@ void Table::Made(bool made) {
     if (!made) {
         return;  // the change is still at the front of its queue
     }
-    const bool brain = (asking == Entry::Asking::due && !e->due.empty() &&
-                        std::holds_alternative<BossBrain>(e->due.front().change.what)) ||
-                       (asking == Entry::Asking::late && !e->own_late.empty() &&
-                        std::holds_alternative<BossBrain>(e->own_late.front()));
-    if (brain) {
-        // Row 177 review: a new brain verb may change the copy's action sequence, whose AI nodes go with it; the
-        // nodes kept for its moves are learnt again from its next own asks (the game reads a named node's name).
-        ForgetOwnAsks(*e);
-    }
+    // (a brain verb put in: the own asks follow it at the next step's read, SwitchOwnAsks)
     if (asking == Entry::Asking::due && !e->due.empty()) {
         if (const auto* action = std::get_if<BossAction>(&e->due.front().change.what)) {
             e->put_action = *action;  // (the move our copy's body runs now: Resync)
+            e->put_variant = e->due.front().variant;  // (row 222 part 2: with its variation)
+            e->put_variant_places = e->due.front().variant_places;  // (row 222: and a named ask's places)
+            e->put_variant_kind = e->due.front().variant_kind;      // (row 222: and the places' kind)
             e->own_action_ran = false;
         }
         e->due.pop_front();
@@ -1392,6 +2212,64 @@ void Table::Made(bool made) {
         }
         e->own_late.pop_front();
     }
+}
+
+bool Table::WithVariant(CoopPuppet::Guest& guest, const std::optional<std::string>& variant, OwnAsk& ask) {
+    if (!variant) {
+        ++counts_.variant_unknown;  // an older owner, or a name it could not read: its own AI's (AskFor)
+        return false;
+    }
+    if (variant->empty()) {
+        ask = OwnAsk{ask.node};  // the owner asked it plain: no plug (its own AI's last 'Ice' would run Ice)
+        ++counts_.variant_plain;
+        return false;
+    }
+    if (block_ == 0 || pools_.empty() || variant->size() >= addr::kVariantSlotSize) {
+        ++counts_.variant_pool_full;  // (no block yet, or a name too long: ValidVariantName refuses those)
+        return false;
+    }
+    const auto slot = static_cast<std::size_t>(std::find(pool_.begin(), pool_.end(), *variant) - pool_.begin());
+    if (slot == pool_.size()) {
+        if (slot >= pools_.size() * addr::kVariantSlots) {
+            // Every pool full: another one from the game's heap first (the game's names are a bounded set; each
+            // pool lives as long as the game, as our block). Only past kMaxVariantPools: its own plug, as before.
+            if (pools_.size() < addr::kMaxVariantPools) {
+                return true;
+            }
+            ++counts_.variant_pool_full;
+            if (counts_.variant_pool_full == 1) {
+                Note("native boss sync: the variation name pools are full (" +
+                     std::to_string(addr::kMaxVariantPools * addr::kVariantSlots) + " names): '" + *variant +
+                     "' asked with the copy's own plug");
+            }
+            return false;
+        }
+        // Written once with its end, then never moved or written again while the pool lives.
+        if (!guest.Write(SlotAt(slot), variant->c_str(), variant->size() + 1)) {
+            ++counts_.variant_pool_full;
+            return false;
+        }
+        pool_.push_back(*variant);
+    }
+    ask = OwnAsk{ask.node, SlotAt(slot), true, true};
+    ++counts_.variant_named;
+    return false;
+}
+
+std::uint64_t Table::SlotAt(std::size_t slot) const {
+    return pools_[slot / addr::kVariantSlots] + (slot % addr::kVariantSlots) * addr::kVariantSlotSize;
+}
+
+std::optional<CoopPuppet::Call> Table::PoolCall(std::uint64_t main_base) {
+    if (allocating_) {
+        return std::nullopt;  // (an allocation in flight: nothing more this frame)
+    }
+    CoopPuppet::Call c;
+    c.function = main_base + addr::kMalloc;
+    c.x[0] = addr::kPoolSize;
+    allocating_ = true;
+    pending_ = Pending::pool;
+    return c;
 }
 
 std::optional<CoopPuppet::Call> Table::Ask(CoopPuppet::Guest& guest, Entry& e, std::uint64_t bsa, const std::variant<BossBrain, BossAction>& what,
@@ -1421,13 +2299,14 @@ std::optional<CoopPuppet::Call> Table::Ask(CoopPuppet::Guest& guest, Entry& e, s
         }
         CoopPuppet::Call c;
         c.function = main_base + addr::kMalloc;
-        c.x[0] = addr::kRequestSize;
+        c.x[0] = addr::kBlockSize;
         allocating_ = true;
         pending_ = Pending::malloc;
         return c;
     }
     const Request r =
-        RequestFromAction(action, AskFor(e.own_asks, e.own_slot_asks, e.own_node, action).value_or(OwnAsk{e.own_node}));
+        RequestFromAction(action, AskFor(e.own_asks, e.own_slot_asks, e.own_node, action).value_or(OwnAsk{e.own_node}),
+                          KindFor(std::nullopt, e.own_asks, action));  // (row 222: its own AI's places' kind)
     *made = true;  // (a block it cannot write: dropped)
     if (!guest.Write(block_, r.data(), r.size())) {
         return std::nullopt;
@@ -1450,6 +2329,25 @@ Counts Table::Totals() const {
     return c;
 }
 
+void Table::StateChanged(std::uint64_t actor) {
+    std::lock_guard lock(mutex_);
+    Entry* e = FindActor(actor);
+    if (e == nullptr || e->role != Role::owner || !e->resumed_at) {
+        return;
+    }
+    const bool fresh = steps_ - *std::exchange(e->resumed_at, std::nullopt) <= kStartSteps;
+    if (!fresh || e->dying || e->plain) {
+        return;  // (long after its hand-over: its AI chose since, from the values in by then)
+    }
+    e->rechoose = true;
+    Note(e->name + ": its old owner's move state differed from ours: the move its AI goes on with was chosen from "
+                   "our stale state, its AI chooses again (row 149)");
+}
+std::size_t Table::EarlyBsas() const {
+    std::lock_guard lock(mutex_);
+    return early_.size();
+}
+
 std::vector<std::string> Table::TakeNotes() {
     std::lock_guard lock(mutex_);
     return std::exchange(notes_, {});
@@ -1458,6 +2356,7 @@ std::vector<std::string> Table::TakeNotes() {
 void Table::Reset() {
     std::lock_guard lock(mutex_);
     by_bsa_.clear();
+    early_.clear();  // B3 (3.4)
     wants_.clear();
     served_ = 0;
     counts_ = {};
@@ -1476,6 +2375,8 @@ void Table::Reset() {
     life_killed_.store(0, std::memory_order_relaxed);
     notes_.clear();
     block_ = 0;  // (asked again)
+    pool_.clear();
+    pools_.clear();
     allocating_ = false;
     pending_ = Pending::none;
 }

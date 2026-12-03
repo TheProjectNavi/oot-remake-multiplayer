@@ -64,15 +64,69 @@ enum class Part : std::uint8_t {
     char_cloth2 = 23,
     char_cloth3 = 24,
     char_gear = 25,       // the equipment shown (unset) or hidden (kGearHidden)
+    // C4-4 (owner 2026-11-26: a 0.11.12 look shows as in 0.11.12): the Cap trim on the Goron and Zora tunics' hoods
+    // too (row 278), only when asked: off (unset, as 0.11.12: those hoods' trims follow their tunic) or on (kOn).
+    // A switch, not a colour: the colour is cap_trim's. A kit before it passes it over (its hoods stay as 0.11.12).
+    cap_trim_hoods = 26,
+    // look-link-cs (player report 293, KaminoX: lost since 0.11.9 when co-op's rows took Character Select's Customize
+    // screen): the mod's own options on a LINK model, which his screen had and ours had not. Link's hair keeps part 19
+    // (now also the mod's nearest hair palette entry, ForModel). On Link the mod's Clothing Color 2 is the vest and 3
+    // the leather and the boots (README v0.2.1); his Clothing Color 1 (tunic and cap) is co-op's tunic part. C #132
+    // (11:0x UTC): all of them on every Link, without the mod too (solo as well): the hair, vest and leather painted on
+    // Link's own textures by co-op's texture overrides in any colour (branches hair-link, vest-link, leather-link), the
+    // equipment the game's shown bit. A kit before it passes 27 to 29 over.
+    link_vest = 27,       // the vest's colour (unset: the tunic's, as 0.11.12)
+    link_leather = 28,    // the leather and the boots' colour (unset: as 0.11.12)
+    link_gear = 29,       // the equipment shown (unset) or hidden (kGearHidden)
+    // Row 316 (owner 2026-11-27: Navi customization, a 'dark Navi' among it): your Navi's colours, on your own Navi
+    // (solo too) and on her copy by your puppet in the others' games. Painted on the game's textures as your gear is
+    // (coop_look_parts.cpp): the body on Npc_Navi_Body_Alb.00/.01 (and the cutscene Navi's Mt_Hair_Dm_Npc_Navi_Alb),
+    // the wings on Npc_Navi_Wings_Alb/Emc/Gn0 (row 354: the emission too). The glow is her halo, an effect (patch 0054,
+    // coop_navi_glow.h), not a texture. Unset: the
+    // game's own. A kit before it passes 30 to 32 over (her game colours).
+    navi_body = 30,
+    navi_glow = 31,
+    navi_wings = 32,
 };
-inline constexpr std::size_t kParts = 26;
+inline constexpr std::size_t kParts = 33;
+// Row 316: a Navi part (the Navi page; on every character, Link or not: Navi is always yours).
+inline constexpr bool IsNaviPart(Part p) {
+    return p == Part::navi_body || p == Part::navi_glow || p == Part::navi_wings;
+}
+// Row 316, the owner's 'dark Navi' preset (reports/navi-sync-316.md D2): a deep indigo body, a dim violet glow,
+// pale blue-grey wings. Row 354 (owner's spec: dim violet/indigo glow, pale wings, never black): the glow was
+// red-magenta E0206A (pink in game); the halo is additive and multiplied by the game's light cyan, so 6A40C0 shows
+// as a dim violet light. One press on the Navi page's Preset row sets all three.
+// Row 358 (rc11 05-sky-up-B: up close her centre read bright WHITE with a thin violet rim, A's default Navi alike):
+// the halo Npc_Navi_Wait_00/01 (Effect/static and Dm_Npc_Navi vsetb: emitters Glow_Inside, Glow_Outside, a
+// PointLight) is drawn additive with bloom, and its core is many times brighter than its rim, so a mid violet
+// multiplier (6A40C0) still drives the core past the tone curve's shoulder: every channel clips, white. The glow is
+// only a multiplier of the game's own colour (patch 0054: event +0xb8 / executor +0xf0), so a dark Navi needs a
+// DARK multiplier: 1A0640 (deep violet: blue the only strong channel, red over green, green near 0) keeps the core
+// under the shoulder in violet and leaves a faint violet haze around her indigo body; never black (blue 0x40).
+inline constexpr std::uint32_t kDarkNaviBody = 0x2A1050;
+inline constexpr std::uint32_t kDarkNaviGlow = 0x1A0640;
+// The rc kits' (never released) Dark glows, E0206A (rc8) and 6A40C0 (rc9-rc12): a saved Dark preset with either
+// reads back as today's Dark (ReadParts).
+inline constexpr std::uint32_t kDarkNaviGlowRc = 0xE0206A;
+inline constexpr std::uint32_t kDarkNaviGlowRc2 = 0x6A40C0;
+inline constexpr std::uint32_t kDarkNaviWings = 0xB8C4D8;
 // char_gear's value when the equipment is hidden (any set value hides it; the settings say "hidden").
 inline constexpr std::uint32_t kGearHidden = 1;
+// cap_trim_hoods' value when it is on (any set value is on; the settings say "on").
+inline constexpr std::uint32_t kOn = 1;
 // A character's part (char_hair .. char_gear): on the Character page only, never on a Link model.
 inline constexpr bool IsCharacterPart(Part p) {
     return static_cast<std::uint8_t>(p) >= static_cast<std::uint8_t>(Part::char_hair) &&
            static_cast<std::uint8_t>(p) <= static_cast<std::uint8_t>(Part::char_gear);
 }
+// look-link-cs: Link's parts of Character Select's options (its Hair, the vest, the leather, the equipment): rows on
+// every Link (the Customize page and Character Select's screen's "Hair and clothes" page), with or without the mod.
+inline constexpr bool IsLinkModPart(Part p) {
+    return p == Part::hair || p == Part::link_vest || p == Part::link_leather || p == Part::link_gear;
+}
+// A part that is shown or hidden, not a colour (the settings say "hidden").
+inline constexpr bool IsGearSwitch(Part p) { return p == Part::char_gear || p == Part::link_gear; }
 // The clothing rows' colours: the mod's palette entries in their order (OoT Character Select v0.2.1 CLOTH_VALUES,
 // 1 = Green .. 7 = White), as CoopColors names them; a colour chosen is worn as the nearest of them.
 inline constexpr std::array<const char*, 7> kClothPresets = {"green", "red", "blue", "purple", "yellow", "black",
@@ -135,6 +189,11 @@ bool WriteSettings(const Look& look, std::string& coop_ini, std::string* options
 // with the co-op settings: CoopHook::LoadSettings). A value that is not a
 // colour is left unset, and said in `errors`.
 Look ReadParts(std::string_view text, std::vector<std::string>* errors = nullptr);
+// The test switch LICHII_COOP_LOOK (in-game tests only; a kit never sets it) as a settings text for ReadParts:
+// `key:value` pairs split by ',' (a part's settings key without `look_`, e.g. "cap_trim:yellow,boots:#FF0000").
+// The module reads it INSTEAD of the settings' parts, so a test's look never takes a lane file's leftovers. A key
+// that is no part (or the tunic: that is LICHII_COOP_COLOR) or a pair with no ':' goes to `errors`.
+std::string EnvParts(std::string_view value, std::vector<std::string>* errors = nullptr);
 
 // The look as the others get it (PLAYER_LOOK, docs/protocol.md): the set
 // parts, by number.
@@ -222,5 +281,13 @@ void StopModule();
 // picture. Any thread. Today a texel write over the gear's textures on the
 // heap, not the game's own path (to be replaced: customizer-native).
 void PaintOwnLink(const Look& look);
+// (Navi) Invasion (INVASION.md): wear `look` now, on your own Link and for the others (PLAYER_LOOK), never saved;
+// WearSaved puts the worn look (the settings') back the same way. Any thread.
+void WearForNow(const Look& look);
+void WearSaved();
+// Row 387: the colour player `number`'s puppet's (Kokiri) tunic is drawn in, as the look worker last painted the
+// puppets' tunics (CoopColors::TunicsShown: their colour, or the shared copy's / preset's); unset before its first
+// round or for a player it has not seen. For their name tag (coop_hookshot NativeTags). Any thread.
+std::optional<std::uint32_t> PuppetTunic(std::uint8_t number);
 
 }  // namespace CoopLook

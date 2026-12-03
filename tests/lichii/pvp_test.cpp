@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "coop_pvp.h"
+#include "coop_pvp_native.h"
 
 namespace proto = coop::protocol;
 using CoopPvp::Command;
@@ -118,13 +119,14 @@ TEST_CASE("pvp: the two eras of one place hit and hurt each other, another place
     CoopPvp::Local me = Me();
     me.scene = "Graveyard_Child";
     CoopPvp::Victim v;
-    const auto d = v.Hit(HitOn(2), true, me, Them("Graveyard_Adult"), kS);
+    const auto d = v.Hit(HitOn(2), true, me, Them("Graveyard_Adult"));
     REQUIRE(d);
     CHECK(d->take == 2);
+    // Row 388: the attacker's word; an attacker presence already shows elsewhere (it hit, then left) still hurts.
     CoopPvp::Victim w;
-    const auto e = w.Hit(HitOn(2), true, me, Them("Kakariko_Adult"), kS);
+    const auto e = w.Hit(HitOn(2), true, me, Them("Kakariko_Adult"));
     REQUIRE(e);
-    CHECK(e->hurt.flags == proto::pvp_hurt::guarded);
+    CHECK(e->take == 2);
 }
 
 TEST_CASE("pvp: shots hit within their reach, and a nut never hurts") {
@@ -150,34 +152,34 @@ TEST_CASE("pvp: shots hit within their reach, and a nut never hurts") {
 TEST_CASE("pvp: the victim's game takes the life only when it may") {
     CoopPvp::Victim v;
     // PvP off here, a hit on someone else, or our own: no answer at all.
-    CHECK_FALSE(v.Hit(HitOn(2), false, Me(), Them(), kS));
-    CHECK_FALSE(v.Hit(HitOn(3), true, Me(), Them(), kS));
-    CHECK_FALSE(v.Hit(HitOn(2, 2, 2), true, Me(), Them(), kS));
+    CHECK_FALSE(v.Hit(HitOn(2), false, Me(), Them()));
+    CHECK_FALSE(v.Hit(HitOn(3), true, Me(), Them()));
+    CHECK_FALSE(v.Hit(HitOn(2, 2, 2), true, Me(), Them()));
 
-    auto d = v.Hit(HitOn(2, 2), true, Me(12), Them(), kS);
+    auto d = v.Hit(HitOn(2, 2), true, Me(12), Them());
     REQUIRE(d);
     CHECK(d->take == 2);
     CHECK(d->hurt.attacker == 1);
     CHECK(d->hurt.amount == 2);
     CHECK(d->hurt.life == 10);
     CHECK(d->hurt.flags == 0);
-    // Link blinks after a hit: the next one within kMercyUs is kept off.
-    d = v.Hit(HitOn(2, 2), true, Me(10), Them(), kS + 300'000);
+    // Row 388 (OWNER: no invincible frames in PvP): the next one 300 ms later hurts too.
+    d = v.Hit(HitOn(2, 2), true, Me(10), Them());
     REQUIRE(d);
-    CHECK(d->take == 0);
-    CHECK(d->hurt.flags == proto::pvp_hurt::guarded);
+    CHECK(d->take == 2);
+    CHECK(d->hurt.life == 8);
     // After it, a hit that takes the last life defeats.
-    d = v.Hit(HitOn(2, 8), true, Me(3), Them(), 3 * kS);
+    d = v.Hit(HitOn(2, 8), true, Me(3), Them());
     REQUIRE(d);
     CHECK(d->take == 3);
     CHECK(d->hurt.life == 0);
     CHECK(d->hurt.flags == proto::pvp_hurt::died);
 }
 
-TEST_CASE("pvp: no hurt in a cutscene, menu or load, nor from an attacker in one") {
+TEST_CASE("pvp: no hurt in a cutscene, menu or load, an attacker's own state does not matter (row 388)") {
     auto guarded = [](CoopPvp::Local me, CoopPvp::Hitter them) {
         CoopPvp::Victim v;
-        const auto d = v.Hit(HitOn(2), true, me, them, kS);
+        const auto d = v.Hit(HitOn(2), true, me, them);
         return d && d->take == 0 && d->hurt.flags == proto::pvp_hurt::guarded;
     };
     CoopPvp::Local me = Me();
@@ -188,13 +190,13 @@ TEST_CASE("pvp: no hurt in a cutscene, menu or load, nor from an attacker in one
         me = Me();
         me.status = s;
         CHECK(guarded(me, Them()));
-        CHECK(guarded(Me(), Them("spot00", s)));
+        CHECK_FALSE(guarded(Me(), Them("spot00", s)));  // row 388: it swung before; its game saw the hit land
     }
     me = Me();
     me.life.reset();  // our life is not read
     CHECK(guarded(me, Them()));
     CHECK(guarded(Me(0), Them()));          // already down
-    CHECK(guarded(Me(), Them("spot01")));   // the attacker is elsewhere now
+    CHECK_FALSE(guarded(Me(), Them("spot01")));  // row 388: the attacker is elsewhere now: still its hit
     CHECK(guarded(Me(), CoopPvp::Hitter{}));  // not in the room
 }
 
@@ -358,4 +360,138 @@ TEST_CASE("pvp: hurts waiting together expect lives after each other") {
     CHECK_FALSE(w.Follow(gives, 12, 8, false, true, true));
     CHECK(gives[0].expect == 8);
     CHECK(gives[1].expect == 4);
+}
+
+TEST_CASE("pvp: row 309: one mercy for both paths (a native hurt keeps today's PVP_HIT off, and back)") {
+    using CoopPvp::InSharedMercy;
+    using CoopPvp::kMercyUs;
+    CHECK_FALSE(InSharedMercy(0, 5 * kS));                    // no hurt yet
+    CHECK(InSharedMercy(5 * kS, 5 * kS));                     // the same frame
+    CHECK(InSharedMercy(5 * kS, 5 * kS + kMercyUs - 1));
+    CHECK_FALSE(InSharedMercy(5 * kS, 5 * kS + kMercyUs));
+    CHECK_FALSE(InSharedMercy(5 * kS, 4 * kS));               // a clock that went back: no mercy
+    // Row 388: today's victim refuses nothing for it (no invincible frames); the mercy only closes the native gate.
+    CoopPvp::Victim v;
+    auto d = v.Hit(HitOn(2, 2), true, Me(12), Them());
+    REQUIRE(d);
+    CHECK(d->take == 2);
+    d = v.Hit(HitOn(2, 2), true, Me(10), Them());
+    REQUIRE(d);
+    CHECK(d->take == 2);
+    // The native path's mercy follows a hurt of today's path (Since), never goes back in time.
+    CoopPvpNative::Mercy m;
+    CHECK_FALSE(m.Refuses(5 * kS));
+    m.Since(5 * kS);
+    CHECK(m.Refuses(5 * kS + 1));
+    m.Since(3 * kS);  // older: nothing changes
+    CHECK(m.Refuses(5 * kS + kMercyUs - 1));
+    CHECK_FALSE(m.Refuses(5 * kS + kMercyUs));
+    m.Since(0);
+    CHECK_FALSE(m.Refuses(5 * kS + kMercyUs));
+}
+
+TEST_CASE("pvp: row 371: our replay written, its fall with no hit id is taken once (a 2-quarter slash cost 4)") {
+    using CoopPvp::PendingGive;
+    // Our Link's Life keeps its last hit id at 0xffffffff when it takes our replay: the fall comes with no id.
+    auto written = [](std::int32_t take, std::int32_t expect) {
+        PendingGive g{take, expect, 100, true};
+        g.written = true;
+        return g;
+    };
+    CoopPvp::LinkLifeWatch w;
+    std::vector<PendingGive> gives{written(2, 14)};
+    CHECK_FALSE(w.Follow(gives, 16, 14, false, false, true));  // the landing: not held, nothing booked
+    CHECK(gives[0].expect == 14);                              // life 14 <= 14: taken (was: held, lowered to 12)
+    CHECK_FALSE(w.Follow(gives, 14, 14, false, false, true));
+    CHECK(gives[0].expect == 14);
+    // Adult damage rates: the same with a bigger take.
+    w.Reset();
+    gives = {written(8, 24)};
+    CHECK_FALSE(w.Follow(gives, 32, 24, false, false, true));
+    CHECK(gives[0].expect == 24);
+    // Not yet written: a no-id fall is still held, then harm (a fire floor before our replay reached the Life).
+    w.Reset();
+    gives = {PendingGive{2, 14, 100, true}};
+    CHECK(w.Follow(gives, 16, 14, false, false, true));
+    gives[0].written = true;
+    CHECK_FALSE(w.Follow(gives, 14, 14, false, false, true));
+    CHECK(gives[0].expect == 12);  // still owed: the replay's own fall comes next
+    CHECK_FALSE(w.Follow(gives, 14, 12, false, false, true));
+    CHECK(gives[0].expect == 12);  // life 12 <= 12: taken once
+    // Written, and a fall bigger than the take: the take is the landing, the rest held then harm.
+    w.Reset();
+    gives = {written(2, 14)};
+    CHECK(w.Follow(gives, 16, 11, false, false, true));
+    CHECK_FALSE(w.Follow(gives, 11, 11, false, false, true));
+    CHECK(gives[0].expect == 11);  // life 11 <= 11: taken, the 3 of harm never dealt again
+    // A monster's hit (its id moved, not ours) while our written replay waits is still harm.
+    w.Reset();
+    gives = {written(2, 14)};
+    CHECK_FALSE(w.Follow(gives, 16, 12, true, false, true));
+    CHECK(gives[0].expect == 10);
+    // Refused (invincible frames): no fall, nothing moves; the caller writes after the wait.
+    w.Reset();
+    gives = {written(2, 14)};
+    CHECK_FALSE(w.Follow(gives, 16, 16, false, false, true));
+    CHECK(gives[0].expect == 14);
+    // Two players' hurts (3+ players), both written: each fall is its own landing, nothing lowered.
+    w.Reset();
+    gives = {written(2, 14), written(4, 10)};
+    CHECK_FALSE(w.Follow(gives, 16, 14, false, false, true));
+    CHECK(gives[0].expect == 14);
+    CHECK(gives[1].expect == 10);
+    gives.erase(gives.begin());  // (life 14 <= 14: the caller books the first)
+    CHECK_FALSE(w.Follow(gives, 14, 10, false, false, true));
+    CHECK(gives[0].expect == 10);
+    // The written replay's id comes a read late after its no-id landing: nothing is lowered then.
+    w.Reset();
+    gives = {written(2, 14), written(2, 12)};
+    CHECK_FALSE(w.Follow(gives, 16, 14, false, false, true));
+    gives.erase(gives.begin());
+    CHECK_FALSE(w.Follow(gives, 14, 14, false, true, true));
+    CHECK(gives[0].expect == 12);
+}
+
+TEST_CASE("pvp: gap 10: no PvP hit while down or dead, hittable at once after getting up (row 388)") {
+    // Out: downed or spectating, life 0, or the dead status bit; a life not read is not out.
+    CHECK(CoopPvp::OurLinkOut(true, 12, 0));
+    CHECK(CoopPvp::OurLinkOut(false, 0, 0));
+    CHECK(CoopPvp::OurLinkOut(false, 12, proto::status::dead));
+    CHECK_FALSE(CoopPvp::OurLinkOut(false, 12, 0));
+    CHECK_FALSE(CoopPvp::OurLinkOut(false, std::nullopt, proto::status::loading));
+
+    CoopPvp::UpWatch w;
+    CHECK_FALSE(w.Rising(kS));  // never down: hittable
+    w.See(false, kS);
+    CHECK_FALSE(w.Rising(kS));
+    w.See(true, kS);
+    CHECK(w.Rising(kS));
+    w.See(true, kS + 5'000'000);  // still down
+    CHECK(w.Rising(kS + 5'000'000));
+    const std::uint64_t up = kS + 6'000'000;
+    w.See(false, up);  // revived
+    static_assert(CoopPvp::kUpGraceUs == 0);  // row 388 (OWNER): no invincible frames, also not after getting up
+    CHECK_FALSE(w.Rising(up));
+    CHECK_FALSE(w.Rising(up + 1));
+    CHECK_FALSE(w.Rising(up - 1));
+    w.See(false, up + 100);         // up stays up: the grace runs from the getting up
+    CHECK_FALSE(w.Rising(up + CoopPvp::kUpGraceUs));
+    w.See(true, 0);  // no server clock: not seen
+    CHECK_FALSE(w.Rising(up + CoopPvp::kUpGraceUs));
+    w.See(true, up + 4'000'000);
+    w.Reset();
+    CHECK_FALSE(w.Rising(up + 4'000'000));
+
+    // Today's PVP_HIT path keeps such a hit off too (before, a hit downed a revived player again at once).
+    CoopPvp::Victim v;
+    auto me = Me(12);
+    me.rising = true;
+    const auto d = v.Hit(HitOn(2), true, me, Them());
+    REQUIRE(d);
+    CHECK(d->take == 0);
+    CHECK(d->hurt.flags == proto::pvp_hurt::guarded);
+    me.rising = false;
+    const auto e = v.Hit(HitOn(2), true, me, Them());
+    REQUIRE(e);
+    CHECK(e->take == 2);
 }

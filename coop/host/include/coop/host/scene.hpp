@@ -126,6 +126,16 @@ inline Visibility visibility(const std::optional<std::string_view>& local_scene,
   return Visibility::show;
 }
 
+// Whether a remote player's marker and name tag are drawn here (row 352). They stand for the player's copy: with
+// `visibility` hide, none; and when this game makes copies (`copies_on`: the puppet pack is loaded), only while that
+// player's copy is live (`copy_live`: CoopPuppet::LivePuppets, any kind: a puppet, a real Player or its donor). A copy
+// still being made, refused, timed out or deleted shows no tag over nothing (rc8 tour: 'B' over the Kakariko gate for
+// the 10 s a real Player's create took and then timed out). Without copies the marker is the only sign of a player and
+// stays. Their Navi follows the same live bit (CoopFairy::Follower).
+inline bool marker_shown(Visibility v, bool copies_on, bool copy_live) {
+  return v != Visibility::hide && (!copies_on || copy_live);
+}
+
 // Whether a remote player's voice is heard here (docs/voice.md, "Playback"; tracker row 155): only the place counts,
 // as for the server's relay. No event hides a voice, unlike the puppet: our own (a talk, a sign, a shop, an item get,
 // a cutscene: the puppet hides so it does not walk into the staged shot, but the player still stands there and talks),

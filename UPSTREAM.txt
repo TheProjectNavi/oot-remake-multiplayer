@@ -1,3 +1,32 @@
+oot-remake-multiplayer 0.13.0 (protocol 19) by daurosk and contributors, https://github.com/daurosk/oot-remake-multiplayer
+(GPL-3.0, LICENSE). From the source zip of its main branch on 2026-12-03, the same files as its v0.13.0 tag, merged three
+ways (base v0.11.12) with Navi's own changes. Its tests/ and .github/ are left out, as before, and the game
+screenshots in tools/autotest/ingame/refs/ (nothing from the game goes into Navi's repository). Navi plays with stock
+0.13.0 players again: the protocol, the messages and the server's rules are upstream's, plus Navi's invader password
+(a second join password the server takes only when the host allows invaders; a stock game never sends it).
+New from upstream: the native player (a real Player for a remote Link, off by default: LICHII_COOP_NATIVE_PLAYER), its
+input (PLAYER_INPUT 550), Navi's colours on the Customize page (body, glow, wings, the Dark preset; NAVI_SAMPLE 545),
+enemy forms (PLAYER_FORM, FORM_MOVES, KILL_CREDIT), emotes and pings, party wait, Epona sync, lifting players, race
+mode, the seed gate, split screen's views, and co-op's own mod data channel (MOD_DATA, mod API 4: data_set, data_get,
+on_data, players, my_number and the text helpers).
+What changed of Navi's in the merge:
+- Mod API: co-op's version 4 took the slots of Navi's old version 4 (players, player_name, share, shared, removed).
+  Navi's on_menu is version 5, with a new host_number beside it (docs/mods.md "A menu tab and the host"). Navi RPG
+  (Navi/rpg) is ported to it; its values and keys are unchanged. lichii/hook/coop_mod_data.* is upstream's, plus
+  HostNumber, SkinValue and SkinOf (Navi's custom models).
+- Navi's /navi colour (coop_navi_colour.*, CoopFairy::LiveFairies, PaintNavis) is removed for upstream's Navi page
+  (Navi/NAVI-COLOUR.md). The invasion song's saving stays (hookshot/src/coop_hookshot.cpp KeepSong).
+- The invader's look also colours the Navi (parts 30 to 32). The server drops an invader's PARTY_WAIT_MODE and
+  KILL_CREDIT too (server/session.cpp invader_drops).
+- The custom models fit upstream's puppet planner: a custom model's actor wins, else upstream's ActorFor (native or
+  not). Navi's mod tabs stay outside upstream's menu handoff (asked on the menu's thread, as API 5 says).
+- Engine: upstream's hookshot/patches changed (61 files: new 0023, 0040 to 0068, most others refreshed) and its Longshot
+  pin is now v3.2.0. Navi-main's engine carries Navi's own fit of the 0.11.12 patches: it needs this release's patches
+  fitted again before the new module's engine-side features work (the module itself builds and runs its checks here).
+Checked on Linux (GCC 13, 2026-12-03): the whole module builds (-DCOOP_BUILD_HOOKSHOT=ON); Navi's tests/module pass
+(28 + 9); Navi RPG builds and its 50 tests pass. Not built with Visual Studio here, nothing played yet.
+
+Before it, Navi bundled 0.11.12:
 oot-remake-multiplayer 0.11.12 (protocol 16) by daurosk and contributors, https://github.com/daurosk/oot-remake-multiplayer
 (GPL-3.0, LICENSE). From its v0.11.12 tag (2026-11-23), merged three ways with Navi's own changes (the custom models and
 their Characters rows, the online tunnel, NaviConnected). Navi's eight sync fixes and the Redead, Meg and Dead Hand fixes
@@ -10,6 +39,16 @@ Link, in our game only, keys with bit 60): lichii/hook/coop_field_boss.*.
 And Hyrule Field's guardian: at night the field's lowest player number makes a mini-boss there, shared as a
 rolled enemy (IsRolled, in the field only), its life raised; its fall shares Navi RPG's "bossloot" (NAVI_FIELD_BOSS=0
 turns it off). CoopTime::ClockSeconds (the clock read alone too). Mod API 4's shared(): player 0 is our own value.
+And possession and invasion (Navi's INVASION.md, 2026-12-02): /possess and /release (lichii/hook/coop_possess.*, the
+test drive's pose in coop_objects.cpp); /invade (lichii/hook/coop_invasion*.*, hookshot/src/coop_pause.cpp InvadeStep)
+into a room listed "[Invade] " on the relay, joined with the room's invader password (coop/protocol join_password),
+which the host's server takes for one invader at a time and whose progress messages it drops (server/session.cpp
+invader_drops; host_service and HosCoopHostOptions::invaders, coop-options.ini invaders = on). No new message.
+The invasion song on the Ocarina starts /invade (coop_ocarina_sound.cpp feeds CoopInvasion::SongBook); /invade song
+record learns a player's own song from the Ocarina, saved as invasion_song.
+And Navi's colour (Navi's NAVI-COLOUR.md, 2026-12-02): /navi <colour> (lichii/hook/coop_navi_colour*.*), saved as
+navi_color, shared as Navi's mod value "navi" / "fairy", worn as the model tint (CoopColors::Apply) on our Npc_Navi and
+each puppet's fairy (CoopFairy::LiveFairies; hookshot/src/coop_hookshot.cpp PaintNavis). No new message.
 
 oot-remake-multiplayer integrate-0114 (0.11.4 in the making, protocol 12) by daurosk and contributors,
 https://github.com/daurosk/oot-remake-multiplayer (GPL-3.0, LICENSE). From the source zip of the integrate-0114 branch as of

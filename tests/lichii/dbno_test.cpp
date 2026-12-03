@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "coop/protocol/codec.hpp"
+#include "coop/protocol/scene_place.hpp"
 #include "coop_dbno.h"
 
 namespace proto = coop::protocol;
@@ -71,9 +72,21 @@ struct Game {
     int entrance_asks = 0;
     bool enemy_near_us = false;
     bool bottled_fairy = false;
+    bool give_up = false;  // row 330: A held (downed)
+    bool game_over = false;       // row 350: the game's Game Over saved (one frame: Step clears it)
+    // Teammate::here as the glue's ShownHere gives it outside a dungeon (in
+    // the game, our place, a position); false: the test sets it itself.
+    bool auto_here = true;
 
     Output Step(bool lethal = false) {
         now += kFrame;
+        if (auto_here) {
+            for (Teammate& t : team) {
+                t.here = t.in_game && t.scene && scene && proto::same_place(*t.scene, *scene) && t.position &&
+                         std::isfinite((*t.position)[0]) && std::isfinite((*t.position)[1]) &&
+                         std::isfinite((*t.position)[2]);
+            }
+        }
         Input in;
         in.now_us = now;
         in.rules = rules;
@@ -88,6 +101,8 @@ struct Game {
         in.moved = std::exchange(pending, CoopDbno::Moved::none);
         in.enemy_near_us = enemy_near_us;
         in.bottled_fairy = bottled_fairy;
+        in.give_up = give_up;
+        in.game_over = std::exchange(game_over, false);
         Output out = machine.Frame(in);
         if (out.move_beside != 0) {
             ++beside_asks;
@@ -449,6 +464,60 @@ TEST_CASE("dbno: letting go empties the ring and the bleed-out goes on") {
     CHECK(o.progress == doctest::Approx(1.0f / 5.0f).epsilon(0.1));
 }
 
+TEST_CASE("dbno: the downed line's share is the one told the reviver, never a new one each frame (row 404)") {
+    // rc7: the downed player's banner line ('Saria is reviving you  0:45  NN%') took Output::progress, a new share
+    // nearly every frame, and blinked; the reviver's line ('Reviving P2  NN%') takes the share from DBNO_STATE, at most
+    // ten a second, and stayed steady on the same banner code. One writer of the share for both lines: what is told.
+    const auto share = [](float p) { return static_cast<int>(p * 100.0f); };
+    Game g;
+    CHECK_FALSE(g.machine.ToldProgress());  // nothing told yet
+    g.Down();
+    REQUIRE(g.machine.ToldProgress());
+    CHECK(*g.machine.ToldProgress() == 0.0f);
+    g.sent.clear();
+    int frames = 0, changes = 0, raw_changes = 0, last = 0, last_raw = 0;
+    Output o;
+    while (g.machine.Now() == State::downed && frames < 400) {
+        const std::size_t sends = g.sent.size();
+        g.machine.Hold(1, true, g.now);
+        o = g.Step();
+        ++frames;
+        const auto told = g.machine.ToldProgress();
+        REQUIRE(told);
+        if (g.machine.Now() != State::downed) break;
+        // Always the value last sent: the reviver's line shows the same share at the same moment.
+        REQUIRE_FALSE(g.sent.empty());
+        CHECK(*told == doctest::Approx(static_cast<float>(g.sent.back().progress) / 255.0f));
+        if (share(*told) != last) {
+            ++changes;
+            CHECK(g.sent.size() == sends + 1);  // it changes only with a DBNO_STATE sent this frame
+            last = share(*told);
+        }
+        if (share(o.progress) != last_raw) {
+            ++raw_changes;
+            last_raw = share(o.progress);
+        }
+    }
+    CHECK(g.machine.Now() == State::up);
+    CHECK(g.Saw(Event::revived));
+    // 5 s held at kStateSendRevivingUs (100 ms): about 50 changes, against a new share each frame before.
+    const std::uint64_t held_us = static_cast<std::uint64_t>(frames) * kFrame;
+    CHECK(changes <= static_cast<int>(held_us / CoopDbno::kStateSendRevivingUs) + 1);
+    CHECK(raw_changes > changes);  // (the per-frame share the line used to show)
+    // Cancelled: the reviver lets go and the told share is 0 at once (the reviver's change is told the same frame).
+    Game c;
+    c.Down();
+    c.RunHeld(2 * kS);
+    REQUIRE(*c.machine.ToldProgress() > 0.3f);
+    c.machine.Hold(1, false, c.now);
+    c.Step();
+    CHECK(*c.machine.ToldProgress() == 0.0f);
+    // Offline nothing is told: the glue falls back to the frame's own share (nobody can revive us then anyway).
+    c.connected = false;
+    c.Step();
+    CHECK_FALSE(c.machine.ToldProgress());
+}
+
 TEST_CASE("dbno: a hold whose messages stop counts for a moment only") {
     Game g;
     g.Down();
@@ -475,9 +544,11 @@ TEST_CASE("dbno: only a teammate who is up, here and beside him revives") {
     }
     {
         Game g;
+        g.Down();  // downed beside them (row 334), then they are in another scene
         g.team = {Mate(1, {1, 0, 0}, State::up, "spot01")};
-        g.Down();
-        CHECK(held(g) == 0);
+        // (within kNearbyGraceUs: still downed, no revive from there; past it the entrance, rows 318 + 334)
+        CHECK(g.RunHeld(CoopDbno::kNearbyGraceUs / 2, 1).reviver == 0);
+        CHECK(g.machine.Now() == State::downed);
     }
     {
         Game g;
@@ -491,12 +562,59 @@ TEST_CASE("dbno: only a teammate who is up, here and beside him revives") {
     {
         Game g;
         g.team = {Mate(1)};
-        g.team[0].position.reset();  // no puppet to measure from
         g.Down();
-        CHECK(held(g) == 0);
+        g.team[0].position.reset();  // no puppet to measure from
+        CHECK(g.RunHeld(CoopDbno::kNearbyGraceUs / 2, 1).reviver == 0);
+        CHECK(g.machine.Now() == State::downed);
         g.team = {Mate(1, {std::nanf(""), 0, 0})};
-        CHECK(held(g) == 0);
+        CHECK(g.RunHeld(CoopDbno::kNearbyGraceUs / 4, 1).reviver == 0);
+        CHECK(g.machine.Now() == State::downed);
     }
+}
+
+TEST_CASE("dbno: whoever revives us stays ours past the start reach, so the line and the ring never flash (row 389)") {
+    // The reviver's puppet at the edge of the downed game's reach (2.5 m x kReviveSlack = 3.25 m), coming and going
+    // a little each frame as both games see the other late: before, each frame past it dropped the reviver, emptied
+    // the ring and the line went "You are down" for that frame.
+    Game g;
+    g.team = {Mate(1, {3.0f, 0, 0})};
+    g.Down();
+    Output o = g.RunHeld(kS);
+    CHECK(o.reviver == 1);
+    const float before = o.progress;
+    int dropped = 0;
+    for (int i = 0; i < 20 && g.machine.Now() == State::downed; ++i) {
+        g.team[0].position = Vec3{i % 2 == 0 ? 3.5f : 3.1f, 0.3f, 0};
+        g.machine.Hold(1, true, g.now);
+        o = g.Step();
+        dropped += o.reviver != 1 ? 1 : 0;
+    }
+    CHECK(dropped == 0);
+    CHECK(o.progress > before);
+    // A frame with no Link read (no life): nothing judged, the reviver and the ring stay.
+    const float kept = o.progress;
+    g.life.reset();
+    g.machine.Hold(1, true, g.now);
+    o = g.Step();
+    CHECK(o.reviver == 1);
+    CHECK(o.progress == doctest::Approx(kept));
+    g.life = CoopDbno::kDownedLife;
+    // Held on to the end: up, in the rules' five seconds of holding (no restart on the way).
+    o = g.RunHeld(4 * kS + kFrame);
+    CHECK(g.machine.Now() == State::up);
+    CHECK(g.Saw(Event::revived));
+    // Far past it (the reviver's own game lets go before this): dropped.
+    Game h;
+    h.team = {Mate(1, {3.0f, 0, 0})};
+    h.Down();
+    CHECK(h.RunHeld(kS).reviver == 1);
+    h.team[0].position = Vec3{4.5f, 0, 0};
+    CHECK(h.RunHeld(kFrame).reviver == 0);
+    // Someone new is taken only within the start reach, never the keep reach.
+    Game n;
+    n.team = {Mate(1, {3.5f, 0, 0})};
+    n.Down();
+    CHECK(n.RunHeld(kS).reviver == 0);
 }
 
 TEST_CASE("dbno: a teammate beside him in the other era's scene of his place revives (row 221)") {
@@ -507,9 +625,11 @@ TEST_CASE("dbno: a teammate beside him in the other era's scene of his place rev
     CHECK(g.RunHeld(kS, 1).reviver == 1);
     Game h;
     h.scene = "Graveyard_Child";
-    h.team = {Mate(1, {1, 0, 0}, State::up, "Kakariko_Adult")};
+    h.team = {Mate(1, {1, 0, 0}, State::up, "Graveyard_Adult")};
     h.Down();
-    CHECK(h.RunHeld(kS, 1).reviver == 0);
+    h.team[0].scene = "Kakariko_Adult";  // then in another place (within kNearbyGraceUs: still downed)
+    CHECK(h.RunHeld(CoopDbno::kNearbyGraceUs / 2, 1).reviver == 0);
+    CHECK(h.machine.Now() == State::downed);
 }
 
 TEST_CASE("dbno: two revivers: whoever began goes on, then the lower number") {
@@ -800,9 +920,21 @@ TEST_CASE("dbno pad: a downed player keeps pause, the camera and a slow stick, a
     CHECK((down.buttons & pad::a) == 0);
 
     const Pad rev = CoopDbno::ReviverPad(in);
-    CHECK(rev.buttons == (everything & ~pad::a));
+    CHECK(rev.buttons == (everything & ~pad::revive));
+    // Row 317: the revive button is B (one source, pad::revive; the screen's word kReviveButtonName); A goes to the
+    // game beside a downed teammate (its Lift), and B does not.
+    CHECK(pad::revive == pad::b);
+    CHECK(pad::b == (1ull << 1));
+    CHECK(std::string(pad::kReviveButtonName) == "B");
+    CHECK((rev.buttons & pad::a) != 0);
+    CHECK((rev.buttons & pad::b) == 0);
     CHECK(rev.stick == in.stick);
     CHECK(CoopDbno::DownedPad(Pad{}) == Pad{});
+
+    // Issue 337: in the game's own crawl the stick is whole (its own crawl speed); buttons as before.
+    const Pad crawl = CoopDbno::DownedPad(in, true);
+    CHECK(crawl.buttons == down.buttons);
+    CHECK(crawl.stick == in.stick);
 }
 
 TEST_CASE("dbno rules: the server's message, and the host's ask kept within the limits") {
@@ -873,13 +1005,13 @@ TEST_CASE("dbno texts: the clock, the rules, our own notices and the others'") {
 
     CHECK(CoopDbno::RulesLine(Rules{}, 1, "") == "Down but not out is off: at no hearts you die");
     CHECK(CoopDbno::RulesLine(On(), 1, "") ==
-          "Down but not out is on: 0:45 to be revived, hold A 5 s, back with 3 hearts");
+          "Down but not out is on: 0:45 to be revived, hold B 5 s, back with 3 hearts");
     Rules r = On();
     r.revive_tenths = 25;
     r.revive_life = 2;
     r.set_by = 2;
     CHECK(CoopDbno::RulesLine(r, 1, "Saria") ==
-          "Down but not out is on: 0:45 to be revived, hold A 2.5 s, back with 1/2 heart (Saria changed it)");
+          "Down but not out is on: 0:45 to be revived, hold B 2.5 s, back with 1/2 heart (Saria changed it)");
     CHECK(CoopDbno::RulesLine(r, 2, "Saria").ends_with("(you changed it)"));
 
     CHECK(CoopDbno::OwnLine(Event::went_down, "") == "You are down. A teammate can revive you");
@@ -895,8 +1027,8 @@ TEST_CASE("dbno texts: the clock, the rules, our own notices and the others'") {
     const proto::DbnoStatus held{2, State::downed, 450, 3, 200};
     const proto::DbnoStatus up{2, State::up, 0, 0, 0};
     const proto::DbnoStatus out{2, State::out, 0, 0, 0};
-    CHECK(CoopDbno::TheirLine(std::nullopt, down, "Saria", "") == "Saria is down: hold A beside them to revive");
-    CHECK(CoopDbno::TheirLine(up, down, "", "") == "P2 is down: hold A beside them to revive");
+    CHECK(CoopDbno::TheirLine(std::nullopt, down, "Saria", "") == "Saria is down: hold B beside them to revive");
+    CHECK(CoopDbno::TheirLine(up, down, "", "") == "P2 is down: hold B beside them to revive");
     CHECK_FALSE(CoopDbno::TheirLine(down, held, "Saria", "Mido"));  // still down: no news
     CHECK(CoopDbno::TheirLine(held, up, "Saria", "Mido") == "Mido revived Saria");
     CHECK(CoopDbno::TheirLine(held, up, "Saria", "") == "P3 revived Saria");
@@ -1038,6 +1170,7 @@ TEST_CASE("dbno spectate: the first pick is the nearest in our scene, and A goes
               Threatened(Mate(3, {1, 0, 0}, State::downed), CoopDbno::Threat::enemy)};
     Spectate(g);
     CHECK(g.Step().watching == 4);  // nearest up in our scene (3 is down, 5 elsewhere)
+    // Row 318: A goes round the nearby ones only (5 is elsewhere: never watched).
     auto next = [&g] {
         g.now += kFrame;
         Input in;
@@ -1053,8 +1186,9 @@ TEST_CASE("dbno spectate: the first pick is the nearest in our scene, and A goes
         in.next = true;
         return g.machine.Frame(in).watching;
     };
-    CHECK(next() == 5);
-    CHECK(next() == 2);  // round again, by number: 2, 4, 5
+    CHECK(next() == 2);  // round again, by number: 2, 4
+    CHECK(next() == 4);
+    CHECK(next() == 2);
     CHECK(next() == 4);
     CHECK(g.Step().watching == 4);  // no press: stays
     // The one watched goes down: the next pick.
@@ -1084,6 +1218,9 @@ TEST_CASE("dbno: the last one standing dies the game's death and says out, so th
     CHECK(g.Run(kS).state == State::up);  // its death runs; a fairy could still save him
     CHECK(g.sent.empty());
     g.life.reset();  // the Game Over screen: no Link
+    CHECK(g.Run(kS).state == State::up);  // row 350: no Link to read is not a death
+    CHECK_FALSE(g.Saw(Event::died));
+    g.game_over = true;  // its Try Again saves the last state (patch 0024)
     const Output o = g.Step();
     CHECK(o.state == State::out);
     CHECK(g.Saw(Event::died));
@@ -1281,4 +1418,422 @@ TEST_CASE("dbno: the last one standing saved by a fairy is never out") {
     g.life = 0;
     g.Run(CoopDbno::kDyingUs + kFrame);
     CHECK(g.machine.Now() == State::out);
+}
+
+TEST_CASE("dbno row 350: a life of 0, then no life to read (the bottle fairy's revive event): never died") {
+    Game g;
+    g.bottled_fairy = true;
+    g.Step();
+    g.life = 0;   // the game's own death: one read at 0
+    g.Step();
+    g.life.reset();  // its fairy's revive is an event: no life to read, for longer than kDyingUs
+    g.bottled_fairy = false;
+    CHECK(g.Run(CoopDbno::kDyingUs + 2 * kS).state == State::up);
+    CHECK_FALSE(g.Saw(Event::died));
+    g.life = 32;  // revived
+    CHECK(g.Run(CoopDbno::kDyingUs + kS).state == State::up);
+    CHECK_FALSE(g.Saw(Event::died));
+    CHECK(g.sent.empty());
+    CHECK_FALSE(g.life == 0);  // nothing of ours took it again
+}
+
+TEST_CASE("dbno row 350: no life read past kDyingUs after a 0 counts only as a read at 0, or the Game Over") {
+    Game g;
+    g.life = 0;
+    g.Step();
+    g.life.reset();
+    g.Run(CoopDbno::kDyingUs + kS);
+    CHECK(g.machine.Now() == State::up);
+    g.life = 0;  // read again, still 0, past kDyingUs since the first: the game's death after all
+    g.Step();
+    CHECK(g.machine.Now() == State::out);
+    CHECK(g.Saw(Event::died));
+}
+
+TEST_CASE("dbno row 350: the bottle fairy's revive (no life shorter than kGoneDeadUs) is never out") {
+    static_assert(CoopDbno::kGoneDeadUs > 6'030'000);  // the measured revive: life 0 to full in 6.03 s
+    Game g;
+    g.team = {Mate(2, {5, 0, 0}, State::spectating)};  // the last one standing: the guard is off
+    g.life = 0;
+    g.Step();
+    g.life.reset();  // the fairy's revive event: no life to read
+    CHECK(g.Run(CoopDbno::kGoneDeadUs - kS).state == State::up);
+    g.life = 32;  // revived
+    CHECK(g.Run(CoopDbno::kGoneDeadUs + kS).state == State::up);
+    CHECK_FALSE(g.Saw(Event::died));
+    CHECK(g.sent.empty());
+}
+
+TEST_CASE("dbno row 350: a Link gone past kGoneDeadUs after a 0, no Game Over save: out (every game)") {
+    Game g;
+    g.team = {Mate(2, {5, 0, 0}, State::spectating)};
+    g.life = 0;
+    g.Step();
+    g.life.reset();  // the Game Over screen, never pressed (or a Game Over with no save call)
+    CHECK(g.Run(CoopDbno::kGoneDeadUs - kS).state == State::up);
+    CHECK_FALSE(g.Saw(Event::died));
+    g.Run(2 * kS);
+    CHECK(g.machine.Now() == State::out);
+    CHECK(g.Saw(Event::died));
+    CHECK(g.sent.back().state == State::out);  // the others wipe without his button press
+}
+
+TEST_CASE("dbno row 350: the Game Over save after a 0 is out at once, before kGoneDeadUs") {
+    Game g;
+    g.team = {Mate(2, {5, 0, 0}, State::spectating)};
+    g.life = 0;
+    g.Step();
+    g.life.reset();
+    CHECK(g.Run(kS).state == State::up);
+    g.game_over = true;  // Try Again / Quit Game saved the last state (patch 0024)
+    CHECK(g.Step().state == State::out);
+    CHECK(g.Saw(Event::died));
+}
+
+TEST_CASE("dbno row 350: a Game Over with no 0 read first (up, alive) is not ours to call") {
+    Game g;
+    g.Run(kS);
+    g.game_over = true;
+    CHECK(g.Step().state == State::up);
+    CHECK_FALSE(g.Saw(Event::died));
+}
+
+// --- Rows 318 + 334: downed and spectating only with a teammate nearby ---
+
+TEST_CASE("dbno row 334: a lethal hit with nobody nearby: no downed wait, the entrance at once, then up") {
+    Game g;
+    g.team = {Mate(1, {1, 0, 0}, State::up, "spot01")};  // up, but in another scene
+    CHECK(g.Step().guard == Guard::last_stand);          // still held back: the respawn, not a Game Over
+    const Output hit = g.Down();
+    CHECK(hit.state == State::spectating);
+    CHECK(hit.guard == Guard::shielded);
+    CHECK(hit.move_entrance);
+    CHECK(g.Saw(Event::alone));
+    CHECK_FALSE(g.Saw(Event::went_down));
+    const Output o = g.Step();
+    CHECK(o.state == State::up);
+    CHECK(o.by == 0);
+    CHECK(g.Saw(Event::respawned));
+    CHECK_FALSE(g.Saw(Event::bled_out));
+    CHECK(g.entrance_asks == 1);
+    CHECK(g.beside_asks == 0);
+    CHECK(g.life == CoopDbno::kRespawnLife);
+    CHECK(o.guard == Guard::shielded);  // the mercy after coming back
+    REQUIRE(g.sent.size() == 2);
+    CHECK(g.sent[0].state == State::spectating);
+    CHECK(g.sent[1] == proto::DbnoStatus{});
+    CHECK(CoopDbno::OwnLine(Event::respawned, "") == "No teammate is near: you are back at the entrance");
+    CHECK_FALSE(CoopDbno::OwnLine(Event::alone, ""));
+}
+
+TEST_CASE("dbno row 334: nearby is the game showing them (here): not here, no position or a bad one: alone") {
+    for (int i = 0; i < 3; ++i) {
+        Game g;
+        g.team = {Mate(1)};
+        if (i == 0) {
+            g.auto_here = false;  // our scene, but another dungeon room (CheckMove not ok)
+            g.team[0].here = false;
+        } else if (i == 1) {
+            g.team[0].position.reset();
+        } else {
+            g.team[0].position = Vec3{std::nanf(""), 0, 0};
+        }
+        CHECK(g.Down().state == State::spectating);
+        CHECK(g.Saw(Event::alone));
+    }
+}
+
+TEST_CASE("dbno row 334: a teammate taking a door at that frame still counts (kNearbyGraceUs, the load)") {
+    {
+        Game g;
+        g.team = {Mate(1)};
+        g.Step();
+        g.team[0].in_game = false;  // a door: their scene loads
+        g.team[0].loading = true;
+        g.Run(5 * kS);  // however long the load takes
+        CHECK(g.Down().state == State::downed);
+        CHECK(g.Saw(Event::went_down));
+        CHECK_FALSE(g.Saw(Event::alone));
+    }
+    {
+        Game g;
+        g.team = {Mate(1)};
+        g.Step();
+        g.team[0].scene = "spot01";  // gone through, now elsewhere
+        g.Run(CoopDbno::kNearbyGraceUs - 2 * kFrame);
+        CHECK(g.Down().state == State::downed);  // a moment ago: still nearby
+    }
+    {
+        Game g;
+        g.team = {Mate(1)};
+        g.Step();
+        g.team[0].scene = "spot01";
+        g.Run(CoopDbno::kNearbyGraceUs);
+        CHECK(g.Down().state == State::spectating);  // past the grace: alone
+        CHECK(g.Saw(Event::alone));
+    }
+    {
+        Game g;
+        g.team = {Mate(1, {1, 0, 0}, State::up, "spot01")};
+        g.Step();
+        g.team[0].in_game = false;  // a load that did not start beside us
+        g.team[0].loading = true;
+        CHECK(g.Down().state == State::spectating);
+    }
+}
+
+TEST_CASE("dbno row 334: three or more: any one nearby who is up is enough") {
+    {
+        Game g;
+        g.team = {Mate(2, {1, 0, 0}, State::up, "spot01"), Mate(3, {30, 0, 0})};
+        CHECK(g.Down().state == State::downed);
+    }
+    {
+        Game g;
+        g.team = {Mate(2, {1, 0, 0}, State::up, "spot01"), Mate(3, {1, 0, 0}, State::downed)};
+        CHECK(g.Down().state == State::spectating);  // the one nearby is down: cannot revive
+        CHECK(g.Saw(Event::alone));
+    }
+    {
+        Game g;
+        g.team = {Mate(2, {1, 0, 0}, State::up, "spot01"), Mate(3, {1, 0, 0}, State::spectating)};
+        CHECK(g.Down().state == State::spectating);
+        CHECK(g.Saw(Event::alone));
+    }
+}
+
+TEST_CASE("dbno rows 318 + 334: downed, the one nearby takes a door: still downed through the load") {
+    Game g;
+    g.team = {Mate(2)};
+    CHECK(g.Down().state == State::downed);
+    g.team[0].in_game = false;
+    g.team[0].loading = true;
+    CHECK(g.Run(5 * kS).state == State::downed);
+    g.team[0].in_game = true;  // back in our scene after the load: still nearby
+    g.team[0].loading = false;
+    CHECK(g.Run(3 * kS).state == State::downed);
+    CHECK_FALSE(g.Saw(Event::alone));
+    // Our own load (no Link to read, the glue sees nobody here): nobody judged gone meanwhile.
+    g.life.reset();
+    g.auto_here = false;
+    g.team[0].here = false;
+    CHECK(g.Run(5 * kS).state == State::downed);
+    g.life = CoopDbno::kDownedLife;
+    g.auto_here = true;
+    CHECK(g.Run(kS).state == State::downed);
+    CHECK_FALSE(g.Saw(Event::alone));
+    // A revive goes on as before.
+    CHECK(g.RunHeld(g.rules.ReviveUs() + kS, 2).state == State::up);
+    CHECK(g.Saw(Event::revived));
+}
+
+TEST_CASE("dbno row 334: everyone else down: the downed path and its wipe, unchanged") {
+    Game g;
+    g.team = {Mate(2, {1, 0, 0}, State::downed)};
+    CHECK(g.Down().state == State::downed);
+    CHECK_FALSE(g.Saw(Event::alone));
+    CHECK(g.Run(CoopDbno::kWipeGraceUs + kFrame).state == State::out);
+    CHECK(g.Saw(Event::wiped));
+    CHECK(g.entrance_asks == 0);
+}
+
+TEST_CASE("dbno row 334: solo or the mode off: nothing new") {
+    Game g;
+    g.connected = false;  // solo
+    g.team.clear();
+    CHECK(g.Step().guard == Guard::off);
+    CHECK(g.Step(true).state == State::up);
+    g.connected = true;
+    g.team = {Mate(1, {1, 0, 0}, State::up, "spot01")};
+    g.rules.on = false;
+    CHECK(g.Step(true).state == State::up);
+    CHECK(g.events.empty());
+    CHECK(g.entrance_asks == 0);
+}
+
+TEST_CASE("dbno rows 318 + 334: downed, the last one nearby leaves: the entrance once kNearbyGraceUs is past") {
+    Game g;
+    g.rules.bleed_s = 10;
+    g.team = {Threatened(Mate(2), CoopDbno::Threat::enemy), Mate(3, {1, 0, 0}, State::up, "spot01")};
+    CHECK(g.Down().state == State::downed);
+    g.team[0].scene = "spot01";  // they leave while we are down (3 is up, far)
+    CHECK(g.Run(CoopDbno::kNearbyGraceUs).state == State::downed);
+    CHECK(g.entrance_asks == 0);
+    const Output asked = g.Step();
+    CHECK(asked.state == State::spectating);
+    CHECK(asked.move_entrance);
+    CHECK(asked.left_us == 0);
+    g.Step();
+    CHECK(g.machine.Now() == State::up);  // long before the 10 s clock ran out
+    CHECK(g.Saw(Event::alone));
+    CHECK(g.Saw(Event::respawned));
+    CHECK_FALSE(g.Saw(Event::bled_out));
+    CHECK(g.entrance_asks == 1);
+    CHECK(g.beside_asks == 0);
+    CHECK(g.life == CoopDbno::kRespawnLife);
+}
+
+TEST_CASE("dbno row 318: the one watched leaves (a door, a warp): watched through the load, then the entrance") {
+    Game g;
+    g.team = {Threatened(Mate(2, {30, 0, 0}), CoopDbno::Threat::enemy)};
+    Spectate(g);
+    CHECK(g.Step().watching == 2);
+    g.team[0].in_game = false;  // a door
+    g.team[0].loading = true;
+    CHECK(g.Run(5 * kS).watching == 2);
+    CHECK(g.entrance_asks == 0);
+    g.team[0].in_game = true;  // through, in another scene
+    g.team[0].loading = false;
+    g.team[0].scene = "spot01";
+    const Output still = g.Run(CoopDbno::kNearbyGraceUs);
+    CHECK(still.state == State::spectating);
+    CHECK(g.entrance_asks == 0);
+    g.events.clear();
+    const Output asked = g.Step();
+    CHECK(asked.move_entrance);
+    CHECK(asked.watching == 0);
+    CHECK(g.Saw(Event::alone));
+    const Output o = g.Step();
+    CHECK(o.state == State::up);
+    CHECK(o.by == 0);
+    CHECK(g.Saw(Event::respawned));
+    CHECK(g.beside_asks == 0);
+}
+
+TEST_CASE("dbno row 318: three or more: only a nearby one is watched, the far one never") {
+    Game g;
+    g.position = {0, 0, 0};
+    g.team = {Threatened(Mate(2, {1, 0, 0}, State::up, "spot01"), CoopDbno::Threat::enemy),
+              Threatened(Mate(4, {20, 0, 0}), CoopDbno::Threat::enemy)};
+    Spectate(g);
+    CHECK(g.Step().watching == 4);
+    CHECK_FALSE(g.Saw(Event::alone));
+    // The nearby one goes down; the far one is still up: the entrance.
+    g.team[1].state = State::downed;
+    g.events.clear();
+    const Output asked = g.Step();
+    CHECK(asked.move_entrance);
+    CHECK(g.Saw(Event::alone));
+}
+
+TEST_CASE("dbno row 318: the entrance refused with an enemy near us: tried again after kQuietUs, never every frame") {
+    Game g;
+    g.team = {Mate(2, {1, 0, 0}, State::up, "spot01")};
+    g.entrance_result = CoopDbno::Moved::failed;
+    g.enemy_near_us = true;
+    CHECK(g.Down().state == State::spectating);
+    CHECK(g.entrance_asks == 1);
+    g.Run(CoopDbno::kQuietUs - 2 * kFrame);
+    CHECK(g.entrance_asks == 1);
+    CHECK(g.machine.Now() == State::spectating);
+    CHECK(g.life == CoopDbno::kDownedLife);
+    g.Run(3 * kFrame);
+    CHECK(g.entrance_asks == 2);
+    g.enemy_near_us = false;
+    g.Run(3 * kFrame);
+    CHECK(g.machine.Now() == State::up);  // refused again, nothing near: up where he lay
+    CHECK(g.Saw(Event::respawned));
+}
+
+TEST_CASE("dbno row 330: downed, A held kGiveUpUs: the co-op death at once, then back beside the teammate") {
+    Game g;
+    CHECK(g.Down().state == State::downed);
+    Output o = g.Step();
+    CHECK(o.can_give_up);
+    CHECK(o.give_up == 0.0f);
+    g.give_up = true;
+    o = g.Run(CoopDbno::kGiveUpUs / 2);
+    CHECK(o.state == State::downed);
+    CHECK(o.give_up > 0.4f);
+    CHECK(o.give_up < 0.6f);
+    o = g.Run(CoopDbno::kGiveUpUs / 2 + kFrame);
+    CHECK(o.state == State::spectating);
+    CHECK(g.Saw(Event::gave_up));
+    CHECK_FALSE(g.Saw(Event::bled_out));
+    CHECK_FALSE(g.Saw(Event::wiped));
+    CHECK(o.watching == 1);
+    CHECK(g.life == CoopDbno::kDownedLife);  // never the game's death: no Game Over, no last save
+    CHECK(g.sent.back().state == State::spectating);
+    g.give_up = false;
+    // No enemy near the one watched: beside them, then up (no entrance, no Try Again).
+    o = g.Run(CoopDbno::kSpectateMinUs + CoopDbno::kQuietUs + 4 * kFrame);
+    CHECK(g.beside_asks == 1);
+    CHECK(g.entrance_asks == 0);
+    CHECK(g.machine.Now() == State::up);
+    CHECK(g.Saw(Event::respawned));
+}
+
+TEST_CASE("dbno row 330: A held as he went down counts only once let go, a short hold does nothing") {
+    Game g;
+    g.give_up = true;  // mashing A in the fight
+    g.Down();
+    CHECK(g.Run(CoopDbno::kGiveUpUs + kS).state == State::downed);
+    CHECK_FALSE(g.Saw(Event::gave_up));
+    g.give_up = false;
+    g.Step();
+    g.give_up = true;
+    g.Run(CoopDbno::kGiveUpUs / 2);
+    g.give_up = false;  // let go early: the hold starts over
+    CHECK(g.Step().give_up == 0.0f);
+    g.give_up = true;
+    CHECK(g.Run(CoopDbno::kGiveUpUs - 2 * kFrame).state == State::downed);
+    CHECK(g.Run(3 * kFrame).state == State::spectating);
+    CHECK(g.Saw(Event::gave_up));
+}
+
+TEST_CASE("dbno row 330: no give up while a teammate revives us: the revive wins") {
+    Game g;
+    g.Down();
+    g.Step();
+    g.give_up = true;
+    const Output o = g.RunHeld(g.rules.ReviveUs() + kS);
+    CHECK_FALSE(g.Saw(Event::gave_up));
+    CHECK_FALSE(o.can_give_up);
+    CHECK(g.Saw(Event::revived));
+}
+
+TEST_CASE("dbno row 330: nobody else up (solo-like): no give up, the wipe and its Game Over unchanged") {
+    Game g;
+    g.team = {Mate(2, {1, 0, 0}, State::downed)};
+    g.Down();
+    g.Step();
+    g.give_up = true;
+    const Output o = g.Step();
+    CHECK_FALSE(o.can_give_up);
+    CHECK(g.Run(CoopDbno::kWipeGraceUs + kFrame).state == State::out);
+    CHECK(g.Saw(Event::wiped));
+    CHECK_FALSE(g.Saw(Event::gave_up));
+    // Back from that Game Over: nobody to go to, nothing moved.
+    g.life.reset();
+    g.Run(kS);
+    g.life = 12;
+    g.team = {Mate(2)};
+    CHECK(g.Step().state == State::up);
+    CHECK(g.beside_asks == 0);
+}
+
+TEST_CASE("dbno row 330: the game's own death while a teammate stands: back from its Try Again, beside them") {
+    Game g;
+    g.team = {Mate(1, {1, 0, 0}), Mate(3, {9, 0, 0}, State::up, "spot01")};
+    g.Down();
+    g.life = 0;  // a script took the life anyway
+    CHECK(g.Step().state == State::out);
+    CHECK(g.Saw(Event::died));
+    g.life.reset();  // its Game Over, then Try Again: the last save, far away
+    g.Run(2 * kS);
+    g.scene = "spot20";
+    g.life = 12;
+    const Output o = g.Step();
+    CHECK(o.state == State::up);
+    CHECK(g.Saw(Event::back));
+    CHECK(g.beside_asks == 1);
+    CHECK(o.move_beside == 1);  // nobody in our scene now: the lowest number up
+    CHECK(o.by == 1);
+}
+
+TEST_CASE("dbno row 330: its own lines") {
+    CHECK(CoopDbno::OwnLine(Event::gave_up, "Mido")->find("you watch Mido") != std::string::npos);
+    CHECK(CoopDbno::OwnLine(Event::gave_up, "") == "You gave up");
+    CHECK(CoopDbno::OwnLine(Event::back, "Mido") == "You are back: you go to Mido");
+    CHECK_FALSE(CoopDbno::OwnLine(Event::back, ""));
 }

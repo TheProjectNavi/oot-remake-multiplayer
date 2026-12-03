@@ -30,6 +30,10 @@ void OnFrame(Core::System& system);
 // the program closes (after emulation has stopped).
 void Shutdown();
 
+// This game's co-op release, as its HELLO names it (coop_release of its build id: "v0.12.0"); "" when it names none.
+// Seed gate (docs/seed-gate.md): compared with the host's in a refusal's words.
+std::string OwnRelease();
+
 // Hookshot's menu (hookshot/src/coop_host_menu.h): starts co-op with these
 // settings, not coop.ini's. False when co-op runs already, after Shutdown,
 // for a code mod, or when the client could not start. Start() before it
@@ -51,6 +55,15 @@ void SetColor(std::optional<std::uint32_t> color);
 // the new one when it reconnects to its server. Any thread; nothing with co-op
 // off.
 void SetJoinPassword(const std::string& password);
+
+// The game is held now (the play-test bridge's hold, hookshot/src/coop_playtest.h): no frame runs, so the network
+// thread sends our last sample again each keep-alive time (coop::host::Session::set_held), and the others keep a
+// still puppet of us instead of fading us out. Any thread, lock-free; nothing with co-op off.
+void SetHeld(bool held);
+
+// Row 341: our chat box is open with text in it (coop::protocol::status::typing): the others show a typing mark over
+// us. Any thread, lock-free; nothing with co-op off.
+void SetTyping(bool typing);
 
 // What the co-op window shows: one line of text each. Empty when co-op is
 // off. Any thread.
@@ -81,6 +94,11 @@ struct Markers {
 // The markers for the last frame, or nothing when the game's camera is not
 // known (the panel is then all there is). Any thread.
 std::optional<Markers> CurrentMarkers();
+// tags-jitter-0121: CurrentMarkers placed again now, on the caller's thread, by the camera of the frame the game is
+// building (CoopCamera::Now: the renderer's last finished frame moved onto the game's own view of this frame), for
+// what is drawn into that frame (the name tags on the game's balloons, the overlay's tags and edge arrows). The last
+// frame's markers as they are when the game gave no view. Any thread.
+std::optional<Markers> MarkersNow();
 
 // The players on the game's maps (coop/overlay/map_icons.hpp, docs/overlay.md
 // "Players on the map"): our Link and the others as the last frame had them.
@@ -119,6 +137,10 @@ struct ChatLine {
     std::uint64_t age_ms = 0;
 };
 std::vector<ChatLine> ChatLines();
+// The session's chat and notices so far (at most CoopChat::kHistory, oldest
+// first; none when no session: a new session starts with none). Row 282: the
+// - menu's Players view lists them.
+std::vector<ChatLine> ChatHistory();
 // Everyone in the room, this player first, then by number.
 struct PlayerRow {
     std::uint8_t number = 0;
@@ -127,6 +149,7 @@ struct PlayerRow {
     std::string state;                  // connected, reconnecting, quiet, ...
     std::optional<std::uint32_t> ms;    // self: round trip; others: sample delay
     std::optional<std::string> scene;
+    std::optional<std::uint8_t> status;  // others: PLAYER_STATUS bits as last received (protocol::status)
 };
 std::vector<PlayerRow> PlayerList();
 

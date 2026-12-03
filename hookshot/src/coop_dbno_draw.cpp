@@ -10,9 +10,13 @@
 
 namespace CoopDbnoDraw {
 
+// Row 317: the words below name the revive button; they follow CoopDbno::pad::revive (B).
+static_assert(std::string_view(CoopDbno::pad::kReviveButtonName) == "B", "Caption's 'Hold B to revive' names the button");
+
 std::string Caption(const CoopDbno::View& view) {
     using Kind = CoopDbno::View::Kind;
-    // The table's words around the name (data): "You are down", "Saria is reviving you", "Hold A to revive Saria".
+    // The table's words around the name (data): "You are down", "Saria is reviving you", "Hold B to revive Saria"
+    // (row 317: the revive button is B, CoopDbno::pad::revive; A is the game's Lift).
     if (view.kind == Kind::downed) {
         return view.name.empty() ? CoopI18n::Tr("You are down") : view.name + " " + CoopI18n::Tr("is reviving you");
     }
@@ -21,7 +25,7 @@ std::string Caption(const CoopDbno::View& view) {
                (view.elsewhere ? " " + CoopI18n::Tr("(out of sight)") : std::string()) + "  " +
                CoopI18n::Tr("A: next player");
     }
-    return CoopI18n::Tr(view.holding ? "Reviving" : "Hold A to revive") + " " + view.name;
+    return CoopI18n::Tr(view.holding ? "Reviving" : "Hold B to revive") + " " + view.name;
 }
 
 std::string Progress(float progress) {
@@ -32,6 +36,19 @@ std::string Progress(float progress) {
     return std::to_string(share) + "%";
 }
 
+namespace {
+
+// Row 330, downed with nobody reviving: "Hold A: give up", then the hold's share ("Giving up 50%"); "" otherwise.
+std::string GiveUp(const CoopDbno::View& view) {
+    if (view.kind != CoopDbno::View::Kind::downed || !view.name.empty() || !view.can_give_up) {
+        return {};
+    }
+    const std::string p = Progress(view.give_up);
+    return p.empty() ? CoopI18n::Tr("Hold A: give up") : CoopI18n::Tr("Giving up") + " " + p;
+}
+
+}  // namespace
+
 std::string Line(const CoopDbno::View& view) {
     std::string line = Caption(view);
     if (view.kind == CoopDbno::View::Kind::spectating) {
@@ -41,6 +58,9 @@ std::string Line(const CoopDbno::View& view) {
     const bool reviving = view.kind == CoopDbno::View::Kind::downed ? !view.name.empty() : view.holding;
     if (const std::string p = Progress(view.progress); reviving && !p.empty()) {
         line += "  " + p;
+    }
+    if (const std::string g = GiveUp(view); !g.empty()) {
+        line += "  " + g;
     }
     return line;
 }
@@ -68,6 +88,9 @@ std::string Tail(const CoopDbno::View& view) {
     if (const std::string p = Progress(view.progress); reviving && !p.empty()) {
         tail += "  " + p;
     }
+    if (const std::string g = GiveUp(view); !g.empty()) {
+        tail += "  " + g;
+    }
     return tail;
 }
 
@@ -83,11 +106,9 @@ void PopChar(std::string& s) {
 
 }  // namespace
 
-std::string BannerLine(const CoopDbno::View& view, std::size_t columns) {
+std::string BannerLine(const CoopDbno::View& view, std::size_t width) {
     const std::string tail = Tail(view);
-    const auto fits = [&](const std::string& head) {
-        return CoopNativeUi::Columns(head) + 2 + CoopNativeUi::Columns(tail) <= columns;
-    };
+    const auto fits = [&](const std::string& head) { return CoopNativeUi::Width(head + "  " + tail) <= width; };
     std::string head = Head(view, view.name, true);
     if (!fits(head)) {
         head = Head(view, view.name, false);

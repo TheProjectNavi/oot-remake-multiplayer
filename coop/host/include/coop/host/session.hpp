@@ -34,6 +34,7 @@
 // While not connected frame() reads nothing and sends nothing; changes the
 // game made meanwhile are found at the first connected frame.
 
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
@@ -82,6 +83,7 @@ struct FrameReport {
   std::uint64_t server_now_us = 0;      // the client's estimate; 0 when not connected
   bool hosting = false;                 // the watcher's role is host
   bool holding = false;                 // a snapshot is coming in parts: hold the game
+  bool race = false;                    // race mode: nothing of the world is shared (coop/protocol/race.hpp)
   // Rows 106/107: a held snapshot was dropped this frame (FlagWatcher::kHoldMaxFrames): the hook says so once.
   bool hold_timeout = false;
   // How long (1/60 s) the watcher's load window has been open; 0 when closed. Our own changes are not sent
@@ -101,6 +103,9 @@ struct FrameReport {
   int save_load_frames = 0;
   bool save_load_native = false;  // said by the game's own load nodes (patch 0024), not the old signs
   bool save_load_retry = false;   // Game Over's Try Again (row 159: the host sends no BOSS_ALIVE for it)
+  // Row 360: the host's own load of a save behind the group mid-session: the group's progress goes back into the
+  // host's game and no FLAG_RESET goes out, so session-wide state is kept as for Try Again.
+  bool save_load_kept = false;
 };
 
 class Session {
@@ -126,8 +131,8 @@ class Session {
   void note_save_load_start() {
     if (watcher_) watcher_->note_save_load_start();
   }
-  void note_save_loaded(bool retry = false) {
-    if (watcher_) watcher_->note_save_loaded(retry);
+  void note_save_loaded(bool retry = false, std::optional<bool> same_play = std::nullopt) {
+    if (watcher_) watcher_->note_save_loaded(retry, same_play);
   }
 
   // Emulator thread, once per emulated frame. `reading` is this frame's
@@ -146,7 +151,19 @@ class Session {
   // starts velocity afresh, as after a WELCOME; the connection is kept.
   void reset() { reset_sampler_ = true; }
   // Emulator thread: the player's colour changed (Sampler::set_color).
-  void set_color(std::optional<std::uint32_t> color) { sampler_.set_color(color); }
+  void set_color(std::optional<std::uint32_t> color) {
+    std::lock_guard lock(sampler_mutex_);
+    sampler_.set_color(color);
+  }
+  // Emulator thread: the chat box is open with text in it (Sampler::set_typing).
+  void set_typing(bool typing) {
+    std::lock_guard lock(sampler_mutex_);
+    sampler_.set_typing(typing);
+  }
+  // Any thread: the game is held now (the play-test bridge's hold: no frame()
+  // comes while it lasts). service() then sends the last sample again each
+  // keep-alive time (Sampler::hold), so the others keep a still puppet of us.
+  void set_held(bool held) { held_.store(held, std::memory_order_relaxed); }
 
   // Network thread: sends what frame() queued, runs the client once without
   // waiting, and handles every event that came.
@@ -176,6 +193,8 @@ class Session {
   // loaded in the game (FlagWatcher::share_pickup). False when flags are not
   // shared or it was known.
   bool share_pickup(FlagKey key) { return watcher_ && watcher_->share_pickup(key); }
+  // FlagWatcher::keep_local. Emulator thread only, like share_pickup. 0 when flags are not shared.
+  std::size_t keep_local(std::span<const FlagKey> keys) { return watcher_ ? watcher_->keep_local(keys) : 0; }
   // FlagWatcher::share_one_way. Emulator thread only, like share_pickup.
   bool share_one_way(FlagKey key) { return watcher_ && watcher_->share_one_way(key); }
   // FlagWatcher::share_down_only. Emulator thread only, like share_pickup.
@@ -239,6 +258,25 @@ class Session {
     watcher_->guard_count(count, sources);
     return true;
   }
+  // Emulator thread only: FlagWatcher::set_tokens_anywhere (row 331: the seed places a token off a Skulltula).
+  void set_tokens_anywhere(bool on) {
+    if (watcher_) watcher_->set_tokens_anywhere(on);
+  }
+  // Emulator thread only: FlagWatcher::guard_reward (row 272, a once-per-save
+  // reward got in two games at once). False when flags are not shared.
+  bool guard_reward(std::span<const std::vector<FlagKey>> units, std::span<const FlagKey> sources) {
+    if (!watcher_) return false;
+    watcher_->guard_reward(units, sources);
+    return true;
+  }
+  // Emulator thread only: FlagWatcher::set_reward_self (row 272).
+  void set_reward_self(std::uint8_t number) {
+    if (watcher_) watcher_->set_reward_self(number);
+  }
+  // Emulator thread only: FlagWatcher::take_rewards_guarded.
+  std::vector<FlagWatcher::RewardGuarded> take_rewards_guarded() {
+    return watcher_ ? watcher_->take_rewards_guarded() : std::vector<FlagWatcher::RewardGuarded>{};
+  }
   // Emulator thread only: FlagWatcher::expect_doubled_gain (issue 195, a
   // chest opened again here). False when flags are not shared.
   bool expect_doubled_gain() {
@@ -279,7 +317,19 @@ class Session {
   }
 
   // Emulator thread only (the parts frame() uses), for tests and the overlay.
+  // While held, service() also sends samples: read the sequence with
+  // next_sample_sequence() then.
   const Sampler& sampler() const { return sampler_; }
+  // Any thread: Sampler::take_stall_counts, under the sampler's lock (puppet-smooth-405-2).
+  Sampler::StallCounts take_stall_counts() {
+    std::lock_guard lock(sampler_mutex_);
+    return sampler_.take_stall_counts();
+  }
+  // Any thread: Sampler::next_sequence, under the sampler's lock.
+  std::uint32_t next_sample_sequence() {
+    std::lock_guard lock(sampler_mutex_);
+    return sampler_.next_sequence();
+  }
   // Null when no flags are shared.
   const FlagWatcher* flags() const { return watcher_ ? &*watcher_ : nullptr; }
 
@@ -300,8 +350,12 @@ class Session {
   void send(Outbound& out);              // network thread, under net_mutex_
   void queue_flags(const std::vector<Outgoing>& out, std::vector<Outbound>& to);
 
-  // Emulator thread only.
+  // Emulator thread, and the network thread while held (set_held): the
+  // sampler under sampler_mutex_ (taken after net_mutex_, never before).
+  std::mutex sampler_mutex_;
   Sampler sampler_;
+  std::atomic<bool> held_{false};
+  // Emulator thread only.
   std::optional<FlagWatcher> watcher_;
   bool reset_sampler_ = false;
   bool scene_readable_ = true;  // set_scene_readable
@@ -318,6 +372,8 @@ class Session {
   std::function<void(const net::Event&, net::Client&)> on_event_;
   std::function<std::uint64_t()> game_frame_age_us_;  // SessionSettings::game_frame_age_us
   bool sharing_ = false;  // set once, before any thread starts
+  bool race_ = false;     // the game thread's: race mode seen in this session (frame())
+  bool welcomed_held_ = false;  // a WELCOME came while held: service() sends the status again
 
   // Guarded by presence_mutex_.
   std::mutex presence_mutex_;

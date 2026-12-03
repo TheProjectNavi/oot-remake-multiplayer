@@ -23,7 +23,9 @@ map::Table Load() {
     int bad_all = 0;
     std::error_code ec;
     const auto title = Common::FS::GetEdenPath(Common::FS::EdenPath::LoadDir) / "0400486024DEC000";
-    for (const auto& mod : std::filesystem::directory_iterator(title, ec)) {
+    // ++ with an error_code: a folder gone or denied mid-scan ends the scan instead of throwing.
+    for (std::filesystem::directory_iterator it(title, ec), end; !ec && it != end; it.increment(ec)) {
+        const auto& mod = *it;
         std::ifstream in(mod.path() / "coop_maps.txt", std::ios::binary);
         if (!in) {
             continue;
