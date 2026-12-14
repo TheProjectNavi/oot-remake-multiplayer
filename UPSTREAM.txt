@@ -1,3 +1,7 @@
+oot-remake-multiplayer 0.14.3 (protocol 26) by daurosk and contributors, https://github.com/daurosk/oot-remake-multiplayer
+(GPL-3.0, LICENSE). From its v0.14.3 tag, merged three ways with Navi's own changes (mod API 6: upstream's v5 plus on_menu and host_number;
+the RPG tab; Navi's Discord application). The engine is Longshot v4.1.0 with Navi's changes (Navi/Navi-v4). Older history below.
+
 oot-remake-multiplayer 0.11.12 (protocol 16) by daurosk and contributors, https://github.com/daurosk/oot-remake-multiplayer
 (GPL-3.0, LICENSE). From its v0.11.12 tag (2026-11-23), merged three ways with Navi's own changes (the custom models and
 their Characters rows, the online tunnel, NaviConnected). Navi's eight sync fixes and the Redead, Meg and Dead Hand fixes
