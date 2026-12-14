@@ -8,6 +8,7 @@
 #include "coop_hv_mode.h"
 #include "coop_race_mode.h"
 #include "coop_pause_world_mode.h"
+#include "coop_pickup_share.h"
 #include "coop_switch_stand_mode.h"
 
 #include <array>
@@ -283,6 +284,7 @@ void OnEvent(const coop::net::Event& event, coop::net::Client& client) {
             CoopGoldMode::OnWelcomed(g.hosting);  // (coop_hook.cpp logs the mode)
             CoopRaceMode::OnWelcomed(g.hosting);
             CoopSwitchStandMode::OnWelcomed(g.hosting);
+            CoopPickupShare::OnWelcomed(g.hosting);
             CoopPauseWorldMode::OnWelcomed(g.hosting);
             CoopHvMode::OnWelcomed(g.hosting);
         }
@@ -301,6 +303,7 @@ void OnEvent(const coop::net::Event& event, coop::net::Client& client) {
             CoopGoldMode::OnHosting();  // our choice, unless a host before us told the session's mode
             CoopRaceMode::OnHosting();
             CoopSwitchStandMode::OnHosting();
+            CoopPickupShare::OnHosting();
             CoopPauseWorldMode::OnHosting();
             CoopHvMode::OnHosting();
         }
@@ -335,6 +338,7 @@ void OnEvent(const coop::net::Event& event, coop::net::Client& client) {
             CoopGoldMode::OnHostSettings(settings->settings);
             CoopRaceMode::OnHostSettings(settings->settings);
             CoopSwitchStandMode::OnHostSettings(settings->settings);
+            CoopPickupShare::OnHostSettings(settings->settings);
             CoopPauseWorldMode::OnHostSettings(settings->settings);
             CoopHvMode::OnHostSettings(settings->settings);
         }
@@ -367,18 +371,25 @@ void Frame(coop::host::Session* session) {
                 // never cut off below), then the mods'. A mod that calls itself "coop" cannot give the same keys.
                 std::vector<proto::ModSetting> shared{CoopGoldMode::AsSetting(CoopGoldMode::InForce()),
                                                       CoopRaceMode::AsSetting(), CoopSwitchStandMode::AsSetting(),
-                                                      CoopPauseWorldMode::AsSetting()};
+                                                      CoopPauseWorldMode::AsSetting(), CoopPickupShare::AsSetting()};
                 for (proto::ModSetting& s : CoopHvMode::AsSettings()) shared.push_back(std::move(s));
                 if (auto race = CoopGoldMode::RaceSetting()) {
                     race_in_settings = race->value;
                     shared.push_back(std::move(*race));
                 }
+                // design-join-host-items-0143: the game id in every mode (the save waits for it: GameIdSendDue).
+                if (auto game = CoopGoldMode::GameSetting()) {
+                    race_in_settings = game->value;
+                    shared.push_back(std::move(*game));
+                }
                 if (g.provider.shared) {
                     for (proto::ModSetting& s : g.provider.shared()) {
                         if (s.mod_id != CoopGoldMode::kModId ||
                             (s.key != CoopGoldMode::kKey && s.key != CoopGoldMode::kRaceKey &&
+                             s.key != CoopGoldMode::kGameKey &&
                              s.key != proto::kRaceKey && s.key != CoopSwitchStandMode::kKey &&
-                             s.key != CoopPauseWorldMode::kKey && !CoopHvMode::OwnKey(s))) {
+                             s.key != CoopPauseWorldMode::kKey && s.key != CoopPickupShare::kKey &&
+                             !CoopHvMode::OwnKey(s))) {
                             shared.push_back(std::move(s));
                         }
                     }

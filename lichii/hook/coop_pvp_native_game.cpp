@@ -24,8 +24,12 @@
 #include "coop/presence/presence.hpp"
 #include "coop_dbno_game.h"
 #include "coop_heroes_villains_game.h"
+#include "coop_hv_mode.h"
+#include "coop_hv_side.h"
+#include "coop_hv_side_game.h"
 #include "coop_enemy_forms_game.h"  // design-forms-pvp-hit P1: a strike on us while our own enemy form is on
 #include "coop_form_copies_game.h"  // design-form-attack A3m: a Foe copy's hit on our Link (FoeCopyOf)
+#include "coop_form_anchor.h"  // fix-form-target-player-0142: the lockable players for our form's ZL hold
 #include "coop_hit_replay.h"
 #include "coop_lift_player_game.h"  // design-pvp-nut-stun gate S1: a carried Link is not stunned
 #include "coop_objects.h"
@@ -74,6 +78,11 @@ struct NativeHit {
     std::optional<std::int32_t> life_after;  // our life after it
     bool refused = false;                    // its gate was closed: the game took 0
     bool exact = false;                      // matched by the record's attacker word (else by its place)
+    // fix-pvp-gate-closed-hits-0142: a closed gate's hit that carried the strike path B took (OwedTakes): the game
+    // dealt `amount` with its own reaction; the replay is withdrawn (CoopObjects::CarryPvpHit).
+    bool carried = false;
+    bool owed = false;      // refused: a take was owed but the game counted 0 (a guarded touch)
+    std::uint32_t seq = 0;  // carried: the strike's
 };
 
 struct Glue {
@@ -101,6 +110,7 @@ struct Glue {
     CoopPvpNative::CastWatch casts;
     // Present thread only.
     std::uint64_t say_at_us = 0;
+    CoopPvpNative::OfflineSpell offline;  // fix-false-lost-lines-0143: steps with the client not connected
     std::uint32_t wants_logged = 0;
     std::uint32_t seq = 0;  // our strikes' count; the victim's SeqGate forgets us when we leave
     CoopPvpNative::HookStunsSent hook_stuns;  // design-pvp-nut-stun F2: our hook stuns, for the look on our copy
@@ -133,6 +143,7 @@ struct Glue {
     std::vector<CoopPvpNative::NativeBody> bodies;
     std::uint32_t hot = 0;  // BladeGate::Hot
     std::deque<NativeHit> native_hits;
+    CoopPvpNative::OwedTakes owed;  // fix-pvp-gate-closed-hits-0142: path B's sword takes the replay has not dealt
     // Present thread only.
     CoopPvpNative::NativeLedger native_ledger;
     std::uint32_t blades_logged = 0;
@@ -281,8 +292,17 @@ std::int32_t OnOurLinkStep(std::uint64_t attacker, const CoopPvpNative::Vec3& fr
         return sum;  // no _Pvp body in our game: no sword here is one of theirs
     }
     const CoopPvpNative::NativeMatch m = CoopPvpNative::NativeHitFrom(g.bodies, attacker, from);
-    const CoopPvpNative::NativeStepCall call = CoopPvpNative::NativeStep(m, sum, open, g.hot);
-    if ((call.credit || call.refused) && g.native_hits.size() < kQueued) {
+    // fix-pvp-gate-closed-hits-0142: a closed gate's hit while this player's strike is still owed carries it (one
+    // reaction, one take); the take is off the books at once, so a second contact of the swing is refused as before.
+    const std::uint64_t now_us = SteadyUs();
+    const auto owed = g.owed.Peek(m.number, now_us);
+    const CoopPvpNative::NativeStepCall call =
+        CoopPvpNative::NativeStep(m, sum, open, g.hot, owed ? owed->amount : 0);
+    if (call.carried) {
+        g.owed.Take(m.number, now_us);
+        CoopObjects::CarryPvpHit(m.number);  // (lock-free) the pvp_ loop withdraws the replay of it
+    }
+    if ((call.credit || call.refused || call.carried) && g.native_hits.size() < kQueued) {
         NativeHit h;
         h.number = m.number;
         h.amount = call.take;
@@ -291,9 +311,22 @@ std::int32_t OnOurLinkStep(std::uint64_t attacker, const CoopPvpNative::Vec3& fr
         }
         h.refused = call.refused;
         h.exact = m.exact;
+        h.carried = call.carried;
+        h.owed = call.refused && owed.has_value();
+        h.seq = owed ? owed->seq : 0;
         g.native_hits.push_back(h);
     }
     return call.take;
+}
+
+void OwedSettled(std::uint8_t number) {
+    Glue& g = TheGlue();
+    std::lock_guard lock(g.native_mutex);
+    if (number == 0) {
+        g.owed.Reset();
+    } else {
+        g.owed.Clear(number);
+    }
 }
 
 bool SendsLegacy(std::uint8_t number, std::uint8_t cause) {
@@ -308,11 +341,15 @@ void ResetLedger() {
     Glue& g = TheGlue();
     std::lock_guard lock(g.ledger_mutex);
     g.ledger.Reset();
+    std::lock_guard owed_lock(g.native_mutex);
+    g.owed.Reset();
 }
 void ForgetInLedger(std::uint8_t number) {
     Glue& g = TheGlue();
     std::lock_guard lock(g.ledger_mutex);
     g.ledger.Forget(number);
+    std::lock_guard owed_lock(g.native_mutex);
+    g.owed.Clear(number);
 }
 } // namespace
 
@@ -493,16 +530,25 @@ void Frame(const std::optional<std::string>& scene, const std::optional<coop::ho
 
     // Which copies are the _Pvp actor: PvP on (the session's value), our glue and pack, their PVP_NATIVE, and
     // the player up (a downed, out or spectating player is no target: docs/native-puppets.md 5.1).
+    // Heroes vs Villains: PvP between the sides without PVP_MODE (CoopHvSide::PvpWith; Row 4 2026-12-09: a
+    // Villain's form copy was the plain one on the Hero's game, so its attack never hurt the Hero).
     const bool pvp_on = CoopPvp::On();
+    const proto::HvSettings hv = CoopHvMode::InForce();
+    const proto::HvSide my_side = CoopHvSideGame::MySide();
+    const auto pvp_for = [&](std::uint8_t n) {
+        return CoopHvSide::PvpFor(pvp_on, hv, my_side, CoopHvSideGame::SideOf(n));
+    };
     std::uint32_t wants = 0;
     for (std::uint8_t n = 1; n <= proto::kMaxPlayers; ++n) {
         const bool up = CoopDbno::StateOfPlayer(n) == CoopDbno::State::up;
-        const CoopPvpNative::CopyMode mode{pvp_on, true, pack_pvp, (peers & Bit(n)) != 0, up};
+        const bool pvp_with = pvp_for(n);
+        const CoopPvpNative::CopyMode mode{pvp_with, true, pack_pvp, (peers & Bit(n)) != 0, up};
         if (CoopPvpNative::WantedCopy(mode) == CoopPvpNative::CopyActor::pvp) wants |= Bit(n);
     }
     CoopPuppet::SetPvpCopies(wants);  // the director makes those copies the _Pvp actor
     if (wants != g.wants_logged) {
-        LOG_INFO(Core, "coop: pvp native: _Pvp copies for players {:#x} (PvP {})", wants >> 1, pvp_on ? "on" : "off");
+        LOG_INFO(Core, "coop: pvp native: _Pvp copies for players {:#x} (PvP {}, H&V {})", wants >> 1, pvp_on ? "on" : "off",
+                 hv.on ? "on" : "off");
         g.wants_logged = wants;
     }
 
@@ -586,6 +632,17 @@ void Frame(const std::optional<std::string>& scene, const std::optional<coop::ho
                 g.our_guard_said = bit;
             }
         }
+    }
+    // fix-form-target-player-0142: the players our lock-on can take (their copy the _Pvp actor, so up; in our scene),
+    // where our copies show them now, for our own form's ZL hold (CoopFormAnchor::NearPlayerAhead).
+    {
+        std::vector<CoopFormAnchor::NearPlayer> near;
+        for (std::uint8_t n = 1; pvp_on && scene && n <= proto::kMaxPlayers; ++n) {
+            if (n != self && (wants & Bit(n)) != 0 && shown[n].known && shown[n].scene == scene) {
+                near.push_back({n, shown[n].position});
+            }
+        }
+        CoopFormAnchor::TheNearPlayers().Publish(std::move(near));
     }
     // build-pvp-shield-block-p1: the copies whose shown guard faces our Link now, for the Life step (no flinch there).
     {
@@ -685,7 +742,18 @@ void Frame(const std::optional<std::string>& scene, const std::optional<coop::ho
         if (h.refused) {
             ++g.native_refused;
             LOG_INFO(Core, "coop: pvp native: P{}'s copy's sword reached our Link while its gate is closed: the game "
-                           "took 0 ({} refused so far)", h.number, g.native_refused);
+                           "took 0 ({} refused so far; {})", h.number, g.native_refused,
+                     h.owed ? "a strike was owed, the game counted 0" : "no strike owed");
+            continue;
+        }
+        if (h.carried) {
+            // fix-pvp-gate-closed-hits-0142: path B took this swing's strike already (mercy, Paid, result sent);
+            // the game's own hit dealt it, so no credit, no PVP_HURT and no hand-over here.
+            LOG_INFO(Core, "coop: pvp native: P{}'s copy's sword carried its strike {} (took {}): one reaction, one "
+                           "take", h.number, h.seq, h.amount);
+            if (h.life_after) {
+                local.life = h.life_after;
+            }
             continue;
         }
         ++g.native_taken;
@@ -740,7 +808,7 @@ void Frame(const std::optional<std::string>& scene, const std::optional<coop::ho
                 continue;
             }
             CoopPvpNative::GateInput in;
-            in.pvp_on = pvp_on;
+            in.pvp_on = pvp_for(n);
             in.wanted = (wants & Bit(n)) != 0;
             in.kept_off = CoopPvpNative::KeptOff(view_of(n), server_now_us);
             in.mercy = g.mercy.Refuses(server_now_us);
@@ -762,7 +830,7 @@ void Frame(const std::optional<std::string>& scene, const std::optional<coop::ho
     // 1. Ours hitting them: our game's own hit on a _Pvp copy (the walk read its record) is a strike.
     for (const auto& hit : copy_hits) {
         const Shown& v = shown[hit.victim <= proto::kMaxPlayers ? hit.victim : 0];
-        if (!pvp_on || (wants & Bit(hit.victim)) == 0) {
+        if (!pvp_for(hit.victim) || (wants & Bit(hit.victim)) == 0) {
             continue;  // the mode changed under it: the server would drop it too
         }
         const auto strike = CoopPvpNative::MakeStrike(hit, self, g.seq + 1, v.at_us, v.position);
@@ -894,7 +962,7 @@ void Frame(const std::optional<std::string>& scene, const std::optional<coop::ho
             }
             g.mercy.Since(CoopPvp::LastHurt());  // closes the native gate only (row 388: no mercy refusal)
             const auto d =
-                CoopPvpNative::DecidePathB(s, pvp_on, view, in, g.tables, g.seq_gate, g.mercy, now_us,
+                CoopPvpNative::DecidePathB(s, a != 0 && pvp_for(a), view, in, g.tables, g.seq_gate, g.mercy, now_us,
                                            &g.native_ledger, legacy_paid, &g.known_counts,
                                            CoopPvpNative::StunGate{CoopPvpStunGame::Refuses(),
                                                                    CoopLiftPlayerGame::Carried(),
@@ -989,8 +1057,14 @@ void Frame(const std::optional<std::string>& scene, const std::optional<coop::ho
                 g.form_check = {d->result.life, now_us + kFormLifeCheckUs, a, s.seq};
             } else if (apply == CoopPvpNative::PathBApply::link_native) {
                 if (d->take > 0) CoopPvp::NoteHurt(now_us);  // today's PVP_HIT path's mercy too
-                CoopObjects::HurtOurLinkNative(d->take, s.at, s.from, s.kind);
+                CoopObjects::HurtOurLinkNative(d->take, s.at, s.from, s.kind, a);
                 local.life = d->result.life;
+                if (d->take > 0 && s.source == proto::PvpSource::sword) {
+                    // fix-pvp-gate-closed-hits-0142: owed until the replay deals it, or P(a)'s copy's sword reaching
+                    // our Link carries it (OnOurLinkStep). After the ask, so a carry always finds its give.
+                    std::lock_guard owed_lock(g.native_mutex);
+                    g.owed.Owe(a, d->take, s.seq, SteadyUs());
+                }
                 if (CoopPvpNative::StunAfterHit(s, *d, CoopLiftPlayerGame::Carried())) {
                     // design-pvp-nut-stun phase 4: the boomerang keeps its damage (above) and also stuns: the round
                     // starts now, the hit's own flinch passes once (after_hit). The mercy refuses only the round (s1).
@@ -1175,18 +1249,31 @@ void Frame(const std::optional<std::string>& scene, const std::optional<coop::ho
     }
 
     const std::uint64_t now_us = SteadyUs();
-    if (say_now || now_us - g.say_at_us >= kNativeEveryUs) {
-        g.say_at_us = now_us;
-        send.emplace_back(proto::PvpNative{proto::kPlayerSelf, CoopPvpNative::SayNative(true, pack_pvp)});
-    }
-    if (send.empty()) {
+    const bool say_due = say_now || now_us - g.say_at_us >= kNativeEveryUs;
+    if (send.empty() && !say_due) {
         return;
     }
     session->with_client([&](coop::net::Client& client) {
+        // fix-false-lost-lines-0143 (row 990): not connected (connecting, reconnecting, leaving) is no refusal: this
+        // step sends nothing, said once per spell, and the say is not marked done, so it goes out on the first
+        // connected step.
+        const bool connected = client.state() == coop::net::State::connected;
+        if (g.offline.Note(connected)) {
+            LOG_INFO(Core, "coop: pvp native: the client is {}: this step's {} message(s) are not sent (a new "
+                           "connection starts the strikes again; the native say goes out once connected)",
+                     coop::net::to_string(client.state()), send.size() + (say_due ? 1 : 0));
+        }
+        if (!connected) {
+            return;
+        }
+        if (say_due) {
+            g.say_at_us = now_us;
+            send.emplace_back(proto::PvpNative{proto::kPlayerSelf, CoopPvpNative::SayNative(true, pack_pvp)});
+        }
         for (const auto& m : send) {
             if (!client.send(m)) {
-                // Row 379: a refused send (not connected, or a message the codec's client rules refuse) is said,
-                // never dropped without a word: every strike was once refused here unseen.
+                // Row 379: a send the codec's client rules refuse (connected: checked above) is said, never dropped
+                // without a word: every strike was once refused here unseen.
                 static std::atomic<std::uint32_t> refused{0};
                 const auto n = refused.fetch_add(1, std::memory_order_relaxed) + 1;
                 if ((n & (n - 1)) == 0) {

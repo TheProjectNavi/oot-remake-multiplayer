@@ -42,10 +42,15 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "coop/protocol/messages.hpp"
 #include "coop_rooms.h"
+
+namespace CoopBoss {
+struct Room;
+}
 
 namespace CoopTeleport {
 
@@ -79,6 +84,10 @@ MoveCheck CheckMove(const CoopRooms::Table& rooms, std::string_view scene, const
 // written from the game's scene files by tools/puppet_pack/start_points.py).
 // Nothing for a scene we have no start point of.
 std::optional<std::string> NearestStart(std::string_view scene, const Vec& to);
+// design-unstuck-row-0143: the same, but never a start point Inside `not_inside` (null: any).
+std::optional<std::string> NearestStart(std::string_view scene, const Vec& to, const CoopBoss::Room* not_inside);
+// A start point's place (nothing: no such start point in the table).
+std::optional<Vec> StartPlace(std::string_view scene, std::string_view start);
 
 // Whether `scene` is a scene name the game has, as far as the code knows: every scene of coop_start_points.inc
 // (the entrance scenes) and the boss-rush interval room. Exact match, case and all. The test warp checks it before
@@ -206,7 +215,7 @@ std::optional<EntranceRespawn> PlanEntranceRespawn(const Local& local);
 
 // A chat line that is a command, not chat. "/teleport" alone lists players.
 struct Command {
-    enum class Kind : std::uint8_t { list, go };
+    enum class Kind : std::uint8_t { list, go, unstuck };  // unstuck: "/unstuck" (design-unstuck-row-0143), no argument
     Kind kind = Kind::list;
     std::string name;  // go: what the player typed after the command
 };
@@ -397,7 +406,7 @@ private:
 };
 
 // Who asked a Beside / ToEntrance move (fix-hv-barrier): down but not out's respawn or a Heroes vs Villains spirit's hop.
-enum class Asker : std::uint8_t { dbno, hv_spirit };
+enum class Asker : std::uint8_t { dbno, hv_spirit, unstuck };
 
 // How the last asked move went, kept for the one who asked it. Down but not out runs after the teleport each frame and
 // the spirit before it, so a plain "taken once" result went to down but not out every time: the spirit's hop was never
@@ -416,6 +425,106 @@ public:
 private:
     Asker asker_ = Asker::dbno;
     std::optional<bool> result_;
+};
+
+// design-unstuck-row-0143 phase 1: Multiplayer > Your game > Unstuck and "/unstuck". Our Link is put at the nearest
+// entrance of his scene (in a running boss fight: at his arrival spot of the boss room) by the place move
+// (CoopBoss::MoveLink, as the entrance respawn): no load, never past a boss door, never out of a fight or a round.
+// PlanUnstuck decides it from what the hook reads (pure, tested in tests/lichii/teleport_test.cpp).
+enum class UnstuckNo : std::uint8_t {
+    loading,      // 1: no scene or place, a load runs or is reserved
+    event,        // 2: an event has control
+    round,        // 3: a Heroes vs Villains round runs, or we are a Villain spirit
+    pvp_hit,      // 3: PvP on, our Link was hit by a player less than kUnstuckPvpUs ago
+    down,         // 4: downed (Crawl, PreDie, getting up, or the down-but-not-out view)
+    carried,      // 5: another player holds our Link
+    carrying,     // 5: our Link holds another player
+    cooldown,     // 6: kUnstuckCooldownUs after the last move carried out
+    not_ground,   // 7: the main verb is not a ground verb (MovableVerb)
+    boss_fight,   // 8c: our boss fight runs and no room of it is known here
+    no_entrance,  // 8d: no start point known for this scene
+};
+inline constexpr std::uint64_t kUnstuckCooldownUs = 30'000'000;
+inline constexpr std::uint64_t kUnstuckPvpUs = 15'000'000;  // on the server's clock (CoopPvp::LastHurt)
+
+struct UnstuckIn {
+    Local local;               // scene, place, event, fighting (our boss fight), reserved / loading scene
+    std::uint8_t self = 0;     // our player number (the arrival spot; 0: not known, the room's own arrival)
+    bool hv_round = false;     // CoopHvSideGame::RoundRunning
+    bool hv_spirit = false;    // CoopHvSpiritGame::Active
+    bool pvp_on = false;       // CoopPvp::SwitchOn
+    std::uint64_t pvp_hurt_server_us = 0;  // CoopPvp::LastHurt (0: never)
+    std::uint64_t server_now_us = 0;       // the session's server clock (0: not known)
+    std::optional<std::int32_t> main_verb;  // CoopPuppet::OurLinkMainVerb (nothing: not read)
+    bool down_view = false;    // CoopDbno::Shown
+    bool carried = false;      // CoopLiftPlayerGame::Carried
+    bool carrying = false;     // CoopLiftPlayerGame::Lifting
+    std::uint64_t now_us = 0;
+    std::uint64_t last_move_us = 0;  // the last Unstuck move carried out (0: none)
+    const CoopBoss::Room* fight_room = nullptr;  // a fight (intro or fight phase) in our scene (Director::FightRoomIn)
+    std::optional<bool> boss_made;   // our game has made that room's boss (CoopObjects::LastBossAlive of AppearBodies)
+};
+
+struct UnstuckPlan {
+    enum class Kind : std::uint8_t { fight_arrival, entrance };
+    Kind kind = Kind::entrance;
+    Vec place;
+    std::string scene;
+    std::string start;       // entrance: the start point's name; fight_arrival: ""
+    bool walk_in = false;    // 8b: a fight runs here but our game has not made its boss: walk in through the door
+};
+
+// First match wins: 1 loading, 2 event, 3 round / PvP hit, 4 down, 5 carried / carrying, 6 cooldown, 7 not on the
+// ground, 8 the target (a: the fight's arrival spot, b: the nearest start outside the room, c: refused, d: the nearest
+// start point; Spirit Temple and Ice Cavern only their front door).
+std::variant<UnstuckPlan, UnstuckNo> PlanUnstuck(const UnstuckIn& in);
+// The chat line of a refusal ("unstuck: ..."); the input gives the cooldown's seconds left.
+std::string UnstuckLine(UnstuckNo no, const UnstuckIn& in);
+// The chat line of a plan carried out.
+std::string UnstuckDoneLine(const UnstuckPlan& plan);
+
+// The press, kept until the game's menu closes (the move is asked on the first free frame), at most kWaitUs.
+class UnstuckWant {
+public:
+    static constexpr std::uint64_t kWaitUs = 10'000'000;
+    enum class Step : std::uint8_t {
+        none,          // nothing pressed
+        wait,          // pressed: a menu in front, or our form still ending
+        end_form,      // our enemy form is on: end it first (once), then wait for it to be gone
+        go,            // plan again and move now (the want is spent)
+        dropped_menu,  // kWaitUs passed under a menu
+        dropped_form,  // kWaitUs passed and the form never ended
+        dropped_scene, // the scene changed or a load ran
+    };
+    void Press(std::uint64_t now_us, const std::optional<std::string>& scene);
+    void Drop() { pending_ = false; }
+    bool Pending() const { return pending_; }
+    Step Tick(bool menu, bool formed, bool loading, const std::optional<std::string>& scene, std::uint64_t now_us);
+
+private:
+    bool pending_ = false;
+    bool form_ended_ = false;
+    std::uint64_t pressed_us_ = 0;
+    std::optional<std::string> scene_;
+};
+
+// Our Link's void-outs (the game's PreAbyss, verb 156): rising edges counted per scene over kWindowUs. Phase 1 only
+// logs the count (design N2); a scene change empties it.
+class FallLoop {
+public:
+    static constexpr std::int32_t kPreAbyss = 156;
+    static constexpr int kFalls = 3;
+    static constexpr std::uint64_t kWindowUs = 30'000'000;
+    // A rising edge of PreAbyss this frame: the falls in the window, this one included; nothing otherwise.
+    std::optional<int> Add(std::optional<std::int32_t> main_verb, const std::optional<std::string>& scene,
+                           std::uint64_t now_us);
+    bool Due() const { return static_cast<int>(times_.size()) >= kFalls; }
+    void Clear() { times_.clear(); }
+
+private:
+    bool in_fall_ = false;
+    std::string scene_;
+    std::vector<std::uint64_t> times_;
 };
 
 } // namespace CoopTeleport

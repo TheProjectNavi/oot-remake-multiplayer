@@ -655,6 +655,27 @@ keyboard of its own. These layouts of `Common` can frame one (pane names, kind 1
 - `f_802ecf60`: on, it stops `CurrentOut` (`f_802f0fe0`) and plays `CurrentIn` (`f_802eda70(anim, 0, 1.0)`, or
   `f_802f0f00` when instant); off, the reverse; nothing when the animation is already at its end. (checked)
 
+### The Key Items open performance (an event's - menu)
+
+- The Kokiri Emerald's event (`Dm_Kokiri_0130`, flow node `EventOpenPerformanceImportantMenu`) sets the GameData Bool
+  `UI_IsImportantMenuOpenPerformance` (0xbb7b4967) and opens the - menu on Key Items itself (`Sequence/Event.module`,
+  `SeqOneShotSetCurrentMinusMenuCategory`). The strip keeps the flag at `+0x35d` from its opening (`f_80a88a40`),
+  and `!UI_IsOpenChallengeMenuOnce` at `+0x35e` (Threads of Time's own). (checked, main 1.1.1)
+- The performance's step is the menu manager's pouch object (`+0x4e8`) `+0x314`: the stone flies onto the page and
+  step 2 is set once it arrives (`f_8289f820`); at step 3 the strip's slot 96 (`f_83406560`) plays its animation
+  `+0x2f0`, names tab object 0 Key Items (`f_80a8ab50(tab, 6, 1)`, `+0x35f` set) and sets 4 at its last frame; Key
+  Items' screen (`f_833fdaa0`, from step 5) waits its own animation, shows `Pa_ABtn_00` and sets 6. (checked)
+- `SeqQueryIsClosableMinusMenuByBbutton` (`f_8331b980`) on Key Items with the flag set: closable only when that step
+  is 6 (else: when no item detail is open). `ImportantMenu.module` in the performance takes only that query's B or A,
+  and its close goes back to the event (`TransitionCommand=Event`). So a step that never moves keeps the menu up for
+  good: the Discord report on 0.14.0 co-op (fix-emerald-menu-stuck-0141; the strip still read Characters, ???, ???:
+  the reveal at step 3 never ran). Threads of Time's (category 1) is `[manager + 0x4f8] + 0x10 == 0`. (checked)
+- Co-op: "World runs in menus" keeps the game's pause under the + / - menu while an event opened it
+  (`CoopPauseWorld::EventMenuNow`; only `kMenu`: the free ocarina's notes run under an event of their own and still
+  let their holds go), and the pause tab logs each step and, after 10 s on one step below 6 with B or A pressed while
+  an event runs, sets 6 (`PerformanceNext`; the event test keeps a `+0x35d` left over from an earlier opening from
+  ever acting under a player's own - menu).
+
 ### The Map page
 
 - An area's map shows only once `IsVisitLocation.<location>` is 1, else "Unavailable right now." (`MapMenu_00`
@@ -748,6 +769,11 @@ keyboard of its own. These layouts of `Common` can frame one (pane names, kind 1
   has no animations. A part whose root pane is only shown stays closed and is not seen (row 300, 0.12.0). The step
   also shows the screen's own root pane (`f_80229650(layout+0x40)`, layout at `screen+0x28`) only while one of its
   NPC balloons is in front of the camera, and leaves it as it was with none. (checked: disassembly of `f_8022b900`)
+- Our name tags take parts from 15 down (`hookshot/src/coop_native_tags.h` `PlanParts`, at most 15: part 0 stays the
+  game's). The code mods' labels (mod API version 5, [mods.md](mods.md) "Text over the world") share the same parts
+  through the same one `Balloons::Step`: after the tags, on the parts left, at most 8, the nearest first, with the
+  tags' own checks (off the picture, a co-op HUD panel) and the tags' own take, name, open, close and give-back. 15
+  tags in view leave no part for a label. (ours)
 - Still to find: the part's own fields (entries `0x88` apart from `+0xc60` / `+0xe60`, an actor handle at `+0x10` /
   `+0x18`), or the request path of the AI node `OneShotRequestBalloonMessage` (`0x84a45f98`, checked). (notes)
 

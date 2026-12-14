@@ -1835,3 +1835,106 @@ TEST_CASE("relay: two hosts on one address, each listing with proof and tag ever
 }
 
 }  // namespace room_tag_tests
+
+// fix-net-silent-drops-0143: a host with max_flows_per_session guest flows takes no new one: counted apart from
+// "without a code", said once until a new flow comes in, and a lookup hears kFull instead of a later time-out.
+TEST_CASE("relay: a host with the most guest flows takes no new one, says so once, a lookup hears kFull (fix-net-silent-drops-0143)") {
+  std::vector<std::string> said;
+  std::uint64_t next_random = 1;
+  RelayConfig c;
+  c.max_flows_per_session = 1;
+  c.log = [&](const std::string& text) { said.push_back(text); };
+  c.random = [&] { return next_random++ * 0x9E3779B97F4A7C15ull; };
+  Relay relay(c);
+  auto out = relay.received(kHost, encode(register_message(77)), 0);
+  REQUIRE(out.size() == 1);
+  const std::string code = decoded(out[0]).code;
+  out = relay.received(kGuest, encode(lookup_message(code)), 5);
+  REQUIRE(out.size() == 1);
+  CHECK(static_cast<LookupResult>(decoded(out[0]).status) == LookupResult::kOk);
+
+  const std::vector<std::uint8_t> enet_datagram = {0x80, 0x00, 0x12, 0x34, 0x56};
+  CHECK(relay.received(kGuest, enet_datagram, 10).size() == 1);
+  const Endpoint other_port{kGuest.host, 50001};
+  CHECK(relay.received(other_port, enet_datagram, 20).empty());
+  CHECK(relay.received(other_port, enet_datagram, 30).empty());
+  CHECK(relay.stats().flows_full == 2);
+  CHECK(relay.stats().not_let_in == 0);
+  const auto full_lines = std::count_if(said.begin(), said.end(), [](const std::string& s) {
+    return s.find("guest flows already (the most it takes)") != std::string::npos && s.find("is not let in") != std::string::npos;
+  });
+  CHECK(full_lines == 1);
+
+  out = relay.received(Endpoint{0x0300000Au, 50000}, encode(lookup_message(code)), 40);
+  REQUIRE(out.size() == 1);
+  CHECK(static_cast<LookupResult>(decoded(out[0]).status) == LookupResult::kFull);
+  CHECK(relay.stats().lookups_full == 1);
+}
+
+// fix-net-silent-drops-0143: a host link with max_flows guests ignored a new guest's datagrams without a word; the
+// host now hears it once while the link stays full, and the stop's totals count them.
+TEST_CASE("relay loopback: a host link full of guests says so once and counts the rest (fix-net-silent-drops-0143)") {
+  EnetLife enet;
+  ServerOptions options;
+  options.port = 0;
+  options.bind = 0x7F000001u;  // (127.0.0.1 only)
+  options.session.join_password = "relay-pass";
+  EnetServer server(options);
+  REQUIRE(server.start());
+  RelayServer relay_server(0, 0x7F000001u, RelayConfig{});  // (127.0.0.1 only)
+  REQUIRE(relay_server.start());
+  const std::uint16_t relay_port = relay_server.port();
+
+  std::vector<std::string> said;
+  RelayLinkConfig link_config;
+  link_config.relay_host = "127.0.0.1";
+  link_config.relay_port = relay_port;
+  link_config.bind = 0x7F000001u;  // (127.0.0.1 only)
+  link_config.server_port = server.port();
+  link_config.max_flows = 1;
+  link_config.log = [&](const std::string& text) { said.push_back(text); };
+  RelayLink link(link_config);
+  std::string why;
+  REQUIRE(link.start(why));
+
+  Guest first;
+  Guest second;
+  auto pump = [&] {
+    server.service(0);
+    link.service();
+    relay_server.service(1);
+    link.service();
+    first.pump();
+    second.pump();
+  };
+  auto pump_until = [&](const std::function<bool()>& done) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (std::chrono::steady_clock::now() < deadline) {
+      pump();
+      if (done()) return true;
+    }
+    return false;
+  };
+  REQUIRE(pump_until([&] { return !link.code().empty(); }));
+  ENetSocket lookup_socket = enet_socket_create(ENET_SOCKET_TYPE_DATAGRAM);
+  REQUIRE(lookup_socket != ENET_SOCKET_NULL);
+  REQUIRE(bind_socket(lookup_socket, 0x7F000001u, 0) == 0);  // (127.0.0.1 only)
+  enet_socket_set_option(lookup_socket, ENET_SOCKOPT_NONBLOCK, 1);
+  CHECK(socket_lookup(lookup_socket, relay_port, link.code(), pump) == LookupResult::kOk);
+  enet_socket_destroy(lookup_socket);
+
+  first.connect(relay_port);
+  REQUIRE(pump_until([&] { return first.connected; }));
+  CHECK(link.flows() == 1);
+  CHECK(link.flows_refused() == 0);
+  second.connect(relay_port);
+  // ENet sends its connect again: each one is not taken, the line is said once.
+  REQUIRE(pump_until([&] { return link.flows_refused() >= 2; }));
+  CHECK_FALSE(second.connected);
+  CHECK(link.flows() == 1);
+  const auto full_lines = std::count_if(said.begin(), said.end(), [](const std::string& s) {
+    return s.find("the relay link is full: 1 guests") != std::string::npos;
+  });
+  CHECK(full_lines == 1);
+  link.stop();
+}

@@ -56,6 +56,16 @@ def files_under(root):
     return out
 
 
+def game_files(game_romfs):
+    """The game's files: a RomFS folder the kit took only part of out of the game file lists them all (nup.GAME_FILES);
+    else the folder's own files."""
+    listed = os.path.join(game_romfs, ".coop-game-files.txt")
+    if os.path.isfile(listed):
+        with open(listed, encoding="utf-8") as f:
+            return {l.rstrip("\r\n") for l in f if l.strip()}
+    return files_under(game_romfs)
+
+
 def plan(released, kept, game, names_of, game_names_of=lambda p: set(), guarded=None):
     """(left_out: kept paths to leave out, missing: {left-out path: the missing paths it names}).
 
@@ -187,7 +197,7 @@ def cmd_check(mod, game_romfs, name, say=print, guarded=None):
     with open(lst, encoding="utf-8") as f:
         released = {l.strip() for l in f if l.strip()}
     kept = files_under(mod_romfs)
-    game = files_under(game_romfs)
+    game = game_files(game_romfs)
     if not game:
         say(f"part check: the game's RomFS {game_romfs} has no files")
         return 2

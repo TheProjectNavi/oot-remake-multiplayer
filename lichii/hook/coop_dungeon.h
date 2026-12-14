@@ -49,7 +49,7 @@ std::span<const Flag> LiveFlags();
 // name), so it is listed here by hash (tools/puppet_pack/autogen_flags.py).
 struct AutogenFlag {
     std::uint32_t hash;
-    const char* dungeon;
+    const char* scene;  // a dungeon, or the overworld's GerudoFortress (flag-census phase 2)
     const char* what;
 };
 

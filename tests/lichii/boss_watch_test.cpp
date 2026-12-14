@@ -222,6 +222,18 @@ TEST_CASE("boss watch: a dead copy first seen gets no tally, and a scene change 
     CHECK(w.Watched() == 0);
 }
 
+TEST_CASE("boss watch: a step earlier than the last counts no drift and no wrapped length") {
+    Watch w;
+    Run(w, kStart, kWatching, Same());
+    Read off = Same();
+    off.anim_ours = std::string("Wait");
+    CHECK(w.Step(kWatching, false, std::vector<Read>{off}).empty());  // the difference begins
+    CHECK(w.Step(kWatching - kStepUs, false, std::vector<Read>{off}).empty());
+    const auto lines = w.Step(kWatching - kStepUs, false, {});
+    REQUIRE(lines.size() == 1);
+    CHECK(lines[0] == "boss watch: Enemy_DungeonBoss_Gohma end left: drifts anim=0 verb=0 life=0 parts=0 worst=none 0 ms");
+}
+
 TEST_CASE("boss watch: Forget drops every tally without a line") {
     Watch w;
     Run(w, kStart, kStart + kStepUs, Same());
@@ -287,5 +299,196 @@ TEST_CASE("bsc-scenes-ledger: the end line says our intro, outro and beaten, a d
         REQUIRE(left.size() == 1);
         CHECK(Count(left, "end left:") == 1);
         CHECK(Count(left, "intro=yes outro=no beaten=no") == 1);
+    }
+}
+
+// ---- design-boss-target-steer-0142 phase 0: the boss aim watch ----
+
+namespace {
+
+using CoopBossWatch::AimBody;
+using CoopBossWatch::AimContact;
+using CoopBossWatch::AimRead;
+using CoopBossWatch::AimWatch;
+using CoopBossWatch::AimWho;
+
+constexpr std::uint64_t kBoss = 0x5000;
+constexpr std::uint64_t kLink = 0x6000;
+constexpr std::uint64_t kCopy2 = 0x7000;    // player 2's real-Player copy
+constexpr std::uint64_t kPuppet3 = 0x8000;  // player 3's pack puppet
+
+const std::vector<AimBody> kBodies{{kCopy2, 0xa2, 2, true}, {kPuppet3, 0xa3, 3, false}};
+
+AimRead Slot(std::uint64_t target, float since_set) {
+    AimRead r;
+    r.key = kBoss;
+    r.actor = "Enemy_DungeonBoss_Gohma";
+    r.kind = 2;
+    r.target = target;
+    r.since_set = since_set;
+    r.who = CoopBossWatch::Classify(target, kLink, kBodies, &r.player);
+    return r;
+}
+
+bool Has(const std::vector<std::string>& lines, const std::string& part) {
+    for (const auto& l : lines) {
+        if (l.find(part) != std::string::npos) return true;
+    }
+    return false;
+}
+
+}  // namespace
+
+TEST_CASE("boss aim: slot 0's actor is classified as ours, a real-Player copy, a puppet, other or none") {
+    std::uint8_t p = 9;
+    CHECK(CoopBossWatch::Classify(0, kLink, kBodies, &p) == AimWho::none);
+    CHECK(p == 0);
+    CHECK(CoopBossWatch::Classify(kLink, kLink, kBodies, &p) == AimWho::ours);
+    CHECK(CoopBossWatch::Classify(kCopy2, kLink, kBodies, &p) == AimWho::copy);
+    CHECK(p == 2);
+    CHECK(CoopBossWatch::Classify(kPuppet3, kLink, kBodies, &p) == AimWho::puppet);
+    CHECK(p == 3);
+    CHECK(CoopBossWatch::Classify(0x9999, kLink, kBodies, &p) == AimWho::other);
+    CHECK(CoopBossWatch::Classify(kLink, 0, kBodies, &p) == AimWho::other);  // our Link not known
+}
+
+TEST_CASE("boss aim: one line a second with the changes and re-sets of that second, an end line when it leaves") {
+    AimWatch w;
+    std::vector<std::string> all;
+    const auto step = [&](std::uint64_t t, const AimRead& r) {
+        const std::vector<AimRead> reads{r};
+        for (auto& l : w.Step(t, reads, {})) all.push_back(l);
+    };
+    // 0.0-0.5 s: our Link, set once at the start and the timer running on
+    for (int i = 0; i < 30; ++i) step(i * 16'667ull, Slot(kLink, 10.0f + i));
+    CHECK(all.empty());
+    // 0.5 s: the AI turns to player 2's copy (a change and a set), 0.75 s: set again on the same copy (a set)
+    for (int i = 30; i < 45; ++i) step(i * 16'667ull, Slot(kCopy2, float(i - 30)));
+    for (int i = 45; i < 61; ++i) step(i * 16'667ull, Slot(kCopy2, float(i - 45)));
+    REQUIRE(all.size() == 1);
+    CHECK(Has(all, "boss aim: Enemy_DungeonBoss_Gohma slot0=copy P2 (0x7000) kind=2"));
+    CHECK(Has(all, "last 1 s: changes=1 sets=2 hits=0"));
+    // leaves our owned list: the end line, with the frames by who
+    all.clear();
+    for (auto& l : w.Step(2'000'000, {}, {})) all.push_back(l);
+    REQUIRE(all.size() == 1);
+    CHECK(Has(all, "boss aim: Enemy_DungeonBoss_Gohma end:"));
+    CHECK(Has(all, "ours=30 copy=31"));
+    CHECK(Has(all, "actor changes=1 sets=2"));
+    CHECK(w.Watched() == 0);
+}
+
+TEST_CASE("boss aim: a boss's hits on other players' bodies are said and summed per player (N2)") {
+    AimWatch w;
+    const std::vector<AimRead> reads{Slot(kCopy2, 1.0f)};
+    w.Step(0, reads, {});
+    const std::vector<AimContact> hits{{kBoss, 2, true, 4}, {kBoss, 3, false, 0}, {0x1234, 2, true, 4}};
+    const auto lines = w.Step(16'667, reads, hits);
+    CHECK(Has(lines, "hit P2's real-Player copy (sum 4; 1 hits so far) (N2)"));
+    CHECK(Has(lines, "hit P3's pack puppet (sum 0; 2 hits so far) (N2)"));
+    CHECK(lines.size() == 2);  // the hit of an actor that is no watched boss is not ours to say
+    const auto end = w.Step(100'000, {}, {});
+    REQUIRE(end.size() == 1);
+    CHECK(Has(end, "hits on real-Player copies P2:1, on puppets P3:1"));
+}
+
+TEST_CASE("boss aim: the Life step's table holds only published bodies, only with a boss, notes a hit once") {
+    CoopBossWatch::AimContacts c;
+    CHECK_FALSE(c.Holds(0xa2));  // nothing published (solo)
+    const std::vector<std::uint64_t> bosses{kBoss};
+    c.Publish(kBodies, {});
+    CHECK_FALSE(c.Holds(0xa2));  // bodies but no boss of ours
+    c.Publish(kBodies, bosses);
+    CHECK(c.Holds(0xa2));
+    CHECK(c.Holds(0xa3));
+    CHECK_FALSE(c.Holds(0xa4));
+    c.Note(0xa2, 11, kBoss, 4);
+    c.Note(0xa2, 11, kBoss, 4);    // the same record again: once
+    c.Note(0xa2, 12, 0x9999, 4);   // not a boss of ours
+    c.Note(0xa3, 13, kBoss, 0);
+    const auto got = c.Take();
+    REQUIRE(got.size() == 2);
+    CHECK(got[0].player == 2);
+    CHECK(got[0].real);
+    CHECK(got[0].sum == 4);
+    CHECK(got[1].player == 3);
+    CHECK_FALSE(got[1].real);
+    CHECK(c.Take().empty());
+    c.Publish({}, {});
+    CHECK_FALSE(c.Holds(0xa2));
+}
+
+// design-boss-event-flag-0142 phase 0: the "boss ask:" lines (coop_boss_watch.h Asks).
+TEST_CASE("boss ask: a rise with its requests, one line") {
+    using CoopBossWatch::Asks;
+    using CoopBossWatch::kAskWindowUs;
+    constexpr std::uint64_t kT = 50'000'000;
+    const auto has = [](const std::string& s, const char* part) { return s.find(part) != std::string::npos; };
+    SUBCASE("setting names: a path and a bare name give the same scene") {
+        CHECK(CoopBossWatch::SettingOf("Work/Event/EventSetting/InsideTheDekuTree_BossDie.engine__event__"
+                                       "EventSettingParam.gyml") == "InsideTheDekuTree_BossDie");
+        CHECK(CoopBossWatch::SettingOf("InsideTheDekuTree_BossDie") == "InsideTheDekuTree_BossDie");
+        const auto die = CoopBossWatch::SceneOf("Enemy_DungeonBoss_Gohma", "InsideTheDekuTree_BossDie");
+        REQUIRE(die.has_value());
+        CHECK(die->key == "Die");
+        const auto appear = CoopBossWatch::SceneOf("Enemy_DungeonBoss_Gohma", "InsideTheDekuTree_BossAppear");
+        REQUIRE(appear.has_value());
+        CHECK(appear->key == "Appear");
+        CHECK_FALSE(CoopBossWatch::SceneOf("Enemy_DungeonBoss_Morpha", "InsideTheDekuTree_BossDie").has_value());
+        // a mini-boss's numbered actors share the table's prefix
+        CHECK(CoopBossWatch::SceneOf("Enemy_MiddleBoss_GerudoThief_03", "GerudoFortress_MiddleBossDefeat_03"));
+        // a longer name is another boss: Ganondorf never pairs with Ganon's scenes
+        CHECK_FALSE(CoopBossWatch::SceneOf("Enemy_DungeonBoss_Ganondorf", "InsideGanonCastle_Dungeon_BossDie_2"));
+        CHECK(CoopBossWatch::SceneOf("Enemy_DungeonBoss_Ganondorf", "InsideGanonCastle_Dungeon_BossDie_1"));
+    }
+    SUBCASE("refused twice, then taken: asked 3x, the line at the take") {
+        Asks a;
+        a.Rise(kT, 0x10, "Enemy_DungeonBoss_Gohma", true, 2);
+        a.Request(kT, "OpenDoor", true);  // another event: counted, not paired
+        a.Request(kT + 16'000, "InsideTheDekuTree_BossDie", false);
+        a.Request(kT + 32'000, "InsideTheDekuTree_BossDie", false);
+        CHECK(a.Step(kT + 40'000).empty());
+        a.Request(kT + 48'000, "InsideTheDekuTree_BossDie", true);
+        a.Fall(kT + 64'000, 0x10);
+        const auto lines = a.Step(kT + 64'000);
+        REQUIRE(lines.size() == 1);
+        CHECK(has(lines[0], "boss ask: Enemy_DungeonBoss_Gohma IsRequestEvent 0->1 copy p2:"));
+        CHECK(has(lines[0], "wrap saw 'InsideTheDekuTree_BossDie' (Die) asked 3x, refused 2x, taken after 48 ms"));
+        CHECK(has(lines[0], "flag up until taken"));
+        CHECK(has(lines[0], "other requests 1 (first 'OpenDoor')"));
+        CHECK(a.Pending() == 0);
+    }
+    SUBCASE("no request of its scenes: the line after the window, flag still up") {
+        Asks a;
+        a.Rise(kT, 0x20, "Enemy_DungeonBoss_Morpha", false, 1);
+        CHECK(a.Step(kT + kAskWindowUs - 1).empty());
+        const auto lines = a.Step(kT + kAskWindowUs);
+        REQUIRE(lines.size() == 1);
+        CHECK(has(lines[0], "owner p1: the wrap saw no request of its scenes in 10 s"));
+        CHECK(has(lines[0], "flag still up"));
+    }
+    SUBCASE("the flag falls before a take, a new rise is the same ask") {
+        Asks a;
+        a.Rise(kT, 0x30, "Enemy_DungeonBoss_Twinrova", false, 1);
+        a.Request(kT + 1000, "SageOfSpirit_BossEnd", false);
+        a.Fall(kT + 2000, 0x30);
+        a.Rise(kT + 3000, 0x30, "Enemy_DungeonBoss_Twinrova", false, 1);
+        a.Fall(kT + 4000, 0x30);
+        CHECK(a.Pending() == 1);
+        const auto lines = a.Step(kT + kAskWindowUs);
+        REQUIRE(lines.size() == 1);
+        CHECK(has(lines[0], "asked 1x, refused 1x, not taken"));
+        CHECK(has(lines[0], "flag fell after 4 ms"));
+        CHECK(has(lines[0], "rises 2"));
+    }
+    SUBCASE("a request before the rise is not its, Forget drops all") {
+        Asks a;
+        a.Request(kT, "SageOfSpirit_BossEnd", true);
+        a.Rise(kT + 1000, 0x30, "Enemy_DungeonBoss_Twinrova", false, 1);
+        a.Request(kT, "SageOfSpirit_BossEnd", true);  // (stamped before the rise)
+        CHECK(a.Step(kT + 2000).empty());
+        a.Forget();
+        CHECK(a.Pending() == 0);
+        CHECK(a.Step(kT + kAskWindowUs * 2).empty());
     }
 }

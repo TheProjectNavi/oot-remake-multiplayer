@@ -117,6 +117,7 @@ struct Options {
     bool gold_own = false;         // gold_skulltulas = own (the host's: Gold Skulltulas not shared; no line: shared)
     bool race = false;             // race = on (the host's race mode, coop_race_mode.h; no line: off)
     bool floor_switches = true;    // floor_switches = off (the host's: coop_switch_stand_mode.h; no line: on)
+    bool pickups_shared = false;   // pickups = shared (the host's item pickup rule: coop_pickup_share.h; no line: not)
     bool pause_world = true;       // pause_world = off (the host's: coop_pause_world_mode.h; no line: on)
     coop::protocol::HvSettings hv;   // heroes_villains, hv_* (the host's Heroes vs Villains: coop_hv_mode.h; no line:
                                      // the default)
@@ -216,6 +217,10 @@ bool AddressOk(std::string_view typed);
 // (RoomNameOk, 3 to 24). Such a name is a PC on the home network ("mypc") or a room on the relay ("forest-gang"):
 // Join tries it as a PC first, then as a room (CoopPause's Join). Nothing for any other line.
 std::optional<std::string> BareJoinName(std::string_view join_line);
+// Whether a join's address ("host[:port]", ReadJoin's JoinAddress server) has a name in it that the OS must look up
+// (blocks, ~2.7 s for a name no PC has: CoopPause's Join does it off the game's threads). Not for an IPv4 address,
+// a relay line ('@': the relay's own thread looks it up) or an empty host.
+bool NeedsNameLookup(std::string_view server);
 // That line through the relay: "<name>@<relay>[ <password>]".
 std::string RoomJoinLine(std::string_view join_line, std::string_view relay);
 // The line a host gives its friends for its relay room or join code ("<room or code>@<relay>", hos_coop_host.h's
@@ -229,6 +234,10 @@ std::string RelayShareLine(std::string_view relay_line, std::string_view passwor
 // (RelayShareLine); shown (the Host page's Code row) it is bare: the password is shown only when the player asks.
 std::string HostShareText(std::string_view relay_room, std::string_view relay_code, std::string_view invite,
                           std::string_view password, bool copied);
+// What HostShareText's line is, for the note after a copy: "room name", "join code" or "invite code". Every Copy row
+// of the host's code takes its text from HostShareText and its words from here, so the clipboard always holds the
+// code the row shows (fix-copy-code-wrong-0143: one row showed the relay's code and copied the invite code).
+const char* HostShareWords(std::string_view relay_room, std::string_view relay_code);
 // A Join line that names a relay room or join code ("<room or code>@<relay>") but no join password after it: the line
 // an older host copied. Join cannot use it alone; the guest types the host's password.
 bool RelayLineWithoutPassword(std::string_view join_line);

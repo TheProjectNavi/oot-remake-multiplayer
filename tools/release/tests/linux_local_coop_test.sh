@@ -20,6 +20,8 @@ trap '[ -n "${KEEP_TMP-}" ] || rm -rf "$tmp"' EXIT
 
 # A kit's data folder and Squadala's home as longshot-install.sh leaves them, and the fake program.
 export KIT=$tmp/kit SQUADALA_HOME=$tmp/sq
+export KIT_MEMINFO=$tmp/meminfo   # (plenty: a CI runner short of memory must not fill the problem line)
+printf 'MemAvailable: 104857600 kB\nSwapFree: 0 kB\n' >"$KIT_MEMINFO"
 mkdir -p "$KIT/data/logs" "$SQUADALA_HOME/profile/mods/coop-puppet/sub" "$SQUADALA_HOME/profile/settings" \
     "$SQUADALA_HOME/longshot-4.0.0" "$tmp/game" "$tmp/fake"
 # A copy of bash, not of sleep: uutils coreutils (Ubuntu 25.10+, the ubuntu-26.04 runner) is one multi-call program that
@@ -420,6 +422,15 @@ check 'add: phase 2 placement for the new seat (quarters, placed with SDL_VIDEOD
 add FAKE_DIE=profileB KIT_LOCAL_WAIT=3 -- --players 2
 check 'add: a game 2 that closes at its start: failed=2, its log named in problem=' bash -c '
     grep -qx "started=" "$1/res" && grep -qx "failed=2" "$1/res" && grep -q "^problem=Game 2 closed at its start. Its log: .*game-output-player2.log" "$1/res"' _ "$tmp"
+printf 'MemAvailable: 8388608 kB\nSwapFree: 1048576 kB\n' >"$tmp/meminfo-short"
+add KIT_MEMINFO="$tmp/meminfo-short" -- --players 2
+check 'add: too little free memory for the one new game: it still starts, the line is the problem line' bash -c '
+    grep -qx "started=2" "$1/res" && grep -q "^problem=Not enough free memory for 1 game (about 10 GB needed, 9 GB free: RAM + swap)" "$1/res"' _ "$tmp"
+mem() { KIT_MEMINFO=$1 bash -c '. "$1/scripts/lib.sh"; kit_memory_warn "$2"' _ "$src" "$2" 2>&1; }
+check 'memory: enough for 1 game (MemAvailable + SwapFree), nothing said' test -z "$(printf 'MemAvailable: 9437184 kB\nSwapFree: 1048576 kB\n' >"$tmp/mi"; mem "$tmp/mi" 1)"
+check 'memory: short for 4 games, one line' test "$(mem "$tmp/meminfo-short" 4)" = 'Note: Not enough free memory for 4 games (about 40 GB needed, 9 GB free: RAM + swap). The game may close: close other programs, or make the swap file larger.'
+check 'memory: a restart from the game says nothing' test -z "$(SQUADALA_RESTART=1 mem "$tmp/meminfo-short" 4)"
+check 'memory: no meminfo, nothing said and no error' test -z "$(mem "$tmp/none" 4)"
 add XDG_CURRENT_DESKTOP=gamescope -- --players 3
 check 'add: Steam Deck Game Mode: nothing started, the Desktop Mode line as the problem' bash -c '
     [ ! -e "$2/profileB.args" ] && grep -qx "failed=2,3" "$1/res" && grep -q "^problem=Local co-op on one Steam Deck needs Desktop Mode" "$1/res"' _ "$tmp" "$FAKE_DIR"

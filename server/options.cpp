@@ -98,6 +98,22 @@ std::optional<CommandLine> parse_command_line(const std::vector<std::string>& ar
         return std::nullopt;
       }
       (arg == "--test-delay-ms" ? line.test_delay.round_trip_ms : line.test_delay.jitter_ms) = ms;
+    } else if (arg == "--test-loss-pct") {
+      // TEST ONLY (test_delay.hpp), as --test-delay-ms.
+      std::uint32_t pct = 0;
+      if (!has_value || !parse_number(args[++i], pct) || pct > 100) {
+        error = "--test-loss-pct needs a percent from 0 to 100";
+        return std::nullopt;
+      }
+      line.test_delay.loss_pct = pct;
+    } else if (arg == "--test-rate-kbps") {
+      // TEST ONLY (test_delay.hpp), as --test-delay-ms.
+      std::uint32_t kbps = 0;
+      if (!has_value || !parse_number(args[++i], kbps) || kbps > 1'000'000) {
+        error = "--test-rate-kbps needs a number of kbit/s up to 1000000";
+        return std::nullopt;
+      }
+      line.test_delay.rate_kbps = kbps;
     } else if (arg == "--owner-hold-ms") {
       std::uint32_t ms = 0;
       if (!has_value || !parse_number(args[++i], ms)) {
@@ -350,7 +366,7 @@ std::optional<CommandLine> parse_command_line(const std::vector<std::string>& ar
     return std::nullopt;
   }
   if (line.test_delay.on() && (line.relay || !line.join.empty())) {
-    error = "--test-delay-ms / --test-jitter-ms are for a game server, not --relay or --join";
+    error = "--test-delay-ms / --test-jitter-ms / --test-loss-pct / --test-rate-kbps are for a game server, not --relay or --join";
     return std::nullopt;
   }
   if (line.relay && !line.port_given) line.port = 27530;
@@ -441,7 +457,10 @@ const char* usage() {
          "                   join without the join password\n"
          "  --test-delay-ms N --test-jitter-ms J  TESTS ONLY (needs OOT_COOP_TEST=1):\n"
          "                   hold every packet N/2 ms each way, +- up to J ms,\n"
-         "                   in order (a bad connection for Longshot autotests)\n";
+         "                   in order (a bad connection for Longshot autotests)\n"
+         "  --test-loss-pct P --test-rate-kbps K  TESTS ONLY (needs OOT_COOP_TEST=1):\n"
+         "                   lose P% of the unreliable packets each way; each\n"
+         "                   player's line K kbit/s each way, in order\n";
 }
 
 }  // namespace coop::server

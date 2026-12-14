@@ -55,6 +55,15 @@ inline bool NeedsCarry(const Place& enemy, const Place& form) {
     return d2 > kCarryM * kCarryM;
 }
 
+// The hidden enemy is held this far above the form while the form is on: on the form's own place, the form's attack
+// sensors struck it, and that hit ended the form's attack (a charge stopped in AttackHit and never reached anyone).
+// Its copies on the other games follow it up there. At the end it is put back on the form's place.
+inline constexpr float kHeldAboveM = 10.0f;
+
+inline Place HeldPlace(const Place& form) {
+    return {form[0], form[1] + kHeldAboveM, form[2]};
+}
+
 // A possession ends because the place changes: a new scene, an event, or in a dungeon another room (a door, a shutter,
 // a crawl: the room's actors unload). Distance alone never ends it.
 constexpr bool PlaceEnds(bool new_scene, bool event, bool dungeon, bool new_room) {

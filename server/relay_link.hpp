@@ -159,6 +159,8 @@ class RelayLink {
   // The room name while the relay holds it for this host; empty before that.
   const std::string& room() const { return room_; }
   std::size_t flows() const { return flows_.size(); }
+  // Datagrams of new guests not taken because max_flows guests were in (fix-net-silent-drops-0143).
+  std::uint64_t flows_refused() const { return flows_refused_; }
 
  private:
   struct Flow {
@@ -181,6 +183,8 @@ class RelayLink {
   std::string room_;
   bool registered_ = false;
   bool refused_hard_ = false;
+  std::uint64_t flows_refused_ = 0;
+  bool said_full_ = false;  // "the relay link is full" said, until a guest leaves
   std::uint64_t started_ms_ = 0;
   std::uint64_t last_sent_ms_ = 0;
   std::uint64_t last_register_ms_ = 0;

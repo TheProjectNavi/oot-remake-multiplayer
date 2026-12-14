@@ -38,21 +38,153 @@ sp::Input At(std::uint64_t now_ms, const std::vector<CoopDbno::Teammate>& heroes
 
 }  // namespace
 
-TEST_CASE("hv spirit: starts beside the nearest Hero, and not again when beside one") {
-    const std::vector<CoopDbno::Teammate> heroes{Hero(2, 90.0f), Hero(3, 40.0f)};
+TEST_CASE("hv spirit: starts beside a Hero, and not again when beside one") {
+    // No Hero in our scene: the pick moves to the lowest number (another scene's place is not ours to compare).
+    std::vector<CoopDbno::Teammate> heroes{Hero(3, 40.0f), Hero(2, 90.0f)};
+    for (auto& t : heroes) t.scene = "Dungeon";
     sp::Spirit s;
-    CHECK(s.Step(At(0, heroes)).hop_to == 3);
+    CHECK(s.Step(At(0, heroes)).hop_to == 2);
     CHECK(s.Step(At(16, heroes)).hop_to == 0);  // asked once
     auto in = At(100, heroes);
     in.moved = false;  // refused (the Hero is busy): again after a short wait
     CHECK(s.Step(in).hop_to == 0);
-    CHECK(s.Step(At(100 + sp::kRetryMs, heroes)).hop_to == 3);
+    CHECK(s.Step(At(100 + sp::kRetryMs, heroes)).hop_to == 2);
     // Thrown out of an enemy next to a Hero: nothing to move.
     const std::vector<CoopDbno::Teammate> near{Hero(2, 5.0f)};
     auto out_of = At(9000, near);
     out_of.thrown_out = true;
     CHECK(s.Step(out_of).hop_to == 0);
     CHECK(s.At() == 2);
+    // Thrown out far from the Heroes of our scene: the nearest one of them.
+    const std::vector<CoopDbno::Teammate> far{Hero(2, 90.0f), Hero(3, 40.0f)};
+    out_of = At(20000, far);
+    out_of.thrown_out = true;
+    CHECK(s.Step(out_of).hop_to == 3);
+}
+
+// design-hv-villain-world-0143 V1 (Q3, row 941 "when switching between hero and villain enemies in the room respawn"):
+// a side pick with a Hero in our scene moves nobody, near or far, downed or not; the move into another dungeon room
+// was what loaded the room again.
+TEST_CASE("hv spirit: a side pick with a Hero in the scene moves nobody") {
+    std::vector<CoopDbno::Teammate> heroes{Hero(2, 90.0f), Hero(3, 40.0f)};
+    heroes[1].state = CoopDbno::State::downed;
+    sp::Spirit s;
+    auto menu = At(0, heroes);
+    menu.free = false;  // (the side row's menu still open)
+    CHECK(s.Step(menu).hop_to == 0);
+    CHECK(s.Step(At(100, heroes)).hop_to == 0);
+    CHECK(s.At() == 3);  // (the nearest: the hop button goes on from it)
+    CHECK(s.Step(At(5000, heroes)).hop_to == 0);  // nothing owed after
+    // Hero again, then Villain again with the Heroes in another scene: today's move.
+    auto hero = At(6000, heroes);
+    hero.villain = false;
+    s.Step(hero);
+    for (auto& t : heroes) t.scene = "Dungeon";
+    CHECK(s.Step(At(7000, heroes)).hop_to == 2);
+    // A fall after a pick that moved nobody still goes back to a Hero.
+    std::vector<CoopDbno::Teammate> here{Hero(2, 60.0f)};
+    sp::Spirit f;
+    auto in = At(0, here);
+    in.life = 12;
+    CHECK(f.Step(in).hop_to == 0);
+    in = At(500, here);
+    in.life = 8;
+    CHECK(f.Step(in).hop_to == 2);
+}
+
+TEST_CASE("hv spirit: yields in an event or a menu, the pad whole but the forms button") {
+    sp::Yield y;
+    sp::YieldInput in;
+    in.spirit = true;
+    in.free = true;
+    CHECK(y.Step(in) == sp::YieldWhy::none);
+    in.free = false;  // a text box (a first rupee's), a shop, the pause menu
+    CHECK(y.Step(in) == sp::YieldWhy::event_or_menu);
+    in.free = true;
+    CHECK(y.Step(in) == sp::YieldWhy::none);
+    in.spirit = false;
+    in.free = false;
+    CHECK(y.Step(in) == sp::YieldWhy::none);  // (not a spirit: nothing of ours to yield)
+    namespace g = CoopHvSpiritGame;
+    namespace pad = CoopEnemyFormsGame::pad;
+    const std::uint64_t all = pad::a | pad::b | pad::x | pad::y | pad::stick_l | pad::stick_l_dirs | pad::plus;
+    CHECK(g::YieldPad(all, true, false) == (all & ~pad::stick_l));
+    CHECK(g::YieldPad(all, false, false) == g::SpiritPad(all, false));
+    CHECK(g::YieldPad(all, false, true) == g::SpiritPad(all, true));
+    // design-form-buttons-0143: the forms button chosen (right stick) is the one a yielding spirit keeps from the game
+    CHECK(g::YieldPad(all, true, false, pad::stick_r) == (all & ~pad::stick_r));
+    CHECK(g::YieldPad(all, false, false, pad::stick_r) == g::SpiritPad(all, false, pad::stick_r));
+}
+
+TEST_CASE("hv spirit: A at a ladder or crawlspace yields for Link's own act, until he is on the ground again") {
+    sp::Yield y;
+    sp::YieldInput in;
+    in.spirit = true;
+    in.free = true;
+    in.now_ms = 0;
+    in.a_act = true;
+    CHECK(y.Step(in) == sp::YieldWhy::act);
+    in.a_act = false;
+    in.now_ms = 100;
+    in.movable = false;  // ClimbLadder, Climb, Crawl (234)
+    for (int i = 0; i < 300; ++i, in.now_ms += 16) CHECK(y.Step(in) == sp::YieldWhy::act);  // a long ladder
+    in.movable = true;  // off at the top
+    for (int i = 1; i < sp::kActGroundFrames; ++i) CHECK(y.Step(in) == sp::YieldWhy::act);
+    CHECK(y.Step(in) == sp::YieldWhy::none);  // flight again
+    // A text box during the act: event first, the act still counted.
+    in.a_act = true;
+    in.movable = true;
+    CHECK(y.Step(in) == sp::YieldWhy::act);
+    in.a_act = false;
+    in.movable = false;
+    in.free = false;
+    CHECK(y.Step(in) == sp::YieldWhy::event_or_menu);
+    in.free = true;
+    CHECK(y.Step(in) == sp::YieldWhy::act);
+}
+
+TEST_CASE("hv spirit: an act that never starts ends after a second, a void-out ends it at once") {
+    sp::Yield y;
+    sp::YieldInput in;
+    in.spirit = true;
+    in.free = true;
+    in.now_ms = 1000;
+    in.a_act = true;
+    CHECK(y.Step(in) == sp::YieldWhy::act);
+    in.a_act = false;
+    in.now_ms = 1000 + sp::kActNeverMs - 1;
+    CHECK(y.Step(in) == sp::YieldWhy::act);
+    in.now_ms = 1000 + sp::kActNeverMs;
+    CHECK(y.Step(in) == sp::YieldWhy::none);
+    in.a_act = true;
+    y.Step(in);
+    in.a_act = false;
+    in.movable = false;
+    y.Step(in);
+    in.void_out = true;
+    CHECK(y.Step(in) == sp::YieldWhy::none);
+    // The spirit ending mid-act (back to Hero, into an enemy): nothing left over.
+    in.void_out = false;
+    in.a_act = true;
+    y.Step(in);
+    in.a_act = false;
+    in.spirit = false;
+    y.Step(in);
+    in.spirit = true;
+    CHECK(y.Step(in) == sp::YieldWhy::none);
+    CHECK_FALSE(y.InAct());
+}
+
+TEST_CASE("hv spirit: the side change line (L2) and the buttons line") {
+    CHECK(sp::SideLine(true, std::nullopt, 2, 1, 7, 7) ==
+          "hv side: now villain; moved no; difficulty count 2 -> 1; enemies live 7 / 7");
+    sp::SideMove m;
+    m.player = 2;
+    m.distance_m = 41.25f;
+    m.same_scene = false;
+    CHECK(sp::SideLine(false, m, 1, 2, 7, 3) ==
+          "hv side: now hero; moved beside player 2, 41.2 m, same scene n; difficulty count 1 -> 2; enemies live 7 / 3");
+    CHECK(std::string(sp::kButtonsLine).find("X up") != std::string::npos);
 }
 
 TEST_CASE("hv spirit: alone in a boss room, a Hero just outside the door still moves it out") {
@@ -197,10 +329,7 @@ TEST_CASE("hv spirit: flies through a door, either way, and a boss door only aft
 TEST_CASE("hv spirit: in a boss room with no Hero it goes back to one") {
     const std::vector<CoopDbno::Teammate> heroes{Hero(2, 70.0f)};
     sp::Spirit s;
-    CHECK(s.Step(At(0, heroes)).hop_to == 2);
-    auto moved = At(100, heroes);
-    moved.moved = true;
-    s.Step(moved);
+    CHECK(s.Step(At(0, heroes)).hop_to == 0);  // (a side pick with a Hero in the scene: nobody moves)
     auto in = At(5000, heroes);
     in.boss_room_alone = true;
     CHECK(s.Step(in).hop_to == 2);
@@ -237,6 +366,13 @@ TEST_CASE("hv spirit glue: the pad keeps the sticks, ZL and pause, A only when t
     CHECK_FALSE(asks.down);
     CHECK(asks.hop);
     CHECK(g::AsksOf(pad::b).down);
+    // design-form-buttons-0143: with the right stick as the forms button its press is the hop, never the camera's;
+    // the left stick press is then the game's nothing (not passed, not a hop).
+    CHECK(g::SpiritPad(all, false, pad::stick_r) == (passed & ~pad::stick_r));
+    CHECK(g::AsksOf(pad::stick_r, pad::stick_r).hop);
+    CHECK_FALSE(g::AsksOf(pad::stick_l, pad::stick_r).hop);
+    CHECK_FALSE(g::AsksOf(pad::stick_r).hop);  // (the default, the left stick: R3 is no hop)
+    CHECK(g::SpiritPad(all, false, pad::stick_l) == passed);
 }
 
 TEST_CASE("hv spirit glue: doors from the walk's names and the actor's facing") {
@@ -258,7 +394,10 @@ TEST_CASE("hv spirit glue: doors from the walk's names and the actor's facing") 
 
 TEST_CASE("hv spirit glue: a spirit's kind shows the fairy, 1 m up, never a Foe") {
     namespace fc = CoopFormCopies;
-    CHECK(fc::CopyActorFor(fc::kSpiritKind, true, {}) == std::optional<std::string>("CoopSpiritFairy"));
+    CHECK(fc::CopyActorFor(fc::kSpiritKind, true, {"CoopSpiritFairy"}) == std::optional<std::string>("CoopSpiritFairy"));
+    // hv-night rows 1/16/R1: a pack without the fairy asks nothing (the Link copy stays shown, no create timing out).
+    CHECK_FALSE(fc::CopyActorFor(fc::kSpiritKind, true, {}));
+    CHECK(fc::PackCopiesIn(R"({"forms": [{"actor": "CoopSpiritFairy"}]})") == std::set<std::string>{"CoopSpiritFairy"});
     CHECK_FALSE(fc::SpiritActorFor("Enemy_Stalchild"));
     CHECK(fc::LiftFor("CoopSpiritFairy") == doctest::Approx(1.0f));
     CHECK(fc::LiftFor("CoopFormCopy_Stalchild") == doctest::Approx(0.0f));
@@ -310,7 +449,7 @@ TEST_CASE("hv spirit: villain, hero, villain, hero: the other game shows our Lin
             out.form->player_number = 2;
             copies.Form(*out.form, now);
         }
-        for (const auto& w : copies.Plan(scene, pack, now, nullptr, {})) copies.Live(w.player, w.epoch, true);
+        for (const auto& w : copies.Plan(scene, pack, now, nullptr, {})) copies.Live(w.player, w.epoch, true, now);
         now += 100;
         return copies.HideLinkOf().contains(2);
     };
@@ -319,7 +458,9 @@ TEST_CASE("hv spirit: villain, hero, villain, hero: the other game shows our Lin
         frame(true);
         CHECK(frame(true));    // a Villain: their Link hidden behind the fairy
         frame(false);
-        CHECK_FALSE(frame(false));  // a Hero again: shown
+        // a Hero again: shown once the off's bridge (kBridgeOffMs, PR 389 R4: a next form may follow) has run out
+        for (std::uint64_t waited = 0; waited < fc::Copies::kBridgeOffMs; waited += 100) frame(false);
+        CHECK_FALSE(frame(false));
     }
 }
 
@@ -361,4 +502,26 @@ TEST_CASE("hv spirit: pushed into a wall and sliding along it is said stuck once
                          .has_value();
     }
     CHECK(any);
+}
+
+TEST_CASE("hv leave: one press of the forms button leaves a possession at once, no hold") {
+    // hv-night row 6: 6- and 15-frame taps never left (the half-second hold of the strip and the toggle).
+    CoopEnemyForms::PossessLeave l;
+    CHECK_FALSE(l.Step(false, true).leave);
+    auto o = l.Step(true, true);
+    CHECK(o.leave);
+    CHECK(o.eat);
+    o = l.Step(true, true);  // held on: once only, still ours
+    CHECK_FALSE(o.leave);
+    CHECK(o.eat);
+    o = l.Step(true, false);  // the possession ended under it: the press stays ours until let go
+    CHECK(o.eat);
+    CHECK_FALSE(l.Step(false, false).eat);
+    // A press begun before the possession is not one; a plain form's press is the strip's / toggle's as before.
+    CHECK_FALSE(l.Step(true, false).eat);
+    o = l.Step(true, true);
+    CHECK_FALSE(o.leave);
+    CHECK_FALSE(o.eat);
+    l.Step(false, true);
+    CHECK(l.Step(true, true).leave);
 }

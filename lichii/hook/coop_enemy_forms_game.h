@@ -97,7 +97,8 @@ inline constexpr std::uint64_t zr = 1ull << 9;     // (coop_pause_tab.h: ZR 9)
 inline constexpr std::uint64_t plus = 1ull << 10;
 inline constexpr std::uint64_t minus = 1ull << 11;
 inline constexpr std::uint64_t down = 1ull << 15;  // D-pad Down (in a form: never Link's or OOTRR's, R2)
-inline constexpr std::uint64_t stick_l = 1ull << 4;  // the left stick pressed in: the forms button (ui::pad::stick_l)
+inline constexpr std::uint64_t stick_l = 1ull << 4;  // the left stick pressed in (ui::pad::stick_l; the forms button is
+                                                     // CoopEnemyForms::OpenerBit, design-form-buttons-0143)
 inline constexpr std::uint64_t stick_r = 1ull << 5;  // the right stick pressed in (ui::pad::stick_r)
 inline constexpr std::uint64_t stick_l_dirs = 0xFull << 16;
 inline constexpr std::uint64_t stick_r_dirs = 0xFull << 20;
@@ -119,6 +120,11 @@ constexpr std::uint64_t StunnedInForm(std::uint64_t buttons) {
 // the Anchor's hold (Link outside the form's body while it is held). Nothing is eaten: Link gets ZL as before.
 constexpr bool FormZl(std::uint64_t link_buttons) {
     return (link_buttons & zl) != 0;
+}
+// design-form-lockon-enemies-0143 phase 1: what Link gets of ZL in a form after the lead-in (CoopFormAnchor::ZlLead's
+// game_zl): none until it passes; set while it passes (a tap's late press too, the one ZL the pad no longer has).
+constexpr std::uint64_t LeadZl(std::uint64_t link_buttons, bool game_zl) {
+    return game_zl ? (link_buttons | zl) : (link_buttons & ~zl);
 }
 }  // namespace pad
 
@@ -164,8 +170,9 @@ inline void PutPlug(CoopBossNative::Request& r, std::optional<std::uint64_t> plu
 // is on after it was turned off (until the frame sends us back to Link). Always false while CoopEnemyForms::kBuilt is
 // false (forms-off-0131: out of 0.13.0).
 bool SwitchOn() noexcept;
-// Every form open (CoopEnemyFormsUnlock::AllSwitchOn of LICHII_COOP_FORMS_ALL: on unless "0"/"off", the kill gate; read
-// once; fix-forms-locked-0140).
+// Every form open (design-form-kill-gate-on-0143): Mods > Enemy forms > Unlock forms (CoopEnemyForms::AllOpenTab, live;
+// All open / By kills, in co-op the host's), or LICHII_COOP_FORMS_ALL "0"/"off" / "1"/"on" over it (read once;
+// CoopEnemyFormsUnlock::AllOverride).
 // Always false while CoopEnemyForms::kBuilt is false.
 bool AllUnlocked() noexcept;
 
@@ -236,6 +243,11 @@ bool OurFormOn() noexcept;
 // them (none: no live form, or not read yet). A PvP strike on our form is the game's hit on that actor
 // (CoopObjects::HurtOurForm); PLAYER_LIFE carries this pair while formed (coop_hud.cpp).
 std::uint64_t OurFormActor() noexcept;
+// fix-form-place-move-0143 (any thread; CoopBoss::MoveLink's AskMove): a place move asked for our Link. While a form is
+// on, the rule CoopEnemyForms::PlaceMoveFor: move_form true = this caller puts the live form there (the game's setter,
+// Link follows on the Anchor) and the asker moves nothing; false = the asker moves Link as always (and with hold_next
+// the next form's first live frame is put there too). Not formed: {} (Link, unchanged). Logs one line while formed.
+CoopEnemyForms::PlaceMoveOut PlaceMove(const std::array<float, 3>& to) noexcept;
 struct FormLifePair {
     std::int32_t life = 0;
     std::int32_t max = 0;
@@ -246,6 +258,11 @@ std::uint64_t OurFormLife() noexcept;
 // carry-form (any thread): the frame's Session is on (s.on: from the form's start, also the up-to-4 s before its copy
 // is live and OurFormOn turns true). Our player is then never lifted (CoopLiftPlayer::Local::formed).
 bool OurFormStarted() noexcept;
+// fix-hv-kinds-0143 (Heroes vs Villains line L1, any thread): while our form is live, the way the player's stick asks it
+// to go on the ground (x, z, length 1; none: the stick at rest or not ours this frame) and the slope under it (the
+// Anchor's: height per metre over its last 0.5 m walked; none: not walked yet). Log only.
+std::optional<std::array<float, 2>> OurFormAsk() noexcept;
+std::optional<float> OurFormSlope() noexcept;
 // fix-form-held-pack-0141 (any thread): a swap was refused since the last call because the module holds the form's
 // actor this run (NoStart::pack_held); the module then puts the hold's line into the chat (coop_rando.h SayHeld).
 bool TakeHeldRefusal() noexcept;

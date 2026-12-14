@@ -26,6 +26,7 @@
 if (-not (Get-Command Get-KitV4Layout -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'kit-paths.ps1') }
 # The controller claim (design-local-coop-layouts phase 3): local-pads.ps1.
 . (Join-Path $PSScriptRoot 'local-pads.ps1')
+if (-not (Get-Command Get-KitMemoryProblem -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'start-checks.ps1') }
 # The game's own files that every game shares as they are (by name: the per-player text files the game writes beside
 # its exe, coop-*.ini/.txt and the rest, stay each game's own).
 $script:KitLocalLinkedPattern = '^(?i)(.+\.(exe|dll|bin|idx|png)|exefs_patches\.txt|longshot_title\.txt|coop-built-from\.txt)$'
@@ -35,7 +36,7 @@ $script:KitLocalKeys = @('LICHII_COOP_PAD', 'LICHII_COOP_KEYBOARD', 'LICHII_COOP
 # Every variable a game of the session starts with (Set-KitLocalEnvironment), put back after the starts.
 $script:KitLocalRunKeys = $script:KitLocalKeys + @('OOT_COOP_LOCAL_HOST', 'HOS_WINDOW_NOACTIVATE', 'HOS_FULLSCREEN', 'HOS_FPS_MAX',
     'HOS_ASPECT', 'HOS_OUTPUT_RES', 'HOS_WINDOW_SIZE', 'HOS_FOV_DEFAULT', 'LONGSHOT_SET', 'HOS_COOP_WINDOW_RECT',
-    'LICHII_COOP_VOICE')
+    'HOS_COOP_WINDOW_STATE', 'LICHII_COOP_VOICE', 'RX_VK_TEST_VRAM_MB')
 # LICHII_COOP_VOICE as this script found it (design-voice-linux P2): game 1 (and a split-screen game) keeps it, games
 # 2..N start with off (voice only in game 1: this PC's one microphone, a remote voice heard once).
 $script:KitLocalVoiceAtLoad = $env:LICHII_COOP_VOICE
@@ -900,8 +901,14 @@ public static class KitLocalWin32 {
     }
     // (the game's own Fullscreen request: WM_APP + 7, wParam 1 = full screen, 0 = window; v4 host/display.c:898, v3 display.c:577)
     public static bool FullScreen(IntPtr h, bool on) { return PostMessage(h, 0x8000 + 7, new IntPtr(on ? 1 : 0), IntPtr.Zero); }
-    // (the game's full screen has no caption: v4 host/posix/windows.h:554 reads it the same way)
-    public static bool Captionless(IntPtr h) { return (GetWindowLong(h, -16) & 0x00C00000) == 0; }
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr GetProp(IntPtr h, string name);
+    // (the game's full screen is shown: no caption (plain) OR the window property "Longshot.FramedFullscreen" (framed: the
+    // caption's style bits stay, the frame has no area; the game removes the property when it leaves full screen). The
+    // game's own rule: Longshot host/fullscreen_style.h hos_fullscreen_shown + HOS_FS_FRAMED_PROP. No window: false.)
+    public static bool FullScreenShown(IntPtr h) {
+        if (h == IntPtr.Zero) return false;
+        return (GetWindowLong(h, -16) & 0x00C00000) == 0 || GetProp(h, "Longshot.FramedFullscreen") != IntPtr.Zero;
+    }
     // (the monitor the window is on: [left, top, right, bottom])
     public static int[] MonitorOf(IntPtr h) {
         IntPtr o = Aware();
@@ -1076,7 +1083,7 @@ function Get-KitLocalFrame([int]$Dpi) {
 # $Work: one work area instead of the monitors, tiled as before (the in-game test's display: tools/autotest/ingame/
 # split_layout.ps1). $Kit: its coop-options.ini's layout keys (none: as before), and the plan said and logged.
 # $Monitors: a monitor list instead of Windows' (tests).
-function Get-KitLocalLayout([int]$Count, [int[]]$Work = $null, [string]$Kit = '', [object[]]$Monitors = $null) {
+function Get-KitLocalLayout([int]$Count, [int[]]$Work = $null, [string]$Kit = '', [object[]]$Monitors = $null, [string[]]$Profiles = $null, [switch]$Forget) {
     if ($Work) {
         $dpi = 96
         try { Initialize-KitLocalWin32; $dpi = [KitLocalWin32]::DpiAt($Work[0], $Work[1]) } catch { }
@@ -1095,8 +1102,181 @@ function Get-KitLocalLayout([int]$Count, [int[]]$Work = $null, [string]$Kit = ''
         $clients += , $c
     }
     $layout = @{ Rects = $rects; Dpi = $dpis[0]; Frame = $frames[0]; Clients = $clients; Dpis = $dpis; Frames = $frames; Full = $full; Plan = $plan; Kit = $Kit; Monitors = $Monitors }
+    # (window memory: each slot's key, and the remembered place of a seat of $Profiles, Set-KitLocalOwnPlaces; $Forget:
+    # Place the windows, the setup's places again)
+    if (-not $Work) { Set-KitLocalOwnPlaces $layout $Profiles -Forget:$Forget }
     if ($Kit) { Write-KitLocalPlan $Kit $layout }
     return $layout
+}
+
+# ---- Window memory (design-local-coop-remember-0143 phase 1, patch-v4 0049) ----
+# A local co-op game (HOS_COOP_WINDOW_STATE, Set-KitLocalEnvironment -ProfileDir: launcher starts only) writes its window's
+# own state to <profile>\squadala\window-now.txt (rect, full, monitor_id, monitor_rect, dpi) when the player ends a move
+# or resize, at each full-screen change and at its close. At the next layout of that seat (a start, Start missing games,
+# Place the windows) the launcher folds it into the seat's window-places.txt under the plan slot it was started in
+# (run-shape.txt slot=), then the slot the plan gives the player now takes the remembered place when it is there and
+# usable (Set-KitLocalOwnPlaces, the one insertion point in Get-KitLocalLayout). A window left at its slot's own place
+# (WM_CLOSE always writes) forgets the slot's entry instead. The player's Place the windows forgets it too.
+# Phase 1 knows a monitor by its rect (monitor_rect); monitor ids come in phase 2.
+$script:KitLocalPlaceNowFile = 'window-now.txt'
+$script:KitLocalPlacesFile = 'window-places.txt'
+$script:KitLocalPlacesMax = 8          # (entries a seat keeps, newest first: one per slot)
+$script:KitLocalPlaceSlack = 8         # (px: a window the launcher placed that came out a few pixels off is at its slot's place)
+$script:KitLocalPlaceOnScreen = 100    # (px: at least this much of a place, each way, on its monitor's work area to be used)
+
+function Get-KitLocalPlaceFile([string]$Profile, [string]$Name) { return (Join-Path (Join-Path $Profile 'squadala') $Name) }
+
+# "x,y,w,h" -> four ints (w and h 64..32767, as the patch's hos_coop_window_rect), else $null. Pure.
+function ConvertFrom-KitLocalRectText([string]$Text) {
+    if ("$Text" -notmatch '^\s*(-?\d+)\s*,\s*(-?\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*$') { return $null }
+    $r = @([int]$Matches[1], [int]$Matches[2], [int]$Matches[3], [int]$Matches[4])
+    if ($r[2] -lt 64 -or $r[3] -lt 64 -or $r[2] -gt 32767 -or $r[3] -gt 32767) { return $null }
+    return , $r
+}
+
+# window-now.txt's text -> @{ Rect; Full; MonitorId; MonitorRect ([x, y, w, h] or $null); Dpi }, $null when it has no
+# valid rect= and full= (hos_coop_state_parse's rule). Pure.
+function ConvertFrom-KitLocalWindowNow([string]$Text) {
+    $v = @{}
+    foreach ($l in @("$Text" -split "\r?\n")) { if ($l -match '^([a-z_]+)=(.*)$') { $v[$Matches[1]] = $Matches[2] } }
+    $rect = ConvertFrom-KitLocalRectText $v['rect']
+    if (-not $rect -or "$($v['full'])" -notin @('0', '1')) { return $null }
+    $dpi = 0
+    if ("$($v['dpi'])" -match '^\d+$') { $dpi = [int]$v['dpi'] }
+    return @{ Rect = $rect; Full = ($v['full'] -eq '1'); MonitorId = "$($v['monitor_id'])"; MonitorRect = (ConvertFrom-KitLocalRectText $v['monitor_rect']); Dpi = $dpi }
+}
+
+# The key of plan slot $Slot of a $Players-game plan with layout $Layout on monitor $Monitor (Get-KitLocalMonitors's):
+# players|layout|monitor name|slot rect from the monitor's corner|full. Another setup, monitor or share is another key. Pure.
+function Get-KitLocalSlotKey([int]$Players, [string]$Layout, $Slot, $Monitor) {
+    $rel = ''
+    if ($Slot.Rect -and $Monitor) { $rel = "$($Slot.Rect[0] - $Monitor.Rect[0]),$($Slot.Rect[1] - $Monitor.Rect[1]),$($Slot.Rect[2]),$($Slot.Rect[3])" }
+    return "$Players|$Layout|$($Monitor.Name)|$rel|$(if ($Slot.Full) { '1' } else { '0' })"
+}
+
+# Whether two rects ([x, y, w, h]) are the same place within $Slack pixels each. Pure.
+function Test-KitLocalPlaceNear([int[]]$A, [int[]]$B, [int]$Slack = $script:KitLocalPlaceSlack) {
+    if (-not $A -or -not $B -or $A.Count -ne 4 -or $B.Count -ne 4) { return $false }
+    for ($i = 0; $i -lt 4; $i++) { if ([math]::Abs($A[$i] - $B[$i]) -gt $Slack) { return $false } }
+    return $true
+}
+
+# A seat's window-places.txt: @( @{ Key; Rect; Full; MonitorRect; Dpi; MonitorId } ), newest first. Lines:
+# key <tab> x,y,w,h <tab> full <tab> monitor x,y,w,h <tab> dpi <tab> monitor id. A line not read is left out.
+function Read-KitLocalPlaces([string]$Profile) {
+    $out = @()
+    if (-not $Profile) { return , $out }
+    $text = ''
+    try { $text = [System.IO.File]::ReadAllText((Get-KitLocalPlaceFile $Profile $script:KitLocalPlacesFile)) } catch { return , $out }
+    foreach ($l in @($text -split "\r?\n")) {
+        $f = $l -split "\t"
+        if ($f.Count -lt 6 -or -not $f[0]) { continue }
+        $r = ConvertFrom-KitLocalRectText $f[1]
+        if (-not $r -or $f[2] -notin @('0', '1')) { continue }
+        $out += , @{ Key = $f[0]; Rect = $r; Full = ($f[2] -eq '1'); MonitorRect = (ConvertFrom-KitLocalRectText $f[3]); Dpi = $(if ($f[4] -match '^\d+$') { [int]$f[4] } else { 0 }); MonitorId = $f[5] }
+    }
+    return , $out
+}
+
+function Save-KitLocalPlaces([string]$Profile, [object[]]$Places) {
+    $lines = @(@($Places) | Where-Object { $_ } | Select-Object -First $script:KitLocalPlacesMax | ForEach-Object {
+        "$($_.Key)`t$($_.Rect -join ',')`t$(if ($_.Full) { '1' } else { '0' })`t$(if ($_.MonitorRect) { $_.MonitorRect -join ',' })`t$($_.Dpi)`t$("$($_.MonitorId)" -replace '[\t\r\n]', ' ')"
+    })
+    $f = Get-KitLocalPlaceFile $Profile $script:KitLocalPlacesFile
+    try {
+        if (-not $lines.Count) { if (Test-Path -LiteralPath $f) { Remove-Item -LiteralPath $f -Force }; return }
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $f) | Out-Null
+        [System.IO.File]::WriteAllText($f, (($lines -join "`r`n") + "`r`n"))
+    } catch { }
+}
+
+# What a seat's window-now.txt ($Now, ConvertFrom-KitLocalWindowNow's) does to its places ($Places) for the slot it was
+# started in ($Seat: run-shape.txt's slot=, slot_rect=, slot_full=): its slot's entry replaced by the window's state, or
+# taken out when the window is at the slot's own place (same full; for a window, within $script:KitLocalPlaceSlack).
+# Returns the new list (newest first). No slot recorded or no state: the list as it is. Pure.
+function Merge-KitLocalPlace([object[]]$Places, $Now, $Seat) {
+    $Places = @(@($Places) | Where-Object { $_ })
+    $key = if ($Seat) { "$($Seat['slot'])" } else { '' }
+    if (-not $Now -or -not $key) { return , $Places }
+    $slotFull = "$($Seat['slot_full'])" -eq '1'
+    $slotRect = ConvertFrom-KitLocalRectText "$($Seat['slot_rect'])"
+    # (full screen in both: the same place only on the slot's monitor; F11 out, drag to another monitor, F11 in is a
+    # place of its own. A monitor or slot rect not known: the same, as before)
+    $onSlotMonitor = $true
+    $mr = $Now.MonitorRect
+    if ($slotFull -and $slotRect -and $mr) {
+        $cx = $slotRect[0] + [int]($slotRect[2] / 2); $cy = $slotRect[1] + [int]($slotRect[3] / 2)
+        $onSlotMonitor = $cx -ge $mr[0] -and $cx -lt ($mr[0] + $mr[2]) -and $cy -ge $mr[1] -and $cy -lt ($mr[1] + $mr[3])
+    }
+    $same = ($Now.Full -eq $slotFull) -and ($(if ($slotFull) { $onSlotMonitor } else { Test-KitLocalPlaceNear $Now.Rect $slotRect }))
+    $rest = @($Places | Where-Object { $_.Key -ne $key })
+    if ($same) { return , $rest }
+    return , @(@(@{ Key = $key; Rect = $Now.Rect; Full = $Now.Full; MonitorRect = $Now.MonitorRect; Dpi = $Now.Dpi; MonitorId = $Now.MonitorId }) + $rest)
+}
+
+# A seat's window-now.txt folded into its window-places.txt (Merge-KitLocalPlace) and removed: the next game of the seat
+# starts where the launcher says (patch-v4 0049 reads a file that is there over HOS_COOP_WINDOW_RECT). $Forget (the
+# player's Place the windows): the file is removed unread.
+function Update-KitLocalPlaces([string]$Profile, [switch]$Forget) {
+    if (-not $Profile) { return }
+    $f = Get-KitLocalPlaceFile $Profile $script:KitLocalPlaceNowFile
+    $text = $null
+    try { if (-not $Forget) { $text = [System.IO.File]::ReadAllText($f) } } catch { }
+    try { if (Test-Path -LiteralPath $f) { Remove-Item -LiteralPath $f -Force } } catch { }
+    if ($null -eq $text) { return }
+    $now = ConvertFrom-KitLocalWindowNow $text
+    $seat = Read-KitLocalSeatFile $Profile
+    if (-not $now -or -not $seat -or -not $seat['slot']) { return }
+    Save-KitLocalPlaces $Profile (Merge-KitLocalPlace (Read-KitLocalPlaces $Profile) $now $seat)
+}
+
+# Where a remembered place ($Entry, Read-KitLocalPlaces's) goes on $Monitors now: @{ Monitor; Rect; Why = '' } or
+# @{ Why = <why it is not used> }. Its monitor is the one whose rect is its monitor_rect (phase 1; ids in phase 2), and at
+# least $script:KitLocalPlaceOnScreen pixels of it each way are on that monitor's work area. Pure.
+function Resolve-KitLocalOwnPlace($Entry, [object[]]$Monitors) {
+    $mr = $Entry.MonitorRect
+    $m = $null
+    if ($mr) { $m = @(@($Monitors) | Where-Object { $_.Rect[0] -eq $mr[0] -and $_.Rect[1] -eq $mr[1] -and ($_.Rect[2] - $_.Rect[0]) -eq $mr[2] -and ($_.Rect[3] - $_.Rect[1]) -eq $mr[3] })[0] }
+    if (-not $m) { return @{ Why = 'its monitor is not connected (or changed size or place)' } }
+    $r = $Entry.Rect; $w = $m.Work
+    $iw = [math]::Min($r[0] + $r[2], $w[2]) - [math]::Max($r[0], $w[0])
+    $ih = [math]::Min($r[1] + $r[3], $w[3]) - [math]::Max($r[1], $w[1])
+    if ($iw -lt $script:KitLocalPlaceOnScreen -or $ih -lt $script:KitLocalPlaceOnScreen) { return @{ Why = 'it is not on the screen' } }
+    return @{ Monitor = $m; Rect = $r; Why = '' }
+}
+
+# The one insertion point (Get-KitLocalLayout): each slot of $Layout gets its key (Key; SlotRect and SlotFull: the plan's
+# own, for run-shape.txt), and the seat of $Profiles (player i = $Profiles[i - 1]; '' none) its remembered place for that
+# key: its rect, full screen, monitor, DPI, frame and picture size replace the slot's (Own = $true). $Forget: each seat's
+# window-now.txt is removed unread and the entry of its slot now taken out (Place the windows: the setup's places).
+# Lines for the plan go in $Layout.OwnNotes (a place not used, and why).
+function Set-KitLocalOwnPlaces([hashtable]$Layout, [string[]]$Profiles, [switch]$Forget) {
+    $plan = $Layout.Plan
+    $slots = @($plan.Slots)
+    $Layout.OwnNotes = @()
+    for ($i = 0; $i -lt $slots.Count; $i++) {
+        $s = $slots[$i]
+        if (-not $s) { continue }
+        $m = @(@($Layout.Monitors) | Where-Object { $_.Index -eq $s.Monitor })[0]
+        $s.Key = Get-KitLocalSlotKey $slots.Count $plan.Layout $s $m
+        $s.SlotRect = $s.Rect; $s.SlotFull = [bool]$s.Full
+        $prof = if ($Profiles -and $Profiles.Count -gt $i) { "$($Profiles[$i])" } else { '' }
+        if (-not $prof) { continue }
+        Update-KitLocalPlaces $prof -Forget:$Forget
+        $places = Read-KitLocalPlaces $prof
+        $e = @($places | Where-Object { $_.Key -eq $s.Key })[0]
+        if (-not $e) { continue }
+        if ($Forget) { Save-KitLocalPlaces $prof @($places | Where-Object { $_.Key -ne $s.Key }); continue }
+        $use = Resolve-KitLocalOwnPlace $e $Layout.Monitors
+        if ($use.Why) { $Layout.OwnNotes += "player $($i + 1)'s own window place is not used: $($use.Why)."; continue }
+        $um = $use.Monitor
+        $dpi = $um.Dpi; $frame = Get-KitLocalFrame $dpi
+        $scr = @($um.Rect[0], $um.Rect[1], ($um.Rect[2] - $um.Rect[0]), ($um.Rect[3] - $um.Rect[1]))
+        $Layout.Rects[$i] = $use.Rect; $Layout.Dpis[$i] = $dpi; $Layout.Frames[$i] = $frame; $Layout.Full[$i] = [bool]$e.Full
+        $Layout.Clients[$i] = if ($plan.Fit -eq '16:9') { @(0, 0) } elseif ($e.Full) { @($scr[2], $scr[3]) } else { Get-KitLocalClient $use.Rect $frame }
+        if ($i -eq 0) { $Layout.Dpi = $dpi; $Layout.Frame = $frame }
+        $s.Rect = $use.Rect; $s.Full = [bool]$e.Full; $s.Screen = $scr; $s.Monitor = $um.Index; $s.Name = $um.Name; $s.Dpi = $dpi; $s.Own = $true
+    }
 }
 
 # Says the plan (console: when a layout key is set or there is a Note or Problem) and logs it (logs\local-coop.log, always).
@@ -1106,11 +1286,14 @@ function Write-KitLocalPlan([string]$Kit, [hashtable]$Layout) {
     foreach ($s in $plan.Slots) {
         $m = @($Layout.Monitors | Where-Object { $_.Index -eq $s.Monitor })[0]
         $where = if (-not $s.Rect) { 'free (where the game opens it)' } elseif ($s.Full) { 'full screen' } else { "at $($s.Rect[0]),$($s.Rect[1]) $($s.Rect[2])x$($s.Rect[3])" }
+        if ($s.Own) { $where = "your own place, $where" }
         $lines += "  player $($s.Player): $(Get-KitLocalMonitorLabel $m), $where"
     }
     foreach ($n in $plan.Notes) { $lines += "  Note: $n" }
     foreach ($p in $plan.Problems) { $lines += "  Problem: $p" }
-    if ($plan.Layout -ne 'tile' -or $plan.Notes -or $plan.Problems) {
+    foreach ($n in @($Layout.OwnNotes)) { if ($n) { $lines += "  Note: $n" } }
+    $own = @(@($plan.Slots) | Where-Object { $_ -and $_.Own }).Count -gt 0
+    if ($plan.Layout -ne 'tile' -or $plan.Notes -or $plan.Problems -or $own -or @($Layout.OwnNotes).Count) {
         foreach ($l in $lines) { Write-Host $l -ForegroundColor $(if ($l -like '  Problem:*') { 'Yellow' } else { 'Gray' }) }
     }
     Write-KitLocalLog $Kit $lines
@@ -1161,7 +1344,7 @@ function Get-KitLocalWindowOf([int]$ProcessId) { return [KitLocalWin32]::MainWin
 
 # @{ Full = in the game's full screen now; Monitor = [left, top, right, bottom] of the window's monitor }.
 function Get-KitLocalWindowState([IntPtr]$Handle) {
-    return @{ Full = ([KitLocalWin32]::FillsScreen($Handle) -and [KitLocalWin32]::Captionless($Handle)); Monitor = [KitLocalWin32]::MonitorOf($Handle) }
+    return @{ Full = ([KitLocalWin32]::FillsScreen($Handle) -and [KitLocalWin32]::FullScreenShown($Handle)); Monitor = [KitLocalWin32]::MonitorOf($Handle) }
 }
 
 # Out of the game's full screen; $true once it is a window again (within $Seconds).
@@ -1197,7 +1380,8 @@ function Set-KitLocalRunningWindow([int]$ProcessId, [int]$Player, [hashtable]$La
 }
 
 # The game's own full screen for a window already on its monitor (its Insert menu's Fullscreen row, WM_APP + 7: it fills
-# the window's monitor, display.c fullscreen_target). Confirmed within $Seconds: whole monitor and no caption. Not taken:
+# the window's monitor, display.c fullscreen_target). Confirmed within $Seconds: whole monitor and the game's full screen
+# shown (FullScreenShown: no caption or the framed property). Not taken:
 # the window stays filling the work area. Full screen on another monitor (R1: the player's saved Fullscreen monitor
 # wins over the window's): back to a window, placed again. Returns "window N full screen on monitor M: yes/no ...".
 function Set-KitLocalFullScreen([IntPtr]$Handle, $Slot, [int[]]$Rect, [int]$Player, [int]$Seconds = 5) {
@@ -1206,7 +1390,7 @@ function Set-KitLocalFullScreen([IntPtr]$Handle, $Slot, [int[]]$Rect, [int]$Play
     $until = (Get-Date).AddSeconds($Seconds); $fills = $false
     do {
         Start-Sleep -Milliseconds 250
-        $fills = [KitLocalWin32]::FillsScreen($Handle) -and [KitLocalWin32]::Captionless($Handle)
+        $fills = [KitLocalWin32]::FillsScreen($Handle) -and [KitLocalWin32]::FullScreenShown($Handle)
     } while (-not $fills -and (Get-Date) -lt $until)
     if (-not $fills) { return "$($head): no (the game did not go full screen in $Seconds s). It fills the monitor as a window; F11 in that game for full screen." }
     $r = [KitLocalWin32]::MonitorOf($Handle); $w = $Slot.Screen
@@ -1373,6 +1557,83 @@ function Get-KitLocalGpuText {
     return 'GPU memory unknown'
 }
 
+# fix-local-games-memory-share-0143 (rca-devlost-local-two-games-0143): Windows gives each game of a local session nearly
+# the whole card, and each Longshot game sizes itself by its own allowance and the whole card (Longshot 4.1.0
+# vk_main.cpp:890-904, texture_budget.h, vram_pressure.h), so two games hold about twice the card: the driver pages, the
+# queue stalls and the adapter is reset (both games 'device lost'). Every game of a local session therefore starts with
+# RX_VK_TEST_VRAM_MB = its share of the card (Longshot's own switch: vk_memory.cpp test_vram_bytes bounds the card's size
+# everywhere the renderer sizes by it, the driver's allowance included; Longshot 3.2's vk_memory.cpp reads it too).
+# The player's own RX_VK_TEST_VRAM_MB (the environment this script was started with, or the longshot_env.txt the game
+# reads) is kept as it is. One game (Solo, online, split screen): nothing set.
+$script:KitLocalVramAtLoad = $env:RX_VK_TEST_VRAM_MB
+$script:KitLocalVramFloorMB = 4096   # (Longshot's own floor: 4 GB of video memory, its docs/user/requirements.md:26)
+# REFUSE vs WARN under the floor (an open owner point of the RCA): $true = no game is started; $false = a yellow line and
+# the games start with their share. Test-KitLocalVramRefused is the one place that reads it.
+$script:KitLocalVramRefuse = $true
+# The hookshot/PIN-v4 commit whose gpu/vk/vk_memory.cpp test_vram_bytes was checked to read RX_VK_TEST_VRAM_MB (local_coop_test
+# goes red on a bump until it is checked again: the switch is a diag one, switches.def:729).
+$script:KitLocalVramPin = '73526462ec8e38f7a9a5abdb7300331e9cf8d5dc'
+
+# The card the games share: the largest adapter of Get-KitGpuMemory with 1 GB or more, $null when none (integrated only,
+# unreadable).
+function Get-KitLocalCard {
+    return (@(Get-KitGpuMemory | Where-Object { [double]$_.GB -ge 1 } | Sort-Object { [double]$_.GB } -Descending) | Select-Object -First 1)
+}
+
+# Each game's share of the card in MB: floor(card MB / games); 0 for one game or no card of 1 GB or more.
+function Get-KitLocalVramShare([int]$Games) {
+    if ($Games -lt 2) { return 0 }
+    $c = Get-KitLocalCard
+    if (-not $c) { return 0 }
+    return [int][math]::Floor([double]$c.GB * 1024 / $Games)
+}
+
+function Test-KitLocalVramRefused([int]$Share) {
+    return ($Share -gt 0 -and $Share -lt $script:KitLocalVramFloorMB -and $script:KitLocalVramRefuse)
+}
+
+# What the launcher says about video memory before game 2 opens: @{ Share; Refuse; Line } ('' when no card was found).
+function Get-KitLocalVramVerdict([int]$Games) {
+    $share = Get-KitLocalVramShare $Games
+    $c = Get-KitLocalCard
+    $line = ''
+    if ($share -gt 0 -and $share -lt $script:KitLocalVramFloorMB) {
+        $line = "Local co-op: $Games games need about 4 GB of video memory each; this PC's $($c.Name) has $($c.GB) GB. Play with fewer players on this PC, or online with a second PC."
+    } elseif ($share -gt 0) {
+        $line = "Local co-op: each of the $Games games gets $share MB of video memory ($($c.Name), $($c.GB) GB)."
+    }
+    return @{ Share = $share; Refuse = (Test-KitLocalVramRefused $share); Line = $line }
+}
+
+# The files of switches a game of the session reads, in the order the game takes the first one there is: HOS_ENV_FILE's,
+# else the profile's longshot_env.txt (Longshot 4), else the game folder's config\longshot_env.txt or its own
+# (Longshot 4 build-core game_env.rs file_of; Longshot 3.2 hos_main.c load_longshot_env: beside the game).
+function Get-KitLocalEnvFiles([string]$ProfileDir, [string]$GameDir) {
+    if ($env:HOS_ENV_FILE) { return @($env:HOS_ENV_FILE) }
+    $f = @()
+    if ($ProfileDir) { $f += (Join-Path $ProfileDir 'longshot_env.txt') }
+    if ($GameDir) { $f += @((Join-Path $GameDir 'config\longshot_env.txt'), (Join-Path $GameDir 'longshot_env.txt')) }
+    return $f
+}
+
+# True when the player set RX_VK_TEST_VRAM_MB: in the environment this script started with, or in the first file of
+# $Files that is there (a line RX_VK_TEST_VRAM_MB=<value>, not a note).
+function Test-KitLocalVramOwn([string[]]$Files) {
+    if ($script:KitLocalVramAtLoad) { return $true }
+    foreach ($f in @($Files | Where-Object { $_ })) {
+        if (-not (Test-Path -LiteralPath $f -PathType Leaf)) { continue }
+        $t = ''
+        try { $t = [System.IO.File]::ReadAllText($f) } catch { }
+        return ($t -match '(?m)^[\uFEFF\s]*RX_VK_TEST_VRAM_MB[ \t]*=[ \t]*[^\s#]')
+    }
+    return $false
+}
+
+function Write-KitLocalVramLine($Verdict) {
+    if (-not $Verdict.Line) { return }
+    if ($Verdict.Share -lt $script:KitLocalVramFloorMB) { Write-Host $Verdict.Line -ForegroundColor Yellow } else { Write-Host $Verdict.Line }
+}
+
 # Writes $Lines to the kit's logs\local-coop.log (the console lines of a local start that the zip must have).
 # Rows 557/562: the launcher's word while it works, for game 1's page (it shows the line, and its wait counts silence
 # from the last word, besides watching this launcher's process): "working=<line>" alone in $Result, which the answer
@@ -1394,9 +1655,20 @@ function Write-KitLocalLog([string]$Kit, [string[]]$Lines) {
 # The variables a game of this session starts with, set in this process for the next Start-Process ($Player 1: the
 # host's; N: a joiner's, whose controller and colour come from its coop-player.ini, not the kit's for player 1).
 # $Shape: Get-KitLocalShapeEnv's switches for the game's window (its picture of the window's own shape), @{} for none.
-function Set-KitLocalEnvironment([int]$Player, [int]$Port, [string]$Password, [int]$Fps, [hashtable]$Shape = @{}) {
+function Set-KitLocalEnvironment([int]$Player, [int]$Port, [string]$Password, [int]$Fps, [hashtable]$Shape = @{}, [string]$ProfileDir = '',
+        [int]$VramMB = 0, [string]$GameDir = '') {
     foreach ($k in $script:KitLocalRunKeys) {
         Remove-Item -Path "env:$k" -ErrorAction SilentlyContinue
+    }
+    # (fix-local-games-memory-share-0143: $VramMB, the game's share of the card (Get-KitLocalVramShare); the player's own
+    # value, in the environment or the game's longshot_env.txt, is kept as it is)
+    if ($script:KitLocalVramAtLoad) { $env:RX_VK_TEST_VRAM_MB = $script:KitLocalVramAtLoad }
+    elseif ($VramMB -gt 0 -and -not (Test-KitLocalVramOwn (Get-KitLocalEnvFiles $ProfileDir $GameDir))) { $env:RX_VK_TEST_VRAM_MB = "$VramMB" }
+    # (v4 local co-op only, patch-v4 0049: the game writes its window's own state there; window memory, Update-KitLocalPlaces)
+    if ($ProfileDir) {
+        $now = Get-KitLocalPlaceFile $ProfileDir $script:KitLocalPlaceNowFile
+        try { New-Item -ItemType Directory -Force -Path (Split-Path -Parent $now) | Out-Null } catch { }
+        $env:HOS_COOP_WINDOW_STATE = $now
     }
     foreach ($k in $Shape.Keys) {   # (OutputSet is no variable: LONGSHOT_SET's entry, below)
         if ($k -ne 'OutputSet') { [Environment]::SetEnvironmentVariable($k, "$($Shape[$k])") }
@@ -1464,6 +1736,7 @@ function Start-KitLocalSplit([string]$Kit, [string]$Exe, [int]$Players, [int]$Wa
     try {
         foreach ($k in $keys) { Remove-Item -Path "env:$k" -ErrorAction SilentlyContinue }
         $env:LICHII_COOP_LOCAL_SPLIT = "$Players"
+        if ($script:KitLocalVramAtLoad) { $env:RX_VK_TEST_VRAM_MB = $script:KitLocalVramAtLoad }   # (one game: no share, the player's own kept)
         if ($script:KitLocalVoiceAtLoad) { $env:LICHII_COOP_VOICE = $script:KitLocalVoiceAtLoad }   # (one game: its voice as set)
         Set-KitSessionLists   # (v4: the title waits, design-longshot4-ui 0028; the player's own Field of view)
         if ($script:KitLocalPlayer1Color) { $env:LICHII_COOP_COLOR = $script:KitLocalPlayer1Color }
@@ -1560,6 +1833,11 @@ function Start-KitLocalCoop([string]$Kit, [string]$Exe, [int]$Players, [int]$Pau
     Set-KitLocalPlayer1Name (Join-Path $game 'coop.ini')
     $split = Start-KitLocalSplit $Kit $Exe $Players
     if ($split) { return @($split) }
+    # (fix-local-games-memory-share-0143: each game's share of the card, said before any game opens; under Longshot's floor
+    # no game is started, Test-KitLocalVramRefused)
+    $vram = Get-KitLocalVramVerdict $Players
+    Write-KitLocalVramLine $vram
+    if ($vram.Refuse) { Write-KitLocalLog $Kit @($vram.Line); return @() }
     # (the claimed controllers, held in this PC's pad table until the windows are placed: local-pads.ps1)
     $script:KitLocalPadNumbers = @(Lock-KitLocalPads $Kit $Players)
     $folders = @()
@@ -1578,8 +1856,8 @@ function Start-KitLocalCoop([string]$Kit, [string]$Exe, [int]$Players, [int]$Pau
     }
     Write-KitLocalInstances $game $folders
     $ram = [math]::Round(((Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue).TotalPhysicalMemory) / 1GB)
-    if ($ram -and $ram -lt 10 * $Players) {
-        Write-Host "Local co-op: each game needs about 10 GB of RAM; this PC has $ram GB for $Players games. It may run slowly." -ForegroundColor Yellow
+    if ($ram -and $ram -lt $script:KitGameMemoryGB * $Players) {
+        Write-Host "Local co-op: each game needs about $script:KitGameMemoryGB GB of RAM; this PC has $ram GB for $Players games. It may run slowly." -ForegroundColor Yellow
     }
     Write-Host "Local co-op: $Players games on this PC. Game 1 (keyboard and controller 1) hosts; games 2-$Players (controllers 2-$Players) join it."
     if ($fps -gt 0) { Write-Host "  Every game runs at $fps FPS (coop-options.ini local_fps), so the windows not in front stay smooth." }
@@ -1599,7 +1877,7 @@ function Start-KitLocalCoop([string]$Kit, [string]$Exe, [int]$Players, [int]$Pau
     try {
         for ($p = 1; $p -le $Players; $p++) {
             $exeN = $exes[$p - 1]
-            Set-KitLocalEnvironment $p $port $password $fps (Get-KitLocalPlayerShape $layout $p (Split-Path -Parent $exeN))
+            Set-KitLocalEnvironment $p $port $password $fps (Get-KitLocalPlayerShape $layout $p (Split-Path -Parent $exeN)) -VramMB $vram.Share -GameDir (Split-Path -Parent $exeN)
             $since = Get-Date
             $g = $null
             try { $g = Start-KitLocalGame $exeN $p $Launch } catch { Write-Host "Local co-op: game $p did not start: $($_.Exception.Message)" -ForegroundColor Red }
@@ -1842,6 +2120,11 @@ function Start-KitLocalCoopV4([string]$Kit, $Install, [int]$Players, [int]$Place
         Write-Host 'Local co-op: games of an earlier session still run. Close them first, then start again, or press Place the windows in game 1.' -ForegroundColor Yellow
         return @()
     }
+    # (fix-local-games-memory-share-0143: each game's share of the card, said before any game opens; under Longshot's floor
+    # no game is started, Test-KitLocalVramRefused)
+    $vram = Get-KitLocalVramVerdict $Players
+    Write-KitLocalVramLine $vram
+    if ($vram.Refuse) { Write-KitLocalLog $Kit @($vram.Line); return @() }
     $port = Get-KitLocalPort
     $password = New-KitLocalPassword
     $fps = Get-KitLocalFps $Kit
@@ -1863,18 +2146,18 @@ function Start-KitLocalCoopV4([string]$Kit, $Install, [int]$Players, [int]$Place
     Write-Host "Local co-op: $(Get-KitLocalGpuText) for $Players games."   # (row 508 B2: in start-log.txt)
     $saved = @{}
     foreach ($k in $script:KitLocalRunKeys) { $saved[$k] = [Environment]::GetEnvironmentVariable($k) }
-    $place = Get-KitLocalLayout $Players -Kit $Kit
+    $place = Get-KitLocalLayout $Players -Kit $Kit -Profiles @($layouts | ForEach-Object { $_.Profile })
     $builders = @()
     $g1 = $null; $hostLost = $false
     $began = Get-Date
     try {
         for ($p = 1; $p -le $Players; $p++) {
             $shape = Get-KitLocalPlayerShape $place $p $layouts[$p - 1].GameDir
-            Set-KitLocalEnvironment $p $port $password $fps $shape
+            Set-KitLocalEnvironment $p $port $password $fps $shape -ProfileDir $layouts[$p - 1].Profile -VramMB $vram.Share -GameDir $layouts[$p - 1].GameDir
             $b = $null
             try { $b = Start-KitV4Play $layouts[$p - 1] (Get-KitV4LocalSet $p $fps -Full:($place.Full[$p - 1])) } catch { Write-Host "Local co-op: game $p did not start: $($_.Exception.Message)" -ForegroundColor Red }
             # (R2: what this seat's builder was started with, for Place the windows' refit: Add-KitLocalCoopV4)
-            if ($b) { [void](Save-KitLocalSeatShape $layouts[$p - 1].Profile $b $shape (Get-KitLocalSlotFull $place $p) $script:KitV4LastKeepBase) }
+            if ($b) { [void](Save-KitLocalSeatShape $layouts[$p - 1].Profile $b $shape (Get-KitLocalSlotFull $place $p) $script:KitV4LastKeepBase (Get-KitLocalPlanSlot $place $p)) }
             $builders += , $b
             if ($p -gt 1) { continue }
             # (row 508: game 1 first: it hosts. The others start once its window shows and it still runs (Wait-KitV4LocalHost),
@@ -1976,7 +2259,7 @@ function Get-KitV4LocalRunningIds($Install, [int[]]$Running) {
 # Returns @{ State = 'restarted' | 'kept' | 'lost'; Game = the new process or $null; Why = '' or one line }.
 # $Launch: tests (a scriptblock starting the game: the process); $Close: tests (closing the old one: $true when asked).
 function Restart-KitLocalHost([string]$Exe, [int]$HostPid, [int]$Port, [string]$Password, [int]$Fps, [hashtable]$Layout,
-        [int]$CloseSeconds = 20, [scriptblock]$Launch = $null, [scriptblock]$Close = $null) {
+        [int]$CloseSeconds = 20, [scriptblock]$Launch = $null, [scriptblock]$Close = $null, [int]$VramMB = 0) {
     $old = $null
     try { $old = Get-Process -Id $HostPid -ErrorAction Stop } catch { return @{ State = 'kept'; Game = $null; Why = "Game 1 (process $HostPid) was not found, so it was not restarted." } }
     $path = "$($old.Path)"
@@ -1999,7 +2282,7 @@ function Restart-KitLocalHost([string]$Exe, [int]$HostPid, [int]$Port, [string]$
     $g = $null; $why = ''
     try {
         Remove-Item -Path 'env:HOS_RESTART_OF' -ErrorAction SilentlyContinue   # (game 1 may itself have been a restart of Longshot's)
-        Set-KitLocalEnvironment 1 $Port $Password $Fps (Get-KitLocalPlayerShape $Layout 1 $dir)
+        Set-KitLocalEnvironment 1 $Port $Password $Fps (Get-KitLocalPlayerShape $Layout 1 $dir) -VramMB $VramMB -GameDir $dir
         $since = Get-Date   # (its log from here on is the new run's: Wait-KitLocalPastPrompts)
         for ($try = 1; $try -le 2 -and -not $g; $try++) {   # (one more try: the old one's files may still be let go)
             try {
@@ -2107,14 +2390,14 @@ function Read-KitLocalSeatFile([string]$Profile) {
 # ($Builder: Id, StartTime), the shape it was started with ($Shape: Get-KitLocalPlayerShape's switches; $Full), placed= its
 # rect (Set-KitLocalWindows puts it there) and the LONGSHOT_KEEP_BASE that start set ($KeepBase, Start-KitV4Play's).
 # $true when written. No builder (its start failed): nothing.
-function Save-KitLocalSeatShape([string]$Profile, $Builder, [hashtable]$Shape, [bool]$Full, [string]$KeepBase) {
+function Save-KitLocalSeatShape([string]$Profile, $Builder, [hashtable]$Shape, [bool]$Full, [string]$KeepBase, $Slot = $null) {
     $id = 0; $start = 0
     try { $id = [int]$Builder.Id } catch { }
     try { if ($Builder.StartTime) { $start = ([datetime]$Builder.StartTime).ToUniversalTime().Ticks } } catch { }
     if (-not $Profile -or $id -le 0) { return $false }
     $s = ConvertTo-KitLocalSeatShape $Shape $Full
     $lines = @("builder=$id", "builder_start=$start", "aspect=$($s.aspect)", "output_res=$($s.output_res)", "window_size=$($s.window_size)",
-        "full=$($s.full)", "rect=$($s.rect)", "placed=$($s.rect)", "keep_base=$KeepBase")
+        "full=$($s.full)", "rect=$($s.rect)", "placed=$($s.rect)", "keep_base=$KeepBase") + @(ConvertTo-KitLocalSeatSlot $Slot)
     try {
         $f = Get-KitLocalSeatPath $Profile
         New-Item -ItemType Directory -Force -Path (Split-Path -Parent $f) | Out-Null
@@ -2123,14 +2406,31 @@ function Save-KitLocalSeatShape([string]$Profile, $Builder, [hashtable]$Shape, [
     } catch { return $false }
 }
 
-# placed= rewritten after a move (the rest of the file as it is); nothing when the seat has no file.
-function Set-KitLocalSeatPlaced([string]$Profile, $Rect) {
+# Window memory: the plan slot a seat runs in ($Slot, a Get-KitLocalLayout plan slot with Key, SlotRect, SlotFull), as
+# run-shape.txt's slot=, slot_rect=, slot_full= lines (none without a key): what its window-now.txt is folded under.
+function ConvertTo-KitLocalSeatSlot($Slot) {
+    if (-not $Slot -or -not $Slot.Key) { return @() }
+    $r = if ($Slot.SlotRect -and @($Slot.SlotRect).Count -eq 4) { (@($Slot.SlotRect) | ForEach-Object { [int]$_ }) -join ',' } else { '' }
+    return @("slot=$($Slot.Key)", "slot_rect=$r", "slot_full=$(if ($Slot.SlotFull) { '1' } else { '0' })")
+}
+
+# Plan slot $Player of $Place (Get-KitLocalLayout's), $null when there is none.
+function Get-KitLocalPlanSlot($Place, [int]$Player) {
+    if (-not $Place -or -not $Place.Plan -or $Player -lt 1 -or @($Place.Plan.Slots).Count -lt $Player) { return $null }
+    return @($Place.Plan.Slots)[$Player - 1]
+}
+
+# placed= rewritten after a move (the rest of the file as it is), and the slot it now runs in ($Slot: window memory's
+# slot lines, ConvertTo-KitLocalSeatSlot); nothing when the seat has no file.
+function Set-KitLocalSeatPlaced([string]$Profile, $Rect, $Slot = $null) {
     $f = Read-KitLocalSeatFile $Profile
     if (-not $f) { return }
     $r = if ($Rect -and @($Rect).Count -eq 4) { (@($Rect) | ForEach-Object { [int]$_ }) -join ',' } else { '' }
+    $slotLines = @(ConvertTo-KitLocalSeatSlot $Slot)
     try {
         $p = Get-KitLocalSeatPath $Profile
         $lines = @([System.IO.File]::ReadAllText($p) -split "\r?\n" | Where-Object { $_ } | ForEach-Object { if ($_ -like 'placed=*') { "placed=$r" } else { $_ } })
+        if ($slotLines.Count) { $lines = @($lines | Where-Object { $_ -notmatch '^slot(_rect|_full)?=' }) + $slotLines }
         [System.IO.File]::WriteAllText($p, (($lines -join "`r`n") + "`r`n"))
     } catch { }
 }
@@ -2207,12 +2507,12 @@ function Move-KitLocalRunningSeats($Install, [int]$HostPid, [int[]]$Running, [ha
         Initialize-KitLocalWin32
         if ($HostPid -gt 0 -and $Skip -notcontains 1) {
             Set-KitLocalRunningWindow $HostPid 1 $Place
-            Set-KitLocalSeatPlaced (Get-KitV4ProfileDir $Install 1) @($Place.Rects)[0]
+            Set-KitLocalSeatPlaced (Get-KitV4ProfileDir $Install 1) @($Place.Rects)[0] (Get-KitLocalPlanSlot $Place 1)
         }
         foreach ($p in @($Running)) {
             if (-not $Ids[$p] -or $Skip -contains $p) { continue }
             try { Set-KitLocalRunningWindow $Ids[$p] $p $Place } catch { continue }   # (a game closing as it is moved)
-            if (@($Place.Rects).Count -ge $p) { Set-KitLocalSeatPlaced (Get-KitV4ProfileDir $Install $p) @($Place.Rects)[$p - 1] }
+            if (@($Place.Rects).Count -ge $p) { Set-KitLocalSeatPlaced (Get-KitV4ProfileDir $Install $p) @($Place.Rects)[$p - 1] (Get-KitLocalPlanSlot $Place $p) }
         }
     } catch { }
 }
@@ -2227,7 +2527,8 @@ function Move-KitLocalRunningSeats($Install, [int]$HostPid, [int[]]$Running, [ha
 # @{ State = 'restarted' | 'kept' | 'lost'; Game; Why; Since }. $Close, $Launch (tests): closing the old game ($true when
 # asked); starting the new one (given the player: the game process).
 function Restart-KitLocalSeatV4($Layout, [int]$Player, [int]$GamePid, [int]$Port, [string]$Password, [int]$Fps, [hashtable]$Place,
-        [int]$CloseSeconds = 20, [scriptblock]$Close = $null, [scriptblock]$Launch = $null, [int]$LetGoSeconds = 10, [string]$Kit = '') {
+        [int]$CloseSeconds = 20, [scriptblock]$Close = $null, [scriptblock]$Launch = $null, [int]$LetGoSeconds = 10, [string]$Kit = '',
+        [int]$VramMB = 0) {
     $who = "Game $Player"
     $old = $null
     try { if ($GamePid -le 0) { throw 'none' }; $old = Get-Process -Id $GamePid -ErrorAction Stop } catch { return @{ State = 'kept'; Game = $null; Why = "$who (process $GamePid) was not found, so it was not restarted." } }
@@ -2274,13 +2575,16 @@ function Restart-KitLocalSeatV4($Layout, [int]$Player, [int]$GamePid, [int]$Port
         if ($Player -eq 1) { Remove-Item -Path 'env:HOS_RESTART_OF' -ErrorAction SilentlyContinue }   # (game 1 may itself have been a restart of Longshot's)
         $shape = Get-KitLocalPlayerShape $Place $Player $Layout.GameDir
         $full = Get-KitLocalSlotFull $Place $Player
-        Set-KitLocalEnvironment $Player $Port $Password $Fps $shape
+        # (window memory: the old game's close wrote window-now.txt; folded under its old slot and removed, so the new
+        # game opens in $Place's part, not over it: patch-v4 0049 reads a file that is there at the window's creation)
+        Update-KitLocalPlaces $Layout.Profile
+        Set-KitLocalEnvironment $Player $Port $Password $Fps $shape -ProfileDir $Layout.Profile -VramMB $VramMB -GameDir $Layout.GameDir
         $since = Get-Date
         for ($try = 1; $try -le 2 -and -not $g; $try++) {   # (one more try: the profile's lock may still be let go)
             try {
                 $g = if ($Launch) { & $Launch $Player } else {
                     $bp = Start-KitV4Play $Layout (Get-KitV4LocalSet $Player $Fps -Full:$full)
-                    if ($bp) { [void](Save-KitLocalSeatShape $Layout.Profile $bp $shape $full $script:KitV4LastKeepBase); Get-KitV4GameProcess $bp 120 } else { $null }
+                    if ($bp) { [void](Save-KitLocalSeatShape $Layout.Profile $bp $shape $full $script:KitV4LastKeepBase (Get-KitLocalPlanSlot $Place $Player)); Get-KitV4GameProcess $bp 120 } else { $null }
                 }
             } catch { $why = $_.Exception.Message }
             if (-not $g -and $try -lt 2) { Start-Sleep -Seconds 2 }
@@ -2294,8 +2598,8 @@ function Restart-KitLocalSeatV4($Layout, [int]$Player, [int]$GamePid, [int]$Port
 
 # Row 446: game 1 ($HostPid) restarted into its part (Restart-KitLocalSeatV4, player 1).
 function Restart-KitLocalHostV4($Layout, [int]$HostPid, [int]$Port, [string]$Password, [int]$Fps, [hashtable]$Place,
-        [int]$CloseSeconds = 20, [scriptblock]$Close = $null, [scriptblock]$Launch = $null, [int]$LetGoSeconds = 10) {
-    return (Restart-KitLocalSeatV4 $Layout 1 $HostPid $Port $Password $Fps $Place -CloseSeconds $CloseSeconds -Close $Close -Launch $Launch -LetGoSeconds $LetGoSeconds)
+        [int]$CloseSeconds = 20, [scriptblock]$Close = $null, [scriptblock]$Launch = $null, [int]$LetGoSeconds = 10, [int]$VramMB = 0) {
+    return (Restart-KitLocalSeatV4 $Layout 1 $HostPid $Port $Password $Fps $Place -CloseSeconds $CloseSeconds -Close $Close -Launch $Launch -LetGoSeconds $LetGoSeconds -VramMB $VramMB)
 }
 
 # Row 508: a restarted game 1 is waited for (Wait-KitV4LocalHost) before any other game starts; one that closed fails
@@ -2316,15 +2620,36 @@ function Add-KitLocalCoopV4([string]$Kit, $Install, [int]$Players, [int]$Port, [
     $running = @(Get-KitV4LocalRunning $Install $Players)
     # (a part of the screen for every running game too, also one past $Players)
     $parts = [math]::Min(4, (@($running) + $Players | Measure-Object -Maximum).Maximum)
-    $place = Get-KitLocalLayout $parts -Kit $Kit
+    # (window memory: each running seat's window-now.txt folded first, so a window the player moved is moved to where it
+    # is. The player's Place the windows (every game 2..$Players runs, not the module's move-only order) forgets the
+    # remembered places of the slots now: the setup's places again, and they hold at the next start)
+    $placePress = -not $PlaceOnly -and -not @(2..$Players | Where-Object { $running -notcontains $_ }).Count
+    $place = Get-KitLocalLayout $parts -Kit $Kit -Profiles @(1..$parts | ForEach-Object { Get-KitV4ProfileDir $Install $_ }) -Forget:$placePress
     $ids = @{}
     try { $ids = Get-KitV4LocalRunningIds $Install $running } catch { }
     if ($PlaceOnly) {
         Move-KitLocalRunningSeats $Install $HostPid $running $ids $place
         return @()
     }
+    # (fix-local-games-memory-share-0143: the games the session runs once these start, game 1 included; each one's share
+    # of the card is said before a game opens, and under Longshot's floor none is started, Test-KitLocalVramRefused)
+    $toStart = @(2..$Players | Where-Object { $running -notcontains $_ })
+    $vram = Get-KitLocalVramVerdict (@(@(1) + $running + @(2..$Players) | Sort-Object -Unique).Count)
+    if ($toStart.Count) {
+        Write-KitLocalVramLine $vram
+        if ($vram.Refuse) {
+            Write-KitLocalLog $Kit @($vram.Line)
+            $line = "started=`r`nrunning=$(@($running | Where-Object { $_ -le $Players }) -join ',')`r`nfailed=$($toStart -join ',')`r`nproblem=$($vram.Line)`r`n" +
+                "restart=`r`nrestarted=`r`nlost=`r`nnotrefit=`r`n"
+            if ($Result) { try { [System.IO.File]::WriteAllText($Result, $line) } catch { } }
+            return @()
+        }
+    }
     $fps = Get-KitLocalFps $Kit
     $l1 = Get-KitV4Layout $Install (Get-KitV4ProfileDir $Install 1)
+    # (free memory for the games about to start, not the ones that run; hidden window: the log, and the page's problem line)
+    $memory = Get-KitMemoryProblem @(2..$Players | Where-Object { $running -notcontains $_ }).Count
+    if ($memory) { Write-Host $memory -ForegroundColor Yellow }
     $started = @(); $failed = @(); $games = @()
     $restarted = @(); $rGames = @(); $lostSeats = @()
     $began = Get-Date
@@ -2346,7 +2671,11 @@ function Add-KitLocalCoopV4([string]$Kit, $Install, [int]$Players, [int]$Port, [
     $judge = {
         param([int]$P, [int]$GamePid, [string]$GameDir)
         $new = ConvertTo-KitLocalSeatShape (Get-KitLocalPlayerShape $place $P $GameDir) (Get-KitLocalSlotFull $place $P)
-        Test-KitLocalReshape (Get-KitLocalSeatShape (Get-KitV4ProfileDir $Install $P) $GamePid) $new
+        $v = Test-KitLocalReshape (Get-KitLocalSeatShape (Get-KitV4ProfileDir $Install $P) $GamePid) $new
+        # (window memory: a seat at its player's own place, moved, resized or full-screened by hand, is never restarted
+        # for it: moved to where it is)
+        if ($v -eq 'restart' -and (Get-KitLocalPlanSlot $place $P).Own) { $v = 'move' }
+        $v
     }
     if ($HostPid -gt 0) { $verdicts[1] = & $judge 1 $HostPid $l1.GameDir }
     foreach ($p in $running) { if ($ids[$p]) { $verdicts[$p] = & $judge $p ([int]$ids[$p]) $l1.GameDir } }
@@ -2364,7 +2693,7 @@ function Add-KitLocalCoopV4([string]$Kit, $Install, [int]$Players, [int]$Port, [
     $old446 = $Restart -and -not $KeepHost -and -not $asked.Count -and $HostPid -gt 0 -and (Get-KitLocalPlayerShape $place 1 $l1.GameDir)['HOS_ASPECT']
     if ($HostPid -gt 0 -and ($old446 -or $do -contains 1)) {
         Write-KitLocalWorking $Result 'Restarting game 1...'
-        $r = Restart-KitLocalHostV4 $l1 $HostPid $Port $Password $fps $place -Close $Close -Launch $Launch
+        $r = Restart-KitLocalHostV4 $l1 $HostPid $Port $Password $fps $place -Close $Close -Launch $Launch -VramMB $vram.Share
         Write-Host "Local co-op: game 1: $($r.State)$(if ($r.Why) { ": $($r.Why)" })"
         if ($r.State -eq 'restarted') {
             $host1 = $r.Game
@@ -2398,7 +2727,7 @@ function Add-KitLocalCoopV4([string]$Kit, $Install, [int]$Players, [int]$Port, [
                 Write-KitLocalWorking $Result "Restarting game $p..."
                 try {
                     $lp = Get-KitV4Layout $Install (Get-KitV4ProfileDir $Install $p) -Fresh
-                    $r = Restart-KitLocalSeatV4 $lp $p ([int]$ids[$p]) $Port $Password $fps $place -Close $Close -Launch $Launch -Kit $Kit
+                    $r = Restart-KitLocalSeatV4 $lp $p ([int]$ids[$p]) $Port $Password $fps $place -Close $Close -Launch $Launch -Kit $Kit -VramMB $vram.Share
                 } catch { $r = @{ State = 'kept'; Game = $null; Why = "Game $p was not restarted: $($_.Exception.Message)" } }
                 Write-Host "Local co-op: game $($p): $($r.State)$(if ($r.Why) { ": $($r.Why)" })"
                 if ($r.State -eq 'restarted') { $restarted += $p; $rGames += $r.Game }
@@ -2415,10 +2744,10 @@ function Add-KitLocalCoopV4([string]$Kit, $Install, [int]$Players, [int]$Port, [
                 Write-KitLocalPlayer $lp.ProfileCoopDir $Kit $p $Port $Password $fps -V4 -Pad $script:KitLocalPadNumbers[$p - 1]
                 $shape = Get-KitLocalPlayerShape $place $p $l1.GameDir
                 $full = Get-KitLocalSlotFull $place $p
-                Set-KitLocalEnvironment $p $Port $Password $fps $shape -ProfileDir $lp.Profile
+                Set-KitLocalEnvironment $p $Port $Password $fps $shape -ProfileDir $lp.Profile -VramMB $vram.Share -GameDir $lp.GameDir
                 Write-KitLocalWorking $Result "Starting game $p..."
                 $b = Start-KitV4Play $lp (Get-KitV4LocalSet $p $fps -Full:$full)
-                if ($b) { [void](Save-KitLocalSeatShape $lp.Profile $b $shape $full $script:KitV4LastKeepBase); $g = Get-KitV4GameProcess $b 120 }
+                if ($b) { [void](Save-KitLocalSeatShape $lp.Profile $b $shape $full $script:KitV4LastKeepBase (Get-KitLocalPlanSlot $place $p)); $g = Get-KitV4GameProcess $b 120 }
             } catch { if (-not $problem) { $problem = "Player $p's game did not start: $($_.Exception.Message)" } }
             if ($g) { $started += $p; $games += $g } else { $failed += $p }
         }
@@ -2452,6 +2781,7 @@ function Add-KitLocalCoopV4([string]$Kit, $Install, [int]$Players, [int]$Port, [
             Show-KitLocalProblem $Kit (($problem -replace '[\r\n]+', ' ').Trim())
         }
     }
+    if (-not $problem) { $problem = $memory }
     $problem = ($problem -replace '[\r\n]+', ' ').Trim()
     Unlock-KitLocalPads $Kit   # (after the windows are placed)
     $line = "started=$($started -join ',')`r`nrunning=$(@($running | Where-Object { $_ -le $Players }) -join ',')`r`nfailed=$($failed -join ',')`r`nproblem=$problem`r`n" +
@@ -2485,6 +2815,18 @@ function Add-KitLocalCoop([string]$Kit, [string]$Exe, [int]$Players, [int]$Port,
     $ids = Get-KitLocalRunningIds $game
     $running = @($ids.Keys | Sort-Object)
     $fps = Get-KitLocalFps $Kit
+    # (fix-local-games-memory-share-0143: the games the session runs once these start, game 1 included; each one's share
+    # of the card is said before a game opens, and under Longshot's floor none is started, Test-KitLocalVramRefused)
+    $toStart = @(2..$Players | Where-Object { $running -notcontains $_ })
+    $vram = Get-KitLocalVramVerdict (@(@(1) + $running + @(2..$Players) | Sort-Object -Unique).Count)
+    if ($toStart.Count) {
+        Write-KitLocalVramLine $vram
+        if ($vram.Refuse) {
+            Write-KitLocalLog $Kit @($vram.Line)
+            if ($Result) { try { [System.IO.File]::WriteAllText($Result, "started=`r`nrunning=$(@($running | Where-Object { $_ -le $Players }) -join ',')`r`nfailed=$($toStart -join ',')`r`nproblem=$($vram.Line)`r`n") } catch { } }
+            return @()
+        }
+    }
     $folders = @()
     $want = @()
     $cannot = @()   # (a player whose folder does not show the game's: not started, failed)
@@ -2507,7 +2849,10 @@ function Add-KitLocalCoop([string]$Kit, [string]$Exe, [int]$Players, [int]$Port,
     Write-KitLocalInstances $game $folders
     $ram = 0
     try { $ram = [math]::Round(((Get-CimInstance Win32_ComputerSystem -ErrorAction Stop).TotalPhysicalMemory) / 1GB) } catch { }
-    $slow = if ($ram -and $ram -lt 10 * $Players) { "This PC has $ram GB of RAM for $Players games: it may run slowly." } else { '' }
+    $slow = if ($ram -and $ram -lt $script:KitGameMemoryGB * $Players) { "This PC has $ram GB of RAM for $Players games: it may run slowly." } else { '' }
+    # (free memory for the games about to start, not the ones that run: said instead, it is the one that closes a game)
+    $memory = Get-KitMemoryProblem @(2..$Players | Where-Object { $running -notcontains $_ }).Count
+    if ($memory) { Write-Host $memory -ForegroundColor Yellow; $slow = $memory }
     $started = @(); $failed = @($cannot); $games = @()
     $saved = @{}
     foreach ($k in $script:KitLocalRunKeys) { $saved[$k] = [Environment]::GetEnvironmentVariable($k) }
@@ -2518,7 +2863,7 @@ function Add-KitLocalCoop([string]$Kit, [string]$Exe, [int]$Players, [int]$Port,
     # (no restart when player 1's part has no shape of its own: it would change nothing)
     if ($Restart -and $HostPid -gt 0 -and (Get-KitLocalPlayerShape $layout 1 $game)['HOS_ASPECT']) {
         Write-KitLocalWorking $Result 'Restarting game 1...'
-        $r = Restart-KitLocalHost $Exe $HostPid $Port $Password $fps $layout
+        $r = Restart-KitLocalHost $Exe $HostPid $Port $Password $fps $layout -VramMB $vram.Share
         Write-Host "Local co-op: game 1: $($r.State)$(if ($r.Why) { ": $($r.Why)" })"
         if ($r.State -eq 'restarted') {
             $host1 = $r.Game
@@ -2556,7 +2901,7 @@ function Add-KitLocalCoop([string]$Kit, [string]$Exe, [int]$Players, [int]$Port,
                 $closedSaid += $last.Player
                 if (-not $problem) { $problem = $cl -join ' ' }
             }
-            Set-KitLocalEnvironment $p $Port $Password $fps (Get-KitLocalPlayerShape $layout $p (Split-Path -Parent $exeN))
+            Set-KitLocalEnvironment $p $Port $Password $fps (Get-KitLocalPlayerShape $layout $p (Split-Path -Parent $exeN)) -VramMB $vram.Share -GameDir (Split-Path -Parent $exeN)
             $g = $null
             $since = Get-Date
             try { $g = Start-KitLocalGame $exeN $p $Launch } catch { if (-not $problem) { $problem = "Player $p's game did not start: $($_.Exception.Message)" } }

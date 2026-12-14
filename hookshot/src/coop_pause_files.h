@@ -12,6 +12,7 @@
 #include <string>
 #include <vector>
 
+#include "coop_file_write.h"
 #include "coop_title_menu.h"
 
 namespace CoopFiles {
@@ -25,9 +26,11 @@ void SetEnv(const std::string& name, const std::string& value);
 std::filesystem::path PathOf(const std::string& s);
 std::string Utf8Path(const std::filesystem::path& p);
 // A file's bytes ("" when it cannot be read), and the file written whole (a
-// new file beside it, then moved over the old one).
+// new file beside it, then moved over the old one: CoopFileWrite::WriteWhole). A
+// failure is logged (LOG_WARNING: the file's name, the step, the error) and given
+// in *why when asked for.
 std::string ReadText(const std::filesystem::path& p);
-bool WriteText(const std::filesystem::path& p, const std::string& text);
+bool WriteText(const std::filesystem::path& p, const std::string& text, CoopFileWrite::Failure* why = nullptr);
 
 // The kit this game belongs to: OOT_COOP_KIT, the first line of coop-kit.txt
 // beside longshot.exe, or the nearest folder above the game that has

@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "coop/protocol/messages.hpp"
+#include "coop_form_swap_effect.h"
 #include "coop_link_sound.h"
 #include "coop_puppet.h"
 #include "coop_puppet_sound.h"
@@ -107,6 +108,7 @@ void Reset() {
     SetFormCopies({});
     TakeFormLines();
     ResetSoundCounts();
+    SetSwapBlock(0, 0);
 }
 
 struct Clean {  // the catcher is global: each test starts and ends with it empty
@@ -335,6 +337,42 @@ TEST_CASE("link sound: a sound its own animation already plays, or one not in it
     CHECK_FALSE(Next(p, b, g, kMain, kActor, kUser, kBlock, 1200,
                      [] { return std::string("Pl_FootStep, Pl_Voice"); }, "P2", say, false));
     CHECK(p.heard.Empty());
+}
+
+TEST_CASE("link sound: a body that steps by itself gets no relayed step names (row 707 phase 2)") {
+    FakeGuest g = Puppet();
+    Player p;
+    Budget b;
+    const auto say = [](const std::string&) {};
+    const auto none = [] { return std::string(); };
+    CHECK(OwnStep("FootStep"));
+    CHECK(OwnStep("EquipmentNoise_FootStep"));
+    CHECK_FALSE(OwnStep("FootStep_Grass"));
+    CHECK_FALSE(OwnStep("Pl_Voice"));
+    p.assets["FootStep"] = 0xf00;
+    p.assets["EquipmentNoise_FootStep"] = 0xf08;
+    p.assets["Pl_Voice"] = 0xf10;
+    // A native copy with its own footstep param: its player's relayed steps are dropped, their voice still starts.
+    p.heard.Push("FootStep", 1000);
+    p.heard.Push("EquipmentNoise_FootStep", 1000);
+    DropOwnSteps(p.heard);
+    CHECK(p.heard.Empty());
+    CHECK_FALSE(Next(p, b, g, kMain, kActor, kUser, kBlock, 1000, none, "P2", say, false));
+    CHECK(p.heard.Empty());
+    p.heard.Push("FootStep", 1100);
+    p.heard.Push("Pl_Voice", 1100);
+    DropOwnSteps(p.heard);
+    CHECK(p.heard.Size() == 1);
+    auto c = Next(p, b, g, kMain, kActor, kUser, kBlock, 1100, none, "P2", say, false);
+    REQUIRE(c);
+    CHECK(p.name == "Pl_Voice");
+    Finish(p, 0, g, kBlock, "P2", say, false);
+    // The player's file on the copy (--player-footsteps, an older pack) or a puppet: the step starts, as before.
+    Player q;
+    q.assets["FootStep"] = 0xf00;
+    q.heard.Push("FootStep", 1200);
+    REQUIRE(Next(q, b, g, kMain, kActor, kUser, kBlock, 1200, none, "P2", say, false));
+    CHECK(q.name == "FootStep");
 }
 
 TEST_CASE("link sound: a new puppet forgets the assets, and no sound user plays nothing") {
@@ -1742,4 +1780,164 @@ TEST_CASE("sound count: relayed sounds dropped as stale are counted by the queue
     CHECK(StepName("FootStep"));
     CHECK(StepName("EquipmentNoise_FootStep"));
     CHECK_FALSE(StepName("Pl_Voice_Attack_00"));
+}
+
+
+// design-form-swap-effect-0143 phase 1: our own swap swirl / sound (its asset cells in the swap block) is let through
+// the form mute and never caught; the game's own Farore's Wind on our Link is caught and sent as today.
+TEST_CASE("form swap effect: our swap block's emits are not muted and not caught, the game's own are") {
+    Clean clean;
+    FakeGuest g;
+    constexpr std::uint64_t kSwapBlock = 0x30000;
+    constexpr std::uint64_t kEffects = kOurUser + 0x100;
+    SetOurUser(kOurUser);
+    SetOurEffectUser(kEffects);
+    SetFormBody(0x50000, "Enemy_Moblin");
+    // The swap block's sound cell holds the same asset the game's own cell does.
+    PutAsset(g, "Magic_Farore_WarpStart");
+    g.Put<std::uint64_t>(kSwapBlock + CoopFormSwapEffect::Starter::kSoundInAsset, kAsset);
+    g.Put<std::uint64_t>(kSwapBlock + CoopFormSwapEffect::Starter::kEffectAsset, kAsset);
+    CHECK_FALSE(InSwapBlock(kSwapBlock));  // no block yet
+    CHECK(AnswerFormEmit(kOurUser, kSwapBlock + CoopFormSwapEffect::Starter::kSoundInAsset, g.AsRead()));
+    SetSwapBlock(kSwapBlock, CoopFormSwapEffect::Starter::kBlockSize);
+    CHECK(InSwapBlock(kSwapBlock));
+    CHECK(InSwapBlock(kSwapBlock + CoopFormSwapEffect::Starter::kBlockSize - 1));
+    CHECK_FALSE(InSwapBlock(kSwapBlock + CoopFormSwapEffect::Starter::kBlockSize));
+    CHECK_FALSE(InSwapBlock(kSwapBlock - 8));
+    // Ours: the form mute lets it run, the catcher keeps nothing (sound user and effect user).
+    CHECK_FALSE(AnswerFormEmit(kOurUser, kSwapBlock + CoopFormSwapEffect::Starter::kSoundInAsset, g.AsRead()));
+    CHECK_FALSE(AnswerFormEmit(kEffects, kSwapBlock + CoopFormSwapEffect::Starter::kEffectAsset, g.AsRead()));
+    CHECK_FALSE(OnEmit(kOurUser, kSwapBlock + CoopFormSwapEffect::Starter::kSoundInAsset, g.AsRead()));
+    CHECK_FALSE(OnEmit(kEffects, kSwapBlock + CoopFormSwapEffect::Starter::kEffectAsset, g.AsRead()));
+    CHECK(TakeCaught().empty());
+    CHECK(TakeCaughtEffects().empty());
+    // The game's own (its own cell): muted while the form is on, caught as today with no form.
+    CHECK(AnswerFormEmit(kOurUser, kCell, g.AsRead()));
+    SetFormBody(0, {});
+    CHECK(OnEmit(kOurUser, kCell, g.AsRead()));
+    CHECK(TakeCaught() == std::vector<std::string>{"Magic_Farore_WarpStart"});
+}
+
+namespace {
+// Our Link with an effect user and a sound user, each with an asset accessor (coop_link_sound.h's chain).
+struct SwapLink {
+    static constexpr std::uint64_t kMain = 0x1000000;
+    static constexpr std::uint64_t kLink = 0x40000;
+    static constexpr std::uint64_t kEffects = 0x43000;
+    static constexpr std::uint64_t kSounds = 0x44000;
+    static constexpr std::uint64_t kEffectAccessor = 0x46000;
+    static constexpr std::uint64_t kSoundAccessor = 0x48000;
+    static constexpr std::uint64_t kBlock = 0x50000;
+    explicit SwapLink(FakeGuest& g) {
+        namespace sa = CoopPuppetSound::addr;
+        g.Put<std::uint64_t>(kLink + sa::kActorParts, 0x41000);
+        g.Put<std::uint64_t>(0x41000 + sa::kPartsXLink, 0x42000);
+        g.Put<std::uint64_t>(0x42000 + sa::kXLinkEffectUser, kEffects);
+        g.Put<std::uint64_t>(0x42000 + sa::kXLinkSoundUser, kSounds);
+        g.Put<std::uint64_t>(kEffects + addr::kUserResource, 0x45000);
+        g.Put<std::uint64_t>(0x45000 + addr::kResourceAccessor, kEffectAccessor);
+        g.Put<std::uint64_t>(kSounds + addr::kUserResource, 0x47000);
+        g.Put<std::uint64_t>(0x47000 + addr::kResourceAccessor, kSoundAccessor);
+        g.Map(kBlock, CoopFormSwapEffect::Starter::kBlockSize);
+    }
+};
+}  // namespace
+
+TEST_CASE("form swap effect: the starter's game calls (malloc, search, emit effect then sound, stop at kEffectMaxMs)") {
+    Clean clean;
+    namespace sw = CoopFormSwapEffect;
+    using S = sw::Starter;
+    FakeGuest g;
+    const SwapLink l(g);
+    std::vector<std::string> said;
+    const S::Say say = [&](const std::string& t) { said.push_back(t); };
+    S st;
+    CHECK_FALSE(st.Next(g, false, 0, 1000, l.kMain, l.kLink, say));  // nothing asked: no call, no memory
+    st.Ask(sw::Emit::in);
+    auto c = st.Next(g, false, 0, 1000, l.kMain, l.kLink, say);
+    REQUIRE(c);
+    CHECK(c->function == l.kMain + CoopPuppet::addr::kMalloc);
+    CHECK(c->x[0] == S::kBlockSize);
+    c = st.Next(g, true, l.kBlock, 1000, l.kMain, l.kLink, say);
+    REQUIRE(c);  // the effect key searched in our effect user's accessor
+    CHECK(InSwapBlock(l.kBlock + S::kEffectAsset));
+    CHECK(c->function == l.kMain + addr::kSearchAsset);
+    CHECK(c->x[0] == l.kEffectAccessor);
+    CHECK(c->x[1] == l.kBlock + S::kEffectAsset);
+    CHECK(g.TextAt(c->x[2]) == "FaroreWind_Warp");
+    g.Put<std::uint64_t>(l.kBlock + S::kEffectAsset, 0x9990);  // (the game's search writes the asset)
+    c = st.Next(g, true, 1, 1000, l.kMain, l.kLink, say);
+    REQUIRE(c);  // the effect started on our Link's own effect user
+    CHECK(c->function == l.kMain + addr::kEmit);
+    CHECK(c->x[0] == l.kEffects);
+    CHECK(c->x[1] == l.kBlock + S::kEffectAsset);
+    CHECK(c->x[2] == l.kBlock + S::kEffectHandle);
+    CHECK(c->x[3] == 0);
+    c = st.Next(g, true, 0, 1000, l.kMain, l.kLink, say);
+    REQUIRE(c);  // then the warp-start sound searched in the sound user's accessor
+    CHECK(c->function == l.kMain + addr::kSearchAsset);
+    CHECK(c->x[0] == l.kSoundAccessor);
+    CHECK(g.TextAt(c->x[2]) == "Magic_Farore_WarpStart");
+    g.Put<std::uint64_t>(l.kBlock + S::kSoundInAsset, 0x9998);
+    c = st.Next(g, true, 1, 1000, l.kMain, l.kLink, say);
+    REQUIRE(c);
+    CHECK(c->function == l.kMain + addr::kEmit);
+    CHECK(c->x[0] == l.kSounds);
+    CHECK(c->x[1] == l.kBlock + S::kSoundInAsset);
+    CHECK(c->x[2] == l.kBlock + S::kSoundHandle);
+    CHECK_FALSE(st.Next(g, true, 0, 1000, l.kMain, l.kLink, say));  // done
+    CHECK(std::any_of(said.begin(), said.end(), [](const std::string& t) {
+        return t.find("swap effect in: 'FaroreWind_Warp' started on our Link") != std::string::npos;
+    }));
+    // Both are stopped with the game's handle kill after kEffectMaxMs.
+    CHECK_FALSE(st.Next(g, false, 0, 1000 + sw::kEffectMaxMs - 1, l.kMain, l.kLink, say));
+    c = st.Next(g, false, 0, 1000 + sw::kEffectMaxMs, l.kMain, l.kLink, say);
+    REQUIRE(c);
+    CHECK(c->function == l.kMain + CoopPuppetSound::addr::kKill);
+    CHECK(c->x[0] == l.kBlock + S::kEffectHandle);
+    c = st.Next(g, true, 0, 1000 + sw::kEffectMaxMs, l.kMain, l.kLink, say);
+    REQUIRE(c);
+    CHECK(c->x[0] == l.kBlock + S::kSoundHandle);
+    CHECK_FALSE(st.Next(g, true, 0, 1000 + sw::kEffectMaxMs, l.kMain, l.kLink, say));
+    // Out: the effect's asset is kept (no search); the warp-end sound is not in the user: said once, nothing played.
+    st.Ask(sw::Emit::out);
+    c = st.Next(g, false, 0, 5000, l.kMain, l.kLink, say);
+    REQUIRE(c);
+    CHECK(c->function == l.kMain + addr::kEmit);
+    CHECK(c->x[0] == l.kEffects);
+    c = st.Next(g, true, 0, 5000, l.kMain, l.kLink, say);
+    REQUIRE(c);
+    CHECK(g.TextAt(c->x[2]) == "Magic_Farore_WarpEnd");
+    CHECK(c->x[1] == l.kBlock + S::kSoundOutAsset);
+    CHECK_FALSE(st.Next(g, true, 0, 5000, l.kMain, l.kLink, say));  // not found: no emit
+    CHECK(std::count_if(said.begin(), said.end(), [](const std::string& t) {
+        return t.find("'Magic_Farore_WarpEnd' not in") != std::string::npos;
+    }) == 1);
+    // A cover while that effect still runs: the last handle is stopped first, then the swirl only (no sound).
+    st.Ask(sw::Emit::cover);
+    c = st.Next(g, false, 0, 5100, l.kMain, l.kLink, say);
+    REQUIRE(c);
+    CHECK(c->function == l.kMain + CoopPuppetSound::addr::kKill);
+    CHECK(c->x[0] == l.kBlock + S::kEffectHandle);
+    c = st.Next(g, true, 0, 5100, l.kMain, l.kLink, say);
+    REQUIRE(c);
+    CHECK(c->function == l.kMain + addr::kEmit);
+    CHECK(c->x[0] == l.kEffects);
+    CHECK_FALSE(st.Next(g, true, 0, 5100, l.kMain, l.kLink, say));
+    // Another out: the warp-end sound was looked for once with this user, not again.
+    st.Ask(sw::Emit::out);
+    c = st.Next(g, false, 0, 9000, l.kMain, l.kLink, say);
+    REQUIRE(c);  // (the cover's effect is past kEffectMaxMs: stopped first)
+    CHECK(c->function == l.kMain + CoopPuppetSound::addr::kKill);
+    c = st.Next(g, true, 0, 9000, l.kMain, l.kLink, say);
+    REQUIRE(c);
+    CHECK(c->function == l.kMain + addr::kEmit);
+    CHECK_FALSE(st.Next(g, true, 0, 9000, l.kMain, l.kLink, say));
+    // No Link known: the ask is dropped with its line.
+    st.Ask(sw::Emit::in);
+    c = st.Next(g, false, 0, 20000, l.kMain, 0, say);
+    REQUIRE(c);  // (the last swirl's stop is due first)
+    CHECK(c->function == l.kMain + CoopPuppetSound::addr::kKill);
+    CHECK_FALSE(st.Next(g, true, 0, 20000, l.kMain, 0, say));
+    CHECK(said.back().find("our Link is not known") != std::string::npos);
 }

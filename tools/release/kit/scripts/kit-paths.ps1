@@ -2284,16 +2284,22 @@ function Clear-KitKeysAhead([scriptblock]$ReadKey = $null) {
     return $n
 }
 
-# The question at a start (owner, 0.11.9: the NPC characters are an opt-in download): Y is yes; Enter, N or no key in
-# $Seconds is no. No console (input redirected: a scripted or unattended start) is no. $ReadKey: tests (a scriptblock
-# giving a key object or $null). The Characters page itself comes with every kit either way.
+# The question at a start (owner, 0.11.9: the NPC characters are an opt-in download): Y is yes; Enter or N is no; no key
+# in $Seconds is no for this start only. No console (input redirected: a scripted or unattended start) is no for this
+# start only. $ReadKey: tests (a scriptblock giving a key object or $null). The Characters page itself comes with every
+# kit either way.
+# fix-snail-mod-not-downloaded-0142 (owner, rc-0141-3): $Answered (a [ref]) is set to $true only for a key the player
+# pressed (Y, N, Enter); no key and no console leave it $false, so the caller keeps no answer and asks again at the next
+# start. Before, a start whose console never had the keys (minimized without focus, or nobody at the PC for 15 s) kept
+# 'no' for good: that game and every later one said the NPC characters were not downloaded and never asked again.
 # The kit's one rule for a timed question (launcher-clarity, 0.12.0): its line says what Y does, what N does and what
 # no key does, with the seconds left; after the answer one line says what happened and how to change it later.
 # owner5b 1 (fix-owner5b-u3): $Wanted > 0 (Get-KitCharacterSelectWanted: the last game picked that character and showed
 # Link, as it was not downloaded) makes no key a yes: the player already chose one of them in the game.
-function Read-KitCharacterSelectAnswer([int]$Seconds = 15, [scriptblock]$ReadKey = $null, [int]$Wanted = 0) {
+function Read-KitCharacterSelectAnswer([int]$Seconds = 15, [scriptblock]$ReadKey = $null, [int]$Wanted = 0, $Answered = $null) {
     $q = 'NPC characters: press Y to download them, N to skip'
-    $noKey = if ($Wanted -gt 0) { 'download' } else { 'skip' }
+    $noKey = if ($Wanted -gt 0) { 'download' } else { 'skip this start, asked again next start' }
+    if ($Answered -is [ref]) { $Answered.Value = $false }
     Write-Host ''
     Write-Host 'The Characters page (in the - menu) comes with the kit: Character Select by Snail (snaildev99).'
     Write-Host '  Its NPC characters (Saria, Sheik, Darunia and over a hundred more) are an extra download from Snail''s own'
@@ -2302,7 +2308,7 @@ function Read-KitCharacterSelectAnswer([int]$Seconds = 15, [scriptblock]$ReadKey
     $redirected = $true
     try { $redirected = [Console]::IsInputRedirected } catch { }
     if ($Wanted -gt 0) { Write-Host "  Your last game picked character $Wanted on the Characters page and showed Link: it needs them, so no key downloads them." -ForegroundColor Yellow }
-    if ($redirected -and -not $ReadKey) { Write-Host "$($q): skipped (no console)"; return $false }
+    if ($redirected -and -not $ReadKey) { Write-Host "$($q): skipped for this start (no console); asked again next start"; return $false }
     if (-not $ReadKey) { [void](Clear-KitKeysAhead) }
     $end = (Get-Date).AddSeconds($Seconds)
     $left = -1
@@ -2311,8 +2317,8 @@ function Read-KitCharacterSelectAnswer([int]$Seconds = 15, [scriptblock]$ReadKey
         if ($now -ne $left) { $left = $now; Write-Host -NoNewline "`r$q (no key in $left s: $noKey)  " }
         $key = if ($ReadKey) { & $ReadKey } elseif ([Console]::KeyAvailable) { [Console]::ReadKey($true) } else { $null }
         if ($key) {
-            if ("$($key.Key)" -eq 'Y') { Write-Host 'Y'; return $true }
-            if ("$($key.Key)" -eq 'N' -or "$($key.Key)" -eq 'Enter') { Write-Host 'N'; return $false }
+            if ("$($key.Key)" -eq 'Y') { Write-Host 'Y'; if ($Answered -is [ref]) { $Answered.Value = $true }; return $true }
+            if ("$($key.Key)" -eq 'N' -or "$($key.Key)" -eq 'Enter') { Write-Host 'N'; if ($Answered -is [ref]) { $Answered.Value = $true }; return $false }
             [void](Save-KitLocalDigit $key)   # (not this question's key: a local co-op digit is kept)
         }
         Start-Sleep -Milliseconds 100
@@ -3647,7 +3653,8 @@ function Resolve-KitCharacterSelectCopies([string]$Kit, [string]$ModsDir) {
 # switches the kit's copy on in profile.json as the start leaves it (Enable-SquadalaMods). Under Longshot's rule
 # (Test-KitModListOff) a copy the list does not name yet is off once the list is recorded, so read before that, the
 # kit's fresh copy looked switched off by the player and a hand copy stayed on beside it (two code patches).
-function Invoke-KitCharacterSelectStep([string]$Kit, [string]$GameDir, [int]$Seconds = 15, [string]$ModsDir = '', [hashtable]$Tools = $null, [scriptblock]$Enable = $null) {
+# -ReadKey: tests (Read-KitCharacterSelectAnswer's), for the question only.
+function Invoke-KitCharacterSelectStep([string]$Kit, [string]$GameDir, [int]$Seconds = 15, [string]$ModsDir = '', [hashtable]$Tools = $null, [scriptblock]$Enable = $null, [scriptblock]$ReadKey = $null) {
     $op = Get-KitCharacterSelectPin $Kit
     if (-not $op) { return $false }
     $mods = if ($ModsDir) { $ModsDir } else { Join-Path $GameDir 'mods' }
@@ -3670,6 +3677,7 @@ function Invoke-KitCharacterSelectStep([string]$Kit, [string]$GameDir, [int]$Sec
     if ($choice -eq 'yes') { Clear-KitCharacterSelectWanted $mods }
     if ($choice -eq 'ask') {
         # (asked by hand, coop-options.ini 'character_select = ask', or by "Reinstall Character Select.bat": asked)
+        $keep = $true
         $askedInIni = @(Get-Content -LiteralPath (Join-Path $Kit 'coop-options.ini') -ErrorAction SilentlyContinue |
                         Where-Object { $_ -match '^\s*character_select\s*=\s*ask\s*([#;].*)?$' }).Count -gt 0
         if (-not $askedInIni -and (Test-KitCharacterSelectHasNpc $mods $op.folder)) {
@@ -3678,14 +3686,22 @@ function Invoke-KitCharacterSelectStep([string]$Kit, [string]$GameDir, [int]$Sec
             Write-Host 'NPC characters (Characters page): found in your game from before, kept.'
             Write-Host $script:KitCharselTakeOut
         } else {
-            $choice = if (Read-KitCharacterSelectAnswer $Seconds $null $wanted) { 'yes' } else { 'no' }
+            $answered = $false
+            $choice = if (Read-KitCharacterSelectAnswer $Seconds $ReadKey $wanted ([ref]$answered)) { 'yes' } else { 'no' }
             if ($choice -eq 'yes') { Write-Host '  Downloading them now (once).'; Write-Host $script:KitCharselTakeOut }
-            else { Write-Host '  Skipped: you play as Link.'; Write-Host $script:KitCharselGetLater }
+            elseif ($answered) { Write-Host '  Skipped: you play as Link.'; Write-Host $script:KitCharselGetLater }
+            else { Write-Host '  No answer: you play as Link this start, and the question comes back at the next start.' }
+            # (fix-snail-mod-not-downloaded-0142: kept only when answered: a yes, an N, or the no-key yes of a character the
+            # last game wanted. No key or no console keeps nothing, so a start the player never saw does not turn the NPC
+            # characters off for good.)
+            $keep = $answered -or $choice -eq 'yes'
         }
-        Set-KitCharacterSelectChoice $Kit $choice
-        # (review-pool-b2: an 'ask' line in coop-options.ini takes the answer too, else it wins over the kept answer and
-        # the question comes back at every start, with no N line)
-        Set-KitOptionsCharacterSelect $Kit $choice
+        if ($keep) {
+            Set-KitCharacterSelectChoice $Kit $choice
+            # (review-pool-b2: an 'ask' line in coop-options.ini takes the answer too, else it wins over the kept answer and
+            # the question comes back at every start, with no N line)
+            Set-KitOptionsCharacterSelect $Kit $choice
+        }
     } elseif (Read-KitCharacterSelectToggle $choice $(if ($wanted -gt 0) { $Seconds } else { 3 }) $null $wanted) {
         # (row 206: on or off from the kit itself, no file to edit; coop-options.ini's line, if any, takes it too)
         $choice = if ($choice -eq 'yes') { 'no' } else { 'yes' }
@@ -4053,36 +4069,135 @@ function Move-KitFolder([string]$From, [string]$To) {
     return $true
 }
 
+# fix-merge-pack-gone-0143 (row 1098, v0.14.2 with a seed on: "could not be merged with the puppet pack's rows ([Errno 2]
+# ...mods\coop-puppet\romfs\RSDB\...)", then "no puppet pack at <profile>/mods/coop-puppet"): the game's own start merge
+# (coop_start_merge_module.cpp -> merge_tables.py, every table read from the pack in place) and the kit's pack swaps
+# (Install-SquadalaPackNew, Restore-KitPuppetPack, make-puppet-pack) were kept apart only by Test-SquadalaGameRunning,
+# which sees a longshot-game process and nothing else: a merge has no file of the pack open between its reads, so a
+# rename from another window went through mid-merge. Now the swap takes the SAME lock the merge holds from its first
+# read to its last (merge_tables.py merge_lock: byte 0 of <temp>\coop-merge-<FNV-1a 64 of the mods folder's real path,
+# lower case>.lock, held by the operating system for the process): no swap during a merge, no merge during a swap.
+# The mods folder a pack folder sits in (<profile>\mods for Longshot 4; mods\contents\<title>\coop-puppet for v3).
+function Get-KitModsRootOf([string]$Mod) {
+    $d = $Mod.TrimEnd('\')
+    while ($d) {
+        if ((Split-Path -Leaf $d) -ieq 'mods') { return $d }
+        $up = Split-Path -Parent $d
+        if (-not $up -or $up -eq $d) { break }
+        $d = $up
+    }
+    return (Split-Path -Parent $Mod)
+}
+
+# A path with its junctions and links followed, as Python's os.path.realpath gives it (merge_lock's key).
+function Resolve-KitRealPath([string]$Path) {
+    $full = [System.IO.Path]::GetFullPath($Path).TrimEnd('\')
+    $parts = $full -split '\\'
+    $cur = $parts[0]
+    for ($i = 1; $i -lt $parts.Count; $i++) {
+        if (-not $parts[$i]) { continue }
+        $cur = "$cur\$($parts[$i])"
+        try {
+            $it = Get-Item -LiteralPath $cur -Force -ErrorAction Stop
+            if ($it.LinkType -and $it.Target) {
+                $t = "$(@($it.Target)[0])" -replace '^\\\\\?\\', ''
+                if (-not [System.IO.Path]::IsPathRooted($t)) { $t = Join-Path (Split-Path -Parent $cur) $t }
+                $cur = [System.IO.Path]::GetFullPath($t).TrimEnd('\')
+            }
+        } catch { }
+    }
+    return $cur
+}
+
+# merge_tables.py merge_lock's file for the mods folder $ModsRoot (tempfile.gettempdir: TMPDIR, TEMP, TMP).
+function Get-KitMergeLockPath([string]$ModsRoot) {
+    $key = (Resolve-KitRealPath $ModsRoot).Replace('/', '\').ToLowerInvariant()
+    $h = [System.Numerics.BigInteger]::Parse('14695981039346656037')
+    $prime = [System.Numerics.BigInteger]::Parse('1099511628211')
+    $wrap = [System.Numerics.BigInteger]::Pow(2, 64)
+    foreach ($b in [System.Text.Encoding]::UTF8.GetBytes($key)) {
+        $low = [int]($h % 256)
+        $h = (($h - $low + ($low -bxor $b)) * $prime) % $wrap
+    }
+    $tmp = ''
+    foreach ($v in @($env:TMPDIR, $env:TEMP, $env:TMP)) { if ($v) { $tmp = $v; break } }
+    if (-not $tmp) { $tmp = [System.IO.Path]::GetTempPath() }
+    return (Join-Path $tmp ('coop-merge-{0:x16}.lock' -f [uint64]::Parse($h.ToString())))
+}
+
+# Takes merge_lock's lock for $ModsRoot, waiting up to $WaitMs for a merge that holds it. The held lock (give it to
+# Exit-KitModsMergeLock), 'none' when no lock file can be made here (the caller goes on, as merge_lock's False), or $null
+# when a merge still held it.
+function Enter-KitModsMergeLock([string]$ModsRoot, [int]$WaitMs = 0) {
+    try { $fs = [System.IO.File]::Open((Get-KitMergeLockPath $ModsRoot), 'OpenOrCreate', 'ReadWrite', 'ReadWrite') } catch { return 'none' }
+    $until = [DateTime]::UtcNow.AddMilliseconds($WaitMs)
+    while ($true) {
+        try { $fs.Lock(0, 1); return $fs } catch { }
+        if ([DateTime]::UtcNow -ge $until) { $fs.Dispose(); return $null }
+        Start-Sleep -Milliseconds 200
+    }
+}
+function Exit-KitModsMergeLock($Lock) {
+    if ($Lock -isnot [System.IO.FileStream]) { return }
+    try { $Lock.Unlock(0, 1) } catch { }
+    $Lock.Dispose()
+}
+
 # $From (a whole pack) takes the place of the pack in $Mod by renames only: the one there is renamed aside first
 # (_<leaf>.old beside it; a file in it held open, a game reading it -> that rename fails whole and nothing changed), $From
 # goes in, and only then the one aside is kept (Save-KitPuppetPack, for its Character Select set) or removed. $From not
 # going in -> the one aside is renamed back. (Was: Save-KitPuppetPack + Remove-KitFolderRetry on the pack in place, which a
 # held file left half-deleted: review longshot4-install-i6 re-review 0da3a2dfe.) $true when $From is in place.
-function Switch-KitPuppetPack([string]$Kit, [string]$Mod, [string]$From, [string]$KeepRoot = '') {
-    $aside = Join-Path (Split-Path -Parent $Mod) ('_{0}.old' -f (Split-Path -Leaf $Mod))
-    if (Test-Path -LiteralPath $aside) {
-        Remove-Item -LiteralPath $aside -Recurse -Force -ErrorAction SilentlyContinue
-        if (Test-Path -LiteralPath $aside) { return $false }
-    }
-    $had = Test-Path -LiteralPath $Mod
-    if ($had) { try { [System.IO.Directory]::Move($Mod, $aside) } catch { return $false } }
-    if (-not (Move-KitFolder $From $Mod)) {
-        if ($had) { try { [System.IO.Directory]::Move($aside, $Mod) } catch { } }
-        return $false
-    }
-    if ($had) {
-        [void](Save-KitPuppetPack $Kit $aside 2 $KeepRoot)
-        if (Test-Path -LiteralPath $aside) { Remove-Item -LiteralPath $aside -Recurse -Force -ErrorAction SilentlyContinue }
-    }
-    return $true
+# fix-merge-pack-gone-0143: only while holding the start merge's lock (a game merging now: $false,
+# $script:KitPackSwitchMerging); the put-back is tried again for 30 s, so a swap that cannot finish never leaves neither
+# pack. $Accept: asked once $From is in place (it reads it where the game would); $false -> $From goes back where it came
+# from and the pack before back in (no pack lost; $script:KitPackSwitchRejected).
+$script:KitPackSwitchMerging = $false
+$script:KitPackSwitchRejected = $false
+function Switch-KitPuppetPack([string]$Kit, [string]$Mod, [string]$From, [string]$KeepRoot = '', [scriptblock]$Accept = $null) {
+    $script:KitPackSwitchMerging = $false
+    $script:KitPackSwitchRejected = $false
+    $lock = Enter-KitModsMergeLock (Get-KitModsRootOf $Mod)
+    if (-not $lock) { $script:KitPackSwitchMerging = $true; return $false }
+    try {
+        $aside = Join-Path (Split-Path -Parent $Mod) ('_{0}.old' -f (Split-Path -Leaf $Mod))
+        if (Test-Path -LiteralPath $aside) {
+            Remove-Item -LiteralPath $aside -Recurse -Force -ErrorAction SilentlyContinue
+            if (Test-Path -LiteralPath $aside) { return $false }
+        }
+        $had = Test-Path -LiteralPath $Mod
+        if ($had) { try { [System.IO.Directory]::Move($Mod, $aside) } catch { return $false } }
+        $in = Move-KitFolder $From $Mod
+        if ($in -and $Accept -and -not (& $Accept)) {
+            $script:KitPackSwitchRejected = $true
+            if (Move-KitFolderRetry $Mod $From 30) { Remove-Item -LiteralPath $Mod -Recurse -Force -ErrorAction SilentlyContinue }
+            $in = $false
+        }
+        if (-not $in) {
+            if ($had) { [void](Move-KitFolderRetry $aside $Mod 30) }
+            return $false
+        }
+        if ($had) {
+            [void](Save-KitPuppetPack $Kit $aside 2 $KeepRoot -NoLock)
+            if (Test-Path -LiteralPath $aside) { Remove-Item -LiteralPath $aside -Recurse -Force -ErrorAction SilentlyContinue }
+        }
+        return $true
+    } finally { Exit-KitModsMergeLock $lock }
 }
 
 # Keeps the pack in $Mod (its coop_puppet.json says what it was made for) before it is made again: moved out, so $Mod is
 # gone afterwards. Only a whole pack (Get-KitPuppetPackGaps finds nothing missing). Returns its keep folder, or ''.
 # $KeepRoot: where the kept packs go ('' = the kit's, Get-KitPackKeepRoot; Longshot 4: <Squadala home>\pack\variants).
-function Save-KitPuppetPack([string]$Kit, [string]$Mod, [int]$Keep = 2, [string]$KeepRoot = '') {
+# fix-merge-pack-gone-0143: the pack in place moves out only under the start merge's lock (Switch-KitPuppetPack; -NoLock:
+# its own folder set aside, already under it): a game merging now keeps it, '' (not kept).
+function Save-KitPuppetPack([string]$Kit, [string]$Mod, [int]$Keep = 2, [string]$KeepRoot = '', [switch]$NoLock) {
     $manifest = Join-Path $Mod 'coop_puppet.json'
     if (-not (Test-Path -LiteralPath $manifest)) { return '' }
+    if (-not $NoLock) {
+        $lock = Enter-KitModsMergeLock (Get-KitModsRootOf $Mod)
+        if (-not $lock) { return '' }
+        try { return (Save-KitPuppetPack $Kit $Mod $Keep $KeepRoot -NoLock) } finally { Exit-KitModsMergeLock $lock }
+    }
     try { $json = [System.IO.File]::ReadAllText($manifest) | ConvertFrom-Json -ErrorAction Stop } catch { return '' }
     if (-not $json.tool_sha256 -or $json.sound -ne $true -or @(Get-KitPuppetPackGaps $manifest $json).Count) { return '' }
     $text = Get-KitPackKeepText $json.tool_sha256 (Get-KitPackCharactersKey $json) (Get-KitPackNativeTab $json)
@@ -4130,15 +4245,16 @@ function Restore-KitPuppetPack([string]$Kit, [string]$Mod, [string]$ToolDir, [st
     $key = Join-Path $dir 'key.txt'
     $keyText = [System.IO.File]::ReadAllText($key)
     Remove-Item -LiteralPath $key -Force -ErrorAction SilentlyContinue
-    if (-not (Switch-KitPuppetPack $Kit $Mod (Join-Path $dir 'coop-puppet') $KeepRoot)) {
-        if (Test-Path -LiteralPath (Join-Path $dir 'coop-puppet\coop_puppet.json')) { [System.IO.File]::WriteAllText($key, $keyText) }
+    # (fix-merge-pack-gone-0143: the kept pack is checked where the game reads it, inside the swap; one that falls short
+    # goes back out and the pack before stays in place. Was: switched in, then the pack in mods deleted, so the start, and
+    # a game merging beside it, had no pack at all until a make ended.)
+    $accept = { -not (Get-PuppetPackHint $manifest $ToolDir) }.GetNewClosure()
+    if (-not (Switch-KitPuppetPack $Kit $Mod (Join-Path $dir 'coop-puppet') $KeepRoot $accept)) {
+        if ($script:KitPackSwitchRejected) { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue }
+        elseif (Test-Path -LiteralPath (Join-Path $dir 'coop-puppet\coop_puppet.json')) { [System.IO.File]::WriteAllText($key, $keyText) }
         return ''
     }
     Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
-    if (Get-PuppetPackHint $manifest $ToolDir) {
-        Remove-Item -LiteralPath $Mod -Recurse -Force -ErrorAction SilentlyContinue
-        return ''
-    }
     $now = [DateTime]::UtcNow
     Get-ChildItem -LiteralPath (Join-Path $Mod 'romfs\System\Resource') -File -Filter '*.rsizetable.zs' -ErrorAction SilentlyContinue |
         ForEach-Object { try { $_.LastWriteTimeUtc = $now } catch { } }
@@ -4793,10 +4909,17 @@ function Invoke-KitDiscordStatus([string]$Kit, [string]$ExeDir) {
 # again after a build (-Fresh). The v3 functions above stay only for the kit's v3 start until phase I6 removes it
 # (DESIGN ANSWER Coordinator #276, 01:42 UTC 12-07).
 
-# Squadala home (longshot-find.ps1 Get-SquadalaHome: SQUADALA_HOME, else %LOCALAPPDATA%\Squadala).
+# Squadala home (longshot-find.ps1 Get-SquadalaHome: SQUADALA_HOME, else the folder %LOCALAPPDATA%\Squadala-home.txt
+# names, else %LOCALAPPDATA%\Squadala).
 function Get-KitV4Home {
     if (Get-Command Get-SquadalaHome -ErrorAction SilentlyContinue) { return (Get-SquadalaHome) }
     if ($env:SQUADALA_HOME) { return $env:SQUADALA_HOME }
+    $p = Join-Path $env:LOCALAPPDATA 'Squadala-home.txt'
+    if (Test-Path -LiteralPath $p -PathType Leaf) {
+        $h = ''
+        try { $h = ([System.IO.File]::ReadAllText($p)).Trim() } catch { }
+        if ($h -and [System.IO.Path]::IsPathRooted($h)) { return $h }
+    }
     return (Join-Path $env:LOCALAPPDATA 'Squadala')
 }
 

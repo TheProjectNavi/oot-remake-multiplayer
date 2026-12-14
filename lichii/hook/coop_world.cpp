@@ -202,7 +202,8 @@ std::uint64_t GoldPlacementOfKey(std::uint64_t key) {
     if (IsGoldSkulltulaKey(key)) {
         return key;
     }
-    return key >= 2 && IsGoldSkulltulaKey(key - 2) ? key - 2 : 0;
+    const std::uint64_t placement = coop::host::gold_skulltula_twin(key);
+    return IsGoldSkulltulaKey(placement) ? placement : 0;
 }
 
 std::uint64_t PlacementOfTokenId(std::uint64_t id) {
@@ -328,20 +329,38 @@ std::string WriteTokenKeys(coop::host::FlagStore& game, TokenKeyJob job) {
     int written = 0;
     int already = 0;
     int failed = 0;
-    for (const std::uint64_t key : {job.placement, job.placement + 2}) {
+    std::uint64_t missing = 0;  // a key the game's key list does not have: never asked again
+    bool store_reads = false;   // the placement (always in the game's list) read: the store works this frame
+    for (const std::uint64_t key : {job.placement, coop::host::gold_skulltula_twin(job.placement)}) {
         const coop::protocol::FlagKey k = coop::protocol::FlagKey::key64_flag(key);
-        if (const auto now = game.read(k); now && now->value != 0) {
+        const auto now = game.read(k);
+        if (key == job.placement) {
+            store_reads = now.has_value();
+        }
+        if (now && now->value != 0) {
             ++already;
             continue;
         }
         if (game.write(coop::protocol::FlagEntry(k, coop::protocol::FlagKind::boolean, 1))) {
             ++written;
+        } else if (!now && store_reads && key != job.placement && !game.busy(k)) {
+            // The twin unreadable while the placement reads and the queue has room: not the game's key, no
+            // retry can help. With nothing readable (no flag manager yet, a load) it is a refusal: tried again.
+            missing = key;
         } else {
             ++failed;
         }
     }
     const int tries = job.tries + 1;
-    char line[192];
+    char line[256];
+    if (missing != 0 && failed == 0) {
+        std::snprintf(line, sizeof line,
+                      "world: %016llx token we made was taken here: %d of its 2 keys written (%d were set), "
+                      "key %016llx is not in the game's key list: not written",
+                      static_cast<unsigned long long>(job.placement), written, already,
+                      static_cast<unsigned long long>(missing));
+        return line;
+    }
     if (failed > 0 && tries < kTokenKeyTries) {
         QueueTokenKeys(job.placement, tries);
         if (job.tries > 0) {
@@ -740,7 +759,7 @@ void WorldSync::Drain(std::uint64_t now_us) {
                     give_back_.push_back(*count);
                 }
                 Token(*b);
-            } else if ((b->flags & proto::world_break::kept) != 0 && known->second.local) {
+            } else if ((b->flags & proto::world_break::kept) != 0 && known->second.local && known->second.kept) {
                 // Both games opened this lock at once: two keys went for one
                 // door. The higher player number gives its key back.
                 if (b->player_number != self_ && self_ > b->player_number &&
@@ -750,10 +769,16 @@ void WorldSync::Drain(std::uint64_t now_us) {
             } else if (known->second.local && known->second.key) {
                 // We took this small key too, and the server, which keeps the
                 // first break only, relayed theirs: they were first. Ours goes
-                // back, so the shared count rose once (issue 102).
-                known->second.key = false;
-                give_back_.push_back(known->second.count);
-                Token(*b);
+                // back, so the shared count rose once (issue 102). A lying key's
+                // break is kept (LocalBreak), and the server relays a repeated
+                // kept break too, so both takers hear the other's: as for a lock
+                // opened by both, only the higher player number gives back.
+                const bool kept_key = (b->flags & proto::world_break::kept) != 0;
+                if (!kept_key || (b->player_number != self_ && self_ > b->player_number)) {
+                    known->second.key = false;
+                    give_back_.push_back(known->second.count);
+                    Token(*b);
+                }
             } else if (known->second.local && now_us - known->second.got_us < kEchoUs) {
                 // The life 0 we read a moment ago was this player's break
                 // (it reached our copy through the enemy sharing first).
@@ -859,8 +884,13 @@ void WorldSync::LocalBreak(Object& o, std::uint64_t now_us, const char* how, Out
     b.scene = scene_;
     b.hash = o.hash;
     b.position = Finite(o.position) ? o.position : proto::Vec3{};
-    if (o.kept) {
+    // A lying small key (fix-small-key-edges-0143) has no 64-bit key and no saved Bool of its own (the Shadow
+    // Temple's is not mapped; the Gerudo Fortress ones are Obj_Dungeon_SmallKey_GerudoFortress_*): its break is kept as a lock's is, so the
+    // server never forgets it when the scene empties and a later entrant or joiner never finds it lying again.
+    if (o.kept || IsLyingKey(o.name)) {
         b.flags = proto::world_break::kept;
+    }
+    if (o.kept) {
         if (SmallKeyFlag(scene_) == 0 && !no_key_logged_) {
             no_key_logged_ = true;
             out.notes.push_back(Line("world: %016llx %s opened in a scene with no small key count%s",
@@ -1170,7 +1200,19 @@ void WorldSync::MakeBreak(Object& o, Break& b, std::uint64_t now_us, Out& out) {
             // opener spent the group's key), so a key is lent for it.
             if (o.held_us == 0) {
                 o.held_us = now_us;
+                // A fresh approach after kLendResetUs away from this lock: the lend count starts again, so the
+                // cap only stops a quick to-and-fro and never leaves the door shut for the rest of the dungeon.
+                if (b.lends > 0 && !b.lent && b.at_us != 0 && now_us - b.at_us >= kLendResetUs) {
+                    b.lends = 0;
+                    out.notes.push_back(Line("world: %016llx %s: away from it a while: keys can be lent again%s",
+                                             o.hash, o.name, ""));
+                } else if (b.lends >= kMaxLends && !b.lent) {
+                    out.notes.push_back(Line("world: %016llx %s: %s keys lent for it already: none now until our "
+                                             "Link was away from it a while",
+                                             o.hash, o.name, std::to_string(kMaxLends)));
+                }
             }
+            b.at_us = now_us;
             Lend(o, b, now_us, out);
             return;
         }

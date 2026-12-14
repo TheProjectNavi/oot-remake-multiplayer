@@ -526,3 +526,13 @@ TEST_CASE("pvp: Heroes vs Villains runs PvP hits with the PvP switch off (docs/h
     CHECK(CoopPvp::HitsOn(false, true));  // H&V on, switch off: a possessed form and a Hero still hurt each other
     CHECK(CoopPvp::HitsOn(true, true));
 }
+
+TEST_CASE("pvp native: a not-connected spell is said once and is no refusal (fix-false-lost-lines-0143)") {
+    CoopPvpNative::OfflineSpell s;
+    CHECK_FALSE(s.Note(true));   // connected: nothing to say
+    CHECK(s.Note(false));        // the link drops: said once
+    CHECK_FALSE(s.Note(false));  // the same spell: not again
+    CHECK_FALSE(s.Note(false));
+    CHECK_FALSE(s.Note(true));   // back: the spell ends
+    CHECK(s.Note(false));        // a new spell: said again
+}

@@ -1487,3 +1487,133 @@ TEST_CASE("party hud: row 434 watch, ours or the game's: a heart drawn at the ca
     CHECK(theirs.find("scale 9.03 x 1.47") != std::string::npos);
     CHECK(log.back().find("pause closed: 1 of our HUD parts") != std::string::npos);
 }
+
+// design-enemy-health-display phase 1: our Z-target's hearts (the foe) in the LAST pack slot, at the top middle.
+TEST_CASE("party hud: the foe at the top middle of a 16:9 picture, its line only for xN, not in covered()") {
+    FakeGame game;
+    game.Hud();
+    party::Hud hud;
+    party::Foe foe{Quarters(22, 48), 2, 77};   // 12 hearts, 5 1/2 filled, a quarter counts 2 points
+    REQUIRE(hud.Step(game, {}, 0.15, nullptr, 1000, {}, &foe));
+    CHECK(hud.foe_shown());
+    const float left = party::PictureWidth({}) / 2.0f - 5.0f * party::kStepX;   // (a row of 10 centred on 1920)
+    CHECK(party::FoeLeft(12) == doctest::Approx(left));
+    for (int i = 0; i < party::kHearts; ++i) CHECK(game.Shown(HeartName(2, i)) == (i < 12));
+    const auto first = game.Where(HeartName(2, 0));
+    CHECK(first[0] == doctest::Approx(left + party::kStepX / 2.0f));
+    CHECK(first[1] == doctest::Approx(party::kFoeRowY));   // level with the game's own first row
+    CHECK(game.Where(HeartName(2, 10))[1] == doctest::Approx(party::kFoeRowY - party::kStepY));   // second row
+    CHECK(game.Where(HeartName(2, 10))[0] == doctest::Approx(first[0]));
+    CHECK(game.Shown("Pa_CoopGauge_2"));                     // the part heart on the sixth
+    CHECK(game.Where("Pa_CoopGauge_2")[0] == doctest::Approx(left + 5.5f * party::kStepX));
+    CHECK(game.texts["Pa_CoopName_2/T_Text_00"] == "x2");
+    CHECK(game.Shown("Pa_CoopName_2"));
+    CHECK(game.Where("Pa_CoopName_2")[0] == doctest::Approx(1920.0f));   // centred over the hearts
+    for (int s = 0; s < 2; ++s) CHECK_FALSE(game.Shown(HeartName(s, 0)));
+    CHECK_FALSE(game.Shown("Pa_CoopMore_0"));
+    CHECK_FALSE(hud.covered());   // (the tags' keep-out box is the party blocks' only)
+
+    foe = party::Foe{Quarters(8, 8), 1, 78};                 // another target: 2 hearts, no line
+    REQUIRE(hud.Step(game, {}, 0.15, nullptr, 1100, {}, &foe));
+    REQUIRE(hud.Step(game, {}, 0.15, nullptr, 1200, {}, &foe));
+    CHECK_FALSE(game.Shown("Pa_CoopName_2"));
+    CHECK(game.Shown(HeartName(2, 1)));
+    CHECK_FALSE(game.Shown(HeartName(2, 2)));
+    CHECK(game.Where(HeartName(2, 0))[0] == doctest::Approx(1920.0f - party::kStepX / 2.0f));
+
+    REQUIRE(hud.Step(game, {}, 0.15, nullptr, 1300));       // gone: nothing of ours
+    REQUIRE(hud.Step(game, {}, 0.15, nullptr, 1400));
+    CHECK_FALSE(hud.foe_shown());
+    for (const auto& [name, pane] : game.panes) CHECK_FALSE(game.Shown(name));
+}
+
+TEST_CASE("party hud: the foe centred on a wider picture and on 8:9 halves, never over the game's own hearts") {
+    const std::array<float, 12> wide{1, 0, 0, 0, 1, 0, 0, 0, 1, -1920.0f, 1080.0f, 0};   // (wider: the HUD keeps 16:9)
+    const party::ParentFrame w = party::FrameFrom(wide.data());
+    CHECK(party::FoeLeft(20, w) + 5.0f * party::kStepX == doctest::Approx(1920.0f));
+    for (const float k : {0.5f, 0.6f, 0.75f}) {
+        FakeGame game;
+        game.Hud();
+        game.game_gauge = true;   // (N_ScaleL_00 found)
+        party::Hud hud;
+        const party::Foe foe{Quarters(80, 80), 1, 77};
+        REQUIRE(hud.Step(game, {}, 0.15, nullptr, 0, {}, &foe));
+        REQUIRE(game.panes.count("N_ScaleL_00"));
+        const auto m = NarrowMatrix(8.0f / 9.0f, k);
+        game.Write(game.panes["N_ScaleL_00"] + party::addr::kPaneMatrix, m.data(), sizeof m);
+        REQUIRE(hud.Step(game, {}, BottomOf(m, 0.2f * 2160.0f), nullptr, 0, {}, &foe));
+        const party::ParentFrame f = party::FrameFrom(m.data());
+        // the row of 10 centred on this picture (1920 / k of our units wide), level with the game's own row
+        const float centre = party::PictureWidth(f) / 2.0f;
+        CHECK(centre == doctest::Approx(960.0f / k));
+        CHECK(game.Where(HeartName(2, 0))[0] + 4.5f * party::kStepX == doctest::Approx(centre));
+        CHECK(game.Where(HeartName(2, 9))[0] - 4.5f * party::kStepX == doctest::Approx(centre));
+        CHECK(game.Where(HeartName(2, 0))[1] == doctest::Approx(party::kFoeRowY));
+        CHECK(game.Where(HeartName(2, 0))[0] - party::kStepX / 2.0f >= party::kFoeClearX);
+        // and on the picture: its right edge inside
+        CHECK(game.Where(HeartName(2, 9))[0] + party::kStepX / 2.0f < party::PictureWidth(f));
+    }
+    // a picture so narrow that the centred row would sit on the game's own row of 10: right of it
+    const auto m = NarrowMatrix(8.0f / 9.0f, 1.0f);
+    const party::ParentFrame f = party::FrameFrom(m.data());
+    CHECK(party::FoeLeft(20, f) == party::kFoeClearX);
+    CHECK(party::kFoeClearX > 206.0f + 78.0f * 9.0f + 39.0f);   // (the game's tenth heart's right edge)
+}
+
+TEST_CASE("party hud: the foe takes only a free last pack slot, the players come first") {
+    FakeGame game;   // (3 pack slots)
+    game.Hud();
+    party::Hud hud;
+    const party::Foe foe{Quarters(16, 16), 1, 77};
+    std::vector<party::Block> blocks = {{"Saria", Quarters(12, 12)}, {"Ruto", Quarters(12, 12)}};
+    REQUIRE(hud.Step(game, blocks, 0.15, nullptr, 0, {}, &foe));
+    CHECK(hud.foe_shown());
+    CHECK(game.Shown(HeartName(0, 0)));
+    CHECK(game.Shown(HeartName(1, 0)));
+    CHECK(game.Where(HeartName(2, 0))[1] == doctest::Approx(party::kFoeRowY));
+    blocks.push_back({"Impa", Quarters(20, 20)});   // a third player: the slot is theirs, the foe is not shown
+    REQUIRE(hud.Step(game, blocks, 0.15, nullptr, 100, {}, &foe));
+    CHECK_FALSE(hud.foe_shown());
+    CHECK(game.texts["Pa_CoopName_2/T_Text_00"] == "Impa");
+    CHECK(game.Where(HeartName(2, 0)) == party::HeartAt(party::TopFrom(0.15) - 2.0f * party::BlockHeight(3), 0));
+    CHECK_FALSE(game.Shown(HeartName(2, 5)));
+    for (const int slots : {0, 1}) {   // an older pack with fewer slots: the foe in the last when free, else hidden
+        FakeGame old;
+        old.pack_slots = slots;
+        old.Hud();
+        party::Hud h;
+        h.Step(old, {}, 0.15, nullptr, 0, {}, &foe);
+        CHECK(h.foe_shown() == (slots > 0));
+        if (slots > 0) CHECK(old.Where(HeartName(0, 0))[1] == doctest::Approx(party::kFoeRowY));
+    }
+}
+
+TEST_CASE("party hud: no foe given, the HUD makes exactly the calls it made before, a foe hit eases as a player's") {
+    FakeGame a, b;
+    a.Hud(), b.Hud();
+    party::Hud ha, hb;
+    const std::vector<party::Block> blocks = {{"Saria", Quarters(11, 20)}};
+    for (std::uint64_t t = 0; t < 5; ++t) {
+        REQUIRE(ha.Step(a, blocks, 0.15, nullptr, t * 100));
+        REQUIRE(hb.Step(b, blocks, 0.15, nullptr, t * 100, {}, nullptr));
+    }
+    CHECK(a.calls == b.calls);
+    CHECK(a.mem == b.mem);
+
+    FakeGame game;
+    game.Hud();
+    party::Hud hud;
+    party::Foe foe{Quarters(12, 20), 1, 77};
+    REQUIRE(hud.Step(game, {}, 0.15, nullptr, 1000, {}, &foe));
+    foe.hearts = Quarters(11, 20);   // our hit: a quarter off the third heart
+    REQUIRE(hud.Step(game, {}, 0.15, nullptr, 2000, {}, &foe));
+    CHECK(game.Frame("Pa_CoopGauge_2/HeartGauge") == 0.0f);   // the old life held, as the game's own hit
+    CHECK(game.Frame("Pa_CoopGauge_2/GlowGauge") == 75.0f);
+    CHECK(game.Frame("Pa_CoopGauge_2/GlowState") == party::kHitGlowState);
+    foe = party::Foe{Quarters(11, 20), 1, 78};   // another target with that life: at rest at once, no ease carried over
+    REQUIRE(hud.Step(game, {}, 0.15, nullptr, 2100, {}, &foe));
+    CHECK(game.Frame("Pa_CoopGauge_2/HeartGauge") == 25.0f);
+    CHECK(game.Frame("Pa_CoopGauge_2/GlowState") == 0.0f);
+    CHECK(party::FoeText(1).empty());
+    CHECK(party::FoeText(20) == "x20");
+}

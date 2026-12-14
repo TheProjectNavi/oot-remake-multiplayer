@@ -693,6 +693,10 @@ TEST_CASE("coop i18n: a character not downloaded (Snail's Character Select, coop
 // design-native-tabs-redesign P2: its new keys and row helps are English only for now (no new zh lines in P2;
 // the zh tables were only trimmed). A row or help that is one of them is not "English left over".
 const char* const kEnOnlyP2[] = {
+    // fix-menu-nits-pages-0141 (M9 solo Down but not out; M7 the local co-op steps' real file): English only
+    "Not in a game: nothing to switch. Every game you host starts with it on; change it there (as /dbno on and /dbno off).",
+    "Steps: docs/play-lan.md on the project's GitHub page.",
+    "Two full games on this PC (experimental), 10 GB of RAM each.",
     "The host sets this",
     "Sets the rules for the next game you host",
     "Start the games?",

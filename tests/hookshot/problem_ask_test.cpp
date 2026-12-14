@@ -5,6 +5,7 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -161,6 +162,34 @@ TEST_CASE("problem ask: a stuck load's record is taken back from the folder it w
     CHECK(StuckNames(reports).empty());   // (the next title does not ask)
     CHECK(record.name().empty());
     CHECK(record.Take());   // (taken already: fine)
+    std::error_code ec;
+    fs::remove_all(game, ec);
+}
+
+TEST_CASE("problem ask: a stuck record takes later lines, a failed write says why") {
+    // tooling-stuck-load-record-0143: "left with the load on" / "still loading" go to the record; the log says why
+    // a record could not be written.
+    namespace fs = std::filesystem;
+    const fs::path game = ModTestDir("coop-stuck-append");
+    const fs::path reports = game / "bug-reports";
+    StuckRecord record;
+    CHECK_FALSE(record.Append("x\n"));   // (none written)
+    REQUIRE(record.Write(reports, StuckName(kNow), "a scene load ran 120 s\n"));
+    CHECK(record.why().empty());
+    CHECK(record.Append("left with the load on after 130 s (title)\n"));
+    std::ifstream in(reports / "coop-stuck" / record.name(), std::ios::binary);
+    const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    in.close();
+    CHECK(text == "a scene load ran 120 s\nleft with the load on after 130 s (title)\n");
+    CHECK(record.Take());
+    CHECK_FALSE(record.Append("x\n"));   // (taken back: nothing to add to)
+    StuckRecord none;
+    CHECK_FALSE(none.Write(fs::path(), StuckName(kNow), "x\n"));
+    CHECK(none.why() == "no bug-reports folder known");
+    std::ofstream(game / "file") << "x";   // (a file where the folder should be)
+    StuckRecord blocked;
+    CHECK_FALSE(blocked.Write(game / "file", StuckName(kNow), "x\n"));
+    CHECK_FALSE(blocked.why().empty());
     std::error_code ec;
     fs::remove_all(game, ec);
 }

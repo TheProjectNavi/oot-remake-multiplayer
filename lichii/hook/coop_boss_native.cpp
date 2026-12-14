@@ -314,8 +314,8 @@ void Table::SwitchOwnAsks(Entry& e, std::int32_t to) {
 }
 
 void Table::LearnOwnAsk(Entry& e, const Request& request, const std::optional<std::string>& plug_name) {
-    // The node (and plug) its own AI names for this move, for the owner's same move (AskFor). The game's callers
-    // always name the asking node.
+    // The node (and plug) its own AI names for this move, for the owner's same move (AskFor). Node 0: the game's own
+    // node-less ask (main+0xc3290), nothing to learn (design-copy-no-node-ask-0142).
     std::uint64_t node = 0;
     std::memcpy(&node, request.data() + addr::kReqNode, sizeof node);
     if (node == 0) {
@@ -382,6 +382,32 @@ void Table::Stream(Entry& e, std::string kind) {
 void Table::Publish(const std::vector<Boss>& bosses) {
     std::lock_guard lock(mutex_);
     std::map<std::uint64_t, Entry> next;
+    // fix-boss-stall-waits-0143: per order group (OrderGroupOf), its members in this walk that are no held attack of
+    // their own (waiting, stunned, pressing a player, down, or changed move since the last walk). A member's hold is
+    // judged only while every other member of its group holds an attack too: then nobody it waits on can act.
+    const auto acting_member = [this](const Boss& m) {
+        const auto it = by_bsa_.find(m.bsa);
+        const bool moved = it == by_bsa_.end() || it->second.actor != m.actor || it->second.seen_animation != m.animation;
+        return moved || !StallJudged(m.animation, m.life, m.own_attack);
+    };
+    // (Read before the walk below moves the entries out of by_bsa_.)
+    std::vector<bool> acting(bosses.size(), false);
+    std::map<std::string_view, int> acting_in_group;
+    for (std::size_t i = 0; i < bosses.size(); ++i) {
+        const Boss& m = bosses[i];
+        if (const std::string_view g = OrderGroupOf(m.name); !g.empty() && m.actor != 0 && m.bsa != 0) {
+            acting[i] = acting_member(m);
+            acting_in_group[g] += acting[i] ? 1 : 0;
+        }
+    }
+    const auto member_waits = [&](const Boss& b) {
+        const std::string_view g = OrderGroupOf(b.name);
+        if (g.empty()) {
+            return false;
+        }
+        const auto i = static_cast<std::size_t>(&b - bosses.data());
+        return acting_in_group[g] - (acting[i] ? 1 : 0) > 0;
+    };
     for (const Boss& b : bosses) {
         if (b.actor == 0 || b.bsa == 0) {
             continue;
@@ -639,7 +665,7 @@ void Table::Publish(const std::vector<Boss>& bosses) {
                 e.own_until = std::max(e.own_until, steps_ + kAfterEventSteps);
             }
             if (b.role == Role::owner) {
-                Hold(e, b);
+                Hold(e, b, member_waits(b));
             }
             if (e.dying) {
                 e.restart_action.reset();
@@ -700,7 +726,7 @@ void Table::Publish(const std::vector<Boss>& bosses) {
     }
 }
 
-void Table::Hold(Entry& e, const Boss& b) {
+void Table::Hold(Entry& e, const Boss& b, bool member_waits) {
     const std::optional<std::int32_t> action =
         e.mine.action ? std::optional<std::int32_t>(e.mine.action->verb) : std::nullopt;
     const bool same = b.animation == e.hold_animation && e.mine.brain_verb == e.hold_brain &&
@@ -722,9 +748,10 @@ void Table::Hold(Entry& e, const Boss& b) {
         e.hit = e.hit || (e.top_life && *b.life < *e.top_life);
         e.top_life = std::max(e.top_life.value_or(*b.life), *b.life);
     }
-    if (!same || event_ || e.dying || (NotBegun(b.name) && !e.hit) || !StallJudged(b.animation, b.life, b.attacking)) {
+    if (!same || event_ || e.dying || (NotBegun(b.name) && !e.hit) || !StallJudged(b.animation, b.life, b.own_attack) ||
+        member_waits) {
         // A new move, or none to judge (our event's, its death's, a cutscene's, its wait before the fight, nothing
-        // read): counted from now.
+        // read, another member of its order group acting or waiting: fix-boss-stall-waits-0143): counted from now.
         e.hold_since = steps_;
         e.hold_asks = 0;
         return;
@@ -931,6 +958,12 @@ bool Table::OnActionVerb(std::uint64_t bsa, const Request& request, bool changed
         }
         return false;
     }
+    if (own && pending_bsa_ == bsa && (pending_ == Pending::brain || pending_ == Pending::rechoose)) {
+        // fix-enemy-late-move-busy-residual-0142: the ask its node makes inside our brain-verb call (the owner's brain
+        // verb put in, or set again: Pending::rechoose) holds the slot this frame (Pending::late reads it).
+        e->ours_took[Get<std::int32_t>(request, addr::kReqSlot)] = {Get<std::int32_t>(request, addr::kReqVerb), steps_,
+                                                                    false};
+    }
     if (e->role == Role::owner) {
         if (!own) {
             NoteGameAsk(*e, request);  // (every ask of its AI here reaches the game)
@@ -993,8 +1026,8 @@ bool Table::OnActionVerb(std::uint64_t bsa, const Request& request, bool changed
     if (own) {
         return false;
     }
-    // A copy's own ask: its node is the one our calls name (the game's
-    // callers always name the asking node).
+    // A copy's own ask: its node is the one our calls name (or 0: the game's
+    // own node-less ask, main+0xc3290).
     std::uint64_t node = 0;
     std::memcpy(&node, request.data() + addr::kReqNode, sizeof node);
     if (brain) {
@@ -1133,6 +1166,56 @@ void Table::NoteGameAsk(Entry& e, const Request& request) {
     e.game_asks[Get<std::int32_t>(request, addr::kReqSlot)] = {Get<std::int32_t>(request, addr::kReqVerb), steps_};
 }
 
+bool Table::HealHeld(CoopPuppet::Guest& guest, std::uint64_t bsa, Entry& e) {
+    // fix-enemy-move-heal-residual-0142 (row 822): Withered Deku Baba's slot ran verb 40 through all kHealTries asks
+    // of the owner's 233, every one answered busy, while its AI asked nothing there (its last ask: 233, old). A move
+    // that holds its slot (its AI waits for it to end; the request that keeps the record taken each frame is not its
+    // AI's) takes no request: kHealSteps-timed tries were all spent inside it. Such a try is not counted: the heal
+    // waits until the slot runs another verb (the move ended), then asks at once; a try spent on the hold is given back.
+    // Not a hold: a refusal (no busy answer since), its AI asking in that slot (the timed tries as before), verb 0
+    // (nothing runs), or kHealHoldSteps past the hold's first try (the tries go on, the give-up is said).
+    const bool waited = std::exchange(e.heal_waiting, false);
+    const std::int32_t slot = e.put_action->slot;
+    std::int32_t runs = -1;
+    const bool read = slot >= 0 && static_cast<std::size_t>(slot) < addr::kBsaActionSlots &&
+                      guest.Read(addr::ActionVerbAt(bsa, static_cast<std::size_t>(slot)), &runs, sizeof runs);
+    if (waited && (!read || runs != e.heal_held_verb)) {
+        // The hold ended, whatever the slot runs now (another move, nothing, or the owner's verb): the try spent on
+        // the hold is asked now, not given up.
+        ++counts_.heal_hold_ended;
+        e.heal_tries = std::min(e.heal_tries, kHealTries - 1);
+    }
+    // fix-enemy-move-same-verb-0143 (rows 837-888): the owner's verb asked by plug (Blue Tektite and Keese verb 40,
+    // Guay and Poe verb 1: "by plug" in the owner's action stream) has a named variation, and SlotRuns cannot tell one
+    // variation of a verb from another: the slot running that verb while every ask of it is answered busy is a run
+    // the owner's put did not start (its AI's own variation, or an earlier one) holding the slot: held like another
+    // verb, asked when it ends. Plain or unknown variations: SlotRuns said taken already (not here).
+    const bool named = e.put_variant && !e.put_variant->empty();
+    if (!read || runs <= 0 || (runs == e.put_action->verb && !named)) {
+        e.heal_held_verb = -1;
+        return false;
+    }
+    if (runs != e.heal_held_verb) {
+        e.heal_held_verb = runs;  // (this try is made: the hold, if any, starts here)
+        e.heal_held_since = steps_;
+        return false;
+    }
+    const bool busy_since = e.busy_step != ~std::uint64_t{0} && e.busy_step >= e.heal_held_since;
+    const auto ask = e.game_asks.find(slot);
+    const bool ai_asked = ask != e.game_asks.end() && ask->second.second > e.heal_held_since;
+    if (!busy_since || ai_asked || steps_ - e.heal_held_since >= kHealHoldSteps) {
+        return false;
+    }
+    if (!waited) {
+        ++counts_.heal_held;
+        if (runs == e.put_action->verb) {
+            ++counts_.heal_held_same_verb;
+        }
+    }
+    e.heal_waiting = true;
+    return true;
+}
+
 namespace {
 // fix-enemy-move-heal-giveup-0141: the game's own record of the move the copy's body is in: the action verb of the
 // slot at BSA +0x54 (ActionVerbAt, the word main+0x507be0's queries read). Only for a plain or unknown variation: a
@@ -1203,7 +1286,16 @@ bool PlainDeath(std::optional<std::int32_t> life, bool owner_dead) {
     return owner_dead || (life && *life <= 0);
 }
 
-bool StallJudged(std::string_view animation, std::optional<std::int32_t> life, std::optional<bool> attacking) {
+std::string_view OrderGroupOf(std::string_view name) {
+    constexpr std::string_view kBongo = "Enemy_DungeonBoss_BongoBongo";
+    if (name == kBongo || name == "Enemy_DungeonBoss_BongoBongo_LeftHand" ||
+        name == "Enemy_DungeonBoss_BongoBongo_RightHand") {
+        return kBongo;
+    }
+    return {};
+}
+
+bool StallJudged(std::string_view animation, std::optional<std::int32_t> life, std::optional<bool> own_attack) {
     // Its death (an own death move before the Director's outro: the death event refused, late, or waiting; life 0
     // whatever plays, as a Bongo Bongo hand down until it grows back) and a cutscene's animation (an event of
     // another game's, or one ours plays before SetEvent sees it) are never a held move: re-choosing there would
@@ -1215,11 +1307,15 @@ bool StallJudged(std::string_view animation, std::optional<std::int32_t> life, s
     // Attack nor the Interrupt attribute and no reaction's tail runs (attacking false). Its AI asks such a move
     // again every frame (Dead Hand's 'Wait_UnderGround', brain 40 action 40, re-chosen at 25 s four times) and
     // leaves it on a player's act; a re-choice there only enters the same brain verb again, which asks the same
-    // wait, and every copy is told to do the same. Row 149's stuck roll is an attack; a reaction's tail (Phantom
-    // Ganon's 'Run' after a hit) reads as attacking until its next attack, so both stay judged.
+    // wait, and every copy is told to do the same. Row 149's stuck roll is an attack: judged.
+    // fix-boss-stall-waits-0143: the move's OWN Attack or Interrupt attribute now (a reaction running this frame stays
+    // judged as before), not the sequence carried after a reaction (that
+    // held a stunned Bongo Bongo hand, his body between his hands' attacks, Dodongo's spawner under the ground after a
+    // hit, as attacking for the whole wait). A reaction's tail (Phantom Ganon's 'Run', verb 40) is not judged here any
+    // more: one held as long is the server's (boss_stall_us frees a root's fight after 40 s).
     namespace anim = coop::protocol::anim;
     return !animation.empty() && animation != "Sleep" && life && *life > 0 && !anim::IsDeath(animation) &&
-           !anim::IsEvent(animation) && attacking.value_or(true);
+           !anim::IsEvent(animation) && own_attack.value_or(true);
 }
 
 bool Table::OwnTime(const Entry& e) const {
@@ -1485,6 +1581,7 @@ void Table::Keep(Entry& e, std::variant<BossBrain, BossAction> what) {
 }
 
 void Table::MakeLate(Entry& e) {
+    e.late_busy_asks = 0;
     for (auto& s : e.skipped) {
         if (steps_ - s.step <= kLookBackSteps) {
             e.own_late.push_back(std::move(s.what));
@@ -1495,6 +1592,7 @@ void Table::MakeLate(Entry& e) {
 
 void Table::MakeLateSince(Entry& e, std::uint64_t since) {
     // (the hit is seen up to a few frames late, as an event: kLookBackSteps before it count too)
+    e.late_busy_asks = 0;
     for (auto& s : e.skipped) {
         if (s.step + kLookBackSteps >= since) {
             e.own_late.push_back(std::move(s.what));
@@ -2071,6 +2169,9 @@ bool Table::StepOne(CoopPuppet::Guest& guest, std::uint64_t bsa, Entry& e, std::
                 Record(e, BossBrain{own, true});
                 ++counts_.owner_brain;
             }
+            if (!e.own_late.empty() && !e.dying && e.late_busy_step == steps_) {
+                return false;  // (its late move was answered busy this step: next frame, still before the rest)
+            }
             if (!e.own_late.empty() && !e.dying) {
                 // design-enemy-sync phase 6 (Publish's from_hit): made ours soon after our own hit or stun on it,
                 // the asks its AI made since are made now, as ours (the wraps keep them: every copy gets them).
@@ -2156,7 +2257,7 @@ bool Table::StepOne(CoopPuppet::Guest& guest, std::uint64_t bsa, Entry& e, std::
         // made a moment before we knew are made now, late.
         e.held = true;
         e.drift = 0;
-        if (!e.own_late.empty()) {
+        if (!e.own_late.empty() && e.late_busy_step != steps_) {  // (answered busy this step: next frame)
             bool made = false;
             auto c = Ask(guest, e, bsa, e.own_late.front(), main_base, &made);
             if (made && !c) {
@@ -2265,16 +2366,16 @@ bool Table::StepOne(CoopPuppet::Guest& guest, std::uint64_t bsa, Entry& e, std::
                 Resync(e, *e.wanted);
                 continue;
             }
-            ++counts_.action_waiting;  // (asked again next frame; the changes after it wait too)
-            if (e.wait_since == 0) {
+            // design-copy-no-node-ask-0142: within the grace from its first wait its AI may still name one (asked
+            // again next frame; the changes after it wait too). After it, the move goes in with node 0 (below), as
+            // the game's own node-less ask (main+0xc3290): a resting kind (a hanging Skulltula) asks nothing.
+            if (!e.wait_since) {
                 e.wait_since = steps_;
             }
-            if (steps_ - e.wait_since >= kWaitNoteSteps && steps_ - e.wait_noted >= kWaitNoteSteps) {
-                e.wait_noted = steps_;  // B3 (3.5): what is left of the wait (N1 of the design)
-                Note(e.name + ": the owner's move waits: its own AI has named no node for " +
-                     std::to_string(steps_ - e.wait_since) + " frames");
+            if (steps_ - *e.wait_since < kNoNodeGraceSteps) {
+                ++counts_.action_waiting;
+                break;
             }
-            break;
         }
         if (block_ == 0) {
             if (allocating_) {
@@ -2310,6 +2411,12 @@ bool Table::StepOne(CoopPuppet::Guest& guest, std::uint64_t bsa, Entry& e, std::
         if (!guest.Write(block_, r.data(), r.size())) {
             break;
         }
+        if (ask.node == addr::kNoNode) {
+            ++counts_.action_no_node;
+            if (!std::exchange(e.no_node_noted, true)) {
+                Note(e.name + ": its own AI named no node: asked as the game's node-less ask");
+            }
+        }
         if (action.changed && moved) {
             ++counts_.variant_node_moved;
         }
@@ -2317,7 +2424,8 @@ bool Table::StepOne(CoopPuppet::Guest& guest, std::uint64_t bsa, Entry& e, std::
             ++counts_.variant_node_conflict;
         }
         Stream(e, "owner's put in: slot " + std::to_string(action.slot) + " verb " + std::to_string(action.verb) +
-                      " (changed " + std::to_string(action.changed ? 1 : 0) + ", node " + Hex(ask.node) + ": " +
+                      " (changed " + std::to_string(action.changed ? 1 : 0) + ", node " + Hex(ask.node) +
+                      (ask.node == addr::kNoNode ? " the game's node-less ask: " : ": ") +
                       std::string(AskRuleName(rule)) +
                       (!d.variant           ? std::string(r[addr::kReqHasPlug] == 1 ? ", our plug)" : ")")
                        : d.variant->empty() ? std::string(", the owner's: plain)")
@@ -2343,6 +2451,8 @@ bool Table::StepOne(CoopPuppet::Guest& guest, std::uint64_t bsa, Entry& e, std::
             e.heal_seq = e.wanted->seq;
             e.heal_tries = 0;
             e.heal_step = steps_ + kHealSteps;
+            e.heal_held_verb = -1;
+            e.heal_waiting = false;
         }
         const auto own = e.own_moves.find(e.put_action->slot);
         if (own != e.own_moves.end() && own->second.first == e.put_action->verb &&
@@ -2358,11 +2468,15 @@ bool Table::StepOne(CoopPuppet::Guest& guest, std::uint64_t bsa, Entry& e, std::
             // ask was answered busy: +0x54 still holds the verb from before the request that took the slot.
             e.put_taken = true;
             ++counts_.heal_slot_runs;
+        } else if ((e.heal_tries == kHealTries || (e.heal_tries < kHealTries && steps_ >= e.heal_step)) &&
+                   HealHeld(guest, bsa, e)) {
+            // fix-enemy-move-heal-residual-0142: the move holding its slot runs on: asked once it ends.
         } else if (e.heal_tries == kHealTries) {
             ++e.heal_tries;  // (said once)
             ++counts_.heal_given_up;
             // fix-enemy-move-heal-giveup-0141: what was there instead (few values, so the problem report's counts
-            // still group the line): the verb its slot runs, its AI's asks in that slot.
+            // still group the line): the verb its slot runs, its AI's asks in that slot, and (fix-enemy-move-same-
+            // verb-0143) the owner's variation, so a named one's give-up tells a hold from a misread variation.
             std::int32_t runs = -1;
             if (e.put_action->slot >= 0 && static_cast<std::size_t>(e.put_action->slot) < addr::kBsaActionSlots) {
                 guest.Read(addr::ActionVerbAt(bsa, static_cast<std::size_t>(e.put_action->slot)), &runs, sizeof runs);
@@ -2381,7 +2495,9 @@ bool Table::StepOne(CoopPuppet::Guest& guest, std::uint64_t bsa, Entry& e, std::
             Note(e.name + ": the owner's move (verb " + std::to_string(e.wanted->action->verb) + ") was asked again " +
                  std::to_string(kHealTries) + " times, not taken: left until its next change (its slot runs verb " +
                  std::to_string(runs) + ", its AI's own run of it: " + own_run + ", its AI's last ask there: " +
-                 last_ask + ")");
+                 last_ask + ", the owner's variation: " +
+                 (!e.put_variant ? std::string("not known") : e.put_variant->empty() ? std::string("plain") : *e.put_variant) +
+                 ")");
         } else if (e.heal_tries < kHealTries && steps_ >= e.heal_step) {
             ++e.heal_tries;
             e.heal_step = steps_ + kHealSteps;
@@ -2484,6 +2600,7 @@ std::optional<CoopPuppet::Call> Table::Step(CoopPuppet::Guest& guest, bool after
                 e->busy_asks = 0;
                 e->busy_step = steps_;  // (the heal does not read the slot again in this step: still the old verb)
                 e->put_taken = false;
+                e->heal_held_verb = -1;  // (fix-enemy-move-heal-residual-0142: a move after this one is a new hold)
                 ++counts_.action_applied;
                 Made(true);
                 break;
@@ -2517,14 +2634,35 @@ std::optional<CoopPuppet::Call> Table::Step(CoopPuppet::Guest& guest, bool after
             }
             ++counts_.action_applied;
             Made(true);
+            if (e != nullptr && result == addr::kActionTaken && e->put_action) {
+                e->ours_took[e->put_action->slot] = {e->put_action->verb, steps_, false};  // (the owner's: newer)
+            }
             break;
         }
         case Pending::late: {
             ++counts_.copy_own_late;
-            const Entry* e = Find(pending_bsa_);
+            Entry* e = Find(pending_bsa_);
             const BossAction* late =
                 e != nullptr && !e->own_late.empty() ? std::get_if<BossAction>(&e->own_late.front()) : nullptr;
+            if (late != nullptr && result == addr::kActionTaken) {
+                e->ours_took[late->slot] = {late->verb, steps_, true};
+            }
             if (late != nullptr && result == addr::kActionSlotBusy) {
+                // fix-enemy-late-move-busy-residual-0142 (row 777): several calls go out a frame and the round serves
+                // this enemy again, so a request of OURS can have taken the slot this frame (ours_took): its earlier
+                // late move of the same verb (its AI's repeats are kept as skipped asks: the game runs it, taken, not
+                // said), the owner's move put in, its move started over or its rechosen brain verb's ask (newer than a
+                // late move: stale, dropped quietly). An earlier late move of another verb: this one is its AI's later
+                // ask (a death after a hit reaction), so it goes in next frame.
+                const auto ours = e->ours_took.find(late->slot);
+                if (ours != e->ours_took.end() && ours->second.step == steps_) {
+                    const bool same = ours->second.late && ours->second.verb == late->verb;
+                    if (same || !ours->second.late) {
+                        ++(same ? counts_.late_busy_own_runs : counts_.late_busy_stale);
+                        Made(true, same);
+                        break;
+                    }
+                }
                 // fix-enemy-late-move-busy-0141: its own AI's ask of this frame took the slot first (OnActionVerb lets
                 // every ask of a copy in its own time, or of one made ours, through to the game: NoteGameAsk). The
                 // same move: the game runs it, taken, not said. Another move: its AI chose that one after the late
@@ -2535,6 +2673,16 @@ std::optional<CoopPuppet::Call> Table::Step(CoopPuppet::Guest& guest, bool after
                     const bool same = ask->second.first == late->verb;
                     ++(same ? counts_.late_busy_own_runs : counts_.late_busy_stale);
                     Made(true, same);
+                    break;
+                }
+                // Another late move of ours, or a holder we never saw (another module's call, an ask the wrap does not
+                // pass us): the late move must still run (a hit reaction, a death), so it is asked again next frame,
+                // at most kBusyAsks times (as the owner's move, row 211); then said and dropped.
+                if (e->late_busy_asks < kBusyAsks) {
+                    ++e->late_busy_asks;
+                    e->late_busy_step = steps_;
+                    ++counts_.late_busy_again;
+                    Made(false);
                     break;
                 }
             }
@@ -2551,6 +2699,9 @@ std::optional<CoopPuppet::Call> Table::Step(CoopPuppet::Guest& guest, bool after
         case Pending::restart:
             NoteAnswer("its move started over as ours", result, true);
             if (Entry* e = Find(std::exchange(pending_bsa_, 0)); e != nullptr && e->role == Role::owner) {
+                if (result == addr::kActionTaken && e->restart_action) {
+                    e->ours_took[e->restart_action->slot] = {e->restart_action->verb, steps_, false};
+                }
                 e->restart_action.reset();
                 ++counts_.owner_restarted;
             }
@@ -2642,6 +2793,7 @@ void Table::Made(bool made, bool late_ran) {
             e->own_action_ran = true;  // (a move of its own, made late, the game ran)
         }
         e->own_late.pop_front();
+        e->late_busy_asks = 0;  // (the next late move has its own kBusyAsks)
     }
 }
 
@@ -2720,10 +2872,8 @@ std::optional<CoopPuppet::Call> Table::Ask(CoopPuppet::Guest& guest, Entry& e, s
         return c;
     }
     const BossAction& action = std::get<BossAction>(what);
-    if (e.own_node == 0) {
-        *made = true;  // (no node to ask with: dropped)
-        return std::nullopt;
-    }
+    // design-copy-no-node-ask-0142: own_node 0 here means its own AI asked node-less too (LearnOwnAsk keeps none):
+    // the request below asks with node 0 (AskFor names nothing, value_or gives OwnAsk{0}), as its game did.
     if (block_ == 0) {
         if (allocating_) {
             return std::nullopt;

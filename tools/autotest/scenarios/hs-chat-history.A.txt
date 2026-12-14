@@ -3,6 +3,8 @@
 # far, "Chat  Page 3/3" with the game's own ZL and ZR icons beside it, six rows a page. A hosts; A and B each say five
 # lines in turn (A's third a long one, on over several rows), then both open the history and page through it; B says
 # one more line while A looks at the newest page.
+# (0.14.3: the chat lines themselves show bottom left, CoopChat_00, hs-native-chat; this list is the pad's way to read back
+# and is unchanged by it.)
 # Checks (log, both games): "coop: pause tab: the - menu's Multiplayer row 0 chosen: the Players view", no "Players view" errors.
 # Shots (the proof; a log line alone is no PASS), each game:
 #   a-tab: the - menu on Multiplayer. a-players-row: the cursor on Players.

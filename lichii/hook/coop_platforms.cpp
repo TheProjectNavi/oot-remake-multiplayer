@@ -47,7 +47,8 @@ bool ClockLike(float rate) {
 }  // namespace
 
 std::optional<float> WavePhaseCycle(const Floats& floats, std::uint64_t key, float rate) {
-    if (const std::uint64_t region = key >> 32; region == kRegionWaveNode || region == kRegionRotateNode) {
+    if (const std::uint64_t region = key >> 32; region == kRegionWaveNode || region == kRegionRotateNode ||
+                                               region == kRegionMoveToNode) {
         return NodePhaseCycle(floats, key);  // known from the node's code, whatever the frame time's unit
     }
     if ((key & 0xffffffffULL) < kWavePhaseFromCycle) {
@@ -103,10 +104,32 @@ std::uint64_t RegionOf(const ReadWord& read, std::uint64_t node, std::uint64_t a
     if (*vtable == main + kRotateVtable) {
         return kRegionRotateNode;
     }
+    if (*vtable == main + kMoveToVtable) {
+        return kRegionMoveToNode;
+    }
     return 0;
 }
 
-Search::Search(std::uint64_t actor, std::uint64_t main) : actor_(actor), main_(main) {
+bool IsAiNodeOf(const ReadWord& read, std::uint64_t node, std::uint64_t actor, std::uint64_t main,
+                std::uint64_t ai_vtable) {
+    const auto vtable = read(node);
+    if (ai_vtable == 0 || !vtable || *vtable != main + ai_vtable) {
+        return false;
+    }
+    const auto graph = read(node + kActor);
+    if (!graph || *graph == 0) {
+        return false;
+    }
+    if (*graph == actor) {
+        return true;
+    }
+    const auto mid = read(*graph + kAiGraphOwner);
+    const auto owner = mid && *mid != 0 ? read(*mid + kAiOwnerActor) : std::nullopt;
+    return owner && *owner == actor;
+}
+
+Search::Search(std::uint64_t actor, std::uint64_t main, std::uint64_t ai_vtable)
+    : actor_(actor), main_(main), ai_vtable_(ai_vtable) {
     objects_.push_back({actor, 0, 0, 0});
     seen_.insert(actor);
 }
@@ -148,7 +171,10 @@ std::optional<Hit> Search::Step(const ReadWord& read, std::size_t budget) {
         if (!checked_) {
             checked_ = true;
             if (i_ != 0) {
-                if (const std::uint64_t region = RegionOf(counted, o.address, actor_, main_); region != 0) {
+                const std::uint64_t region =
+                    ai_vtable_ != 0 ? (IsAiNodeOf(counted, o.address, actor_, main_, ai_vtable_) ? kRegionAiNode : 0)
+                                    : RegionOf(counted, o.address, actor_, main_);
+                if (region != 0) {
                     done_ = true;
                     looked_ = i_ + 1;
                     hit_ = Hit{o.address, region, PathOf(i_)};
@@ -180,8 +206,9 @@ std::optional<Hit> Search::Step(const ReadWord& read, std::size_t budget) {
     return hit_;
 }
 
-std::optional<Hit> Find(const ReadWord& read, std::uint64_t actor, std::uint64_t main, std::size_t* looked) {
-    Search search(actor, main);
+std::optional<Hit> Find(const ReadWord& read, std::uint64_t actor, std::uint64_t main, std::size_t* looked,
+                        std::uint64_t ai_vtable) {
+    Search search(actor, main, ai_vtable);
     auto hit = search.Step(read, static_cast<std::size_t>(-1));
     if (looked != nullptr) {
         *looked = search.Looked();
@@ -208,9 +235,9 @@ bool IsDriver(std::string_view name) {
     if (!name.starts_with("Obj_") && !name.starts_with("Land_")) {
         return false;
     }
-    static constexpr std::array<std::string_view, 11> kParts{
+    static constexpr std::array<std::string_view, 12> kParts{
         "ElevatorLift", "_Elevator_", "MoveFloor", "RotateFloor", "RotateBlade", "MoveSpike",
-        "ExtendingPlatform", "_lift_", "ElevatorMirror", "ElevatorPit", "UpDown"};
+        "ExtendingPlatform", "_lift_", "ElevatorMirror", "ElevatorPit", "UpDown", "FloatFloor"};
     for (const std::string_view p : kParts) {
         if (name.find(p) != std::string_view::npos) {
             return true;
@@ -250,6 +277,8 @@ std::string Where(std::uint64_t key) {
         std::snprintf(text, sizeof text, "wave-node+0x%llx", offset);
     } else if (region == kRegionRotateNode) {
         std::snprintf(text, sizeof text, "rotate-node+0x%llx", offset);
+    } else if (region == kRegionMoveToNode) {
+        std::snprintf(text, sizeof text, "moveto-node+0x%llx", offset);
     } else if (region == kRegionActor) {
         std::snprintf(text, sizeof text, "actor+0x%llx", offset);
     } else {
@@ -318,8 +347,13 @@ void ClockFinder::Add(std::uint64_t now_us, const Floats& floats) {
         const auto i0 = a.floats.find(key);
         const auto i1 = b.floats.find(key);
         if (i0 == a.floats.end() || i1 == b.floats.end()) {
+            // floor-phase-2: a word we wrote keeps what was found about it until it has looks of its own again.
+            if (const auto w = candidates_.find(key); w != candidates_.end() && wrote_.count(key) != 0) {
+                next[key] = w->second;
+            }
             continue;
         }
+        wrote_.erase(key);
         const float v0 = i0->second;
         const float v1 = i1->second;
         if (!std::isfinite(v0) || !std::isfinite(v1) || !std::isfinite(v2) ||
@@ -444,6 +478,308 @@ bool ClockFinder::Trusted(std::uint64_t key, bool wave) {
     return wave || (key >> 32) == kRegionAsFrame;
 }
 
+std::vector<ClockFinder::Guess> ClockFinder::Guesses() const {
+    std::vector<Guess> out;
+    if (looks_.empty()) {
+        return out;
+    }
+    const Floats& last = looks_.back().floats;
+    for (const auto& [key, cand] : candidates_) {
+        if (cand.good < kKeepAfter || cand.bad != 0 || Trusted(key, cand.wave)) {
+            continue;
+        }
+        const auto v = last.find(key);
+        out.push_back({key, cand.rate, v == last.end() ? 0.0f : v->second, cand.cycle});
+    }
+    return out;
+}
+
+bool PlatformSync::WatchOnly(std::string_view name) {
+    return name.find("FloatFloor") != std::string_view::npos;
+}
+
+bool PlatformSync::FreeRunFloor(std::string_view scene, std::string_view name) {
+    return scene == "FireTemple" &&
+           (name == "Obj_FireTemple_MoveFloor_A_01" || name == "Obj_FireTemple_MoveFloor_A_02");
+}
+
+namespace {
+
+// A float of the actor's own words (SignProbe::Read: 8-byte words under Key(kRegionActor, offset)).
+std::optional<float> ActorFloat(const std::map<std::uint64_t, std::uint64_t>& words, std::uint64_t at) {
+    const auto w = words.find(Key(kRegionActor, at & ~std::uint64_t{7}));
+    if (w == words.end()) {
+        return std::nullopt;
+    }
+    const float v = AsFloat(static_cast<std::uint32_t>(w->second >> (8 * (at & 4))));
+    return std::isfinite(v) ? std::optional<float>(v) : std::nullopt;
+}
+
+char AxisName(int axis) {
+    return axis == 0 ? 'x' : axis == 1 ? 'y' : 'z';
+}
+
+}  // namespace
+
+std::optional<float> PlatformSync::FloorWant(const coop::protocol::PlatformTick& tick, std::uint64_t sent_us,
+                                             std::uint64_t server_us, int* axis) {
+    const std::uint64_t region = tick.key >> 32;
+    const std::uint64_t offset = tick.key & 0xffffffffu;
+    if (region != kRegionActor || offset < kActorPlace || offset > kActorPlace + 8 || (offset - kActorPlace) % 4 != 0 ||
+        tick.cycle != 0.0f || !std::isfinite(tick.value) || !std::isfinite(tick.rate)) {
+        return std::nullopt;
+    }
+    if (server_us > sent_us + kFloorFreshUs || sent_us > server_us + kFloorFreshUs) {
+        return std::nullopt;  // too old to carry on: the floor may have turned since
+    }
+    if (axis != nullptr) {
+        *axis = static_cast<int>((offset - kActorPlace) / 4);
+    }
+    const float dt = server_us >= sent_us ? static_cast<float>(server_us - sent_us) / 1e6f
+                                          : -static_cast<float>(sent_us - server_us) / 1e6f;
+    return tick.value + tick.rate * dt;
+}
+
+void PlatformSync::FloorTick(const Driver& d, State& s, std::uint8_t self, std::uint64_t steady_us,
+                             std::uint64_t server_us, const std::map<std::uint64_t, std::uint64_t>& words,
+                             bool ridden, bool probe_only, coop::protocol::PlatformClock& message, Out& out) {
+    State::Floor& f = s.floor;
+    const auto hash = static_cast<unsigned long long>(d.hash);
+    char text[240];
+    coop::protocol::Vec3 at{};
+    for (int i = 0; i < 3; ++i) {
+        const auto v = ActorFloat(words, kActorPlace + 4 * static_cast<std::uint64_t>(i));
+        if (!v) {
+            return;
+        }
+        at[static_cast<std::size_t>(i)] = *v;
+    }
+    if (f.address != d.address) {
+        // A new actor: its room loaded (again), so its floor starts its own run from the room's start pose. When
+        // another game's floor already runs, ours lines up with it before it may lead (so a lower number that comes
+        // back does not pull the others back to its fresh start).
+        f = State::Floor{};
+        f.address = d.address;
+        s.gave_up = false;
+        s.no_hold = 0;
+        s.last_write_us = 0;
+        s.logged_clock = false;
+        s.logged_follow = false;
+        if (const auto it = heard_.find(d.hash); it != heard_.end()) {
+            for (const auto& [player, h] : it->second) {
+                f.follow_first = f.follow_first ||
+                                 (player != 0 && player != self && server_us <= h.got_us + kOwnerQuietUs);
+            }
+        }
+        std::snprintf(text, sizeof text, "%016llx %s: floor at %.2f %.2f %.2f, its own run from its room's load%s",
+                      hash, d.name.c_str(), static_cast<double>(at[0]), static_cast<double>(at[1]),
+                      static_cast<double>(at[2]),
+                      f.follow_first ? ": another game's runs already, lined up with it first" : "");
+        out.notes.emplace_back(text);
+    }
+    if (std::exchange(f.check, false) && f.put && f.axis >= 0) {
+        // The look after our write: kept (where the write put it, carried on at our speed) or put back on its own run.
+        const auto axis = static_cast<std::size_t>(f.axis);
+        const float dt = static_cast<float>(steady_us - f.put_us) / 1e6f;
+        const float held = *f.put + f.put_speed * dt;
+        const float own = f.put_was + f.put_speed * dt;
+        if (std::fabs(at[axis] - held) <= kFloorApartM) {
+            s.no_hold = 0;
+            std::snprintf(text, sizeof text, "%016llx %s: our put held: %c %.2f (%.0f ms after we put %.2f)", hash,
+                          d.name.c_str(), AxisName(f.axis), static_cast<double>(at[axis]),
+                          static_cast<double>(dt * 1000.0f), static_cast<double>(*f.put));
+            out.notes.emplace_back(text);
+        } else {
+            ++s.no_hold;
+            std::snprintf(text, sizeof text,
+                          "%016llx %s: our put did not hold (%d in a row): %c reads %.2f %.0f ms after we put %.2f "
+                          "(held would be %.2f, its own run %.2f)",
+                          hash, d.name.c_str(), s.no_hold, AxisName(f.axis), static_cast<double>(at[axis]),
+                          static_cast<double>(dt * 1000.0f), static_cast<double>(*f.put), static_cast<double>(held),
+                          static_cast<double>(own));
+            out.notes.emplace_back(text);
+            if (s.no_hold >= kMaxNoHold) {
+                s.gave_up = true;
+                f.follow_first = false;
+                std::snprintf(text, sizeof text, "%016llx %s: its place does not hold: stopped lining it up", hash,
+                              d.name.c_str());
+                out.notes.emplace_back(text);
+            }
+        }
+        f.at = at;  // the step across our write is ours, not its speed
+        f.at_us = steady_us;
+        return;
+    }
+    if (f.at && steady_us > f.at_us) {
+        const float dt = static_cast<float>(steady_us - f.at_us) / 1e6f;
+        int axis = 0;
+        for (int i = 1; i < 3; ++i) {
+            const auto ui = static_cast<std::size_t>(i);
+            const auto ua = static_cast<std::size_t>(axis);
+            if (std::fabs(at[ui] - (*f.at)[ui]) > std::fabs(at[ua] - (*f.at)[ua])) {
+                axis = i;
+            }
+        }
+        const auto ua = static_cast<std::size_t>(axis);
+        float speed = (at[ua] - (*f.at)[ua]) / dt;
+        if (std::fabs(speed) < kFloorMinSpeed) {
+            speed = 0.0f;  // it stands: an end's wait, or our game stands still
+        } else {
+            if (f.axis != axis) {
+                f.end_low.reset();
+                f.end_high.reset();
+                f.last_speed = 0.0f;
+            }
+            f.axis = axis;
+            if (f.last_speed != 0.0f && (f.last_speed > 0.0f) != (speed > 0.0f)) {
+                // It turned between the two looks: that end of the track.
+                if (f.last_speed > 0.0f) {
+                    f.end_high = std::max(at[ua], (*f.at)[ua]);
+                } else {
+                    f.end_low = std::min(at[ua], (*f.at)[ua]);
+                }
+            }
+            f.last_speed = speed;
+        }
+        f.speed = speed;
+    }
+    f.at = at;
+    f.at_us = steady_us;
+    if (f.axis < 0) {
+        return;  // not seen moving yet
+    }
+    const auto axis = static_cast<std::size_t>(f.axis);
+    const std::uint8_t owner = OwnerOf(d.hash, self, server_us, !f.follow_first);
+    if (owner == self) {
+        if (f.speed == 0.0f) {
+            return;  // it stands: nothing to carry on (the protocol's rate is never 0)
+        }
+        f.follow_first = false;
+        if (!s.logged_clock) {
+            s.logged_clock = true;
+            std::snprintf(text, sizeof text, "%016llx %s: its place on %c, %.2f m a second: ours to send", hash,
+                          d.name.c_str(), AxisName(f.axis), static_cast<double>(f.speed));
+            out.notes.emplace_back(text);
+        }
+        if (message.ticks.size() < coop::protocol::kMaxPlatformTicks) {
+            // Every look (kLookEveryUs) while it moves: a follower carries a place on for kFloorFreshUs at most.
+            if (s.since_us == 0 || server_us > s.last_send_us + kOwnerQuietUs) {
+                s.since_us = server_us;
+            }
+            s.last_send_us = server_us;
+            message.ticks.push_back({d.hash, Key(kRegionActor, kActorPlace + 4 * axis), at[axis], f.speed, 0.0f});
+        }
+        return;
+    }
+    s.since_us = 0;  // another game has it
+    if (probe_only || s.gave_up) {
+        return;
+    }
+    const auto hit = heard_.find(d.hash);
+    if (hit == heard_.end()) {
+        return;
+    }
+    const auto hp = hit->second.find(owner);
+    if (hp == hit->second.end()) {
+        return;
+    }
+    const Heard& h = hp->second;
+    int their_axis = -1;
+    const auto want = FloorWant(h.tick, h.sent_us, server_us, &their_axis);
+    if (!want || their_axis != f.axis) {
+        return;
+    }
+    const float theirs = h.tick.rate;
+    if (h.sent_us != f.heard_us) {
+        // The owner's floor turned between two of its ticks: that end of the track (the same in every game).
+        if (f.heard_rate != 0.0f && (f.heard_rate > 0.0f) != (theirs > 0.0f)) {
+            if (f.heard_rate > 0.0f) {
+                f.end_high = std::max(f.end_high.value_or(h.tick.value), std::max(f.heard_value, h.tick.value));
+            } else {
+                f.end_low = std::min(f.end_low.value_or(h.tick.value), std::min(f.heard_value, h.tick.value));
+            }
+        }
+        f.heard_us = h.sent_us;
+        f.heard_rate = theirs;
+        f.heard_value = h.tick.value;
+    }
+    const bool same_way = f.speed != 0.0f && (f.speed > 0.0f) == (theirs > 0.0f);
+    const float apart = std::fabs(at[axis] - *want);
+    if (apart <= kFloorApartM && (f.speed == 0.0f || same_way)) {
+        f.follow_first = false;
+        if (!f.told_step) {
+            f.told_step = true;
+            std::snprintf(text, sizeof text, "%016llx %s: in step with player %u's floor (%.2f m apart)", hash,
+                          d.name.c_str(), static_cast<unsigned>(owner), static_cast<double>(apart));
+            out.notes.emplace_back(text);
+        }
+        return;
+    }
+    if (apart <= kFloorApartM || f.speed == 0.0f) {
+        return;  // together but running apart (they turn at the same end next), or ours stands (a wait, a pause)
+    }
+    if (ridden) {
+        if (!s.held_for_ride) {
+            s.held_for_ride = true;
+            std::snprintf(text, sizeof text, "%016llx %s: our Link rides it: its place is left %.2f m off until he is off",
+                          hash, d.name.c_str(), static_cast<double>(apart));
+            out.notes.emplace_back(text);
+        }
+        return;
+    }
+    if (s.last_write_us != 0 && steady_us < s.last_write_us + kWriteEveryUs) {
+        return;
+    }
+    if (same_way) {
+        f.mirrored = false;  // the same way again: a later turn apart may be mirrored once more
+    }
+    bool mirrored = false;
+    if (same_way) {
+        // Only with the end ours runs to known (a turn seen, ours or the owner's), and never this near it or past it:
+        // the owner's floor may have turned since its tick, and a floor put past its turn may never turn again.
+        const auto end = f.speed > 0.0f ? f.end_high : f.end_low;
+        if (!end || (f.speed > 0.0f ? *want > *end - kFloorNearEndM : *want < *end + kFloorNearEndM)) {
+            return;
+        }
+    } else {
+        // Running the other way. Put ours where the owner's is as it nears the end it runs to: ours then runs the way
+        // the owner's will after its turn, a short time ahead, and the next same-way look puts it exactly in step.
+        const auto end = theirs > 0.0f ? f.end_high : f.end_low;
+        if (f.mirrored || !end || std::fabs(*end - *want) > kFloorMirrorM ||
+            (theirs > 0.0f ? *want > *end : *want < *end)) {
+            return;  // once a turn: ours already runs the owner's next way
+        }
+        mirrored = true;
+        f.mirrored = true;
+    }
+    if (!s.logged_follow) {
+        s.logged_follow = true;
+        std::snprintf(text, sizeof text, "%016llx %s: lining up with player %u's floor on %c (ours %.2f, theirs %.2f)",
+                      hash, d.name.c_str(), static_cast<unsigned>(owner), AxisName(f.axis),
+                      static_cast<double>(at[axis]), static_cast<double>(*want));
+        out.notes.emplace_back(text);
+    }
+    Place place;
+    place.address = d.address;
+    place.hash = d.hash;
+    place.position = at;
+    place.position[axis] = *want;
+    place.velocity[axis] = f.speed;
+    out.places.push_back(place);
+    std::snprintf(text, sizeof text, "%016llx %s: put at %c %.2f (ours was %.2f, %.2f m off%s)", hash, d.name.c_str(),
+                  AxisName(f.axis), static_cast<double>(*want), static_cast<double>(at[axis]),
+                  static_cast<double>(apart), mirrored ? ", the other way round as the owner's nears its turn" : "");
+    out.notes.emplace_back(text);
+    f.put = *want;
+    f.put_speed = f.speed;
+    f.put_was = at[axis];
+    f.put_us = steady_us;
+    f.check = true;
+    f.told_step = false;
+    s.last_write_us = steady_us;
+    ++writes_;
+}
+
 std::optional<std::string> PlatformSync::OwnLogic(const std::string& scene, const Driver& d) {
     if (d.ride_plug.has_value()) {
         return std::string("RideOnPlayer, live");  // a rider lift: CoopLiftRide drives it
@@ -483,8 +819,16 @@ std::optional<ClockFinder::Clock> ClockFinder::Found() const {
     return c;
 }
 
+void ClockFinder::Wrote(std::uint64_t key) {
+    for (Look& look : looks_) {
+        look.floats.erase(key);
+    }
+    wrote_.insert(key);
+}
+
 void ClockFinder::Reset() {
     looks_.clear();
+    wrote_.clear();
     candidates_.clear();
     chosen_.reset();
     jumped_ = false;
@@ -538,18 +882,25 @@ void PlatformSync::Receive(const coop::protocol::PlatformClock& message) {
     }
 }
 
-std::uint8_t PlatformSync::OwnerOf(std::uint64_t hash, std::uint8_t self, std::uint64_t server_us) const {
+std::uint8_t PlatformSync::OwnerOf(std::uint64_t hash, std::uint8_t self, std::uint64_t server_us,
+                                   bool self_sends) const {
     // The lowest number of the games that send this driver's clock, ourselves included: the same in every game
     // (as CoopCounters' pause leader, PR 279). The earlier rule (the longest sender keeps it, the lower number only
     // when two began together) let two games each count themselves the owner when their runs were seen at
     // different times; in the Deku Tree water room (bigrun-0115) each game gave up following the other and then
     // sent its own clock, so the other followed it in turn. A game that sends nothing (no clock found, gone quiet
     // for kOwnerQuietUs) is no candidate, so a lower number with no clock never stops the others.
+    // floor-phase-3 (NEXT2-80): the same holds for ourselves. A game whose finder has no clock of the driver sends
+    // nothing; counted as owner by its lower number, it neither sent nor followed (the host never found the Fire
+    // Temple floor's clock, the guest sent it, nobody followed). With no clock we follow the lowest sender, if any.
     std::uint8_t owner = self;
+    bool other = false;
     if (const auto it = heard_.find(hash); it != heard_.end()) {
         for (const auto& [player, h] : it->second) {
-            if (player != 0 && player != self && server_us <= h.got_us + kOwnerQuietUs && player < owner) {
+            if (player != 0 && player != self && server_us <= h.got_us + kOwnerQuietUs &&
+                (player < owner || (!self_sends && !other))) {
                 owner = player;
+                other = true;
             }
         }
     }
@@ -594,6 +945,18 @@ void PlatformSync::Tick(const std::string& scene, std::uint8_t self, std::uint64
     std::sort(near.begin(), near.end(),
               [](const auto& a, const auto& b) { return a.first < b.first; });
     if (near.size() > kMaxWatched) {
+        // floor-phase-3 (capture): a driver left out for nearer ones is neither sent nor followed (logged once).
+        for (std::size_t i = kMaxWatched; i < near.size(); ++i) {
+            State& s = states_[near[i].second->hash];
+            if (!s.told_unwatched) {
+                s.told_unwatched = true;
+                char text[200];
+                std::snprintf(text, sizeof text, "%016llx %s: %.1f m away, not watched: %zu drivers nearer",
+                              static_cast<unsigned long long>(near[i].second->hash), near[i].second->name.c_str(),
+                              static_cast<double>(near[i].first), i);
+                out.notes.emplace_back(text);
+            }
+        }
         near.resize(kMaxWatched);
     }
     coop::protocol::PlatformClock message;
@@ -621,6 +984,10 @@ void PlatformSync::Tick(const std::string& scene, std::uint8_t self, std::uint64
             continue;
         }
         s.last_look_us = steady_us;
+        if (FreeRunFloor(scene, d->name)) {
+            FloorTick(*d, s, self, steady_us, server_us, words, ridden, probe_only, message, out);
+            continue;  // floor-place: its place, not a clock word
+        }
         const Floats floats = FloatsOf(words);
         s.finder.Add(steady_us, floats);
         for (const auto& drop : s.finder.TakeDropped()) {
@@ -630,7 +997,40 @@ void PlatformSync::Tick(const std::string& scene, std::uint8_t self, std::uint64
                           static_cast<double>(drop.value), drop.why);
             out.notes.emplace_back(text);
         }
-        const std::uint8_t owner = OwnerOf(d->hash, self, server_us);
+        // floor-phase-3 (capture, log only): what our last write reads one look later. A word the game keeps would
+        // read the value written plus the clock's step since; a word it works out again from another reads its old run.
+        if (const auto wrote = std::exchange(s.readback, std::nullopt)) {
+            if (const auto v = floats.find(wrote->key); v != floats.end()) {
+                const float dt = static_cast<float>(steady_us - s.readback_us) / 1e6f;
+                char text[240];
+                std::snprintf(text, sizeof text,
+                              "%016llx %s: wrote %s %.3f over %.3f; %.0f ms later it reads %.3f (held would be %.3f)",
+                              static_cast<unsigned long long>(d->hash), d->name.c_str(), Where(wrote->key).c_str(),
+                              static_cast<double>(wrote->value), static_cast<double>(wrote->was),
+                              static_cast<double>(dt * 1000.0f), static_cast<double>(v->second),
+                              static_cast<double>(wrote->value + s.readback_rate * dt));
+                out.notes.emplace_back(text);
+            }
+        }
+        for (const auto& g : s.finder.Guesses()) {
+            if (s.told_guess.size() >= static_cast<std::size_t>(kMaxGuessLines) || !s.told_guess.insert(g.key).second) {
+                continue;
+            }
+            char text[240];
+            std::snprintf(text, sizeof text,
+                          "%016llx %s: %s steps %.3f a second (now %.3f, loop %.3f) at %.1f %.1f %.1f: a guess, "
+                          "watched, never sent",
+                          static_cast<unsigned long long>(d->hash), d->name.c_str(), Where(g.key).c_str(),
+                          static_cast<double>(g.rate), static_cast<double>(g.value), static_cast<double>(g.cycle),
+                          static_cast<double>(d->position[0]), static_cast<double>(d->position[1]),
+                          static_cast<double>(d->position[2]));
+            out.notes.emplace_back(text);
+        }
+        if (WatchOnly(d->name)) {
+            continue;  // floor-phase: looked at for the log only
+        }
+        const bool have_clock = s.finder.Found().has_value() || s.finder.StalledKey().has_value();
+        const std::uint8_t owner = OwnerOf(d->hash, self, server_us, have_clock);
         if (owner == self) {
             auto clock = s.finder.Found();
             if (!clock) {
@@ -704,7 +1104,8 @@ void PlatformSync::Tick(const std::string& scene, std::uint8_t self, std::uint64
         // fights the game. Only a wave's loop is known from the code; any other clock's cycle is an estimate from
         // the one jump the owner saw (a frame lift's top can lie a step past it), so it is not judged by it.
         const bool wave = WavePhaseCycle(floats, h.tick.key, h.tick.rate).has_value();
-        if (s.finder.Banned(h.tick.key) || (wave && !ClockFinder::InLoop(mine->second, kTwoPi))) {
+        if (s.finder.Banned(h.tick.key) ||
+            (wave && !ClockFinder::InLoop(mine->second, kTwoPi))) {
             s.gave_up = true;
             char text[240];
             std::snprintf(text, sizeof text,
@@ -777,6 +1178,13 @@ void PlatformSync::Tick(const std::string& scene, std::uint8_t self, std::uint64
             out.notes.emplace_back(text);
         }
         out.writes.push_back({d->address, d->hash, h.tick.key, want, mine->second});
+        s.finder.Wrote(h.tick.key);  // floor-phase-2: the step across our write is not judged as the game's
+        if (s.told_readback < kMaxReadbackLines) {
+            ++s.told_readback;
+            s.readback = out.writes.back();
+            s.readback_us = steady_us;
+            s.readback_rate = h.tick.rate;
+        }
         s.written = want;
         s.last_write_us = steady_us;
         ++writes_;

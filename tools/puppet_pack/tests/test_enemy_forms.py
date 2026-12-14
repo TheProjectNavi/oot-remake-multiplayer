@@ -206,6 +206,22 @@ def hook_kinds():
     return rows
 
 
+def hook_appears():
+    """{actor: Kind::appear} of lichii/hook/coop_enemy_forms_kinds.h kKinds (0: nothing asked first)."""
+    import re
+    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+    with open(os.path.join(root, "lichii", "hook", "coop_enemy_forms_kinds.h"), encoding="utf-8") as f:
+        text = f.read()
+    table = text[text.index("kKinds{{"):text.index("}};", text.index("kKinds{{"))]
+    starts = list(re.finditer(r'\{\.enemy = "(\w+)", \.actor = "(\w+)",', table))
+    out = {}
+    for i, m in enumerate(starts):
+        body = table[m.end():starts[i + 1].start() if i + 1 < len(starts) else len(table)]
+        a = re.search(r"\.appear = (\d+)\b", body)
+        out[m.group(2)] = int(a.group(1)) if a else 0
+    return out
+
+
 def fake_ainb(commands=(), nodes=(), verbs=()):
     """A minimal AI file as ainb.py reads one: commands (names), nodes (type names) and `ActionVerb` immediate
     parameters with `verbs` (0x10 each after the nodes: name, 0x0000ffff, type, value), the string pool last."""
@@ -665,12 +681,34 @@ class EnemyFormTest(unittest.TestCase):
         def split(c):
             return c.split(":")[1] if ":" in c else ""
 
+        appears = hook_appears()
         for enemy, actor, moves, root_only in rows:
             with self.subTest(actor=actor):
                 self.assertEqual(actor, "CoopForm_" + enemy[len("Enemy_"):])
-                self.assertEqual(moves, {(v, split(c)) for c, v, _ in enemy_forms.MOVES[actor]})
+                # (the kind's Appear, asked first by the hook: in the pack's checked moves where the row lists it,
+                # design-form-swap-effect-0143 phase 3; test_the_hook_asks_appear_only_where_the_pack_checks_it)
+                listed = {(v, split(c)) for c, v, _ in enemy_forms.MOVES[actor]}
+                appear = {(appears[actor], "")} & listed if appears[actor] else set()
+                self.assertEqual(moves | appear, listed)
                 self.assertEqual(root_only, {(v, split(c)) for c, v, r in enemy_forms.MOVES[actor] if r})
         self.assertGreater(sum(len(r[2]) for r in rows), 100)  # (the parser read the asks)
+
+    def test_the_hook_asks_appear_only_where_the_pack_checks_it(self):
+        # design-form-swap-effect-0143 phase 3 (fact 11): Torch Slug, Gibdo and Lizalfos rise with their own Appear
+        # (95) like the seven before them; their pack rows list it, so check_form proves the action root has the
+        # command and the enemy's own AI asks it. Every row listing Appear is a kind the hook asks it of (first, or
+        # as its rise).
+        appears = hook_appears()
+        rises = {actor: moves for _, actor, moves, _ in hook_kinds()}
+        for actor in ("CoopForm_TorchSlug", "CoopForm_Gibdo", "CoopForm_MiddleBoss_Lizalfos"):
+            with self.subTest(actor=actor):
+                self.assertEqual(appears[actor], 95)
+                self.assertIn(("Appear", 95, False), enemy_forms.MOVES[actor])
+        for actor, moves in enemy_forms.MOVES.items():
+            if any(c == "Appear" for c, _, _ in moves):
+                with self.subTest(listed=actor):
+                    self.assertTrue(appears[actor] == 95 or (95, "") in rises[actor])
+        self.assertTrue(all(a in (0, 95) for a in appears.values()))
 
     def test_the_scheduler_keeps_no_brain_verb(self):
         sched = {"BrainVerbs": [{"BrainVerb": byml.UInt(LAND)}, {"BrainVerb": byml.UInt(OTHER)}],

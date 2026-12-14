@@ -238,8 +238,10 @@ std::uint32_t TagColour(std::string_view armor, std::uint32_t kokiri, std::uint3
 }
 
 std::vector<PartTag> PlanParts(const std::vector<Spot>& far_to_near, float width, float height,
-                               const std::vector<Box>& keep_out) {
+                               const std::vector<Box>& keep_out, const std::vector<Spot>& labels,
+                               std::vector<LabelFate>* fates) {
     std::vector<PartTag> out;
+    if (fates != nullptr) fates->assign(labels.size(), LabelFate::over_cap);
     if (!(width > 0.0f) || !(height > 0.0f)) return out;
     const auto half = PictureHalf(width, height);
     for (auto it = far_to_near.rbegin(); it != far_to_near.rend() && out.size() < kMaxTags; ++it) {
@@ -258,6 +260,35 @@ std::vector<PartTag> PlanParts(const std::vector<Spot>& far_to_near, float width
         t.part = addr::kParts - 1 - out.size();
         t.rgb = it->rgb & 0xFFFFFFu;
         out.push_back(std::move(t));
+    }
+    // (mod API v5) The labels on the parts the tags left, nearest first, the same checks as a tag.
+    std::size_t placed = 0;
+    for (std::size_t i = 0; i < labels.size(); ++i) {
+        const Spot& l = labels[i];
+        LabelFate fate = LabelFate::over_cap;
+        PartTag t;
+        if (!(l.alpha > 0.0f) || !std::isfinite(l.x) || !std::isfinite(l.y) ||
+            (t.name = Clean(l.name, kNameBytes)).empty()) {
+            fate = LabelFate::bad;
+        } else if (t.at = LayoutPoint(l.x, l.y, width, height);
+                   std::fabs(t.at[0]) > half[0] || std::fabs(t.at[1]) > half[1]) {
+            fate = LabelFate::off_picture;
+        } else if (out.size() < kMaxTags && placed < kMaxLabels) {
+            std::optional<std::array<float, 2>> clear = t.at;
+            if (!keep_out.empty()) clear = Avoid(t.name, t.at, keep_out, half);
+            if (!clear) {
+                fate = LabelFate::in_hud;
+            } else {
+                t.at = *clear;
+                t.part = addr::kParts - 1 - out.size();
+                t.rgb = l.rgb & 0xFFFFFFu;
+                t.label = static_cast<int>(i);
+                out.push_back(std::move(t));
+                ++placed;
+                fate = LabelFate::shown;
+            }
+        }
+        if (fates != nullptr) (*fates)[i] = fate;
     }
     return out;
 }
@@ -497,7 +528,7 @@ void Balloons::Colour(Game& game, std::size_t i, std::uint64_t part, std::uint32
 }
 
 bool Balloons::Step(Game& game, const std::vector<Spot>& far_to_near, float width, float height,
-                     const std::vector<Box>& keep_out) {
+                     const std::vector<Box>& keep_out, const std::vector<Spot>& labels) {
     const std::uint64_t screen = ScreenByVtable(game, addr::kBalloonVtable);
     ++steps_;
     now_ms_ = game.NowMs();
@@ -545,9 +576,11 @@ bool Balloons::Step(Game& game, const std::vector<Spot>& far_to_near, float widt
         for (auto& s : slots_) s.Leave(steps_, now_ms_);
     }
     seen_ = {};
+    label_fates_.clear();
     if (screen == 0) return false;
-    const auto plan = PlanParts(far_to_near, width, height, keep_out);
+    const auto plan = PlanParts(far_to_near, width, height, keep_out, labels, &label_fates_);
     std::vector<std::uint64_t> now;
+    std::vector<bool> shown_labels(labels.size(), false);
     if (!plan.empty() && Block(game)) {
         std::array<bool, addr::kParts> planned{}, got{};
         for (const auto& tag : plan) planned[tag.part < addr::kParts ? tag.part : 0] = true;
@@ -576,7 +609,12 @@ bool Balloons::Step(Game& game, const std::vector<Spot>& far_to_near, float widt
             if (part_of_[index] != part) part_fade_[index] = {}, part_of_[index] = part;
             OpenPart(game, part, root, part_fade_[index]);
             now.push_back(part);
+            if (tag.label >= 0) shown_labels[static_cast<std::size_t>(tag.label)] = true;
         }
+    }
+    // (mod API v5) a label planned but given no part here (the game had it, no memory): over the cap
+    for (std::size_t i = 0; i < label_fates_.size(); ++i) {
+        if (label_fates_[i] == LabelFate::shown && !shown_labels[i]) label_fates_[i] = LabelFate::over_cap;
     }
     // Row 379: parts let go (closed, a root with no animations faded) and roots still fading hidden at this step.
     for (std::size_t i = 0; i < addr::kParts; ++i) {

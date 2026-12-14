@@ -163,7 +163,9 @@ struct Kind {
     // design-forms-control-452 P4 (review A2): the move asked first when the form is made, in the frame Link is hidden
     // (Appear 95: the form rises into view instead of popping in). Set only where the kind's own AI asks 95 and its
     // action root has it (the asked-verb lists at the top: Stalchild, Stalfos, Wolfos and White Wolfos, Dinolfos, Baby
-    // Dodongo, Freezard); 0: nothing asked first.
+    // Dodongo, Freezard; design-form-swap-effect-0143 phase 3, fact 11: Torch Slug, Gibdo, Lizalfos, whose action roots
+    // have the Appear command their own AI asks, checked at pack time by tools/puppet_pack/enemy_forms.py's rows);
+    // 0: nothing asked first.
     std::int32_t appear = 0;
     std::uint64_t attack_frames = 0;  // Y, X, ZR's move plays this many frames (a CHOICE, above)
     std::uint64_t a_frames = 0;       // A's move (a hide kind: its sink and its rise each)
@@ -248,7 +250,7 @@ inline constexpr std::array<Kind, 20> kKinds{{
     {.enemy = "Enemy_TorchSlug", .actor = "CoopForm_TorchSlug", .age = Age::any, .walk = 4, .run = 0,
      .attack = {.verb = 112}, .special = {.verb = 102}, .jump = {.verb = 112},
      .poses = {{{.ask = {.verb = 51}}}},
-     .places = true, .reach_m = 1.5f, .camera_radius_m = 1.4f, .appear = 0,
+     .places = true, .reach_m = 1.5f, .camera_radius_m = 1.4f, .appear = 95,
      .attack_frames = 60, .a_frames = 0, .r_frames = 0},
     {.enemy = "Enemy_ReDead", .actor = "CoopForm_ReDead", .age = Age::any, .walk = 1, .run = 0,
      .attack = {.verb = 112}, .special = {.verb = 1, .variant = "Paralysis"},
@@ -258,7 +260,7 @@ inline constexpr std::array<Kind, 20> kKinds{{
     {.enemy = "Enemy_Gibdo", .actor = "CoopForm_Gibdo", .age = Age::any, .walk = 1, .run = 0,
      .attack = {.verb = 112}, .special = {.verb = 1, .variant = "Paralysis"},
      .poses = {{{.ask = {.verb = 12}}, {.ask = {.verb = 189}, .leave = {.verb = 190}}, {.ask = {.verb = 215}}}},
-     .places = true, .reach_m = 1.5f, .camera_radius_m = 2.0f, .appear = 0,
+     .places = true, .reach_m = 1.5f, .camera_radius_m = 2.0f, .appear = 95,
      .attack_frames = 90, .a_frames = 0, .r_frames = 0},
     // P5 (forms-kinds-p5). (Move times: the game's own, P2.) Camera radius as P4.
     {.enemy = "Enemy_IronKnuckle_Silver", .actor = "CoopForm_IronKnuckle_Silver", .age = Age::any, .walk = 1, .run = 4,
@@ -302,7 +304,7 @@ inline constexpr std::array<Kind, 20> kKinds{{
      .jump_free = {.verb = 31, .root_only = true}, .evade_fwd = {.verb = 31, .root_only = true},
      .poses = {{{.ask = {.verb = 80}}, {.ask = {.verb = 78, .root_only = true}}, {.ask = {.verb = 48}},
                 {.ask = {.verb = 89}}, {.ask = {.verb = 72}}}},
-     .places = true, .reach_m = 2.0f, .camera_radius_m = 2.3f, .appear = 0,
+     .places = true, .reach_m = 2.0f, .camera_radius_m = 2.3f, .appear = 95,
      .attack_frames = 72, .a_frames = 72, .r_frames = 0},
     // Tektites: their commands are not what their names say (appendix T2 a): Walk runs its JumpAttack module (the hop
     // that hits: Y / B), Jump its first big jump (A). design-form-move P1 (3) C3: walk = Run 4 (plain Run = one hop,

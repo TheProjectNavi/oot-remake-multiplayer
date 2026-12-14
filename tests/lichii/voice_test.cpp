@@ -9,6 +9,7 @@
 
 #include "coop_puppet_sound.h"
 #include "coop_voice.h"
+#include "coop_pad_claims.h"
 
 using namespace CoopVoice;
 
@@ -251,6 +252,23 @@ TEST_CASE("voice: push to talk on a pad button too (design-voice-linux P3)") {
     off.mode = coop::voice::Mode::off;
     CHECK_FALSE(PushToTalkHeld(off, true, std::uint64_t{1ull << 8}));      // voice off: never
     CHECK(TurnedOnTip(ptt) == "Voice chat on: hold V or ZL to talk (change to open mic in Settings)");
+}
+
+TEST_CASE("voice: a push to talk pad button that is the forms button is not read while forms are on (R5b)") {
+    using CoopPadClaims::VoicePadBit;
+    constexpr std::uint64_t l3 = 1ull << 4, r3 = 1ull << 5, zl = 1ull << 8;
+    CHECK(VoicePadBit(l3, l3, true) == 0);    // (the default forms button)
+    CHECK(VoicePadBit(r3, r3, true) == 0);    // (Right stick chosen)
+    CHECK(VoicePadBit(r3, l3, true) == r3);   // (another button: the voice's)
+    CHECK(VoicePadBit(zl, r3, true) == zl);
+    CHECK(VoicePadBit(l3, l3, false) == l3);  // (forms off: as before)
+    CHECK(VoicePadBit(0, l3, true) == 0);     // (no pad button set)
+    // The pad button so cleared: push to talk on the key only.
+    Settings s;
+    s.mode = coop::voice::Mode::push_to_talk;
+    s.pad = VoicePadBit(l3, l3, true);
+    CHECK_FALSE(PushToTalkHeld(s, false, l3));
+    CHECK(PushToTalkHeld(s, true, l3));
 }
 
 TEST_CASE("voice: local co-op on one PC: voice only in game 1 (design-voice-linux P2)") {

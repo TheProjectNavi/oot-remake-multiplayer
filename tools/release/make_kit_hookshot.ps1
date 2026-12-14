@@ -40,6 +40,7 @@
 #
 # -BuildDir     this repo's CMake build folder with coop_server and hookshot_coop (Release; default build\)
 # -HookshotDll  hookshot_coop.dll (default: found under -BuildDir)
+# -ServerExe    coop_server.exe (default: found under -BuildDir); tools/dev/kit.ps1 passes the staged, tag-stamped copies of both
 # -OutRoot      where the kit folder goes (default ..\coop-kit beside the main checkout)
 # -Port         the default server port written into the kit (27510)
 # -Release      the release tag: the kit is named Squadala-<Release>
@@ -53,6 +54,7 @@
 param(
     [string]$BuildDir = '',
     [string]$HookshotDll = '',
+    [string]$ServerExe = '',
     [string]$OutRoot = '',
     [ValidateRange(1, 65535)][int]$Port = 27510,
     [ValidatePattern('^[A-Za-z0-9._-]*$')][string]$Release = '',
@@ -121,8 +123,9 @@ $OutRoot = [System.IO.Path]::GetFullPath($OutRoot)
 if (($OutRoot + '\').StartsWith($repo + '\', [StringComparison]::OrdinalIgnoreCase)) { throw "The kit must go outside the repo: $OutRoot" }
 
 # The server and the module, both Release.
-$server = @('server\coop_server.exe', 'server\Release\coop_server.exe') | ForEach-Object { Join-Path $BuildDir $_ } |
-    Where-Object { Test-Path $_ } | Select-Object -First 1
+$server = if ($ServerExe) { if (Test-Path -LiteralPath $ServerExe) { $ServerExe } } else {
+    @('server\coop_server.exe', 'server\Release\coop_server.exe') | ForEach-Object { Join-Path $BuildDir $_ } |
+        Where-Object { Test-Path $_ } | Select-Object -First 1 }
 if (-not $server) { throw "No coop_server.exe in $BuildDir. Build it: cmake --build build --config Release --target coop_server" }
 if (Test-BinaryHas $server 'VCRUNTIME140D.dll') { throw "$server is a Debug build; build Release." }
 if (-not $HookshotDll) {
@@ -234,12 +237,9 @@ Copy-Text (Join-Path $src 'hookshot\OOTRR.txt') (Join-Path $hsKit 'OOTRR.txt')  
 Copy-Text (Join-Path $src 'hookshot\CHARACTER-SELECT.txt') (Join-Path $hsKit 'CHARACTER-SELECT.txt')   # (Snail's mod the start fetches, asked first)
 foreach ($p in $hsPatches) { Copy-Item -LiteralPath $p.FullName -Destination (Join-Path $hsKit "patches\$($p.Name)") }   # (byte for byte)
 # Row 342 redo (forms-342-next, P0): a module built with enemy forms in (CMake COOP_ENEMY_FORMS_BUILT=ON, read from the
-# CMakeCache of the build that made the DLL) gets hookshot\ENEMY-FORMS.txt, which kit-paths.ps1 Get-KitFormsPackArgs
+# CMakeCache of the build that made the DLL, else -BuildDir's: kit.ps1 passes a staged copy of it) gets hookshot\ENEMY-FORMS.txt, which kit-paths.ps1 Get-KitFormsPackArgs
 # turns into the pack's --enemy-forms. A normal build: no file.
-$formsCache = $null
-for ($d = Split-Path -Parent $HookshotDll; $d -and -not $formsCache; $d = Split-Path -Parent $d) {
-    if (Test-Path -LiteralPath (Join-Path $d 'CMakeCache.txt')) { $formsCache = Join-Path $d 'CMakeCache.txt' }
-}
+$formsCache = Find-KitBuildCache $HookshotDll $BuildDir
 if ($formsCache -and (Select-String -LiteralPath $formsCache -Pattern '^COOP_ENEMY_FORMS_BUILT:BOOL=(ON|1|TRUE|YES)$' -Quiet)) {
     [System.IO.File]::WriteAllLines((Join-Path $hsKit 'ENEMY-FORMS.txt'), [string[]]@(
         'This kit''s hookshot_coop.dll has the enemy forms built in (COOP_ENEMY_FORMS_BUILT=ON), so its puppet pack is made with --enemy-forms.',

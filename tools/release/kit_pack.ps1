@@ -5,6 +5,23 @@
 # coopmenu\data). One missing from the kit stops the pack on the players' PCs (0.11.12 kit, db12ad12: no charsel\data,
 # FileNotFoundError on manifest.json). Dot-source kit_text.ps1 first (Copy-KitText).
 
+# The CMakeCache.txt of the build that made a DLL: in a folder above the DLL, else in -BuildDir (tools/dev/kit.ps1 passes
+# a staged copy of the module, which has no build above it). $null when neither has one.
+function Find-KitBuildCache([string]$Dll, [string]$BuildDir) {
+    for ($d = Split-Path -Parent $Dll; $d; $d = Split-Path -Parent $d) {
+        $c = Join-Path $d 'CMakeCache.txt'
+        if (Test-Path -LiteralPath $c) { return $c }
+    }
+    if ($BuildDir) { $c = Join-Path $BuildDir 'CMakeCache.txt'; if (Test-Path -LiteralPath $c) { return $c } }
+    return $null
+}
+
+# A text file a shell script reads: LF only. (Set-Content / WriteAllLines end lines with CRLF, and make_kit_linux.sh then
+# read ENet's source folder with a trailing CR and found no licence: the Linux kit of tools/dev/kit.ps1 always failed.)
+function Write-KitShellText([string]$Path, [string[]]$Lines) {
+    [IO.File]::WriteAllText($Path, (($Lines -join ([string][char]10)) + [string][char]10))
+}
+
 # Copies the tool from <Repo>\tools\puppet_pack into <Kit>\tools\puppet_pack; returns the module names copied.
 function Copy-KitPack([string]$Repo, [string]$Kit, [int]$Port) {
     $packTool = Join-Path $Repo 'tools\puppet_pack'

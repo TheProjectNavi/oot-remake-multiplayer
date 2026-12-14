@@ -114,7 +114,6 @@ constexpr Entry kzh_Hans[] = {
     {"Split screen (experimental): two full games on this PC.", "分屏（实验性）：在这台电脑上运行两个完整游戏。"},
     {"1. Two kits (or Nucleus Co-op), each started once.", "1. 两个套件（或 Nucleus Co-op），各启动一次。"},
     {"3. Host in one game, Join in the other.", "3. 一个游戏里创建房间，另一个里加入。"},
-    {"Steps: PLAY-LAN.md. Native split screen comes later.", "步骤：PLAY-LAN.md。原生分屏以后提供。"},
 
     // ---- The Commands page -----------------------------------------------
     {"Lists the other players, with their numbers.", "列出其他玩家及编号。"},
@@ -332,6 +331,9 @@ constexpr Entry kzh_Hans[] = {
     // Row 208: the Lobby tab while this game is not in the session yet
     {"The host has to let you in.", "房主需要让你进入。"},
     {"They answer with /allow in their chat. This page joins by itself once they do.", "房主在聊天里输入 /allow 回应。回应后这里会自动加入。"},
+    // (design-host-approval-unanswered P2: the held join's clock, m:ss)
+    {"The host has not answered yet ({}).", "房主还没有回应（{}）。"},
+    {"They may be in a cutscene. Message them, or keep this page open: you get in when they answer.", "房主可能正在过场中。给房主发消息，或保持此页打开：房主回应后你就会进入。"},
     {"The host's game has not answered yet.", "房主的游戏还没有回应。"},
     {"Ask the host to choose Host (Multiplayer tab, or the title screen). Keep this page open: it joins by itself.", "请房主选择「创建房间」（「联机」页或标题画面）。保持此页打开：会自动加入。"},
     {"Ask the host to choose Host (Multiplayer tab, or the title screen). If they host already, send them this answer code: {}", "请房主选“创建房间”（联机页或标题）。已建的话，把这个回应码发给他：{}"},
@@ -921,7 +923,6 @@ constexpr Entry kzh_Hans[] = {
      "你下次开房时使用的设置；当前所在的房间沿用房主的设置。"},
     {"On: each player who asks to join waits until you let them in or refuse them (Let in on Your game, or /allow and /deny in the chat). Applies at your next Host.", "开启：申请加入的人要等你放行或拒绝（“你的房间”或聊天 /allow、/deny）。"},
     {"On: sword hits, arrows and other attacks hurt the other players too, both ways. In a game you host it changes at once for everyone (as /pvp on and /pvp off); else it is used at your next Host.", "开启：剑、箭等攻击也会伤到其他玩家，双向生效，开房即对所有人生效。"},
-    {"Set while you host: these rules are the session's, and each game starts with them on.", "开房时设置：这些规则属于本次联机，每局开始时默认开启。"},
     {"On: a player who loses their last heart goes down and crawls instead of a Game Over, and another player holds A beside them to revive them (as /dbno on and /dbno off).", "开启：没心的玩家倒地爬行而非死亡，他人在旁按住 A 救起。对全房间生效。"},
     {"How long a downed player has before the Game Over if nobody revives them (10 to 240 seconds, as /dbno time).", "倒地的玩家无人复活时，距离游戏结束的时间（10到240秒，同 /dbno time）。"},
     {"How long A is held beside a downed player to revive them (0.5 to 10 seconds, as /dbno hold).", "在倒地玩家旁边按住A复活所需的时间（0.5到10秒，同 /dbno hold）。"},
@@ -1164,6 +1165,11 @@ constexpr Entry kzh_Hans[] = {
     {"Turns {} away, as /deny in the chat does. They can ask again.", "拒绝 {}，和聊天里的 /deny 一样。对方可以再申请。"},
     {"{} asks to join your game. Lets them in, as /allow in the chat does.", "{} 申请加入你的游戏。放行，和聊天里的 /allow 一样。"},
     {"{} asks to join your game.", "{} 申请加入你的游戏。"},
+    // design-host-approval-unanswered P2: the host's held knock line (CoopLobbyTab::KnockBanner)
+    {"{} asks to join. Open the menu (-) to answer.", "{} 申请加入。打开菜单（-）来回应。"},
+    {"{} asks to join.", "{} 申请加入。"},
+    {"{} and {} more ask to join. Open the menu (-) to answer.", "{} 和另外 {} 人申请加入。打开菜单（-）来回应。"},
+    {"{} and {} more ask to join.", "{} 和另外 {} 人申请加入。"},
     {"Turns {} away. They can ask again.", "拒绝 {}。对方可以再申请。"},
     {"{} asks for a password", "{} 需要密码"},
     {"NG+ {}", "NG+ {}"},
@@ -1424,7 +1430,6 @@ constexpr Entry kzh_Hant[] = {
     {"Split screen (experimental): two full games on this PC.", "分割畫面（實驗性）：在這台電腦上執行兩個完整遊戲。"},
     {"1. Two kits (or Nucleus Co-op), each started once.", "1. 兩個套件（或 Nucleus Co-op），各啟動一次。"},
     {"3. Host in one game, Join in the other.", "3. 一個遊戲裡建立房間，另一個裡加入。"},
-    {"Steps: PLAY-LAN.md. Native split screen comes later.", "步驟：PLAY-LAN.md。原生分割畫面以後提供。"},
 
     {"Lists the other players, with their numbers.", "列出其他玩家及編號。"},
     {"The same as /teleport.", "同 /teleport。"},
@@ -1627,6 +1632,9 @@ constexpr Entry kzh_Hant[] = {
     // Row 208: the Lobby tab while this game is not in the session yet
     {"The host has to let you in.", "房主需要讓你進入。"},
     {"They answer with /allow in their chat. This page joins by itself once they do.", "房主在聊天裡輸入 /allow 回應。回應後這裡會自動加入。"},
+    // (design-host-approval-unanswered P2: the held join's clock, m:ss)
+    {"The host has not answered yet ({}).", "房主還沒有回應（{}）。"},
+    {"They may be in a cutscene. Message them, or keep this page open: you get in when they answer.", "房主可能正在過場中。傳訊息給房主，或保持此頁開啟：房主回應後你就會進入。"},
     {"The host's game has not answered yet.", "房主的遊戲還沒有回應。"},
     {"Ask the host to choose Host (Multiplayer tab, or the title screen). Keep this page open: it joins by itself.", "請房主選擇「建立房間」（「連線」頁或標題畫面）。保持此頁開啟：會自動加入。"},
     {"Ask the host to choose Host (Multiplayer tab, or the title screen). If they host already, send them this answer code: {}", "請房主選「建立房間」（連線頁或標題）。已建的話，把這個回應碼發給他：{}"},
@@ -2213,7 +2221,6 @@ constexpr Entry kzh_Hant[] = {
      "你下次開房時使用的設定；目前所在的房間沿用房主的設定。"},
     {"On: each player who asks to join waits until you let them in or refuse them (Let in on Your game, or /allow and /deny in the chat). Applies at your next Host.", "開啟：申請加入的人要等你放行或拒絕（「你的房間」或聊天 /allow、/deny）。"},
     {"On: sword hits, arrows and other attacks hurt the other players too, both ways. In a game you host it changes at once for everyone (as /pvp on and /pvp off); else it is used at your next Host.", "開啟：劍、箭等攻擊也會傷到其他玩家，雙向生效，開房即對所有人生效。"},
-    {"Set while you host: these rules are the session's, and each game starts with them on.", "開房時設定：這些規則屬於本次連線，每局開始時預設開啟。"},
     {"On: a player who loses their last heart goes down and crawls instead of a Game Over, and another player holds A beside them to revive them (as /dbno on and /dbno off).", "開啟：沒心的玩家倒地爬行而非死亡，他人在旁按住 A 救起。對全房間生效。"},
     {"How long a downed player has before the Game Over if nobody revives them (10 to 240 seconds, as /dbno time).", "倒地的玩家無人復活時，距離遊戲結束的時間（10到240秒，同 /dbno time）。"},
     {"How long A is held beside a downed player to revive them (0.5 to 10 seconds, as /dbno hold).", "在倒地玩家旁邊按住A復活所需的時間（0.5到10秒，同 /dbno hold）。"},
@@ -2456,6 +2463,11 @@ constexpr Entry kzh_Hant[] = {
     {"Turns {} away, as /deny in the chat does. They can ask again.", "拒絕 {}，和聊天裡的 /deny 一樣。對方可以再申請。"},
     {"{} asks to join your game. Lets them in, as /allow in the chat does.", "{} 申請加入你的遊戲。放行，和聊天裡的 /allow 一樣。"},
     {"{} asks to join your game.", "{} 申請加入你的遊戲。"},
+    // design-host-approval-unanswered P2: the host's held knock line (CoopLobbyTab::KnockBanner)
+    {"{} asks to join. Open the menu (-) to answer.", "{} 申請加入。打開選單（-）來回應。"},
+    {"{} asks to join.", "{} 申請加入。"},
+    {"{} and {} more ask to join. Open the menu (-) to answer.", "{} 和另外 {} 人申請加入。打開選單（-）來回應。"},
+    {"{} and {} more ask to join.", "{} 和另外 {} 人申請加入。"},
     {"Turns {} away. They can ask again.", "拒絕 {}。對方可以再申請。"},
     {"{} asks for a password", "{} 需要密碼"},
     {"NG+ {}", "NG+ {}"},
@@ -3168,6 +3180,9 @@ constexpr Shape kShapes[] = {
     {"", " asks to join your game. Lets them in, as /allow in the chat does.",
      "{} asks to join your game. Lets them in, as /allow in the chat does.", false},
     {"", " asks to join your game.", "{} asks to join your game.", false},
+    {"", " asks to join. Open the menu (-) to answer.", "{} asks to join. Open the menu (-) to answer.", false},
+    {"", " asks to join.", "{} asks to join.", false},
+    {"The host has not answered yet (", ").", "The host has not answered yet ({}).", false},
     {"", " asks for a password", "{} asks for a password", false},
     {"Your name is in use in that game: joined with", " after it.",
      "Your name is in use in that game: joined with{} after it.", false},
@@ -3658,6 +3673,8 @@ constexpr SplitShape kSplitShapes[] = {
     // New Game+'s help while unlocked (coop_pause_menu.cpp): the hearts kept, then the level now.
     {{"Start a new file with this on: you keep your ", " hearts, and enemies and bosses get 50% more life and 25% more damage for each level (up to NG+ ", " now). In a game you host your level counts for everyone. Off: the game as it is.", "", "", "", ""}, 0, 4, "Start a new file with this on: you keep your {} hearts, and enemies and bosses get 50% more life and 25% more damage for each level (up to NG+ {} now). In a game you host your level counts for everyone. Off: the game as it is.", 0},
     {{"Let in ", " (+", ")"}, 0, 3, "Let in {} (+{})", 0},
+    {{"", " and ", " more ask to join. Open the menu (-) to answer."}, 0, 3, "{} and {} more ask to join. Open the menu (-) to answer.", 0},
+    {{"", " and ", " more ask to join."}, 0, 3, "{} and {} more ask to join.", 0},
     {{"More players (", "/", ")"}, 0, 3, "More players ({}/{})", 0},
     {{"Local games (", ")"}, 0, 2, "Local games ({})", 0},
     {{"Online games (", ")"}, 0, 2, "Online games ({})", 0},

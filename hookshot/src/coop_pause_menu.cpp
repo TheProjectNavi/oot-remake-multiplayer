@@ -284,12 +284,21 @@ const char* const kByLauncher =
 
 }  // namespace
 
+// design-unstuck-row-0143: the Unstuck row's help when it can be pressed (English only: no new zh lines)
+constexpr const char* kUnstuckHelp =
+    "To the nearest entrance here (in a boss fight: your boss room spot). Close the menu to go.";
+
 const std::vector<Command>& Commands() {
     static const std::vector<Command> list = {
         {"/teleport", "Lists the other players, with their numbers."},
         {"/teleport <player>",
          "Elsewhere: talk or read a sign within a minute to go. Not in cutscenes or boss fights."},
         {"/tp <player>", "The same as /teleport."},
+        // Private lines (design-chat-global-private-0143; lichii/hook/coop_chat.h ParseWhisper: whole words only).
+        {"/w <player> <text>", "Only that player reads it. A number, or the start of a name."},
+        {"/r <text>", "Answers the last player who wrote to you alone."},
+        // design-unstuck-row-0143 (lichii/hook/coop_teleport.cpp Parse): the Your game page's Unstuck row
+        {"/unstuck", "Puts your Link at the nearest entrance of this place. No loading."},
         // Emotes and pings (lichii/hook/coop_emote.cpp Parse): everyone sees your Link play a gesture.
         {"/emote", "Lists the emotes."},
         {"/wave, /yes, /no, /look, /here, /wow",
@@ -313,6 +322,8 @@ const std::vector<Command>& Commands() {
         {"/dbno time 60", "The host only: how long a downed player waits for a revive, 10 to 240 seconds."},
         {"/dbno hold 5", "The host only: how long A is held to revive, 0.5 to 10 seconds (halves allowed)."},
         {"/dbno hearts 3", "The host only: the hearts a revived player gets (halves allowed)."},
+        {"/dbno boss on, /dbno boss off",
+         "The host only: in boss fights, each earlier down makes a revive take longer."},
         // Difficulty (docs/play-online.md "Difficulty"; lichii/hook/coop_difficulty.cpp ParseCommand).
         {"/difficulty", "Says the difficulty: enemies' life, their damage and how many there are."},
         {"/difficulty hard",
@@ -556,6 +567,30 @@ void Menu::HostRuleLines(std::vector<Line>& out, bool guest) const {
                                     "Applies at your next Host."
                                   : "Off: a floor switch is held only by your own Link or a block. Applies at your "
                                     "next Host.")});
+    // Item pickups (design-shared-pickups-0143, coop_pickup_share.h), as Gold Skulltulas: Not shared by default; race
+    // mode and Heroes vs Villains share none whatever it says.
+    {
+        const bool hv_rules = options_.hv.on || (live && session_.hv.on);
+        const std::string pickups_now =
+            !live            ? std::string()
+            : session_.race  ? std::string("This game: Not shared (race mode).")
+            : session_.hv.on ? std::string("This game: Not shared (Heroes vs Villains).")
+                             : std::string(session_.pickups_shared ? "This game: Shared." : "This game: Not shared.");
+        std::string help = ruled_help(options_.pickups_shared != session_.pickups_shared,
+                                      "Race mode is on, so item pickups are not shared whatever is set here.",
+                                      pickups_now,
+                                      options_.pickups_shared
+                                          ? "Shared: rupees, hearts, magic and ammo one player picks up are added for "
+                                            "everyone, up to their own bags. Applies at your next Host."
+                                          : "Not shared: each player's pickups are their own. Applies at your next "
+                                            "Host.");
+        if (!guest && !race_rules && hv_rules) {
+            help = std::string("Heroes vs Villains is on, so item pickups are not shared whatever is set here.") +
+                   (live ? " " + pickups_now : std::string());
+        }
+        out.push_back({Choice("Item pickups", options_.pickups_shared ? "Shared" : "Not shared"), Act::kPickups,
+                       std::move(help)});
+    }
     // World never pauses (row 299 + design-pause-run-v2, coop_pause_world_mode.h; was "World runs in menus", renamed by owner
     // question 4 of that design), the same way: on by default (owner 2026-11-29); race mode does not change it (each world
     // goes on alone either way).
@@ -587,16 +622,19 @@ void Menu::HostRuleLines(std::vector<Line>& out, bool guest) const {
                                        "In a game you host it changes at once (as /wait on and /wait off); else it "
                                        "is used at your next Host."),
                    false, guest});
-    // (outside a game: what every game starts with, to read; there is no setting for the next Host's, so no row to
-    // change: design-native-tabs-redesign P2, M9)
+    // (outside a game: there is no setting for the next Host's (each game starts with it on), so no row to change and
+    // no On on it, which would read as a rule in force alone: the row says where it is set, the help why
+    // (fix-menu-nits-pages-0141, M9; design-native-tabs-redesign P2))
     const bool dbno_read = guest || !live;
-    const Row dbno = Toggle("Down but not out", live ? session_.dbno : true);
+    Row dbno = Toggle("Down but not out", live ? session_.dbno : true);
     const std::string dbno_help =
-        !live   ? std::string("Set while you host: these rules are the session's, and each game starts with them on.")
+        !live   ? std::string("Not in a game: nothing to switch. Every game you host starts with it on; change it there (as /dbno on and /dbno off).")
         : guest ? std::string(kHostSetsThis)
                 : std::string("On: a player who loses their last heart goes down and crawls instead of a Game Over, "
                               "and another player holds A beside them to revive them (as /dbno on and /dbno off).");
-    out.push_back({dbno_read ? Info(dbno) : dbno, Act::kDbno, dbno_help, false, dbno_read});
+    if (dbno_read) dbno = Info(dbno);
+    if (!live) dbno.value.clear();
+    out.push_back({dbno, Act::kDbno, dbno_help, false, dbno_read});
     if (!live || !session_.dbno) {
         return;   // (its three values: only while they are in force, so a dimmed list never runs on)
     }
@@ -617,6 +655,14 @@ void Menu::HostRuleLines(std::vector<Line>& out, bool guest) const {
                    false, dbno_read});
     out.push_back({hearts, Act::kDbnoHearts,
                    mine ? std::string("The hearts a revived player gets back (0.5 to 20, as /dbno hearts).")
+                        : dbno_help,
+                   false, dbno_read});
+    // design-dbno-boss-revive-grow-0142: the native On/Off box, as the Down but not out row.
+    const Row boss = Toggle("Revives take longer in boss fights", session_.dbno_boss);
+    out.push_back({dbno_read ? Info(boss) : boss, Act::kDbnoBoss,
+                   mine ? std::string("On: each time the same player goes down again in a boss fight, their revive "
+                                      "is held a quarter longer (at most three times as long); back to normal after "
+                                      "the fight (as /dbno boss on and /dbno boss off).")
                         : dbno_help,
                    false, dbno_read});
 }
@@ -891,7 +937,12 @@ std::vector<Menu::Line> Menu::Lines() const {
             out.push_back({PageRow("Join a game", "Off"), Act::kOpenJoin,
                            "Joins a friend's game with their code. You play on their save; yours are not touched."});
         }
-        out.push_back({PageRow("Local co-op", "2 players"), Act::kOpenLocal, kLocalHelp});
+        if (InSession() && local_.asked == 0 && local_.player < kLocalFewest) {   // (a friend's game or an online one:
+                                                                                  // local co-op hosts its own)
+            out.push_back({PageRow("Local co-op", "Leave game first"), Act::kOpenLocal, kLocalLeaveHelp});
+        } else {
+            out.push_back({PageRow("Local co-op", "2 players"), Act::kOpenLocal, kLocalHelp});
+        }
         if (snail_home_) {   // (one home: Character Select's Customize screen; the page keeps Your name)
             out.push_back({PageRow("Customize Link", "Characters tab"), Act::kOpenCustomize, kSnailHomeNote});
         } else {
@@ -1014,7 +1065,8 @@ std::vector<Menu::Line> Menu::Lines() const {
         out.push_back({Note("1. Two kits (or Nucleus Co-op), each started once."), Act::kNone, {}});
         out.push_back({Note("2. Each game its own controller: Settings > Controls > Controller."), Act::kNone, {}});
         out.push_back({Note("3. Host in one game, Join in the other."), Act::kNone, {}});
-        out.push_back({Note("Steps: PLAY-LAN.md. Native split screen comes later."), Act::kNone, {}});
+        // (the kit ships no copy of play-lan.md: SETUP.md (SETUP-LINUX.md) links it; fix-menu-nits-pages-0141 M7)
+        out.push_back({Note("Steps: docs/play-lan.md on the project's GitHub page."), Act::kNone, {}});
         break;
     case Page::kCommands: {
         const std::string key = ChatKeyWords(options_.chat_key);
@@ -1245,11 +1297,11 @@ std::vector<Menu::Line> Menu::Lines() const {
             }
         };
         if (page_ == Page::kDownButNotOut) {
-            take({Act::kDbno, Act::kDbnoTime, Act::kDbnoHold, Act::kDbnoHearts});
+            take({Act::kDbno, Act::kDbnoTime, Act::kDbnoHold, Act::kDbnoHearts, Act::kDbnoBoss});
             break;
         }
         if (page_ == Page::kSharedItems) {
-            take({Act::kGoldSkulltulas, Act::kFloorSwitches});
+            take({Act::kGoldSkulltulas, Act::kFloorSwitches, Act::kPickups});
             break;
         }
         // (Heroes vs Villains: the first host's values, set as it hosted; a migrated host sees them as a guest does)
@@ -1268,7 +1320,11 @@ std::vector<Menu::Line> Menu::Lines() const {
         }
         take({Act::kPvp});
         const auto dbno = std::find_if(all.begin(), all.end(), [](const Line& l) { return l.act == Act::kDbno; });
-        out.push_back({PageRow("Down but not out", dbno != all.end() && dbno->row.on ? "On" : "Off"),
+        // (not in a game: no On / Off, the rule is not in force alone; its page says where it is set: M9)
+        const std::string dbno_value = !session_.rules                          ? std::string()
+                                       : dbno != all.end() && dbno->row.on ? std::string("On")
+                                                                             : std::string("Off");
+        out.push_back({PageRow("Down but not out", dbno_value),
                        Act::kOpenDownButNotOut,
                        "A downed player waits for a revive instead of falling: on or off, the bleed-out time, the "
                        "revive hold and the hearts a revive gives."});
@@ -1408,6 +1464,15 @@ void Menu::LocalLines(std::vector<Line>& out) const {
         if (local_.note.empty()) out.push_back({Note("Closing this game ends the session."), Act::kNone, {}});
     }
     if (!local_.note.empty()) out.push_back({Note(local_.note), Act::kNone, {}});
+}
+
+void Menu::SetLocalKnown(int player, bool offered) {
+    offered = player == 0 && offered;   // (as LocalStep counts it: an extra game's rows are its own)
+    if (local_.offered == offered && local_.player == player) return;
+    LocalGames l = local_;
+    l.player = player;
+    l.offered = offered;
+    SetLocal(std::move(l));
 }
 
 int Menu::LocalRunning() const {
@@ -2484,6 +2549,7 @@ void Menu::Decide(Act act) {
         Go(Page::kCustomDifficulty);
         break;
     case Act::kResync: request_ = Request{Request::Kind::kResync, {}}; break;
+    case Act::kUnstuck: request_ = Request{Request::Kind::kUnstuck, {}}; break;
     case Act::kPasteJoin:   // (the clipboard; Paste joins at once when it held a code or an address)
         paste_join_ = true;
         request_ = Request{Request::Kind::kPaste, {}};
@@ -2705,10 +2771,12 @@ void Menu::Decide(Act act) {
     case Act::kGoldSkulltulas:
     case Act::kRace:
     case Act::kFloorSwitches:
+    case Act::kPickups:
     case Act::kPauseWorld:
     case Act::kPvp:
     case Act::kPartyWait:
     case Act::kDbno:
+    case Act::kDbnoBoss:
     case Act::kHv:
     case Act::kHvFriendlyFire:
     case Act::kHvRounds:
@@ -2936,6 +3004,10 @@ void Menu::Change(Act act, int step) {
         options_.gold_own = !options_.gold_own;   // (two choices: either way flips it)
         request_ = Request{Request::Kind::kSave, {}};
         break;
+    case Act::kPickups:
+        options_.pickups_shared = !options_.pickups_shared;   // (two choices, as Gold Skulltulas)
+        request_ = Request{Request::Kind::kSave, {}};
+        break;
     case Act::kRace: {
         const bool want = step > 0 ? true : step < 0 ? false : !options_.race;
         if (want && !options_.race && options_.hv.on) break;   // (its row says why)
@@ -3063,6 +3135,12 @@ void Menu::Change(Act act, int step) {
         if (session_.rules) {
             const bool want = step > 0 ? true : step < 0 ? false : !session_.dbno;
             request_ = Request{Request::Kind::kChat, want ? "/dbno on" : "/dbno off"};
+        }
+        break;
+    case Act::kDbnoBoss:
+        if (session_.rules) {
+            const bool want = step > 0 ? true : step < 0 ? false : !session_.dbno_boss;
+            request_ = Request{Request::Kind::kChat, want ? "/dbno boss on" : "/dbno boss off"};
         }
         break;
     case Act::kDbnoTime:      // (steps of 5 seconds, 10 to 240, round)
@@ -3482,7 +3560,7 @@ View Menu::view() const {
             v.help = CoopI18n::Tr("Two to four games on this PC, one per controller. Pick how many, then Start.");
             break;
         }
-        v.help = CoopI18n::Tr("Two full games on this PC (experimental), 10 GB of RAM each. Steps: PLAY-LAN.md.");
+        v.help = CoopI18n::Tr("Two full games on this PC (experimental), 10 GB of RAM each.");
         break;
     case Page::kSettings: v.help_title = CoopI18n::Tr("Settings"); break;
     case Page::kCommands: v.help_title = CoopI18n::Tr("Commands"); break;
@@ -3854,6 +3932,12 @@ void Menu::WhoCanJoinLines(std::vector<Line>& out) const {
 }
 
 void Menu::YourGameLines(std::vector<Line>& out, bool host) const {
+    // design-unstuck-row-0143: the Unstuck row, only while the session is live (a guest joined, an own host hosting, a
+    // migrated host) and not on the title (no Link there)
+    const auto unstuck = [&] {
+        out.push_back({Action("Unstuck", "Go", !session_.unstuck_held.empty()), Act::kUnstuck,
+                           session_.unstuck_held.empty() ? std::string(kUnstuckHelp) : session_.unstuck_held});
+    };
     if (host) {
             // (fix-host-migration-page-0141: a migrated host's server is not its own: no code, password, port, player cap
             // or Stop hosting, which would not end the game; the rows the server's hosts_rules gives it stay)
@@ -3868,7 +3952,10 @@ void Menu::YourGameLines(std::vector<Line>& out, bool host) const {
         if (!own) out.push_back({Note("You host this game now: its server runs elsewhere."), Act::kNone, {}});
         if (own && session_.state != State::kHosting) out.push_back({Note("Starting..."), Act::kNone, {}});
         // (owner8: no invite code in a session that makes none, local co-op's: no row that only says "Starting...")
-        if (own && (session_.public_game || !session_.no_code)) {
+        // (design-unstuck-row-0143: while the ask row shows, Copy invite code yields its place (7 rows); its other home,
+        // the first page's Invite a friend, is always there for a host)
+        const bool ask_row = (!own || session_.state == State::kHosting) && !session_.asking.empty();
+        if (own && (session_.public_game || !session_.no_code) && !(ask_row && !title_)) {
             out.push_back({Action("Copy invite code", session_.public_game ? options_.relay_room : CodeValue(),
                                   !session_.public_game && session_.code.empty()),
                            Act::kCopyInvite,
@@ -3883,6 +3970,7 @@ void Menu::YourGameLines(std::vector<Line>& out, bool host) const {
                            "Who can join, approving joins, and the join password."});
         }
         out.push_back({PageRow("Game rules", ""), Act::kOpenRules, "The rules of this game, yours to change."});
+        if (!title_ && (!own || session_.state == State::kHosting)) unstuck();
         if (own) {
             out.push_back({PageRow("Connection", ""), Act::kOpenConnection,
                            "Port, addresses for your network or a VPN, an answer code, the relay."});
@@ -3913,6 +4001,7 @@ void Menu::YourGameLines(std::vector<Line>& out, bool host) const {
                        session_.resync_held.empty()
                            ? std::string("Asks the host's game for its state again, when yours looks out of step.")
                            : session_.resync_held});
+        if (!title_) unstuck();
         out.push_back({Toggle("Auto-rejoin", options_.auto_rejoin), Act::kAutoRejoin,
                        "On: when the connection drops, this game joins the same game again by itself."});
         // (the host's rules to read: Difficulty with its In force rows, PvP, Down but not out; the Rules page shows a

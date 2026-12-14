@@ -87,6 +87,17 @@ TEST_CASE("heroes villains: the host's settings from MOD_SETTINGS, defaults, ran
   CHECK(hv_settings_of(hv_setting_entries(s)) == s);
   CHECK(hv_kind("Enemy_Stalchild"));
   CHECK_FALSE(hv_kind("Enemy_Gohma"));
+  // design-hv-villain-world-0143 V3: the phase 3 kinds and the White Wolfos; never a mini-boss, an Iron Knuckle or the
+  // Like Like (its Foe swings no attack), nor an enemy with no forms row.
+  for (const char* k : {"Enemy_Wolfos_White", "Enemy_TorchSlug", "Enemy_ReDead", "Enemy_Gibdo", "Enemy_Dodongo",
+                        "Enemy_BabyDodongo", "Enemy_Freezard", "Enemy_Tektite_Blue", "Enemy_Tektite_Red"}) {
+    CHECK_MESSAGE(hv_kind(k), k);
+  }
+  for (const char* k : {"Enemy_MiddleBoss_Lizalfos", "Enemy_MiddleBoss_BigOcto", "Enemy_IronKnuckle_Black",
+                        "Enemy_IronKnuckle_Silver", "Enemy_IronKnuckle_White", "Enemy_LikeLike", "Enemy_Skulltula",
+                        "Enemy_DekuBaba", ""}) {
+    CHECK_FALSE_MESSAGE(hv_kind(k), k);
+  }
 }
 
 TEST_CASE("heroes villains: sides, the host's number, a switch, a downed Hero, lowering and mode off") {

@@ -60,6 +60,56 @@ TEST_CASE("off frame: a job that throws frees its slot") {
     CHECK(slot.Start([] {}));
 }
 
+TEST_CASE("off frame: Start from many threads at once never throws, and each started job runs once (row 694)") {
+    // hos_coop_frame runs on two game threads; both called one Slot's Start at the same edge and joined the same
+    // thread ('hos_coop_frame threw (no such process)'), or assigned onto a joinable one (std::terminate).
+    std::atomic<int> started{0};
+    std::atomic<int> ran{0};
+    std::atomic<int> threw{0};
+    std::atomic<bool> go{false};
+    {
+        CoopOffFrame::Slot slot;
+        std::vector<std::thread> callers;
+        for (int t = 0; t < 8; ++t) {
+            callers.emplace_back([&] {
+                while (!go.load()) std::this_thread::yield();
+                for (int i = 0; i < 2000; ++i) {
+                    try {
+                        if (slot.Start([&] { ++ran; })) ++started;
+                    } catch (...) {
+                        ++threw;
+                    }
+                }
+            });
+        }
+        go = true;
+        for (auto& c : callers) c.join();
+        REQUIRE(WaitFor([&] { return !slot.Busy(); }));
+    }
+    CHECK(threw == 0);
+    CHECK(started > 0);
+    CHECK(ran == started);
+}
+
+TEST_CASE("off frame: a Slot's end waits for its job still running") {
+    std::atomic<bool> release{false};
+    std::atomic<bool> done{false};
+    std::thread opener;
+    {
+        CoopOffFrame::Slot slot;
+        CHECK(slot.Start([&] {
+            WaitOpen(release);
+            done = true;
+        }));
+        opener = std::thread([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            release = true;
+        });
+    }   // (the end waits here)
+    CHECK(done);
+    opener.join();
+}
+
 TEST_CASE("lan: the host's networks are read off the frame: a 1 s read never stalls an announcement (row 292)") {
     std::atomic<bool> release{false};   // (the read is slow until the test says: a player's PC took ~850 ms)
     std::atomic<int> reads{0};

@@ -9,6 +9,7 @@
 // this PC: its switches are real), nor our own Link's table.
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
@@ -239,10 +240,25 @@ std::pair<std::uint64_t, std::string> TakeRefusedWindow();
 // player's log. The copy's player's own game judges that fall; its void-out reaches the copy as a pose and a respawn.
 // So a listed copy's PreAbyss ask is answered as taken on the action-verb wrap (hookshot HOS_COOP_WRAP_ACTION_VERB),
 // as our held Link's is (CoopLiftPlayer::HeldSkipsVerb): the node never runs, nothing is asked.
-// Only that verb: the other events a copy asks (talk, sign, chest, door, item get) come from its player's input, one
-// ask per press, and stay refused by the event wrap; Fall / Land / Swim / PreDie / PreEvent run as before.
+// Row 828 (fix-copy-gameover-event-loop-0143): the same loop on a copy's death. A copy whose own life reached 0 here
+// (its player down or dead: a hit, a freeze, a grab, a burn, drowning all end at life 0) takes the action PreDie
+// (verb 141, coop_dbno_body.h:198, the game's InterruptDie), whose death reaction node asks Delayed_GameOver through
+// its performer and asks AGAIN every frame after the refusal above (~44,000 asks in one player's log).
+// THE RULE (one for the class): a copy never judges its own end. Every Player reaction that ends in a game judgment
+// of the player's fate (a void-out: PreAbyss; a death / Game Over: PreDie) is answered as taken for a listed copy;
+// its player's own game judges it (its fall, its down, its Game Over), which reaches the copy as poses and a respawn.
+// Not in the rule: the other events a copy asks (talk, sign, chest, door, item get) come from its player's input, one
+// ask per press, and stay refused by the event wrap; Fall / Land / Swim / WaterDive / PreEvent (the wait for an event
+// that already runs) start no event and run as before.
 inline constexpr std::int32_t kPreAbyssVerb = 156;
-inline constexpr bool CopySkipsVerb(std::int32_t main_verb) { return main_verb == kPreAbyssVerb; }
+inline constexpr std::int32_t kPreDieVerb = 141;
+inline constexpr std::array<std::int32_t, 2> kCopyJudgedVerbs{kPreAbyssVerb, kPreDieVerb};
+constexpr bool CopySkipsVerb(std::int32_t main_verb) {
+    for (const std::int32_t v : kCopyJudgedVerbs) {
+        if (main_verb == v) return true;
+    }
+    return false;
+}
 // A copy's BSA (its action component): [table + kTableBsa] (coop_boss_native.h kComponentBsa).
 inline constexpr std::uint64_t kTableBsa = 0x188;
 // Lists player `number`'s copy's BSA, only while its table is listed. Nothing (the slot's BSA cleared) for a number
@@ -251,8 +267,9 @@ inline constexpr std::uint64_t kTableBsa = 0x188;
 bool SetBsa(std::uint8_t number, std::uint64_t bsa, std::uint64_t local_bsa);
 // The player (1-16) whose listed copy has this BSA, 0 when none (0 never is). Any thread, nothing allocated.
 std::uint8_t CopyOfBsa(std::uint64_t bsa);
-// One log line for a copy's PreAbyss answered as taken: the first of each player's (since the last ClearAll), then
-// every kRefusedEvery-th; taken with the refusals (TakeRefusedLines). Any thread (the same short lock).
-void NoteCopyVerbSkipped(std::uint8_t number);
+// One log line for a copy's judged verb (kCopyJudgedVerbs) answered as taken: the first of each player's and verb's
+// (since the last ClearAll), then every kRefusedEvery-th; taken with the refusals (TakeRefusedLines). A verb outside
+// kCopyJudgedVerbs or a number outside 1-16: nothing. Any thread (the same short lock).
+void NoteCopyVerbSkipped(std::uint8_t number, std::int32_t main_verb);
 
 }  // namespace CoopNativeGuard

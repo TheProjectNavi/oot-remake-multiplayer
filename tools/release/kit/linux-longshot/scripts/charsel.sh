@@ -12,33 +12,61 @@
 
 # fix-linux-v4-charsel: the game's RomFS for his tool, his arm fold and the part check, as kit-paths.ps1 Get-KitCharselRomfs:
 # there already, or taken out of CS_NUP with tools/puppet_pack/nup.py once a start (about 1 GB for a few minutes).
-# charsel_romfs: 0 when CS_ROMFS holds the game, else 1 with the reason in cs_romfs_why (tried once a start).
+# charsel_romfs MOD [RECIPES]: 0 when CS_ROMFS holds the game, else 1 with the reason in cs_romfs_why (tried once a start).
+# fix-linux-charsel-n-key-0142: from CS_NUP only the files the kit reads are taken out (his tool's recipe sources and
+# results, MOD's romfs paths, Pack/ZsDic.pack.zs, System/Resource), with the list of every game file (nup.GAME_FILES)
+# for part_check: the whole RomFS is 26 GB in 186,000 files, an hour or more on a Steam Deck and maybe its whole disk.
 cs_romfs_why=''
 CHARSEL_NUP_PY='
-import os, shutil, sys
+import json, os, shutil, sys
 sys.path.insert(0, sys.argv[1])
 import nup
 src, out = sys.argv[2], sys.argv[3]
+mod = sys.argv[4] if len(sys.argv) > 4 else ""
+recipes = sys.argv[5] if len(sys.argv) > 5 else ""
 tmp = out + ".part"
 shutil.rmtree(tmp, ignore_errors=True)
-count = [0]
 with nup.Nup(src) as n:
+    every = []
     def walk(d):
         for name, (kind, _i) in sorted(n.listdir(d).items()):
             rel = d + "/" + name if d else name
             if kind == "d":
                 walk(rel)
-                continue
-            nup.write_under(tmp, rel, n.read(rel))
-            count[0] += 1
-            if count[0] % 1000 == 0:
-                print(count[0], "files", flush=True)
+            else:
+                every.append(rel)
     walk("")
+    take = every
+    if mod:
+        # only what the kit reads (fix-linux-charsel-n-key-0142): the whole RomFS is 26 GB in 186,000 files
+        want = set()
+        if recipes:
+            with open(recipes, encoding="utf-8") as f:
+                for e in json.load(f).get("files", []):
+                    want.add(str(e.get("path", "")).replace(chr(92), "/"))
+                    want.update(str(s[0]).replace(chr(92), "/") for s in e.get("sources", []) if s)
+        root = os.path.join(mod, "romfs")
+        for d, _, names in os.walk(root):
+            for x in names:
+                want.add(os.path.relpath(os.path.join(d, x), root).replace(os.sep, "/"))
+        take = [r for r in every if r in want or r == "Pack/ZsDic.pack.zs" or r.startswith("System/Resource/")]
+        os.makedirs(tmp, exist_ok=True)
+        with open(os.path.join(tmp, nup.GAME_FILES), "w", encoding="utf-8") as f:
+            f.write("".join(r + "\n" for r in every))
+    step = max(1, len(take) // 20)
+    for i, rel in enumerate(take, 1):
+        nup.write_under(tmp, rel, n.read(rel))
+        if i % step == 0 and i < len(take):
+            print("    %d of %d files" % (i, len(take)), flush=True)
 os.replace(tmp, out)
-print(count[0], "files")
+print("    %d of %d files" % (len(take), len(take)))
 '
 charsel_romfs_possible() { [[ -f $CS_ROMFS/Pack/ZsDic.pack.zs || ( -n ${CS_NUP-} && -f $CS_NUP ) ]]; }
 charsel_romfs() {
+    local mod=${1-} recipes=${2-}
+    # (review-fix-linux-charsel-n-key-0142: a part taken out of CS_NUP is used only in the start that took it out: one
+    # left by a start that was stopped before its caller removed it may lack this tool's or this mod's files)
+    [[ -n ${CS_NUP-} && -z ${cs_romfs_made-} ]] && rm -rf "$CS_ROMFS" "$CS_ROMFS.part"
     [[ -f $CS_ROMFS/Pack/ZsDic.pack.zs ]] && return 0
     [[ -z $cs_romfs_why ]] || return 1
     if [[ -z ${CS_NUP-} ]]; then cs_romfs_why="no game RomFS in $CS_ROMFS to make its files from"; return 1; fi
@@ -46,10 +74,12 @@ charsel_romfs() {
     if [[ ! -f $DATA/tools/puppet_pack/nup.py ]]; then cs_romfs_why="the game's files could not be read from $CS_NUP (no $DATA/tools/puppet_pack/nup.py)"; return 1; fi
     rm -rf "$CS_ROMFS" "$CS_ROMFS.part"
     mkdir -p "${CS_ROMFS%/*}"
-    say "  taking the game's files out of your game file for Character Select's tool (about 1 GB for a few minutes, removed after) ..."
+    say "  taking the game's files out of your game file for Character Select's tool (about 1 GB, a few minutes; removed after). The count below goes up: it is working ..."
     local out rc=0
-    out=$(charsel_py run "${CHARSEL_TOOL_IDLE:-900}" "${CHARSEL_TOOL_MAX:-7200}" -- "$PY" -I -B -u -c "$CHARSEL_NUP_PY" "$DATA/tools/puppet_pack" "$CS_NUP" "$CS_ROMFS" 2>&1) || rc=$?
-    ((rc == 0)) && [[ -f $CS_ROMFS/Pack/ZsDic.pack.zs ]] && return 0
+    # (fix-linux-charsel-n-key-0142: its count is shown as it goes, not only kept for the reason: a silent step of minutes
+    # looked stuck on a Steam Deck. PIPESTATUS: the tool's exit code, whatever tee does)
+    out=$(charsel_py run "${CHARSEL_TOOL_IDLE:-900}" "${CHARSEL_TOOL_MAX:-7200}" -- "$PY" -I -B -u -c "$CHARSEL_NUP_PY" "$DATA/tools/puppet_pack" "$CS_NUP" "$CS_ROMFS" "$mod" "$recipes" 2>&1 | tee /dev/stderr; exit "${PIPESTATUS[0]}") || rc=$?
+    ((rc == 0)) && [[ -f $CS_ROMFS/Pack/ZsDic.pack.zs ]] && { cs_romfs_made=1; return 0; }
     rm -rf "$CS_ROMFS" "$CS_ROMFS.part"
     cs_romfs_why="the game's files could not be taken out of $CS_NUP ($(printf '%s\n' "$out" | grep -v '^[[:space:]]*$' | tail -n 1)); nothing of it was put in"
     return 1
@@ -483,7 +513,7 @@ charsel_step() {
         say "  Its NPC characters (Saria, Sheik, Darunia and over a hundred more) are an extra download from Snail's own"
         say '  GitHub page (a 145 MB download, about 1.1 GB on disk, made from your game in a few minutes, once). Without them you play as Link, and the page tells you when a character is not'
         say '  downloaded. The Legend of Zelda: Ocarina of Time and its characters belong to Nintendo.'
-        local q='NPC characters: press y to download them, n to skip' s nokey=skip
+        local q='NPC characters: press y to download them, n to skip' s nokey='skip this start, asked again next start' keep=0
         choice=no
         if kit_tty; then
             if ((wanted)); then
@@ -496,16 +526,22 @@ charsel_step() {
                 a=timeout
             done
             [[ $a == [yY] || ( $a == timeout && $wanted != 0 ) ]] && choice=yes
+            # (fix-snail-mod-not-downloaded-0142, as kit-paths.ps1 Invoke-KitCharacterSelectStep: kept only when answered,
+            # or the no-key yes of a character the last game wanted; no key keeps nothing, asked again at the next start)
+            [[ $a != timeout || $choice == yes ]] && keep=1
             if [[ $a == timeout ]]; then printf 'no key\n'; elif [[ $choice == yes ]]; then printf 'y\n'; else printf 'n\n'; fi
         else
-            say "$q: skipped (no terminal)"
+            say "$q: skipped for this start (no terminal); asked again next start"
         fi
-        printf '%s\n' "$choice" >"$DATA/character-select-answer.txt"
-        # (review-pool-b2: an ask line in coop-options.ini takes the answer too, else it wins over the kept answer and the
-        # question comes back at every start, with no n line)
-        [[ -f $DATA/coop-options.ini ]] && sed -i "s/^[[:space:]]*character_select[[:space:]]*=.*/character_select = $choice/" "$DATA/coop-options.ini"
+        if ((keep)); then
+            printf '%s\n' "$choice" >"$DATA/character-select-answer.txt"
+            # (review-pool-b2: an ask line in coop-options.ini takes the answer too, else it wins over the kept answer and the
+            # question comes back at every start, with no n line)
+            [[ -f $DATA/coop-options.ini ]] && sed -i "s/^[[:space:]]*character_select[[:space:]]*=.*/character_select = $choice/" "$DATA/coop-options.ini"
+        fi
         if [[ $choice == yes ]]; then say '  Downloading them now (once).'; say "$take_out"
-        else say '  Skipped: you play as Link.'; say "$get_later"; fi
+        elif ((keep)); then say '  Skipped: no NPC characters, you play as Link. The Characters page itself comes with the kit and is put in now (a few minutes).'; say "$get_later"
+        else say '  No answer: you play as Link this start, and the question comes back at the next start. The Characters page itself comes with the kit and is put in now (a few minutes).'; fi
     elif kit_tty && ((wanted)); then
         # (owner5b 1: off and wanted, as Read-KitCharacterSelectToggle: the full wait; n starts without them, no key or
         # another key downloads them)
@@ -615,7 +651,7 @@ with zipfile.ZipFile(z) as f:
             shutil.copyfileobj(a, b, 1 << 20)
 ' "$dl/$zip" "$tfolder" "$dl/tool" || [[ ! -f $dl/tool/player.py ]]; then
                         why="$zip has no $tfolder/player.py"; rm -rf "$dl/tool"
-                    elif ! charsel_romfs; then why=$cs_romfs_why; rm -rf "$dl/tool"
+                    elif ! charsel_romfs "$new" "$dl/tool/recipes.json"; then why=$cs_romfs_why; rm -rf "$dl/tool"
                     elif charsel_tool_make "$new" "$part"; then
                         # (row 280: the release's files, the ones its tool made and the ones it was told to leave out,
                         # before any is left out; the check after charsel_py complete reads them)
@@ -632,7 +668,7 @@ with zipfile.ZipFile(z) as f:
         local err
         if ! err=$(charsel_py complete "$new" "$part" "$json" "$ips" "$want" "$rel" 2>&1 >/dev/null); then why=${err:-the folder could not be made ready}; fi
     fi
-    if [[ -z $why ]] && charsel_romfs; then
+    if [[ -z $why ]] && charsel_romfs "$new"; then
         # (row 280: a kept file that names a file neither this part nor the game has makes every load of it wait for good
         # (a black world); such files are left out, so the game's own are used, and the module says so. Character models
         # are guarded by the module itself (coop_char_slots). Never stops the install.)

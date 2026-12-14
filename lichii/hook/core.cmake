@@ -12,6 +12,7 @@ target_sources(core PRIVATE
     "${_coop_hook}/coop_boss_shooter.cpp"
     "${_coop_hook}/coop_boss_shooter_table.cpp"
     "${_coop_hook}/coop_shooter_probe.cpp"
+    "${_coop_hook}/coop_stance_probe.cpp"
     "${_coop_hook}/coop_boss_shots.cpp"
     "${_coop_hook}/coop_boss_scenes.cpp"
     "${_coop_hook}/coop_boss_watch.cpp"
@@ -33,6 +34,7 @@ target_sources(core PRIVATE
     "${_coop_hook}/coop_enemy_forms.cpp"
     "${_coop_hook}/coop_form_drive.cpp"
     "${_coop_hook}/coop_enemy_forms_game.cpp"
+    "${_coop_hook}/coop_own_record.cpp"
     "${_coop_hook}/coop_enemy_forms_unlock.cpp"
     "${_coop_hook}/coop_form_unlock_notice.cpp"
     "${_coop_hook}/coop_kill_gate.cpp"
@@ -52,6 +54,7 @@ target_sources(core PRIVATE
     "${_coop_hook}/coop_pvp_native_game.cpp"
     "${_coop_hook}/coop_pvp_stun_game.cpp"
     "${_coop_hook}/coop_form_scream_game.cpp"
+    "${_coop_hook}/coop_form_swap_effect.cpp"
     "${_coop_hook}/coop_lobby.cpp"
     "${_coop_hook}/coop_lobby_game.cpp"
     "${_coop_hook}/coop_mod_share.cpp"
@@ -60,6 +63,7 @@ target_sources(core PRIVATE
     "${_coop_hook}/coop_race_mode.cpp"
     "${_coop_hook}/coop_switch_stand_mode.cpp"
     "${_coop_hook}/coop_pause_world_mode.cpp"
+    "${_coop_hook}/coop_pickup_share.cpp"
     "${_coop_hook}/coop_hv_mode.cpp"
     "${_coop_hook}/coop_hv_side.cpp"
     "${_coop_hook}/coop_hv_spirit.cpp"
@@ -74,6 +78,8 @@ target_sources(core PRIVATE
     "${_coop_hook}/coop_link_life.cpp"
     "${_coop_hook}/coop_difficulty.cpp"
     "${_coop_hook}/coop_difficulty_game.cpp"
+    "${_coop_hook}/coop_rogue_effects.cpp"
+    "${_coop_hook}/coop_rogue_effects_game.cpp"
     "${_coop_hook}/coop_ngplus.cpp"
     "${_coop_hook}/coop_ngplus_rules.cpp"
     "${_coop_hook}/coop_drops.cpp"
@@ -82,6 +88,7 @@ target_sources(core PRIVATE
     "${_coop_hook}/coop_dungeon.cpp"
     "${_coop_hook}/coop_platforms.cpp"
     "${_coop_hook}/coop_counters.cpp"
+    "${_coop_hook}/coop_door_seen.cpp"
     "${_coop_hook}/coop_quest.cpp"
     "${_coop_hook}/coop_story.cpp"
     "${_coop_hook}/coop_quests.cpp"
@@ -106,6 +113,7 @@ target_sources(core PRIVATE
     "${_coop_hook}/coop_npc_anim.cpp"
     "${_coop_hook}/coop_pose.cpp"
     "${_coop_hook}/coop_save.cpp"
+    "${_coop_hook}/coop_rogue_kit.cpp"
     "${_coop_hook}/coop_enemy_shots.cpp"
     "${_coop_hook}/coop_shot_reflect.cpp"
     "${_coop_hook}/coop_projectiles.cpp"
@@ -150,19 +158,10 @@ if(COOP_ENEMY_FORMS_BUILT)
   target_compile_definitions(core PUBLIC COOP_ENEMY_FORMS_BUILT=1)
 endif()
 target_link_libraries(core PRIVATE coop coop_net coop_host coop_presence coop_overlay coop_voice)
-# Which co-op commit is built in, for the log ("coop: build ..."). git describe runs on
-# every build (cmake/coop_version.cmake), not once at configure: a cached configure-time
-# string made 0.11.3 say v0.11.2-18-gab129f5b. The header changes only with the string.
-set(_coop_version_dir "${CMAKE_CURRENT_BINARY_DIR}/coop_version")
-add_custom_target(coop_version_emu ALL
-    COMMAND "${CMAKE_COMMAND}" "-DCOOP_GIT_DIR=${LICHII_COOP_DIR}" "-DCOOP_VERSION_PREFIX="
-            "-DCOOP_VERSION_OUT=${_coop_version_dir}/coop_version.h"
-            -P "${LICHII_COOP_DIR}/cmake/coop_version.cmake"
-    BYPRODUCTS "${_coop_version_dir}/coop_version.h"
-    COMMENT "co-op version (git describe)"
-    VERBATIM)
-add_dependencies(core coop_version_emu)
-target_include_directories(core PRIVATE "${_coop_version_dir}")
+# Which co-op version is built in, for the log ("coop: build ..."): coop/version.hpp version_text(), library
+# coop_version (git describe on every build, cmake/coop_version.cmake; a cached configure-time string made 0.11.3
+# say v0.11.2-18-gab129f5b).
+target_link_libraries(core PRIVATE coop_version)
 # GCC and Clang (the Linux build, issue 127): Fritchii's src/CMakeLists.txt makes -Wall,
 # -Wextra, -Wmissing-declarations, -Wshadow and -Wunused errors for everything in core. The
 # hook is built with MSVC on Windows, which never sees them, so here they stay warnings for

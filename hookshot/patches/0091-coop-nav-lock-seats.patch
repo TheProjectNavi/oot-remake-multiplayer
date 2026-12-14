@@ -1,0 +1,118 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: coop-fetch <coop-fetch@localhost>
+Date: Sat, 12 Dec 2026 23:08:00 -0900
+Subject: [PATCH] Co-op nav lock: the local co-op seats are held while co-op
+ drives a menu run; skip title checks a press before it chooses
+
+oot-remake-multiplayer's build-nav-lock-seats-skip-title-0143
+(design-nav-lock-seats-skip-title-0143):
+- host/coop_bridge.c: the module's optional export hos_coop_seats_held
+  (1 while it drives the title's load after a join or the way back to
+  the title; never past its 30 s cap) as hos_coop_seats_held_now
+  (state==2 guard, as 0030's hos_coop_menu_mouse_held_now).
+- host/nn_hid.c npad_states, patch 0016's seat block (Npad No.2-4):
+  held = the Insert menu or that run; the seats' buttons and sticks give
+  the game nothing, then wait for their release (local_after_menu), as
+  after the Insert menu.
+- host/oot_autoload.c screen_step: the press rule of input() once more
+  right before Button::Decide (input() runs at the top of read_input and
+  sees the previous read's word): a press since then stops it.
+Without the module, with co-op off or an older module: nothing changes.
+A game rebuild.
+---
+ host/coop_bridge.c  |  8 ++++++++
+ host/nn_hid.c       | 15 +++++++++------
+ host/oot_autoload.c |  6 ++++++
+ 3 files changed, 23 insertions(+), 6 deletions(-)
+
+diff --git a/host/coop_bridge.c b/host/coop_bridge.c
+index 15104657..0de50ba4 100644
+--- a/host/coop_bridge.c
++++ b/host/coop_bridge.c
+@@ -102,6 +102,7 @@ static int (*coop_title_hold)(void);   /* (optional, patch 0028: Skip title scre
+ static void (*coop_game_screen)(void *ctx, uint64_t screen);
+ static int (*coop_pause_page)(void);
+ static int (*coop_menu_mouse_held)(void);
++static int (*coop_seats_held)(void);
+ /* Bytes for the next call's pointers: in the game's stack between the call's stack words (bridge_call's sp + 32) and the
+    hook's own sp, which the called function does not touch (it only writes below its sp): [sp - 0x1c0, sp - 0xc0). x8,
+    where a function puts a result it returns in memory, is [sp - 0xb0, sp - 0x30) (bridge_call). */
+@@ -221,6 +222,7 @@ static void load(void) {
+     coop_game_screen = (void (*)(void *, uint64_t))(void *)GetProcAddress(m, "hos_coop_game_screen");
+     coop_pause_page = (int (*)(void))(void *)GetProcAddress(m, "hos_coop_game_pause_page");
+     coop_menu_mouse_held = (int (*)(void))(void *)GetProcAddress(m, "hos_coop_menu_mouse_held");
++    coop_seats_held = (int (*)(void))(void *)GetProcAddress(m, "hos_coop_seats_held");
+     if (!start || !coop_frame || !coop_hold || !coop_stop) {
+         hos_log("coop: %s lacks an export: co-op off", path);
+         __atomic_store_n(&state, 3, __ATOMIC_RELEASE);
+@@ -287,6 +289,12 @@ int hos_coop_game_pause_page_now(void) {
+ int hos_coop_menu_mouse_held_now(void) {
+     return __atomic_load_n(&state, __ATOMIC_ACQUIRE) == 2 && coop_menu_mouse_held ? coop_menu_mouse_held() : 0;
+ }
++/* nn_hid.c (patch 0091): the module drives a whole-game menu run for the player now (the title's load after a join, the
++   way back to the title), so the local co-op seats' pads (Npad No.2-4) give the game nothing, as in the Insert menu
++   (1 = held; never past the module's cap; an older module without the export, or co-op off: never) */
++int hos_coop_seats_held_now(void) {
++    return __atomic_load_n(&state, __ATOMIC_ACQUIRE) == 2 && coop_seats_held ? coop_seats_held() : 0;
++}
+ /* nx2/coop_title_hooks.py: the game's title screen (HOS_COOP_TITLE_*) */
+ void hos_coop_title(Ctx *c, uint64_t screen, int event) {
+     if (__atomic_load_n(&state, __ATOMIC_ACQUIRE) == 2 && coop_title) coop_title(c, screen, event);
+diff --git a/host/nn_hid.c b/host/nn_hid.c
+index ede74943..3905e811 100644
+--- a/host/nn_hid.c
++++ b/host/nn_hid.c
+@@ -64,6 +64,7 @@ static int64_t sampling;
+ int rx_option(int id, int otherwise);
+ /* (the Insert menu takes the keyboard while it is open) */
+ int hos_coop_keys_taken(void);   /* (oot-remake-multiplayer, coop_bridge.c: co-op's chat box has the keyboard) */
++int hos_coop_seats_held_now(void);   /* (oot-remake-multiplayer, coop_bridge.c, patch 0091: co-op drives a menu run) */
+ static int key(int vk) { return !rx_option(1, 0) && !hos_coop_keys_taken() && (GetAsyncKeyState(vk) & 0x8000) != 0; }
+ 
+ int hos_mouse_take(int32_t *dx, int32_t *dy);   /* display.c */
+@@ -1675,20 +1676,22 @@ static void npad_states(Ctx *c) {
+     int32_t stick[4] = {0};
+     int connected = id == NPAD_NO1;
+     /* (oot-remake-multiplayer's patch 0016, local co-op) Npad No.2 to No.4: the pad a player on this PC took
+-       (pad_sdl.c), its own buttons and sticks; nothing while the Insert menu has the pads, after it closed until that
+-       pad is let go, or while the game is behind other windows (as No.1's pads). No keyboard, mouse, script or Ocarina
+-       note keys: those stay player 1's */
++       (pad_sdl.c), its own buttons and sticks; nothing while the Insert menu or co-op's menu run has the pads (patch
++       0091: the title's load after a join, the way back to the title; the module's 30 s cap ends it), after that until
++       that pad is let go, or while the game is behind other windows (as No.1's pads). No keyboard, mouse, script or
++       Ocarina note keys: those stay player 1's */
+     int local = 0;
+     if (id >= 1 && id <= 3) {
+         uint64_t raw = 0;
+         local = hos_sdl_pad_npad((int)id, &raw, stick);
+         static const char *bg_env;
+         static int bg_looked;
+-        static int local_after_menu[4];
++        static int local_after_menu[4];   /* (the Insert menu or co-op's menu run had the pads: wait for the release) */
+         if (!bg_looked) bg_looked = 1, bg_env = getenv("HOS_INPUT_BACKGROUND");
+-        if (rx_option(1, 0)) local_after_menu[id] = 1;
++        const int held = rx_option(1, 0) || hos_coop_seats_held_now();
++        if (held) local_after_menu[id] = 1;
+         else if (local_after_menu[id] && !raw) local_after_menu[id] = 0;
+-        if (local && (rx_option(1, 0) || local_after_menu[id] ||
++        if (local && (held || local_after_menu[id] ||
+                       (!game_in_front() && !pads_in_background(bg_env, rx_option(4, 0)))))
+             memset(stick, 0, sizeof stick);
+         else if (local)
+diff --git a/host/oot_autoload.c b/host/oot_autoload.c
+index 381042c3..59e52e74 100644
+--- a/host/oot_autoload.c
++++ b/host/oot_autoload.c
+@@ -324,6 +324,12 @@ static void screen_step(Ctx *c, uint64_t screen) {
+         return;
+     }
+     const Ctx saved = *c;
++    /* (patch 0091) the press rule once more, right before the choice: input() runs at the top of read_input and sees
++       the previous read's word, on another thread; a press given since then is the player's, and wins */
++    if (__atomic_load_n(&hos_coop_pad, __ATOMIC_RELAXED) != 0) {
++        stop("stopped: a button, key or click of yours (the title is yours)");
++        return;
++    }
+     c->x[0] = button, c->x[1] = 0, c->x[30] = 0;
+     decide(c);
+     const int chosen = (int)(c->x[0] & 1);

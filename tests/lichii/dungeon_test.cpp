@@ -491,7 +491,8 @@ TEST_CASE("dungeon: the Deku torch plate's unnamed autogen bool is shared (deku-
     for (const auto& f : CoopDungeon::AutogenFlags()) {
         CHECK(seen.insert(f.hash).second);
         CHECK_FALSE(named.contains(f.hash));  // a named flag belongs in Flags()
-        CHECK(CoopDungeon::IsDungeonScene(f.dungeon));
+        // A dungeon's, or the overworld's Gerudo Fortress switch shutters (flag census p2).
+        CHECK((CoopDungeon::IsDungeonScene(f.scene) || std::string_view(f.scene) == "GerudoFortress"));
         CHECK(list->contains(host::FlagKey(f.hash, std::uint16_t{0})));
         CHECK_FALSE(CoopDungeon::HeldIn(f.hash).has_value());  // written at once, as the web's flag
         plate |= f.hash == 0x0f8f3fa3;
@@ -533,10 +534,12 @@ TEST_CASE("dungeon: the Fire Temple pillar's fallen state and every room's unnam
     std::map<std::string, int> per_dungeon;
     for (const auto& f : CoopDungeon::AutogenFlags()) {
         autogen.insert(f.hash);
-        ++per_dungeon[f.dungeon];
+        ++per_dungeon[f.scene];
     }
-    // Generated from the romfs (tools/puppet_pack/autogen_flags.py): 47 room bools in 6 dungeons.
-    CHECK(autogen.size() == 47);
+    // Generated from the romfs (tools/puppet_pack/autogen_flags.py): 47 room bools in 6 dungeons, and 12 in
+    // the overworld (Gerudo Fortress's switch shutters, flag-census phase 2).
+    CHECK(autogen.size() == 59);
+    CHECK(per_dungeon["GerudoFortress"] == 12);
     CHECK(per_dungeon["FireTemple"] == 18);
     CHECK(per_dungeon["GerudoTrainingGround"] == 22);
     // The big pillar's Buried (Logic/FireTemple_Level_Room_10_Prefab_3284; its event flow waits on the name),
@@ -555,6 +558,51 @@ TEST_CASE("dungeon: the Fire Temple pillar's fallen state and every room's unnam
     // A hammered the pillar from its top (it rode down, its game buried it); B stood on top too. B's game
     // gets the bool, so its room graph makes the fallen pillar and the respawn swap at the bottom.
     const auto key = host::FlagKey(0xa82cc7a2, std::uint16_t{0});
+    REQUIRE(list->contains(key));
+    Game a;
+    Game b;
+    a.set(key, 0);
+    b.set(key, 0);
+    host::FlagWatcher wa(*list, host::FlagRole::player);
+    host::FlagWatcher wb(*list, host::FlagRole::player);
+    wa.frame(a);
+    wb.frame(b);
+    a.set(key, 1);
+    const auto out = wa.frame(a);
+    REQUIRE(out.size() == 1);
+    proto::Message m;
+    REQUIRE(proto::decode(out[0].bytes, m) == proto::Error::none);
+    const auto* set = std::get_if<proto::FlagSet>(&m);
+    REQUIRE(set);
+    REQUIRE(set->flags.size() == 1);
+    wb.receive(proto::Message{proto::FlagState{1, set->flags}});
+    wb.frame(b);
+    CHECK(b.values[key].value == 1);
+}
+
+TEST_CASE("dungeon: a Gerudo Fortress switch shutter A opened is open in B, gossip fairies stay own (flag census p2)") {
+    namespace proto = coop::protocol;
+    std::optional<host::SharedFlags> list;
+    CoopDungeon::Merge(list, true);
+    REQUIRE(list);
+    // Every one of the 12 GerudoFortress_SwitchShutterSet_61bb bools (generated; each in every test save's
+    // Bool table) is shared.
+    int fortress = 0;
+    for (const auto& f : CoopDungeon::AutogenFlags()) {
+        if (std::string_view(f.scene) == "GerudoFortress") {
+            ++fortress;
+            CHECK(list->contains(host::FlagKey(f.hash, std::uint16_t{0})));
+        }
+    }
+    CHECK(fortress == 12);
+    // A gossip stone's fairy comes for one player's song: one per overworld scene checked, never shared.
+    for (const std::uint32_t h : {0x17e51915u, 0x25cffe70u, 0x0297f2bfu, 0x23e180dfu, 0x13fb6ae2u, 0x7244f1efu}) {
+        CHECK_FALSE(list->contains(host::FlagKey(h, std::uint16_t{0})));
+    }
+
+    // A pressed the switch: its game writes the shutter's bool true once. B (elsewhere) gets it; its room
+    // graph opens the shutter when B comes there.
+    const auto key = host::FlagKey(0x055c19b6, std::uint16_t{0});
     REQUIRE(list->contains(key));
     Game a;
     Game b;

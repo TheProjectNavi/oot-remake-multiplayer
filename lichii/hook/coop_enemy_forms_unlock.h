@@ -39,22 +39,33 @@
 
 namespace CoopEnemyFormsUnlock {
 
-// Every form open (owner 2026-12-04, form-unlock-kill-rules: "first test build: all forms unlocked"; kill counts matter
-// from a later build). fix-forms-locked-0140 (owner test 0140-13, 2026-12-10: "none of my forms worked I think they were
-// locked"): this was ON only with LICHII_COOP_FORMS_ALL=1, which no kit sets any more, so with Mods > Enemy forms on
-// every kind stayed locked ("baseline (0 kinds on, 0 earned)", every pick "not unlocked yet"). Now ON by default:
-// with the forms on (Mods > Enemy forms, default off) every form kind is offered from the start, no kill needed.
-// LICHII_COOP_FORMS_ALL=0 (or off) keeps the kill gate (tests of it). It writes nothing to the save (the game's
-// DefeatedEnemyNum counters stay the player's own) and needs the forms on; with the forms off nothing changes.
-// Ignored while CoopEnemyForms::kBuilt is false (CoopEnemyFormsGame::AllUnlocked is false).
+// Every form open or the kill count gate (design-form-kill-gate-on-0143): the player's (in co-op the host's) choice in
+// Mods > Enemy forms > "Unlock forms" (CoopEnemyForms::AllOpenTab: All open / By kills), live. Before it, the choice
+// was this variable alone, read once, which no player could set and no host could share (0.14.0: locked for everyone;
+// fix-forms-locked-0140: open for everyone). LICHII_COOP_FORMS_ALL is now only the lanes' / emulator's override over
+// the tab. Either way it writes nothing to the save (the game's DefeatedEnemyNum counters stay the player's own) and
+// needs the forms on; with the forms off nothing changes. Ignored while CoopEnemyForms::kBuilt is false
+// (CoopEnemyFormsGame::AllUnlocked is false).
 inline constexpr const char* kAllSwitch = "LICHII_COOP_FORMS_ALL";
-// Off only for "0", "off", "OFF", "Off" (the kill gate); unset, empty or anything else is on (every form open).
-constexpr bool AllSwitchOn(const char* value) {
+// The variable's word: "0" / "off" (any case shown) = by kills, "1" / "on" = all open; unset, empty or anything else:
+// none (the tab's choice counts).
+constexpr std::optional<bool> AllOverride(const char* value) {
     if (value == nullptr) {
-        return true;
+        return std::nullopt;
     }
     const std::string_view v(value);
-    return !(v == "0" || v == "off" || v == "OFF" || v == "Off");
+    if (v == "0" || v == "off" || v == "OFF" || v == "Off") {
+        return false;
+    }
+    if (v == "1" || v == "on" || v == "ON" || v == "On") {
+        return true;
+    }
+    return std::nullopt;
+}
+// Every form open: the variable's word when it has one, else the tab's choice.
+constexpr bool AllOpen(const char* env, bool tab) {
+    const auto o = AllOverride(env);
+    return o ? *o : tab;
 }
 
 // One actor and the game's kill counter it raises on death.
@@ -111,14 +122,14 @@ class Book {
 public:
     // Reads the counter of each of `kinds` (the form kinds, in their order). A kind with no counter is never unlocked;
     // a read that fails (none) keeps that kind as it was. True when the unlocked set changed (Generation goes up).
-    // `all` (LICHII_COOP_FORMS_ALL): every one of `kinds` is unlocked, counter or not (the counters are still read, for
-    // the unlock notice below).
+    // `all` (Unlock forms: All open, AllOpen): every one of `kinds` is unlocked, counter or not (the counters are still
+    // read, for the counts the strip shows).
     // design-form-unlock-banner: a kind is EARNED while its own counter passes the gate (at or above NeededFor: the
     // design-form-unlock-counts gate), `all` or not. A kind
     // is KNOWN after its first successful read since Clear / Rebase (that read is the baseline: nothing announced). A
-    // known kind that goes earned false -> true is NEW (TakeNew). With `all` ON instead: a known kind whose counter
-    // rises (n -> more, any n) is new once until Clear (the owner's playtest kit, where every common counter is already
-    // at or above its number); a rise above the gate with `all` OFF is nothing. A failed read changes nothing.
+    // known kind that goes earned false -> true with `all` OFF is NEW (TakeNew). With `all` ON nothing is new (every
+    // form is open already: design-form-kill-gate-on-0143 took out the playtest kit's "a rise announces"); a rise above
+    // the gate is nothing. A failed read changes nothing.
     bool Read(const std::vector<std::string_view>& kinds, const ReadInt& read, bool all = false);
     // No game (the title, a load): nothing unlocked. True when that changed the set.
     bool Clear();
@@ -147,7 +158,6 @@ private:
     std::map<std::string, bool, std::less<>> earned_;          // the counter passes the gate
     std::map<std::string, std::int32_t, std::less<>> last_;    // the last value read (known kinds)
     std::set<std::string, std::less<>> known_;                 // read once since Clear / Rebase
-    std::set<std::string, std::less<>> risen_;                 // `all` ON: announced by a rise (until Clear)
     std::vector<std::string> new_;
     bool baseline_taken_ = false;
 };
@@ -184,9 +194,10 @@ inline constexpr std::uint64_t kReadMs = 500;
 // The module frame (present thread), every frame. `switch_on`: forms on (LICHII_COOP_ENEMY_FORMS, CoopEnemyForms::
 // SwitchOn); off: nothing read, nothing written, nothing unlocked. `in_play`: a save is loaded and the game runs
 // (main_base != 0 and the flags are readable); not: nothing unlocked, waiting credits dropped. `kinds`: the form kinds.
-// `all_unlocked` (AllSwitchOn(LICHII_COOP_FORMS_ALL)): in play, every one of `kinds` is unlocked (Book::Read `all`);
-// credits are still written as without it. Returns the lines to log (a kind unlocked or locked, a credit added); none
-// most frames.
+// `all_unlocked` (CoopEnemyFormsGame::AllUnlocked: Unlock forms, live): in play, every one of `kinds` is unlocked
+// (Book::Read `all`); credits are still written as without it. When it differs from the last in-play frame's, the
+// Book is rebased (the next read is a baseline: a flip announces nothing) and one line "unlock rule: by kills|all open"
+// is logged. Returns the lines to log (a kind unlocked or locked, a credit added, the rule changed); none most frames.
 std::vector<std::string> Frame(bool switch_on, bool in_play, const std::vector<std::string_view>& kinds,
                                const ReadInt& read, const WriteInt& write, std::uint64_t now_ms, bool all_unlocked);
 
@@ -206,7 +217,7 @@ void Loading();
 // The kinds earned during play since the last call (Book::TakeNew), for the unlock notice (coop_form_unlock_notice.h).
 std::vector<std::string> TakeNewlyEarned();
 // One log line after a baseline read whose counts differ from the last one said since the title: "form unlock notice:
-// baseline (N kinds on, E earned)" (E: kinds whose own counter passes the gate). With every form open (AllSwitchOn) the line
+// baseline (N kinds on, E earned)" (E: kinds whose own counter passes the gate). With every form open (All open) the line
 // also lists each kind on the way: "; would unlock at: Enemy_Wolfos 2/8, ..." (design-form-unlock-counts: the
 // owner's playtest kit shows his counts). None most frames.
 std::optional<std::string> TakeBaselineLine();

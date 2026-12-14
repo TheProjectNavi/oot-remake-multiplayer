@@ -25,6 +25,9 @@ TOC_MAGIC = 0x01434F54
 NO_DIR = 0xFFFFFFFF
 KIND_BASE, KIND_UPDATE, KIND_ADDON = 0, 1, 2
 CODEC_RAW, CODEC_ZSTD = 0, 1
+# In a RomFS folder the kits take only part of out of a .nup: the list of every file the game has, one path a line
+# (tools/puppet_pack/part_check.py reads it in place of the folder's own files).
+GAME_FILES = ".coop-game-files.txt"
 
 SUPER = struct.Struct("<4sHHQQ32sQQII16s32s")
 TOC = struct.Struct("<IIQQQQQ")
@@ -70,6 +73,7 @@ def is_nup(path):
 class Nup:
     def __init__(self, path):
         self.path = path
+        self._merged = {}   # rel_dir -> merged entries, made once (see _listing)
         self.f = open(path, "rb")
         try:
             self._parse()
@@ -181,6 +185,16 @@ class Nup:
 
     def listdir(self, rel_dir):
         """Merged {name: (kind, index)} of a RomFS folder ("" for the root)."""
+        return dict(self._listing(rel_dir))
+
+    def _listing(self, rel_dir):
+        """listdir's dict, made once per folder and shared: never change it. read() and glob()
+        use it, so reading every file of a folder costs one listing, not one per file (the game's
+        biggest folder holds over 35,000 files: a listing per read took about an hour to take the
+        whole RomFS out on a Steam Deck)."""
+        hit = self._merged.get(rel_dir)
+        if hit is not None:
+            return hit
         merged = {}
         for root in self.romfs_roots():
             node = root
@@ -192,17 +206,18 @@ class Nup:
                 node = hit[1]
             if node is not None:
                 merged.update(self._entries(node))
+        self._merged[rel_dir] = merged
         return merged
 
     def glob(self, pattern):
         """RomFS paths matching `dir/.../name-pattern` (wildcards in the last part only)."""
         d, _, name = pattern.rpartition("/")
-        return sorted(f"{d}/{n}" if d else n for n, (k, _i) in self.listdir(d).items()
+        return sorted(f"{d}/{n}" if d else n for n, (k, _i) in self._listing(d).items()
                       if k == "f" and fnmatch.fnmatchcase(n, name))
 
     def read(self, rel_path):
         d, _, name = rel_path.rpartition("/")
-        hit = self.listdir(d).get(name)
+        hit = self._listing(d).get(name)
         if not hit or hit[0] != "f":
             raise NupError(f"{self.path} has no {rel_path}")
         fname, fsize, eoff, esize, sha, codec = self.files[hit[1]]

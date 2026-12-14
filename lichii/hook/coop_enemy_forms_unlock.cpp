@@ -26,7 +26,9 @@ struct Shared {
     std::uint64_t next_read_ms = 0;
     // design-form-unlock-banner: the last baseline logged (kinds on, earned), so a long load logs it once.
     std::optional<std::pair<std::size_t, std::size_t>> said_baseline;
-    bool all = false;  // the last Frame's LICHII_COOP_FORMS_ALL (the baseline line lists kinds on the way with it)
+    // The last in-play Frame's rule (true: All open; the baseline line lists kinds on the way with it); none after a
+    // frame with the forms off or no save (the next one takes it without a line).
+    std::optional<bool> all;
 };
 
 Shared& The() {
@@ -121,16 +123,14 @@ bool Book::Read(const std::vector<std::string_view>& kinds, const ReadInt& read,
         if (now.count(k) != 0) {
             continue;
         }
-        bool on = all;  // (LICHII_COOP_FORMS_ALL: every kind, counter or not)
+        bool on = all;  // (All open: every kind, counter or not)
         if (const auto c = CounterFor(kind)) {
             const auto n = read ? read(c->hash) : std::nullopt;
             if (n) {
                 const bool earned = *n >= NeededFor(kind);  // (design-form-unlock-counts: the kind's number)
                 if (known_.count(k) != 0) {  // (the first read since Clear / Rebase is the baseline: nothing new)
-                    const auto last = last_.find(k);
-                    const bool rose = last != last_.end() && *n > last->second;
                     const bool was = earned_.count(k) != 0 && earned_[k];
-                    const bool fresh = all ? rose && risen_.insert(k).second : earned && !was;
+                    const bool fresh = !all && earned && !was;  // (All open: every form is open, none is new)
                     if (fresh && std::find(new_.begin(), new_.end(), k) == new_.end()) {
                         new_.push_back(k);
                     }
@@ -173,7 +173,6 @@ bool Book::Clear() {
     earned_.clear();
     last_.clear();
     known_.clear();
-    risen_.clear();
     new_.clear();
     baseline_taken_ = false;
     if (changed) {
@@ -287,8 +286,17 @@ std::vector<std::string> Frame(bool switch_on, bool in_play, const std::vector<s
             s.credits.Clear();
         }
         s.next_read_ms = 0;
+        s.all.reset();
         return lines;
     }
+    if (s.all && *s.all != all_unlocked) {
+        // design-form-kill-gate-on-0143: Unlock forms flipped (the player, or the host's value coming or going): the next
+        // read is a baseline, so a form earned long ago is not announced now.
+        s.book.Rebase();
+        s.next_read_ms = 0;
+        lines.push_back(std::string("unlock rule: ") + (all_unlocked ? "all open" : "by kills"));
+    }
+    s.all = all_unlocked;
     for (const auto& added : s.credits.Apply(read, write, CountGate())) {
         std::string_view name = "?";
         for (const auto& c : kCounters) {
@@ -305,10 +313,9 @@ std::vector<std::string> Frame(bool switch_on, bool in_play, const std::vector<s
         return lines;
     }
     s.next_read_ms = now_ms + kReadMs;
-    s.all = all_unlocked;
     const auto before = s.book.Kinds();
     if (s.book.Read(kinds, read, all_unlocked)) {
-        lines.push_back(std::string(all_unlocked ? "unlocked kinds (all forms open, no kill needed; LICHII_COOP_FORMS_ALL=0 for the kill gate): "
+        lines.push_back(std::string(all_unlocked ? "unlocked kinds (all forms open, no kill needed): "
                                                  : "unlocked kinds (kills/needed on this save): ") +
                         Join(s.book.Kinds(), &s.book) + " (were " + Join(before) + ")");
     }
@@ -370,7 +377,7 @@ std::optional<std::string> TakeBaselineLine() {
     s.said_baseline = counts;
     std::string line = "form unlock notice: baseline (" + std::to_string(counts.first) + " kinds on, " +
                        std::to_string(counts.second) + " earned)";
-    if (s.all) {  // (the playtest kit: every kind is on, so say where each one not yet earned stands)
+    if (s.all.value_or(false)) {  // (All open: every kind is on, so say where each one not yet earned stands)
         std::string way;
         for (const auto& [k, p] : s.book.OnTheWay()) {
             way += (way.empty() ? "" : ", ") + k + " " + Count(p);

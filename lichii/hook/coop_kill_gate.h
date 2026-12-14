@@ -29,16 +29,18 @@ enum class Why : std::uint8_t {
     hall,           // 2. our scene is one of the Boss Rush hall's 27 scenes: no
     copy,           // 3. the actor is our copy of another game's enemy: no (its owner game decides who gets it)
     credited,       // 4. our enemy whose kill went to another player (CreditKill): no (that player's KILL_CREDIT adds it)
-    no_player_hit,  // 5. its last taken hit's attacker is not a player's (another enemy, an enemy shot not our own
+    never_hit,      // 5. its Life never took a hit (Life+0x1b94 read 0xffffffff): no (owner 12-04: "a death with no
+                    //    player's hit does not count"; a Stalchild's dawn death; design-form-kill-gate-on-0143 phase 2)
+    no_player_hit,  // 6. its last taken hit's attacker is not a player's (another enemy, an enemy shot not our own
                     //    form's): no
-    count,          // 6. else: the game's count
+    count,          // 7. else: the game's count
 };
 const char* NameOf(Why why);
 
 // Who made the enemy's last taken hit, as rule 5 sees it (Classify).
 enum class Attacker : std::uint8_t {
-    none,        // no attacker the game still names: never hit (Not proven 2), or an attacker gone since (a bomb that
-                 // blew up, an arrow deleted: ResolveAttacker gives 0 for both)
+    none,        // no attacker the game still names at the count call: in the logs every death reads so (765 of 765,
+                 // 12-05 .. 12-10), a player's hit included, so "none" counts; never hit is rule 5's taken id instead
     player,      // anything else: our Link, his held piece, a bomb, our own shots, our form (CoopForm_*), a boulder
     enemy,       // an Enemy_* actor
     enemy_shot,  // an enemy's or boss's shot (CoopEnemyShots::IsEnemyShot)
@@ -53,17 +55,23 @@ Attacker Classify(std::uint64_t attacker, std::string_view name, bool enemy_shot
 // `form_enemy` the live form's source enemy (kKinds `enemy`, e.g. Enemy_Dodongo; empty: we are not formed).
 bool OwnFormShot(std::span<const std::string_view> makers, std::string_view form_enemy);
 
-// Rule 5's "none" half (DESIGN QUESTION form-unlock-counts 12-04): an attacker the game no longer names is ALSO what a
-// bomb or arrow kill reads once the bomb or arrow is gone, and the never-hit value of Life+0x1b94 is unread (Not
-// proven 2). So "none" is counted and logged (attacker=none taken=<id>) until the owner's log shows a dawn death's id;
-// the design's fallback. true: "none" is refused too.
-inline constexpr bool kRefuseNoAttacker = false;
+// The id Life+0x1b94 holds while the Life step has taken no hit record (CoopHitReplay::kNoId; the logs: 8 Enemy_MoblinClub
+// shock waves and a Phantom Ganon horse, things no hit lands on, read it; every enemy a player fought reads a real id,
+// 0 included).
+inline constexpr std::uint32_t kNeverHitId = 0xffffffffu;
+// Rule 5's fact (design-form-kill-gate-on-0143 phase 2, review MUST): never hit only when the Life was read (actor,
+// components table and Life all read and non-zero, and the +0x1b94 read itself worked: `life_read`) AND it read
+// kNeverHitId. A read that failed (or an actor with no Life) is NOT never hit: it counts as before, logged life=unread.
+constexpr bool NeverHit(bool life_read, std::uint32_t taken) {
+    return life_read && taken == kNeverHitId;
+}
 
 struct Facts {
     bool switch_on = false;   // forms on (CoopEnemyFormsGame::SwitchOn)
     bool hall = false;        // IsHall(our scene)
     bool copy = false;        // the table: a copy of another game's enemy
     bool credited = false;    // the table: its kill was credited to another player
+    bool never_hit = false;   // NeverHit(the Life read, its taken id)
     Attacker attacker = Attacker::none;
 };
 struct Verdict {
@@ -78,9 +86,9 @@ std::span<const std::string_view> HallScenes();
 bool IsHall(std::string_view scene);
 
 // The log line of one decision: "kill-gate <name or 0x address> scene=<s> why=<word> attacker=<name or none>
-// taken=<id> counted=<0|1>".
+// taken=<id> counted=<0|1>", and " life=unread" when the Life was not read (`life_read` false: taken is no reading).
 std::string Line(std::string_view name, std::uint64_t actor, std::string_view scene, const Verdict& verdict,
-                 std::string_view attacker_name, Attacker attacker, std::uint32_t taken);
+                 std::string_view attacker_name, Attacker attacker, std::uint32_t taken, bool life_read = true);
 
 // The published table (any thread, under its lock): what the objects sync knows of each enemy actor in our game.
 // Written by the sync each walk (Publish, phase 2b) and at once by CreditKill (MarkCredited, before our enemy's death

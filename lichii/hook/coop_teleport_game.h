@@ -35,9 +35,16 @@ bool OnChat(std::string_view text, coop::host::Session& session);
 void OnEvent(const coop::net::Event& event, coop::net::Client& client);
 
 // Present thread, once per frame. `main_base` 0 when the game is not up;
-// `session` null when not connected.
+// `session` null when not connected. `server_now_us`: the session's server clock (0: not known; Unstuck's PvP rule).
 void Frame(Core::System& system, std::uint64_t main_base, const std::optional<coop::host::PlayerReading>& reading,
-           coop::host::Session* session);
+           coop::host::Session* session, std::uint64_t server_now_us = 0);
+
+// design-unstuck-row-0143 (Multiplayer > Your game > Unstuck, "/unstuck"): our Link to the nearest entrance of this
+// place (in a running boss fight: our spot in the boss room) by the place move, once the game's menu is closed.
+// Any thread; only in a session (OnChat). False when it was not taken (no session).
+bool Unstuck();
+// The line the Unstuck row is held off with now ("" it can be pressed), from the last session frame's plan. Any thread.
+std::string UnstuckHeld();
 
 // Down but not out (coop_dbno_game.cpp): a spectating player comes back
 // beside player `number` (`name` for the chat), as /teleport takes them

@@ -42,7 +42,7 @@ SCRIPT_HELP = (
     "holding buttons), `stick LX LY FRAMES`, `wait FRAMES`. Buttons: `press A 8`, `hold ZL+B 30` (A B X Y L R ZL ZR "
     "PLUS MINUS UP DOWN LEFT RIGHT). Co-op test commands (need LICHII_COOP_CHEATS=1): `warp SCENE` (e.g. "
     "ForestTemple, SacredForestMeadow_Adult), `place X Y Z`, `give ITEM`, `setflag NAME VALUE`, "
-    "`kill ACTOR`, `hit ACTOR N`, `hurt N`, `chat TEXT`, `mark NAME`. No `face` line: a written yaw is not play "
+    "`settime TIME` (20:00, or night, dawn, day, dusk), `kill ACTOR`, `hit ACTOR N`, `hurt N`, `chat TEXT`, `mark NAME`. No `face` line: a written yaw is not play "
     "(turn Link with the `face` tool, which uses the stick, or set him up with `place` and a facing).")
 
 FACE_REFUSED = ("`face` is refused in act: no player can set Link's yaw. Turn him with the `face` tool (the stick) "
@@ -235,6 +235,8 @@ def act_line(name, args):
         if page not in ("customize", "close"):
             raise ValueError("page: customize or close")
         return "menu " + page
+    if name == "set_time":
+        return "settime %d" % kit_setup.time_of_day(args.get("time"))
     return None
 
 
@@ -281,6 +283,15 @@ ACT_TOOLS = [
      "sees the game's own pause screen (use screenshot). " + ACT_NOTE,
      "inputSchema": {"type": "object", "required": ["page"],
                      "properties": {"page": {"type": "string", "enum": ["customize", "close"]}}}},
+    {"name": "set_time", "description": "Set this game's time of day, through the game's own time set (what the Sun's "
+     "Song calls), solo or in a session. `time`: a 24 hour clock time (\"20:00\", \"23:30:15\"), seconds since "
+     "midnight, or night (00:00), midnight, dawn (06:00), day or noon (12:00), dusk (18:00). Stalchildren rise in "
+     "Hyrule Field at night: warp to HyruleField_Child with the entrance HyruleField_FrontOfKakarikoVillage (open grass "
+     "outside Kakariko; a warp with no entrance lands in the Kokiri-side tunnel), set the time, step about 600 frames. "
+     "On a guest the host's clock takes over again: set it in the host's game. The set remakes the area as any time "
+     "change does. " + ACT_NOTE,
+     "inputSchema": {"type": "object", "required": ["time"],
+                     "properties": {"time": {"type": ["string", "integer"]}}}},
 ]
 
 # The helpers of playtest_helpers.py as tools: a few calls in one, each bounded to 120 frames, each saying why it stopped.

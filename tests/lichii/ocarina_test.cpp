@@ -414,7 +414,7 @@ TEST_CASE("ocarina look: the bones a player's poses carried in the last second")
     m.player_number = 2;
     m.skeleton = 0x1234;
     for (const std::uint16_t b : {7, 3, 40}) {
-        m.bones.push_back(coop::protocol::PoseBone{b, 0, std::array<std::int16_t, 4>{0, 0, 0, 32767}, std::nullopt,
+        m.bones.push_back(coop::protocol::PoseBone{b, 0, std::uint32_t{0xDFF7FDFFu}, std::nullopt,
                                                    std::nullopt});
     }
     CoopPose::Receive(m, 1000);
@@ -427,4 +427,57 @@ TEST_CASE("ocarina look: the bones a player's poses carried in the last second")
     CHECK(CoopPose::BonesHeard(3, 0x1234, 0).empty());  // another player
     CoopPose::ResetForTests();
     CHECK(CoopPose::BonesHeard(2, 0x1234, 0).empty());
+}
+
+
+// fix-ocarina-puppet-upside-down-0143: the facts that tell the two causes of a turned Ocarina apart.
+TEST_CASE("ocarina hand facts: the bind as text, identity or the offset's floats") {
+    using B = CoopOcarina::HandBind;
+    B hand;
+    Memory m = Puppet();
+    CHECK(CoopOcarina::BindText(m.Reader(), 0).empty());
+    CHECK(CoopOcarina::BindBone(m.Reader(), kBind) == std::optional<std::uint16_t>(0x133));
+    CHECK(CoopOcarina::BindText(m.Reader(), kBind).starts_with("bind bone 0x133, offset ("));
+    REQUIRE(hand.Step(m.Reader(), Writer(m), kLink, true) == "ocarina to the hand");
+    CHECK(CoopOcarina::BindText(m.Reader(), kBind) == "bind bone 0x44, offset identity");
+}
+
+TEST_CASE("ocarina hand facts: the turn between two rotations, either sign") {
+    const std::array<float, 4> id{0, 0, 0, 1};
+    const float h = 0.70710678f;
+    CHECK(CoopOcarina::TurnDegrees(id, id) == doctest::Approx(0.0f).epsilon(0.001));
+    CHECK(CoopOcarina::TurnDegrees(id, {0, 0, 0, -1}) == doctest::Approx(0.0f).epsilon(0.001));
+    CHECK(CoopOcarina::TurnDegrees(id, {h, 0, 0, h}) == doctest::Approx(90.0f).epsilon(0.001));
+    CHECK(CoopOcarina::TurnDegrees(id, {1, 0, 0, 0}) == doctest::Approx(180.0f).epsilon(0.001));
+    CHECK(CoopOcarina::HandBoneText("Weapon_R", id, std::array<float, 4>{1, 0, 0, 0}) ==
+          "'Weapon_R' shown (0.000, 0.000, 0.000, 1.000), heard (1.000, 0.000, 0.000, 0.000), apart 180.0 deg");
+    CHECK(CoopOcarina::HandBoneText("Weapon_R", std::nullopt, id) ==
+          "'Weapon_R' shown not read, heard (0.000, 0.000, 0.000, 1.000)");
+}
+
+TEST_CASE("ocarina hand facts: the look line carries the hand bone when read") {
+    CoopOcarina::LookFacts f;
+    f.hand = "to the hand";
+    f.named = true;
+    CHECK(CoopOcarina::LookText(2, f).find("hand bone") == std::string::npos);
+    f.hand_bone = "'Weapon_R' shown x";
+    CHECK(CoopOcarina::LookText(2, f).ends_with("; hand bone 'Weapon_R' shown x"));
+}
+
+TEST_CASE("ocarina hand facts: our own line once per Ocarina in hand, after kAfterMs") {
+    using B = CoopOcarina::HandBind;
+    Memory m = Puppet();
+    CHECK(CoopOcarina::OwnHand::InHand(m.Reader(), 0) == std::nullopt);
+    CHECK(CoopOcarina::OwnHand::InHand(m.Reader(), kBind) == std::optional<bool>(false));
+    m.Put(kBind + B::kBindName, 0x7061655700000100);  // 0x100, "Weap": what the game writes there while it plays
+    CHECK(CoopOcarina::OwnHand::InHand(m.Reader(), kBind) == std::optional<bool>(true));
+    CoopOcarina::OwnHand own;
+    CHECK_FALSE(own.Due(false, 1000));
+    CHECK_FALSE(own.Due(true, 1000));
+    CHECK_FALSE(own.Due(true, 1000 + CoopOcarina::OwnHand::kAfterMs - 1));
+    CHECK(own.Due(true, 1000 + CoopOcarina::OwnHand::kAfterMs));
+    CHECK_FALSE(own.Due(true, 9000));  // once per hand session
+    CHECK_FALSE(own.Due(false, 9100));  // back on the belt
+    CHECK_FALSE(own.Due(true, 9200));
+    CHECK(own.Due(true, 9200 + CoopOcarina::OwnHand::kAfterMs));
 }

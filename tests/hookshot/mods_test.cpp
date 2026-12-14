@@ -22,8 +22,10 @@
 #include "coop_mod_api.h"
 #include "coop_mod_json.h"
 #include "coop_mod_library.h"
+#include "coop_enemy_forms.h"
 #include "coop_forms_switch.h"
 #include "coop_mods.h"
+#include "hos_coop_binding.h"
 #include "hos_coop_mods.h"
 
 namespace fs = std::filesystem;
@@ -387,18 +389,18 @@ TEST_CASE("mods: a code file must exist inside the mod's folder and want no newe
     }
 }
 
-TEST_CASE("mods: a code mod written for interface 1 to 4 loads, one for 5 waits for a newer co-op") {
+TEST_CASE("mods: a code mod written for interface 1 to 5 loads, one for 6 waits for a newer co-op") {
     TempMods t("coop-mods-api-test");
-    for (const char* v : {"1", "2", "3", "4", "5"}) {
+    for (const char* v : {"1", "2", "3", "4", "5", "6"}) {
         const std::string name = std::string("api") + v;
         t.Json(name, std::string(R"({"code": "m.dll", "api": )") + v + "}");
         Put(t.root / name / "m.dll", "MZ");
     }
     for (const auto& m : Scan(t.root)) {
         INFO(m.name);
-        if (m.name == "api5") {
+        if (m.name == "api6") {
             CHECK(m.code.empty());
-            CHECK(m.problem == "its code needs a newer co-op (plugin interface 5, this one has 4)");
+            CHECK(m.problem == "its code needs a newer co-op (plugin interface 6, this one has 5)");
         } else {
             CHECK_FALSE(m.code.empty());
             CHECK(m.problem.empty());
@@ -1050,21 +1052,47 @@ TEST_CASE("mods: the Enemy forms control mod: off by default, the host's in co-o
     // forms-off-default-0140 (owner 12-10): off by default and labelled experimental in the Mods tab
     CHECK(m->description.rfind("Experimental.", 0) == 0);
     CHECK(m->share == Share::Everyone);   // (its shared value is sent only for an everyone mod: Loader::SharedValues)
-    REQUIRE(m->settings.size() == 1);
+    REQUIRE(m->settings.size() == 3);
     CHECK(m->settings[0].key == CoopFormsSwitch::kKey);
     CHECK(m->settings[0].type == SettingType::Toggle);
     CHECK(m->settings[0].initial == "0");  // off by default: every old profile too (none ever saved a value)
     CHECK(m->settings[0].shared);
     CHECK(m->settings[0].help.rfind("Experimental.", 0) == 0);
     CHECK_FALSE(m->settings[0].restart);   // live: CoopEnemyForms::SetTabSwitch at each change
+    // design-form-buttons-0143: the player's own Forms button: a choice, never shared, the left stick by default
+    CHECK(m->settings[1].key == CoopFormsSwitch::kButtonKey);
+    CHECK(m->settings[1].name == "Forms button");
+    CHECK(m->settings[1].type == SettingType::Choice);
+    CHECK_FALSE(m->settings[1].shared);
+    CHECK_FALSE(m->settings[1].restart);
+    CHECK(m->settings[1].initial == "stick_l");
+    REQUIRE(m->settings[1].choices.size() == 2);
+    CHECK(m->settings[1].choices[0].first == "stick_l");
+    CHECK(m->settings[1].choices[1].first == "stick_r");
+    CHECK(m->settings[1].choices[1].second == "Right stick (hold)");
+    // design-form-kill-gate-on-0143: "Unlock forms", By kills / All open, shared, live, By kills by default (phase 3)
+    CHECK(m->settings[2].key == CoopFormsSwitch::kUnlockKey);
+    CHECK(m->settings[2].name == "Unlock forms");
+    CHECK(m->settings[2].type == SettingType::Choice);
+    REQUIRE(m->settings[2].choices.size() == 2);
+    CHECK(m->settings[2].choices[0] == std::pair<std::string, std::string>{"kills", "By kills"});
+    CHECK(m->settings[2].choices[1] == std::pair<std::string, std::string>{"all", "All open"});
+    CHECK(m->settings[2].initial == "kills");
+    CHECK(m->settings[2].shared);
+    CHECK_FALSE(m->settings[2].restart);
+    CHECK(CoopFormsSwitch::AllOpen("all"));
+    CHECK_FALSE(CoopFormsSwitch::AllOpen("kills"));
+    CHECK_FALSE(CoopFormsSwitch::AllOpen(""));
 
     TempMods t("coop-mods-forms-switch-test");
     t.Json(CoopFormsSwitch::kId, CoopFormsSwitch::ManifestText());
     Loader loader(t.root, {nullptr, 1, nullptr, nullptr});
     loader.Start();
     loader.KeepOwn(CoopFormsSwitch::kId, CoopFormsSwitch::kKey);  // (as CoopFormsSwitch::Start does)
+    loader.KeepOwn(CoopFormsSwitch::kId, CoopFormsSwitch::kUnlockKey);
     CHECK_FALSE(CoopFormsSwitch::On(loader.Value(CoopFormsSwitch::kId, CoopFormsSwitch::kKey)));
-    CHECK(loader.SharedValues() == std::vector<SharedValue>{{CoopFormsSwitch::kId, CoopFormsSwitch::kKey, "0"}});
+    CHECK(loader.SharedValues() == std::vector<SharedValue>{{CoopFormsSwitch::kId, CoopFormsSwitch::kKey, "0"},
+                                                            {CoopFormsSwitch::kId, CoopFormsSwitch::kUnlockKey, "kills"}});
     std::vector<std::string> heard;
     loader.OnSetting([&](const std::string& id, const std::string& k, const std::string& v) {
         heard.push_back(id + "." + k + "=" + v);
@@ -1075,6 +1103,16 @@ TEST_CASE("mods: the Enemy forms control mod: off by default, the host's in co-o
     CHECK(CoopFormsSwitch::On(loader.Value(CoopFormsSwitch::kId, CoopFormsSwitch::kKey)));
     CHECK(loader.Settings(CoopFormsSwitch::kId)[0].locked);
     CHECK_FALSE(loader.Set(CoopFormsSwitch::kId, CoopFormsSwitch::kKey, "0", &problem));
+    // design-form-buttons-0143: the Forms button is the guest's own: never locked, never sent, set and heard at once
+    // (its own value is never sent: SharedValues above holds only "on", with both settings in the manifest)
+    CHECK(loader.Value(CoopFormsSwitch::kId, CoopFormsSwitch::kButtonKey) == "stick_l");
+    CHECK_FALSE(loader.Settings(CoopFormsSwitch::kId)[1].locked);
+    heard.clear();
+    CHECK(loader.Set(CoopFormsSwitch::kId, CoopFormsSwitch::kButtonKey, "stick_r", &problem));
+    CHECK(heard == std::vector<std::string>{std::string(CoopFormsSwitch::kId) + ".button=stick_r"});
+    CHECK(loader.Value(CoopFormsSwitch::kId, CoopFormsSwitch::kButtonKey) == "stick_r");
+    CHECK(loader.Set(CoopFormsSwitch::kId, CoopFormsSwitch::kButtonKey, "stick_l", &problem));
+    heard.clear();
     CHECK_FALSE(loader.RestartNeeded().needed);
     // Alone again: the player's own value (off) counts at once and is heard; the host's on was never saved as theirs
     // (KeepOwn, called by CoopFormsSwitch::Start), so the next start is off too (forms-default-off-0140 r2).
@@ -1097,6 +1135,108 @@ TEST_CASE("mods: the Enemy forms control mod: off by default, the host's in co-o
     loader.SetHostValues(std::nullopt);
     CHECK(CoopFormsSwitch::On(loader.Value(CoopFormsSwitch::kId, CoopFormsSwitch::kKey)));
     CHECK_FALSE(loader.RestartNeeded().needed);
+}
+
+TEST_CASE("mods: Enemy forms' Unlock forms: heard live, the host's locks it, KeepOwn gives the own back (kill-gate p1)") {
+    std::string problem;
+    TempMods t("coop-mods-forms-unlock-test");
+    t.Json(CoopFormsSwitch::kId, CoopFormsSwitch::ManifestText());
+    Loader loader(t.root, {nullptr, 1, nullptr, nullptr});
+    loader.Start();
+    loader.KeepOwn(CoopFormsSwitch::kId, CoopFormsSwitch::kKey);
+    loader.KeepOwn(CoopFormsSwitch::kId, CoopFormsSwitch::kUnlockKey);
+    CHECK(loader.Value(CoopFormsSwitch::kId, CoopFormsSwitch::kUnlockKey) == "kills");
+    CHECK(loader.Set(CoopFormsSwitch::kId, CoopFormsSwitch::kUnlockKey, "all", &problem));
+    std::vector<std::string> heard;
+    loader.OnSetting([&](const std::string& id, const std::string& k, const std::string& v) {
+        heard.push_back(id + "." + k + "=" + v);
+    });
+    CHECK(loader.Set(CoopFormsSwitch::kId, CoopFormsSwitch::kUnlockKey, "kills", &problem));
+    CHECK(heard == std::vector<std::string>{std::string(CoopFormsSwitch::kId) + ".unlock=kills"});
+    CHECK_FALSE(loader.RestartNeeded().needed);
+    heard.clear();
+    loader.SetHostValues(std::vector<SharedValue>{{CoopFormsSwitch::kId, CoopFormsSwitch::kUnlockKey, "all"}});
+    CHECK(heard == std::vector<std::string>{std::string(CoopFormsSwitch::kId) + ".unlock=all"});
+    CHECK(loader.Settings(CoopFormsSwitch::kId)[2].locked);
+    CHECK_FALSE(loader.Set(CoopFormsSwitch::kId, CoopFormsSwitch::kUnlockKey, "kills", &problem));
+    heard.clear();
+    loader.SetHostValues(std::nullopt);
+    CHECK(heard == std::vector<std::string>{std::string(CoopFormsSwitch::kId) + ".unlock=kills"});
+    {
+        Loader next(t.root, {nullptr, 2, nullptr, nullptr});
+        next.Start();
+        CHECK(next.Value(CoopFormsSwitch::kId, CoopFormsSwitch::kUnlockKey) == "kills");   // (the own value, saved)
+    }
+}
+
+TEST_CASE("mods: Unlock forms defaults to By kills, a player who had Enemy forms on keeps All open, once (kill-gate p3)") {
+    using CoopFormsSwitch::KeepAllOpen;
+    // the pure rule: only the player's own saved values, only with no "unlock" saved and "on" saved as "1"
+    CHECK(KeepAllOpen(std::nullopt, std::string("1")));
+    CHECK_FALSE(KeepAllOpen(std::nullopt, std::string("0")));
+    CHECK_FALSE(KeepAllOpen(std::nullopt, std::nullopt));
+    CHECK_FALSE(KeepAllOpen(std::string("kills"), std::string("1")));
+    CHECK_FALSE(KeepAllOpen(std::string("all"), std::string("1")));
+    const auto start = [](TempMods& t, unsigned long n) {
+        auto loader = std::make_unique<Loader>(t.root, Loader::Hooks{nullptr, n, nullptr, nullptr});
+        loader->Start();
+        auto lines = std::make_shared<std::vector<std::string>>();
+        CoopFormsSwitch::Start(*loader, [lines](const std::string& l) { lines->push_back(l); });
+        return std::make_pair(std::move(loader), lines);
+    };
+    const auto unlock = [](const Loader& l) { return l.Value(CoopFormsSwitch::kId, CoopFormsSwitch::kUnlockKey); };
+    {   // a fresh player: By kills
+        TempMods t("coop-mods-forms-p3-fresh");
+        auto [loader, lines] = start(t, 1);
+        CHECK(unlock(*loader) == "kills");
+        CHECK_FALSE(loader->Saved(CoopFormsSwitch::kId, CoopFormsSwitch::kUnlockKey).has_value());   // (nothing written)
+        CHECK_FALSE(CoopEnemyForms::AllOpenTab());
+    }
+    {   // a 0.14.x player with the forms on: All open, written once; a later By kills of theirs stays
+        TempMods t("coop-mods-forms-p3-had-on");
+        {
+            auto [loader, lines] = start(t, 1);
+            CHECK(loader->Set(CoopFormsSwitch::kId, CoopFormsSwitch::kKey, "1"));
+        }
+        // (the next start after the update: "unlock" never saved, "on" saved 1)
+        {
+            auto [loader, lines] = start(t, 2);
+            CHECK(unlock(*loader) == "all");
+            CHECK(loader->Saved(CoopFormsSwitch::kId, CoopFormsSwitch::kUnlockKey) == std::optional<std::string>("all"));
+            CHECK(CoopEnemyForms::AllOpenTab());
+            CHECK(std::any_of(lines->begin(), lines->end(),
+                              [](const std::string& l) { return l.find("stays All open") != std::string::npos; }));
+            CHECK(loader->Set(CoopFormsSwitch::kId, CoopFormsSwitch::kUnlockKey, "kills"));
+        }
+        {
+            auto [loader, lines] = start(t, 3);
+            CHECK(unlock(*loader) == "kills");   // (saved: the move ran once only)
+            CHECK(std::none_of(lines->begin(), lines->end(),
+                               [](const std::string& l) { return l.find("stays All open") != std::string::npos; }));
+            CHECK_FALSE(CoopEnemyForms::AllOpenTab());
+        }
+    }
+    {   // a player whose forms are off (or were never on): By kills, nothing written
+        TempMods t("coop-mods-forms-p3-off");
+        {
+            auto [loader, lines] = start(t, 1);
+            CHECK(loader->Set(CoopFormsSwitch::kId, CoopFormsSwitch::kKey, "1"));
+            CHECK(loader->Set(CoopFormsSwitch::kId, CoopFormsSwitch::kKey, "0"));
+        }
+        auto [loader, lines] = start(t, 2);
+        CHECK(unlock(*loader) == "kills");
+        CHECK_FALSE(loader->Saved(CoopFormsSwitch::kId, CoopFormsSwitch::kUnlockKey).has_value());
+    }
+    {   // a guest whose host has the forms on: the host's values never trigger the move (Saved is the player's own)
+        TempMods t("coop-mods-forms-p3-guest");
+        auto [loader, lines] = start(t, 1);
+        loader->SetHostValues(std::vector<SharedValue>{{CoopFormsSwitch::kId, CoopFormsSwitch::kKey, "1"}});
+        CHECK_FALSE(loader->Saved(CoopFormsSwitch::kId, CoopFormsSwitch::kKey).has_value());
+        CHECK_FALSE(KeepAllOpen(loader->Saved(CoopFormsSwitch::kId, CoopFormsSwitch::kUnlockKey),
+                                loader->Saved(CoopFormsSwitch::kId, CoopFormsSwitch::kKey)));
+        loader->SetHostValues(std::nullopt);
+    }
+    CoopEnemyForms::SetAllOpen(false);
 }
 
 TEST_CASE("mods: a pinned mod's row is always on (the randomizer's control mod, row 470)") {
@@ -1132,4 +1272,70 @@ TEST_CASE("mods: a pinned mod's row is always on (the randomizer's control mod, 
     again.Start();
     CHECK_FALSE(again.Current().IsOff("ctl"));
     CHECK_FALSE(again.PinOn("ctl"));  // nothing to save, nothing to say
+}
+
+TEST_CASE("mods: Forms button help names the game's controls, an older game keeps the fixed help (form-buttons p4)") {
+    using CoopFormsSwitch::Binds;
+    using CoopFormsSwitch::ButtonHelp;
+    // an older exe (no hos_coop_binding): no controls, no live help: the manifest's fixed help stays
+    CHECK(!CoopFormsSwitch::ReadBinds(nullptr));
+    CHECK(ButtonHelp(std::nullopt, 'V').empty());
+    // in this test program the game's export is absent (CoopHostSym finds nothing): the fixed help
+    CHECK(CoopFormsSwitch::ButtonHelpNow().empty());
+
+    // Longshot's defaults, Sprint off: left stick Ctrl, right stick C, the pad's own presses (not named)
+    Binds d;
+    d.ls_pad[0] = 7, d.rs_pad[0] = 8, d.ls_key[0] = 0x11, d.rs_key[0] = 'C', d.b_key[0] = 0x10;
+    std::string h = ButtonHelp(d, 'V');
+    CHECK(h == "Hold it half a second to pick a form. Keys: left stick Ctrl, right stick C.");
+
+    // Sprint on with the pad's left stick press: says so, and the stick's own control having no pad input is not named
+    Binds s = d;
+    s.sprint_on = true, s.sprint_pad[0] = 7, s.ls_pad[0] = -1;
+    h = ButtonHelp(s, 'V');
+    CHECK(h.find("Longshot's Sprint has the pad's left stick press: pick Right stick.") != std::string::npos);
+    CHECK(h.find("Pad: left stick") == std::string::npos);
+    // Sprint's row off but its input still on L3: no Sprint line (the stick is the game's again)
+    s.sprint_on = false;
+    CHECK(ButtonHelp(s, 'V').find("Sprint") == std::string::npos);
+
+    // a player who moved the sticks' presses: the pad inputs are named
+    Binds m = d;
+    m.ls_pad[0] = 15, m.rs_pad[0] = 8, m.rs_pad[1] = 10, m.ls_key[1] = 'Q';
+    h = ButtonHelp(m, 'V');
+    CHECK(h.find("Keys: left stick Ctrl or Q, right stick C.") != std::string::npos);
+    CHECK(h.find("Pad: left stick left trigger.") != std::string::npos);
+    CHECK(h.find("Pad: right stick right stick press or right bumper.") != std::string::npos);
+
+    // Sprint's layout moved B to V, the push-to-talk key: a warning; not with another talk key, not with voice off
+    Binds v = d;
+    v.sprint_auto = 2, v.b_key[0] = 'V';
+    CHECK(ButtonHelp(v, 'V').find("Warning: Sprint moved B to V, the push-to-talk key") != std::string::npos);
+    CHECK(ButtonHelp(v, 'T').find("Warning") == std::string::npos);
+    CHECK(ButtonHelp(v, 0).find("Warning") == std::string::npos);
+    v.sprint_auto = 0;   // (B on V by the player's own choice: not Sprint's move)
+    CHECK(ButtonHelp(v, 'V').find("Warning") == std::string::npos);
+
+    // a fake game: ReadBinds asks each control through the export
+    static int calls = 0;
+    const auto fake = [](int set, int button, int slot) -> int {
+        ++calls;
+        if (set == HOS_COOP_BIND_SPRINT_ON) return 1;
+        if (set == HOS_COOP_BIND_SPRINT_AUTO) return 0;
+        if (set == HOS_COOP_BIND_PAD) return button == HOS_COOP_BIND_SPRINT && slot == 0 ? 7 : button == HOS_COOP_BIND_SW_RS && slot == 0 ? 8 : -1;
+        return button == HOS_COOP_BIND_SW_LS && slot == 0 ? 0x11 : button == HOS_COOP_BIND_SW_RS && slot == 0 ? 'C' : 0;
+    };
+    const auto read = CoopFormsSwitch::ReadBinds(+fake);
+    REQUIRE(read);
+    CHECK(calls == 14);
+    CHECK(read->sprint_on);
+    CHECK(read->ls_pad[0] == -1);
+    CHECK(ButtonHelp(read, 'V') == "Hold it half a second to pick a form. Longshot's Sprint has the pad's left stick press: pick "
+                                   "Right stick. Keys: left stick Ctrl, right stick C.");
+    // names
+    CHECK(CoopFormsSwitch::KeyText(0xA2) == "Left Ctrl");
+    CHECK(CoopFormsSwitch::KeyText(0x70) == "F1");
+    CHECK(CoopFormsSwitch::KeyText(0xFF) == "key 0xFF");
+    CHECK(CoopFormsSwitch::PadText(8) == "right stick press");
+    CHECK(CoopFormsSwitch::PadText(99).empty());
 }

@@ -181,6 +181,8 @@ class HostService {
   std::uint64_t shown_limited_ = 0;
   std::uint64_t shown_enemies_ = 0;
   std::uint64_t enemies_at_ = 0;
+  std::uint64_t shown_refused_ = 0;  // messages ENet refused, as last said (refused_sends_line)
+  std::uint64_t refused_at_ = 0;
   std::uint64_t stream_bytes_at_ = 0;  // session stats at the last second
   std::uint64_t stream_second_ = 0;    // when that was, ms
   mutable std::mutex status_mutex_;
@@ -194,6 +196,10 @@ std::string show_ipv4(std::uint32_t ip);
 // Row 260: what the in-process server holds, for the host's memory line every 30 s (coop_host_menu.cpp):
 // "server: <n> connections, deferred <n> (<bytes> B), ... ; enet: <n> peers, out <bytes> B (largest <bytes>), ...".
 std::string host_memory_line(const Session::Sizes& sizes, const EnetServer::Queues& queues);
+// The messages ENet refused (EnetServer::refused_sends), the most refused types first, at most "most" of them:
+// "messages the server could not send: reliable 1, unreliable 2 (PLAYER_SAMPLE 2, FLAG_STATE 1); players dropped to
+// rejoin 1" (fix-net-silent-drops-0143). A problem line (problem-report.ps1: "could not").
+std::string refused_sends_line(const EnetServer::RefusedSends& refused, std::size_t most = 4);
 
 std::vector<std::string> read_ban_file(const std::string& path);
 void write_ban_file(const std::string& path, const std::vector<std::string>& bans);

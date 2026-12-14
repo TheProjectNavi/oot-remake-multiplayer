@@ -90,7 +90,7 @@ namespace CoopCounters {
 // the dump: the function starts `pacibsp; str d8, [sp, #-0x30]!; ...`).
 inline constexpr std::uint64_t kStartOffset = 0x5e6760;       // ExecuteGenericCounter start
 inline constexpr std::uint32_t kStartOriginal = 0xd503237f;   // pacibsp
-inline constexpr std::uint64_t kNodeVtable = 0x499f200;
+inline constexpr std::uint64_t kNodeVtable = 0x499f200;  // ExecuteGenericCounter (the Dodongo lifts' class)
 inline constexpr std::uint64_t kNodeRemaining = 0x20;         // f32 frames left
 inline constexpr std::uint64_t kNodeDuration = 0x2c;          // f32 frames
 inline constexpr std::uint64_t kNodeGraph = 0x8;              // [node + 8]: the graph instance
@@ -156,6 +156,46 @@ inline HostRing& TheHostRing() {
     static HostRing ring;
     return ring;
 }
+
+// design-looping-movers-phase-0143 (section 2, review 12-13): main has 13 ExecuteGenericCounter* node classes. Seven
+// enter the start (kStartOffset) directly, four more through the plain class's enter main+0x5e6730; all eleven reach
+// the ring, and each keeps its length at +0x2c and its frames left at +0x20 (the start stores both for every class:
+// `str s8, [x19, #0x2c]` after reading the length through vtable+0x140 / +0x148), its graph at +0x8. The seven direct
+// ones are lined up (`lined_up`); the four others are only named by the probe line (WithSetRate's frames do not run
+// at 60 a second). A by-plug class (`by_plug`) times every wait of its floor with one node and a length from its plug
+// (the Fire Temple floor: 90 frames at home, 60 at the far end), so its key is made with length 0 (KeyLength).
+struct CounterClass {
+    std::uint64_t vtable = 0;  // main + this
+    const char* name = "";
+    bool lined_up = false;
+    bool by_plug = false;
+};
+inline constexpr std::array<CounterClass, 11> kCounterClasses{{
+    {0x499f200, "ExecuteGenericCounter", true, false},
+    {0x499f638, "ExecuteGenericCounterByPlug", true, true},
+    {0x499f4d8, "ExecuteGenericCounterBase", true, false},
+    {0x499f798, "ExecuteGenericCounterDisableLOD", true, false},
+    {0x499fd30, "ExecuteGenericCounterWithCondition", true, false},
+    {0x499fe98, "ExecuteGenericCounterWithConditionAndAnytimeReset", true, false},
+    {0x49a0018, "ExecuteGenericCounterWithConditionByPlug", true, true},
+    {0x499f360, "ExecuteGenericCounterAnytimeRset", false, false},
+    {0x499f8f8, "ExecuteGenericCounterIsPreGachaInput", false, false},
+    {0x49a0180, "ExecuteGenericCounterWithObservedFlag", false, false},
+    {0x49a02e0, "ExecuteGenericCounterWithSetRate", false, false},
+}};
+// The class of a node whose vtable is main + `vtable_offset`, or nullptr (not a counter).
+const CounterClass* ClassOf(std::uint64_t vtable_offset);
+// A counter class whose nodes are lined up (the seven direct ones).
+bool IsCounterVtable(std::uint64_t vtable_offset);
+// The length a node's key is made with: 0 for a by-plug class (one node, a length per wait), else its length.
+float KeyLength(const CounterClass* c, float duration_frames);
+
+// Phase 0's line for a counter node (log only; coop_objects.cpp Counters, at most kProbeLines a scene):
+// "<class> node of <actor> <hash>: length <f>, left <f>, at <x y z>, home <m>" (home -1: no placement known, then
+// " no placement" follows).
+inline constexpr std::size_t kProbeLines = 8;
+std::string ProbeLine(const char* class_name, const std::string& actor, std::uint64_t hash, float length, float left,
+                      const std::array<float, 3>& at, float home_m);
 
 // The key a node has in every game: its actor's placement hash, its
 // length (x10, rounded) and where it sits in its graph (node - graph,

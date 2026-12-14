@@ -106,7 +106,8 @@ struct RelayStats {
   std::uint64_t lookups_ok = 0;
   std::uint64_t lookups_wrong = 0;
   std::uint64_t lookups_limited = 0;
-  std::uint64_t lookups_full = 0;   // a right code or room whose host had max_guest_addresses guests already
+  std::uint64_t lookups_full = 0;   // a right code or room whose host had max_guest_addresses guests (or max_flows_per_session flows) already
+  std::uint64_t flows_full = 0;     // datagrams of a new guest flow not taken: its host had max_flows_per_session flows
   std::uint64_t hosts_registered = 0;
   std::uint64_t hosts_refused = 0;
   std::uint64_t rooms_taken = 0;  // a room name another host already had
@@ -160,6 +161,7 @@ class Relay {
     std::map<std::uint16_t, Flow> flows;
     std::uint16_t next_flow = 1;
     std::map<std::uint32_t, std::uint64_t> guests;  // address -> last datagram
+    bool said_flows_full = false;  // the "most guest flows" line said, until a new flow comes in
   };
   struct Direct {  // an answer code passed to a host, waiting for its kDirectReply
     Endpoint guest;

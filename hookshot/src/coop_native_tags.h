@@ -133,14 +133,29 @@ struct PartTag {
     std::string name;      // cleaned
     std::array<float, 2> at{};
     std::uint32_t rgb = 0xFFFFFF;
+    int label = -1;        // (mod API v5) a mod's label: its index in PlanParts' `labels`; -1 a player's tag
+};
+// (mod API v5, design-mod-balloon-text-api) The mods' labels (coop_mod_labels.h) share the parts: after the tags, on
+// the parts that are left, at most kMaxLabels in all. What became of each label in a plan or step:
+inline constexpr std::size_t kMaxLabels = 8;
+enum class LabelFate : std::uint8_t {
+    shown,
+    off_picture,   // its point is off the picture
+    in_hud,        // its balloon would touch a co-op HUD panel and could not be moved out (Avoid)
+    over_cap,      // no part left (the tags first, 8 labels at most, or the game had the part)
+    bad,           // no text after Clean, no alpha, a point not finite
 };
 // tag-hud-0130: a tag never sits over a co-op HUD panel (the party HUD, the minimap): `keep_out` are those panels'
 // boxes this frame; a tag whose balloon would touch one is moved just out of it (Avoid), or left out when it cannot be.
 struct Box {
     float left = 0.0f, right = 0.0f, bottom = 0.0f, top = 0.0f;   // on the layout's canvas (centre 0, y up)
 };
+// (mod API v5) `labels` nearest first, after the tags: the same checks and Avoid as a tag (Avoid whenever keep_out
+// has a box), parts on down from where the tags stopped; `fates` (optional) gets one LabelFate per label. With no
+// labels the plan is exactly the tags' alone.
 std::vector<PartTag> PlanParts(const std::vector<Spot>& far_to_near, float width, float height,
-                               const std::vector<Box>& keep_out = {});
+                               const std::vector<Box>& keep_out = {}, const std::vector<Spot>& labels = {},
+                               std::vector<LabelFate>* fates = nullptr);
 
 // A pane as the game draws it, as a Box: its global matrix (pane+0x28, 3 x 4 by column: x axis [0] [1], y axis [3]
 // [4], its place [9] [10] on the canvas, centre 0, y up; as coop::overlay::map::pane_point reads it) and its own size
@@ -201,8 +216,12 @@ public:
     // Row 449: the steps a part we let go may take to close before it is blanked and given back anyway.
     static constexpr std::uint32_t kGiveBackWaitSteps = 90;
     // False when the balloon screen is not there (the title, a load) or the game gave no memory for the names.
+    // (mod API v5) `labels`: the mods' labels, nearest first (PlanParts); label_fates() says what became of each.
     bool Step(Game& game, const std::vector<Spot>& far_to_near, float width, float height,
-              const std::vector<Box>& keep_out = {});
+              const std::vector<Box>& keep_out = {}, const std::vector<Spot>& labels = {});
+    // (mod API v5) One per label of the last Step (empty when it found no balloon screen): shown only when its part
+    // was taken, named, moved and opened.
+    const std::vector<LabelFate>& label_fates() const { return label_fates_; }
     void HideAll(Game& game);
     std::size_t shown() const { return used_.size(); }
     // Row 379: no pane of ours still fading out (FadeShow): Step needs no more calls with no tags.
@@ -303,6 +322,7 @@ private:
     // closed after kGiveBackWaitSteps is blanked first (no name of ours left on it) and given back all the same.
     std::array<std::uint32_t, addr::kParts> give_wait_{};   // steps each part has waited to close for its give-back
     std::uint64_t renamed_ = 0, moved_parts_ = 0;
+    std::vector<LabelFate> label_fates_;
 };
 
 }  // namespace CoopNativeTags

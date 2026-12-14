@@ -169,7 +169,7 @@ TEST_CASE("boss shooter table: the owner's prepare runs on a copy over its own n
     FakeGuest g;
     g.Boss(kBoss, kShooter);
     t.Publish(Part(Role::copy));
-    OwnPrepare(t, g, kLightBall, 0, 100);  // this game's AI built the key's block once
+    OwnPrepare(t, g, kLightBall, ~std::uint64_t{0}, 100);  // the key's block (refused: no record of ours held)
     t.Receive(kBoss, List(4, {}));
     t.Receive(kBoss, List(5, {PrepareShot(5, kLightBall, 2)}));
     auto call = t.Step(g, false, 0, kMain, 1000);
@@ -230,7 +230,7 @@ TEST_CASE("boss shooter table: on a hand-over, a record prepared and never shot 
     FakeGuest g;
     g.Boss(kBoss, kShooter);
     t.Publish(Part(Role::copy));
-    OwnPrepare(t, g, kLightBall, 0, 100);
+    OwnPrepare(t, g, kLightBall, ~std::uint64_t{0}, 100);  // the key's block (refused: no record of ours held)
     t.Receive(kBoss, List(1, {}));
     t.Receive(kBoss, List(2, {PrepareShot(2, kLightBall, 4)}));
     REQUIRE(t.Step(g, false, 0, kMain, 1000));               // malloc
@@ -261,7 +261,7 @@ TEST_CASE("boss shooter table: a part whose shooter is gone drops its queue") {
     FakeGuest g;
     g.Boss(kBoss, kShooter);
     t.Publish(Part(Role::copy));
-    OwnPrepare(t, g, kLightBall, 0, 100);
+    OwnPrepare(t, g, kLightBall, ~std::uint64_t{0}, 100);  // the key's block (refused: no record of ours held)
     t.Receive(kBoss, List(1, {}));
     t.Receive(kBoss, List(3, {PrepareShot(2, kLightBall, 0), PrepareShot(3, kLightBall, 1)}));
     g.Put<std::uint64_t>(kShooter + addr::kShooterOwner, kBoss + 0x10);  // the record went to another actor
@@ -291,7 +291,7 @@ Writer WriterOf(FakeGuest& g) {
 void CopyWithPrepared(Table& t, FakeGuest& g) {
     g.Boss(kBoss, kShooter);
     t.Publish(Part(Role::copy));
-    OwnPrepare(t, g, kLightBall, 0, 100);  // the key's block (refused or run: an older owner's time)
+    OwnPrepare(t, g, kLightBall, ~std::uint64_t{0}, 100);  // the key's block (refused: no record of ours held)
     t.Receive(kBoss, List(4, {}));
     t.Receive(kBoss, List(5, {PrepareShot(5, kLightBall, 2)}));
     REQUIRE(t.Step(g, false, 0, kMain, 1000));      // malloc
@@ -558,7 +558,7 @@ namespace {
 void StartedCopy(Table& t, FakeGuest& g, std::uint32_t seq) {
     g.Boss(kBoss, kShooter);
     t.Publish(Part(Role::copy));
-    OwnPrepare(t, g, kLightBall, 0, 100);
+    OwnPrepare(t, g, kLightBall, ~std::uint64_t{0}, 100);  // the key's block (refused: no record of ours held)
     t.Receive(kBoss, List(seq, {}));
 }
 
@@ -582,7 +582,7 @@ TEST_CASE("twinrova-286: a copy that comes while the owner holds a bullet awake 
     FakeGuest g;
     g.Boss(kBoss, kShooter);
     t.Publish(Part(Role::copy));
-    OwnPrepare(t, g, kLightBall, 0, 100);
+    OwnPrepare(t, g, kLightBall, ~std::uint64_t{0}, 100);  // the key's block (refused: no record of ours held)
     // The owner's first list here: its prepare of record 2 (seq 4, still open), before it an older shot.
     t.Receive(kBoss, List(4, {ShootShot(3, kOther, 0), PrepareShot(4, kLightBall, 2)}));
     auto call = RunNext(t, g, 7, 1000);
@@ -873,7 +873,7 @@ TEST_CASE("check-376-374: the owner's same record prepared and shot again and ag
     FakeGuest g;
     g.Boss(kBoss, kShooter);
     t.Publish(Part(Role::copy));
-    OwnPrepare(t, g, kLightBall, 0, 100);  // this game's AI built the key's prepare block once
+    OwnPrepare(t, g, kLightBall, ~std::uint64_t{0}, 100);  // the key's block (refused: no record of ours held)
     g.Put<std::uint32_t>(kParams + addr::kShootKey, kLightBall);
     {
         Seen own;
@@ -942,7 +942,7 @@ TEST_CASE("bpt-4: Koume ours and Kotake a copy in one game: each side's calls go
         return a;
     };
     // Kotake's own AI before her owner's first list: today's behaviour (it runs, and gives the key's block).
-    CHECK_FALSE(prepare(kKotakeShooter, 0, 100).skip);
+    CHECK_FALSE(prepare(kKotakeShooter, ~std::uint64_t{0}, 100).skip);
     CHECK(t.GetCounts().copy_own_ran == 1);
     // Koume, ours: her call runs and is kept for her list; Kotake sends none.
     CHECK_FALSE(prepare(kShooter, 2, 1000).skip);
@@ -965,4 +965,110 @@ TEST_CASE("bpt-4: Koume ours and Kotake a copy in one game: each side's calls go
     CHECK_FALSE(prepare(kShooter, 4, 1400).skip);
     CHECK(t.GetCounts().owner_kept == 2);
     CHECK(t.GetCounts().copy_skipped == 1);
+}
+
+// Row 1005 (also 695, 739): Ganon's, Ganondorf's and Phantom Ganon's prepare refused on a copy, from the owner's
+// seq 1 on. A record a copy's own AI prepared before the owner's first list came was never tracked: its node held it
+// awake, its own sleep was answered false from then on, so it used up the key's records and the owner's prepare
+// found none free. The first two fail on 62867fc72 (the owner's prepare is made and refused; 5 is never put back).
+TEST_CASE("row 1005: a copy's own record from before the owner's list: the owner's prepare of that key takes it") {
+    Table t;
+    t.SetOn(true);
+    FakeGuest g;
+    g.Boss(kBoss, kShooter);
+    t.Publish(Part(Role::copy));
+    CHECK_FALSE(OwnPrepare(t, g, kLightBall, 5, 100).skip);  // its node holds our record 5
+    t.Receive(kBoss, List(1, {PrepareShot(1, kLightBall, 2)}));
+    CHECK(t.GetCounts().before_list_kept == 1);
+    CHECK_FALSE(t.Step(g, false, 0, kMain, 200));  // taken by our 5: no prepare made (it would find none free)
+    CHECK(t.GetCounts().orphan_taken == 1);
+    CHECK(t.GetCounts().refused == 0);
+    // The owner's shoot of its 2 is carried by our node's own shoot, of our 5.
+    t.Receive(kBoss, List(2, {PrepareShot(1, kLightBall, 2), ShootShot(2, kLightBall, 2)}));
+    g.Put<std::uint32_t>(kParams + addr::kShootKey, kLightBall);
+    g.Put<std::int32_t>(kParams + addr::kShootIndex, 5);
+    Seen seen;
+    const Answer a = t.OnCall(ReaderOf(g), Kind::shoot, kShooter, kParams, 0, false, &seen, WriterOf(g));
+    CHECK_FALSE(a.skip);
+    REQUIRE(seen.carry);
+    CHECK(g.Get<std::int32_t>(kParams + addr::kShootIndex) == 5);
+    t.OnDone(seen, 1, 300);
+    CHECK(t.GetCounts().made == 1);
+    CHECK_FALSE(t.Step(g, false, 0, kMain, 300 + Table::kOrphanMs));  // nothing left to put back
+    CHECK(t.GetCounts().orphan_put_back == 0);
+}
+
+TEST_CASE("row 1005: a copy's own record from before the owner's list, unclaimed: put back, so the key's records are free") {
+    Table t;
+    t.SetOn(true);
+    FakeGuest g;
+    g.Boss(kBoss, kShooter);
+    t.Publish(Part(Role::copy));
+    OwnPrepare(t, g, kLightBall, 5, 100);
+    t.Receive(kBoss, List(0, {}));
+    CHECK_FALSE(t.Step(g, false, 0, kMain, 200));
+    const auto call = t.Step(g, false, 0, kMain, 200 + Table::kOrphanMs);
+    REQUIRE(call);
+    CHECK(call->function == kMain + addr::kSleep);
+    CHECK(call->x[1] == kLightBall);
+    CHECK(static_cast<std::int32_t>(call->x[2]) == 5);
+    CHECK_FALSE(t.Step(g, true, 1, kMain, 200 + Table::kOrphanMs));
+    CHECK(t.GetCounts().orphan_put_back == 1);
+}
+
+TEST_CASE("row 1005: what a copy's own AI shot or slept before the owner's list is not kept") {
+    Table t;
+    t.SetOn(true);
+    FakeGuest g;
+    g.Boss(kBoss, kShooter);
+    t.Publish(Part(Role::copy));
+    OwnPrepare(t, g, kLightBall, 5, 100);
+    OwnPrepare(t, g, kOther, 6, 110);
+    g.Put<std::uint32_t>(kParams + addr::kShootKey, kLightBall);
+    g.Put<std::int32_t>(kParams + addr::kShootIndex, -1);  // "the first prepared one"
+    Seen seen;
+    CHECK_FALSE(t.OnCall(ReaderOf(g), Kind::shoot, kShooter, kParams, 0, false, &seen).skip);
+    t.OnDone(seen, 1, 120);
+    CHECK_FALSE(t.OnCall(ReaderOf(g), Kind::sleep, kShooter, kOther, 6, false, &seen).skip);
+    t.OnDone(seen, 1, 130);
+    OwnPrepare(t, g, kOther, ~std::uint64_t{0}, 140);  // refused by the game: nothing held
+    t.Receive(kBoss, List(0, {}));
+    CHECK(t.GetCounts().before_list_kept == 0);
+    CHECK_FALSE(t.Step(g, false, 0, kMain, 200 + Table::kOrphanMs));
+    CHECK(t.GetCounts().orphan_put_back == 0);
+}
+
+TEST_CASE("row 1005: a copy's own shoot begun before the owner's list and done after it: its record is not kept") {
+    Table t;
+    t.SetOn(true);
+    FakeGuest g;
+    g.Boss(kBoss, kShooter);
+    t.Publish(Part(Role::copy));
+    OwnPrepare(t, g, kLightBall, 5, 100);
+    g.Put<std::uint32_t>(kParams + addr::kShootKey, kLightBall);
+    g.Put<std::int32_t>(kParams + addr::kShootIndex, 5);
+    Seen seen;
+    CHECK_FALSE(t.OnCall(ReaderOf(g), Kind::shoot, kShooter, kParams, 0, false, &seen).skip);
+    t.Receive(kBoss, List(0, {}));  // the list comes between the game's shoot and its end
+    CHECK(t.GetCounts().before_list_kept == 1);
+    t.OnDone(seen, 1, 120);  // shot: record 5 is free again
+    CHECK_FALSE(t.Step(g, false, 0, kMain, 200 + Table::kOrphanMs));  // no put-back sleep of a freed record
+    CHECK(t.GetCounts().orphan_put_back == 0);
+}
+
+TEST_CASE("row 1005: a copy made ours before the owner's list came keeps its own records as ours (not put back)") {
+    Table t;
+    t.SetOn(true);
+    FakeGuest g;
+    g.Boss(kBoss, kShooter);
+    t.Publish(Part(Role::copy));
+    OwnPrepare(t, g, kLightBall, 5, 100);
+    t.Publish(Part(Role::copy, 4), 150);  // another owner, still no list: its node keeps it
+    CHECK(t.GetCounts().orphan_kept == 0);
+    t.Publish(Part(Role::owner, 3), 200);
+    CHECK_FALSE(t.Step(g, false, 0, kMain, 200 + Table::kOrphanMs));
+    CHECK(t.GetCounts().put_back == 0);
+    // Handed on after: what our own AI holds waits as an orphan for the new owner's prepare (boss-3p G3).
+    t.Publish(Part(Role::copy, 4), 300);
+    CHECK(t.GetCounts().orphan_kept == 1);
 }

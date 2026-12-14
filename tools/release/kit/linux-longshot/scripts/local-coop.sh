@@ -1058,6 +1058,11 @@ local_coop_add() {
     # (the plan of every running seat and the new ones; game 1 and the running games stay where they are)
     local planf=$LOGS/local-place-plan.json framef=$LOGS/local-place-frame.txt
     local_coop_plan_seats "$last"
+    # (free memory for the games about to start, not the ones that run)
+    local memory new=0
+    for ((p = 2; p <= n; p++)); do local_setup_is "$p" "${running[@]}" || new=$((new + 1)); done
+    memory=$(kit_memory_problem "$new")
+    [[ -z $memory ]] || local_coop_log "Local co-op: $memory"
     for ((p = 2; p <= n; p++)); do
         local_setup_is "$p" "${running[@]}" && continue
         local_coop_working "Getting game $p ready..."
@@ -1089,6 +1094,7 @@ local_coop_add() {
             local_coop_log "Local co-op: game $p did not start. Its log: ${logs[p]}."
         fi
     done
+    [[ -n $problem ]] || problem=$memory
     local within=()
     for p in "${running[@]}"; do ((p <= n)) && within+=("$p"); done
     local_coop_answer "started=$(local_coop_join "${started[@]}")" "running=$(local_coop_join "${within[@]}")" \

@@ -1,7 +1,7 @@
 Squadala! (Longshot) - online co-op: play Ocarina of Time together, each player on their own PC with their own copy of the game.
 1. Unzip this folder to a short place such as C:\Squadala (not inside the zip, not in OneDrive).
 2. Double-click "Start Squadala.bat". The first time it asks for your game file (drag your .nup into the window)
-   and builds the game from it: 10 to 45 minutes, about 60 GB free, once. After that it starts in seconds.
+   and builds the game from it: about 10 minutes, about 30 GB free (about 4 GB if Longshot on this PC has built your game already), once. After that it starts in seconds.
 3. In the game, open the menu: F1, or - then R (on a controller - then R past Map), or - on the title screen.
    Its Multiplayer tab (right after Map): Host gives you a code for your friends; Join takes one.
 This folder: the three files you use, Tools (what you run on purpose: Update.bat, Revert.bat, this README ...) and Squadala files (the kit itself: leave it as it is). Always start with "Start Squadala.bat" (2 to 4 players on this PC, a controller each: "Start Squadala Local Co-op.bat" opens a setup window: players, layout, monitors, names; Enter = Start), never longshot.exe: you do not need your own Longshot build, of any version (the kit builds its own game, with co-op inside), and a game started by hand has no co-op or only part of it. It updates itself (Tools\Revert.bat goes back); every player needs the same version. Needs 64-bit Windows and a graphics card with mesh shaders.

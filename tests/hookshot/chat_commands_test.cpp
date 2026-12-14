@@ -10,9 +10,11 @@
 #include <regex>
 #include <set>
 #include <sstream>
+#include <utility>
 #include <string>
 #include <vector>
 
+#include "coop_chat.h"
 #include "coop_dbno.h"
 #include "coop_difficulty.h"
 #include "coop_emote.h"
@@ -45,9 +47,9 @@ std::string Code(const std::string& text) {
 
 // One form as the page writes it ("/teleport <player>"), as a player types it.
 std::string Typed(std::string form) {
-    for (const std::string placeholder : {"<player>"}) {
+    for (const auto& [placeholder, typed] : {std::pair<std::string, std::string>{"<player>", "Saria"}, {"<text>", "hi"}}) {
         for (auto at = form.find(placeholder); at != std::string::npos; at = form.find(placeholder)) {
-            form.replace(at, placeholder.size(), "Saria");
+            form.replace(at, placeholder.size(), typed);
         }
     }
     return form;
@@ -55,6 +57,9 @@ std::string Typed(std::string form) {
 
 // Does the game take it: one of the modules SendChat asks (a parser's "bad" is a form it does not take).
 bool Taken(const std::string& text) {
+    if (const auto w = CoopChat::ParseWhisper(text)) {   // (/w, /r: SendChat's private line, before the chat)
+        return !w->text.empty() && (w->reply || !w->who.empty());
+    }
     if (CoopTeleport::Parse(text) || CoopPvp::Parse(text)) {
         return true;
     }

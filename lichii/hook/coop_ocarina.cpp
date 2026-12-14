@@ -547,9 +547,90 @@ std::string LookText(std::uint8_t number, const LookFacts& f) {
     if (!f.named) {
         return out + " (the skeleton's bone names were not read: no groups)";
     }
-    return out + " (hand chain " + std::to_string(f.hand_chain) + ", finger " + std::to_string(f.finger) + ", face " +
+    out += " (hand chain " + std::to_string(f.hand_chain) + ", finger " + std::to_string(f.finger) + ", face " +
            std::to_string(f.face) + "); the skeleton has hand chain " + std::to_string(f.hand_total) + ", finger " +
            std::to_string(f.finger_total) + ", face " + std::to_string(f.face_total);
+    return f.hand_bone.empty() ? out : out + "; hand bone " + f.hand_bone;
+}
+
+std::optional<std::uint16_t> BindBone(const HoldProbe::ReadWord& read, std::uint64_t block) {
+    const auto word = block != 0 ? read(block + HandBind::kBindBone) : std::nullopt;
+    if (!word) return std::nullopt;
+    return static_cast<std::uint16_t>((*word >> 16) & 0xffff);
+}
+
+std::string BindText(const HoldProbe::ReadWord& read, std::uint64_t block) {
+    const auto bone = BindBone(read, block);
+    if (!bone) return "";
+    static constexpr std::uint64_t kIdentity[HandBind::kMatrixWords] = {
+        0x3f800000ull, 0, 0x3f800000ull << 32, 0, 0, 0x3f800000ull};
+    std::uint64_t words[HandBind::kMatrixWords] = {};
+    bool identity = true;
+    for (std::uint32_t i = 0; i < HandBind::kMatrixWords; ++i) {
+        const auto w = read(block + HandBind::kBindMatrix + 8 * i);
+        if (!w) return "";
+        words[i] = *w;
+        identity = identity && *w == kIdentity[i];
+    }
+    char buf[48];
+    std::snprintf(buf, sizeof buf, "bind bone 0x%x, offset ", static_cast<unsigned>(*bone));
+    std::string out = buf;
+    if (identity) return out + "identity";
+    for (std::uint32_t i = 0; i < 2 * HandBind::kMatrixWords; ++i) {
+        const auto bits = static_cast<std::uint32_t>(words[i / 2] >> (32 * (i % 2)));
+        float v = 0.0f;
+        std::memcpy(&v, &bits, sizeof v);
+        std::snprintf(buf, sizeof buf, "%s%.3f", i == 0 ? "(" : " ", static_cast<double>(v));
+        out += buf;
+    }
+    return out + ")";
+}
+
+float TurnDegrees(const std::array<float, 4>& a, const std::array<float, 4>& b) {
+    const float na = std::sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2] + a[3] * a[3]);
+    const float nb = std::sqrt(b[0] * b[0] + b[1] * b[1] + b[2] * b[2] + b[3] * b[3]);
+    if (!(na > 1e-6f) || !(nb > 1e-6f)) return 0.0f;
+    const float dot = std::fabs(a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3]) / (na * nb);
+    return 2.0f * std::acos(std::min(1.0f, dot)) * 57.29578f;
+}
+
+std::string HandBoneText(const std::string& name, const std::optional<std::array<float, 4>>& shown,
+                         const std::optional<std::array<float, 4>>& heard) {
+    const auto quat = [](const std::optional<std::array<float, 4>>& q) {
+        if (!q) return std::string("not read");
+        char buf[64];
+        std::snprintf(buf, sizeof buf, "(%.3f, %.3f, %.3f, %.3f)", static_cast<double>((*q)[0]),
+                      static_cast<double>((*q)[1]), static_cast<double>((*q)[2]), static_cast<double>((*q)[3]));
+        return std::string(buf);
+    };
+    std::string out = "'" + name + "' shown " + quat(shown) + ", heard " + quat(heard);
+    if (shown && heard) {
+        char buf[32];
+        std::snprintf(buf, sizeof buf, ", apart %.1f deg", static_cast<double>(TurnDegrees(*shown, *heard)));
+        out += buf;
+    }
+    return out;
+}
+
+std::optional<bool> OwnHand::InHand(const HoldProbe::ReadWord& read, std::uint64_t block) {
+    const auto name = block != 0 ? read(block + HandBind::kBindName) : std::nullopt;
+    if (!name) return std::nullopt;
+    return *name != HandBind::kBeltName;
+}
+
+bool OwnHand::Due(bool in_hand, std::uint64_t now_ms) {
+    if (!in_hand) {
+        in_hand_ = false;
+        said_ = false;
+        return false;
+    }
+    if (!in_hand_) {
+        in_hand_ = true;
+        since_ms_ = now_ms;
+    }
+    if (said_ || now_ms < since_ms_ || now_ms - since_ms_ < kAfterMs) return false;
+    said_ = true;
+    return true;
 }
 
 std::string ArmorLinkName(const HoldProbe::ReadWord& read, std::uint64_t actor, std::uint32_t link) {

@@ -117,7 +117,11 @@ inline constexpr std::size_t kPvpKindWords = 11;
 // the game's hit (its reaction and effects), and NEVER the life write: a hit the game does not take within 0.4 s
 // stays not taken (docs/native-puppets.md 5.5). `quarters` 0: a no-life kind, the game's hit only. Any thread.
 void HurtOurLinkNative(std::int32_t quarters, const std::array<float, 3>& at, const std::array<float, 3>& from,
-                       const std::array<std::uint32_t, kPvpKindWords>& kind);
+                       const std::array<std::uint32_t, kPvpKindWords>& kind, std::uint8_t player = 0);
+// fix-pvp-gate-closed-hits-0142: player `player`'s copy's sword carried its owed strike in our Link's Life step
+// (CoopPvpNativeGame::OnOurLinkStep): the pvp_ loop settles that strike's give and withdraws its replay. Game thread,
+// lock-free.
+void CarryPvpHit(std::uint8_t player);
 // replay-handle-0122 (B #214): the LIFE_STEP hook, first thing for every Life step (game thread): the Mover's hit
 // replay notes whether this step took our last replay into `life` (CoopHitReplay::Replayer::StepRan), by the step's
 // whole copy of the record it took (Life+0x1b20.., CoopHitReplay::ReadTakenCopy), read now.
@@ -207,8 +211,8 @@ void SetUnreadyBosses(std::vector<std::string> bodies);
 // The boss bodies whose death has begun in some game (player report #105): a refused hit is given to their Life
 // step after the wait (Sync::SetDying). Any thread; used by the next share.
 void SetDyingBosses(std::vector<std::string> bodies);
-// bsc-watch (design-boss-sync-complete phase 1): the newest walk's bosses (Sync::BossWatchReads) at its server time,
-// once each (nothing: no new walk since the last take; none in solo, where no walk shares). Any thread.
+// bsc-watch (design-boss-sync-complete phase 1): the newest walk's bosses (Sync::BossWatchReads) at its steady time
+// (CoopEvery::NowUs), once each (nothing: no new walk since the last take; none in solo, where no walk shares). Any thread.
 struct BossWatchWalk {
     std::uint64_t at_us = 0;
     std::vector<CoopBossWatch::Read> reads;

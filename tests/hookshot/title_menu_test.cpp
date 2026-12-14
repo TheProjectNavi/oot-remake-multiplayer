@@ -1085,6 +1085,22 @@ TEST_CASE("title menu: gold_skulltulas (the host's) is read from coop-options.in
     CHECK_FALSE(IniGet(options, "gold_skulltulas").has_value());   // (shared: no line)
 }
 
+TEST_CASE("title menu: pickups (the host's item pickup rule) is read from coop-options.ini, not shared without a line") {
+    CHECK_FALSE(Options::Read("", "").pickups_shared);
+    CHECK_FALSE(Options::Read("", "pickups = own\r\n").pickups_shared);
+    CHECK_FALSE(Options::Read("", "# pickups = shared\r\n").pickups_shared);
+    CHECK(Options::Read("", "pickups = shared\r\n").pickups_shared);
+    Options o;
+    std::string coop, options;
+    o.pickups_shared = true;
+    o.Write(coop, options);
+    CHECK(IniGet(options, "pickups") == "shared");
+    CHECK(Options::Read("", options).pickups_shared);
+    o.pickups_shared = false;
+    o.Write(coop, options);
+    CHECK_FALSE(IniGet(options, "pickups").has_value());   // (not shared: no line)
+}
+
 TEST_CASE("title menu: approve_joins (the host's) is read from coop-options.ini, off without a line, kept as written") {
     CHECK_FALSE(Options::Read("", "").approve_joins);
     CHECK_FALSE(Options::Read("", "# approve_joins = on\r\n").approve_joins);
@@ -1506,6 +1522,32 @@ TEST_CASE("title menu: a host's relay line goes out with its join password, so a
     CHECK(HostShareText("", "", "ABCDE-FGHJK", password, true) == "ABCDE-FGHJK");   // (the invite holds it already)
     CHECK(HostShareText("", "", "", password, true).empty());
     CHECK(HostShareText(room, "", "", password, false).find(password.substr(password.size() - 8)) == std::string::npos);
+    // fix-copy-code-wrong-0143: a Copy row puts the code its row shows on the clipboard, never the invite code while a
+    // relay line is shown (the copied text starts with the shown one), and its note names that code.
+    const auto same = [&password](const std::string& r, const std::string& c, const std::string& i) {
+        const std::string shown = HostShareText(r, c, i, password, false);
+        const std::string copied = HostShareText(r, c, i, password, true);
+        CHECK(copied.rfind(shown, 0) == 0);
+        CHECK((copied == "INVITE") == (r.empty() && c.empty()));
+    };
+    same(room, "ABCD-EFGH@1.2.3.4", "INVITE");
+    same("", "ABCD-EFGH@1.2.3.4", "INVITE");
+    same("", "", "INVITE");
+    CHECK(std::string(HostShareWords(room, "ABCD-EFGH@1.2.3.4")) == "room name");
+    CHECK(std::string(HostShareWords(" ", "ABCD-EFGH@1.2.3.4")) == "join code");
+    CHECK(std::string(HostShareWords("", "")) == "invite code");
+}
+
+TEST_CASE("title menu: a join address needs a name lookup only for a name (rows 1046, 980, 833)") {
+    CHECK(NeedsNameLookup("mypc"));
+    CHECK(NeedsNameLookup("forest-gang"));
+    CHECK(NeedsNameLookup("mypc:27511"));
+    CHECK(NeedsNameLookup(" friend.example.net "));
+    CHECK_FALSE(NeedsNameLookup("192.168.1.20"));
+    CHECK_FALSE(NeedsNameLookup("127.0.0.1:27600"));
+    CHECK_FALSE(NeedsNameLookup("forest-gang@relay.example.net:27530"));   // (the relay's thread looks it up)
+    CHECK_FALSE(NeedsNameLookup(""));
+    CHECK_FALSE(NeedsNameLookup(":27511"));
 }
 
 TEST_CASE("title menu: a bare Join name is a PC or a room, and its line through the relay") {

@@ -843,6 +843,23 @@ std::uint64_t CharactersHoldPad(CharactersHold& h, bool minus_open, bool ours, i
     return buttons & ~(h.kept & ~tap);
 }
 
+PerformanceAct PerformanceNext(PerformanceWatch& w, bool on, int step, bool pressed, std::uint64_t now_ms) {
+    if (!on) {
+        const bool was = w.on;
+        w = PerformanceWatch{};
+        return was ? PerformanceAct::kSay : PerformanceAct::kNone;   // (its end said once)
+    }
+    if (!w.on || step != w.step) {
+        w.on = true, w.step = step, w.step_ms = now_ms;
+        return PerformanceAct::kSay;
+    }
+    const bool stuck = step >= 0 && step < kPerformanceDone && now_ms >= w.step_ms &&
+                       now_ms - w.step_ms >= kPerformanceStuckMs;
+    if (!stuck || !pressed) return PerformanceAct::kNone;
+    w.step_ms = now_ms;   // (once per stuck spell: the next only after another kPerformanceStuckMs)
+    return PerformanceAct::kUnstick;
+}
+
 SnailEdge SnailEdgeFrom(bool open, std::uint64_t edge_ms, int strip_state, std::uint64_t strip_seen_ms, std::uint64_t now_ms) {
     const bool up = MenuUpFrom(strip_state, strip_seen_ms, now_ms);
     if (open) {
@@ -1656,6 +1673,7 @@ MenuList MenuLines(const CoopPauseMenu::View& menu, int tab, int top, bool list,
         out.lines[k].arrows = arrows;
         out.rows[k] = i;
         out.selectable[k] = tr.kind != RowKind::kHeading && tr.kind != RowKind::kNote;
+        out.lines[k].plain = tr.kind == RowKind::kNote;   // (a note draws as one: no strip, no arrow)
         if (list && i == sel) out.picked = c;
     }
     MarkShown(&out.lines);   // (all in the player's language now: the module draws them as they are)
@@ -1728,6 +1746,10 @@ PageCursor CursorAt(int row, std::uint32_t rows_shown, bool list, int line) {
     }
     if (row >= 0 && row < kRows && ((rows_shown >> row) & 1u) != 0) c.frame_row = row;
     return c;
+}
+
+bool MinusWordsAgain(bool lobby, bool fresh) {
+    return lobby && !fresh;
 }
 
 float MinusRowAlpha(const PageCursor& c, int r) {

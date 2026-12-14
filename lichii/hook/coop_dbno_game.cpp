@@ -27,6 +27,7 @@
 #include "coop/host/session.hpp"
 #include "coop/net/client.hpp"
 #include "coop_actor_events.h"
+#include "coop_boss.h"
 #include "coop_dbno_body.h"
 #include "coop_emote_body.h"
 #include "coop_objects.h"
@@ -40,6 +41,7 @@
 #include "coop_save.h"
 #include "coop_teleport.h"
 #include "coop_teleport_game.h"
+#include "coop_pad_claims.h"  // design-form-buttons-0143 R3-R5a
 
 namespace CoopDbno {
 namespace {
@@ -423,6 +425,8 @@ void Frame(const std::optional<std::string>& scene, const std::optional<coop::ho
     // Row 350: the game's own Game Over is the sign of a real death (a gap in the life is not).
     const std::uint64_t game_overs = CoopSave::GameOverSaves();
     in.game_over = game_overs != std::exchange(g.game_overs, game_overs);
+    // design-dbno-boss-revive-grow-0142: our boss fight runs (present thread, as CoopBoss::Frame before us).
+    in.boss_fight = CoopBoss::Fighting();
     const Output out = g.machine.Frame(in);
     g.own_number.store(self, std::memory_order_relaxed);
     g.own_state.store(static_cast<std::uint8_t>(g.machine.Now()), std::memory_order_relaxed);
@@ -565,6 +569,8 @@ void Frame(const std::optional<std::string>& scene, const std::optional<coop::ho
                       CoopPuppet::GameHolds() == 0 && !in.villain;
     const Reviver::Out rev =
         g.reviver.Frame(now_us, able, g.revive_button.load(), in.position, scene, fallen);
+    // design-form-buttons-0143 R3 / R4: the revive hold counts: the forms button is not armed and a form stands still.
+    CoopPadClaims::SetReviveHeld(rev.holding);
     g.pad_mode.store(out.state == State::downed       ? PadMode::downed
                      : out.state == State::spectating ? PadMode::spectating
                      : g.reviver.TakesButton()        ? PadMode::reviver
@@ -638,9 +644,13 @@ void Frame(const std::optional<std::string>& scene, const std::optional<coop::ho
                 View v{View::Kind::reviving, NameOf(client, rev.target), 0, 0.0f, rev.holding};
                 float told = 0.0f;
                 std::uint64_t told_at_us = 0;
+                std::uint64_t hold_us = rules.ReviveUs();
                 {
                     std::lock_guard lock(g.mutex);
-                    if (const auto e = g.roster.Downed(rev.target)) {
+                    const auto e = g.roster.Downed(rev.target);
+                    // design-dbno-boss-revive-grow-0142: the downed game's hold (longer in a boss fight) is our pace.
+                    hold_us = Roster::HoldUs(e, rules);
+                    if (e) {
                         v.left_us = Roster::LeftUs(*e, now_us);
                         told_at_us = e->at_us;
                         if (e->status.reviver == self) {
@@ -649,7 +659,7 @@ void Frame(const std::optional<std::string>& scene, const std::optional<coop::ho
                     }
                 }
                 // P4: the ring fills from our press, pulled to the downed game's value (coop_dbno.h ReviveRing).
-                v.progress = g.ring.Frame(now_us, rev.target, rev.holding, rules.ReviveUs(), told, told_at_us);
+                v.progress = g.ring.Frame(now_us, rev.target, rev.holding, hold_us, told, told_at_us);
                 view = std::move(v);
             }
         });
@@ -777,7 +787,11 @@ std::optional<std::int32_t> TakeLifeWrite() {
 Pad OnPad(const Pad& in) {
     Glue& g = TheGlue();
     g.button.store((in.buttons & pad::a) != 0, std::memory_order_relaxed);
-    g.revive_button.store((in.buttons & pad::revive) != 0, std::memory_order_relaxed);
+    // design-form-buttons-0143 R5a: with the forms' swap strip open, B is its cancel: no revive, ReviverPad not applied.
+    const bool strip_open = CoopPadClaims::StripOpen();
+    // (a B begun with the strip open is the strip's until let go: the cancel's press never starts the ring)
+    static CoopPadClaims::ReviveGate gate;  // (pad thread only)
+    g.revive_button.store(gate.Step((in.buttons & pad::revive) != 0, strip_open), std::memory_order_relaxed);
     const PadMode mode = g.pad_mode.load(std::memory_order_relaxed);
     if ((mode == PadMode::downed || mode == PadMode::spectating) && g.ocarina_down.load(std::memory_order_acquire)) {
         // U13: the game's B puts the free Ocarina away (its event ends); then the down's own pad.
@@ -795,7 +809,7 @@ Pad OnPad(const Pad& in) {
         return DownedPad(in, Body::TheCrawl().GameCrawl());
     }
     case PadMode::reviver:
-        return ReviverPad(in);
+        return ReviverPadFor(in, strip_open);
     case PadMode::spectating:
         return SpectatorPad(in);
     case PadMode::game:

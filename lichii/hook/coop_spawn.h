@@ -703,6 +703,10 @@ public:
     // CoopForm_* (Copy::real), solo too. Keys have bit 59 set (kFormKeyBit).
     static constexpr std::uint64_t kFormKeyBit = 1ull << 59;
     void SetForms(std::uint64_t main_base, std::vector<Copy> copies);
+    // Any thread (Trial of Courage P0a, coop_rogue_effects_game.h): the Effect Runner's own made actors (the game's
+    // own Item_Bomb, Copy::real; act explode once made), solo too. Keys have bit 57 set (kRogueKeyBit).
+    static constexpr std::uint64_t kRogueKeyBit = 1ull << 57;
+    void SetRogue(std::uint64_t main_base, std::vector<Copy> copies);
     // Present thread (row 342 P3, coop_form_copies_game.h): the copies of the other players' forms, the pack's
     // CoopFormCopy_* (Copy::real). Keys have bit 58 set (kFormCopyKeyBit).
     static constexpr std::uint64_t kFormCopyKeyBit = 1ull << 58;
@@ -857,6 +861,8 @@ private:
     std::vector<Copy> next_forms_;       // guarded
     std::uint64_t next_form_copy_base_ = 0;  // guarded
     std::vector<Copy> next_form_copies_;     // guarded
+    std::uint64_t next_rogue_base_ = 0;      // guarded
+    std::vector<Copy> next_rogue_;           // guarded
     std::map<std::uint64_t, std::uint64_t> live_;  // guarded
     std::map<std::uint64_t, std::uint8_t> pose_of_;  // guarded: anim-sync-all P2, Copy::pose_of by key (SetInput)
 

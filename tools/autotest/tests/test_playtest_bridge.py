@@ -398,7 +398,7 @@ class PlayerServer(unittest.TestCase):
         self.assertEqual(out[0]["result"]["serverInfo"]["name"], "oot-p2")
         self.assertEqual([t["name"] for t in out[1]["result"]["tools"]],
                          ["get_state", "get_world", "look", "wait_until", "go_to", "record_route", "fight", "get_actor", "walk_to", "press", "boot", "type_text", "play_song", "step", "step_until", "warp", "flag", "flag_read", "setup", "preset", "save_point", "load_point", "give", "kill", "hit", "hurt", "place", "wear",
-                          "dress", "assign", "chat", "menu", "go_to_actor", "face", "attack", "use_item", "talk", "get_text", "open",
+                          "dress", "assign", "chat", "menu", "set_time", "go_to_actor", "face", "attack", "use_item", "talk", "get_text", "open",
                           "interact", "shoot", "climb", "push", "jump", "swim", "dive", "mount", "ride", "dismount", "checkpoint",
                           "desync_check", "pause", "resume", "log", "check_logs", "session_status", "screenshot"])
         self.assertEqual(json.loads(out[2]["result"]["content"][0]["text"])["frame"], 1005)
@@ -561,7 +561,10 @@ class PlayerServer(unittest.TestCase):
                  ("dress", {"part": "boots"}, "dress boots"),
                  ("assign", {"item": "Bow"}, "assign Bow"),
                  ("chat", {"text": "hello there"}, "chat hello there"),
-                 ("menu", {"page": "customize"}, "menu customize")]
+                 ("menu", {"page": "customize"}, "menu customize"),
+                 ("set_time", {"time": "night"}, "settime 0"),
+                 ("set_time", {"time": "20:00"}, "settime 72000"),
+                 ("set_time", {"time": 79200}, "settime 79200")]
         for tool, args, line in cases:
             r = self.call("p1", tool, **args)
             self.assertEqual(r["line"] if tool in ("kill", "hit") else r["lines"], line)
@@ -575,7 +578,9 @@ class PlayerServer(unittest.TestCase):
                ("place", {"x": 1, "y": 2}), ("place", {"x": float("nan"), "y": 0, "z": 0}),
                ("wear", {"part": "tail", "name": "X"}), ("dress", {"part": "tail"}), ("assign", {"item": "A;B"}),
                ("chat", {"text": "a;b"}), ("chat", {"text": "a\nb"}), ("chat", {"text": " "}),
-               ("chat", {"text": "x" * 201}), ("menu", {"page": "home"})]
+               ("chat", {"text": "x" * 201}), ("menu", {"page": "home"}),
+               ("set_time", {}), ("set_time", {"time": "24:00"}), ("set_time", {"time": "7pm"}),
+               ("set_time", {"time": 86400}), ("set_time", {"time": "12:60"}), ("set_time", {"time": True})]
         for tool, args in bad:
             with self.assertRaises(ValueError, msg=tool):
                 self.call("p1", tool, **args)

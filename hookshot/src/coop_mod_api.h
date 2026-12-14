@@ -28,13 +28,16 @@
      older co-op refuses it cleanly instead of it reading past that co-op's table.
    - Version 4: the data channel (docs/mods.md "Talking to the other players"): small values of the mod's own, by key,
      that every player's game in the session gets (data_set, data_get, on_data and the text helpers), and who is in the
-     session (players, my_number). A mod that uses them says "api": 4. */
+     session (players, my_number). A mod that uses them says "api": 4.
+   - Version 5: text over the world (docs/mods.md "Text over the world"): label_set and label_clear put a short text
+     on one of the game's own balloons, as another player's name tag looks, over a point of the world. A mod that uses
+     them says "api": 5. */
 #ifndef COOP_MOD_API_H
 #define COOP_MOD_API_H
 #include <stddef.h>
 #include <stdint.h>
 
-#define COOP_MOD_API_VERSION 4u
+#define COOP_MOD_API_VERSION 5u
 
 #ifdef _WIN32
 #define COOP_MOD_EXPORT __declspec(dllexport)
@@ -101,6 +104,9 @@ typedef void (*coop_mod_screen_fn)(void *user, const CoopModScreen *screen);
    most 8 keys per mod per player. A game sends a changed value at most every quarter second (the newest one wins). */
 #define COOP_MOD_DATA_MAX_BYTES 64u
 #define COOP_MOD_DATA_MAX_KEYS 8u
+/* (version 5) The labels' limits (label_set): slots per mod, and a text's bytes. */
+#define COOP_MOD_LABEL_SLOTS 8u
+#define COOP_MOD_LABEL_MAX_BYTES 48u
 /* (version 4) Another player's value of this mod changed: that player's number (1 to 16), the key, the value and its
    length (0: cleared, also when the player left the session or this game did). Only values of this mod's own id come.
    The game's calc thread, once per frame, before the frame callbacks. */
@@ -207,6 +213,27 @@ typedef struct CoopModApi {
        string (0 at the end, cut to cap - 1): its full length, -1 when none. */
     int (*data_set_text)(const struct CoopModApi *self, const char *key, const char *text);
     int (*data_get_text)(const struct CoopModApi *self, uint8_t player, const char *key, char *out, size_t cap);
+
+    /* ---- Version 5: read `version` >= 5 (or `size`) before using these. Any thread. ---- */
+
+    /* Text over the world on the game's own balloons (the "Hey!" balloons: the look of another player's name tag).
+       Each mod has COOP_MOD_LABEL_SLOTS labels; a label is local to this game (nothing is sent: a mod that wants its
+       labels on every game sets them through the data channel and each game's copy sets its own). The players' name
+       tags always come first; at most 8 labels show in all (every mod together), the nearest first. A label is hidden
+       (not dropped) off the picture, behind the camera, in a menu or the pause menu, in our own event and while
+       there is no camera; it shows again by itself. Every label is dropped on a scene change and at the title: set
+       it again when the scene's things exist again. Each change is a line in the log ("label <slot> shown" /
+       "hidden (<why>)"). */
+
+    /* Sets label `slot` (0 to 7): `text` (UTF-8, at most 48 bytes; bytes below 0x20 are dropped), its colour `rgb`
+       (0xRRGGBB, higher bits dropped) and the world point (x, y, z: the game's world units, as an actor's place) the
+       bottom centre of the text sits on. Setting a slot again replaces it: move a label by setting it again. 1 when
+       kept (also when it cannot show now: it shows once it can), 0 when refused (a slot of 8 or more, no text, a
+       text that is empty or longer than 48 bytes, a point that is not finite: one line in the log says why, once). */
+    int (*label_set)(const struct CoopModApi *self, uint32_t slot, const char *text, uint32_t rgb, float x, float y,
+                     float z);
+    /* Takes label `slot` away: 1 when there was one. */
+    int (*label_clear)(const struct CoopModApi *self, uint32_t slot);
 } CoopModApi;
 
 /* The mod's exports. coop_mod_start: once, when the co-op module starts, before any callback; return 1 to stay on,

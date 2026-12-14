@@ -8,7 +8,10 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <algorithm>
+#include <array>
 #include <cstring>
+#include <limits>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -823,4 +826,124 @@ TEST_CASE("mod plugins v4: without the game's data channel the calls answer as a
     CHECK(a->data_get(a, 0, "skin", nullptr, 0) == -1);
     CHECK(a->players(a, nullptr, 0) == 0);
     CHECK(a->my_number(a) == 0);
+}
+
+// ---- API v5: labels (design-mod-balloon-text-api phase 1) ----
+
+TEST_CASE("mod plugins v5: version 5, the label calls appended after version 4's table, the loader's version the same") {
+    Run r;
+    const CoopModApi* a = g.api[0];
+    CHECK(COOP_MOD_API_VERSION == 5u);
+    CHECK(a->version == 5u);
+    CHECK(CoopMods::kApiVersion == static_cast<int>(COOP_MOD_API_VERSION));
+    // version 4's table ended with data_get_text: label_set starts where it ended, label_clear after it
+    CHECK(offsetof(CoopModApi, label_set) == offsetof(CoopModApi, data_get_text) + sizeof(void*));
+    CHECK(offsetof(CoopModApi, label_clear) == offsetof(CoopModApi, label_set) + sizeof(void*));
+    CHECK(sizeof(CoopModApi) == offsetof(CoopModApi, label_clear) + sizeof(void*));
+    CHECK(a->size == sizeof(CoopModApi));
+    CHECK(a->label_set != nullptr);
+    CHECK(a->label_clear != nullptr);
+    CHECK(COOP_MOD_LABEL_SLOTS == 8u);
+    CHECK(COOP_MOD_LABEL_MAX_BYTES == 48u);
+}
+
+TEST_CASE("mod plugins v5: a mod.json asking a newer api than this table is refused, 5 loads") {
+    Run r([](Run& run) {
+        run.folder.Code("3-five", "five", "b.dll", R"(, "api": 5)");
+        run.folder.Code("2-six", "six", "a.dll", R"(, "api": 6)");
+    });
+    const auto running = r.host->Running();
+    CHECK(std::find(running.begin(), running.end(), "five") != running.end());
+    CHECK(std::find(running.begin(), running.end(), "six") == running.end());
+}
+
+TEST_CASE("mod plugins v5: label_set keeps a label per slot, replaced when set again, bad calls answer 0, said once") {
+    Run r;
+    const CoopModApi* a = g.api[0];
+    const CoopModApi* b = g.api[1];
+    CHECK(r.host->Labels().empty());
+    CHECK(a->label_set(a, 0, "hi", 0xFF40C0FFu, 1.0f, 2.0f, 3.0f) == 1);
+    CHECK(b->label_set(b, 7, "bee", 0x112233u, 4.0f, 5.0f, 6.0f) == 1);
+    CHECK(a->label_set(a, 3, "three", 0x010203u, 0.0f, 0.0f, 0.0f) == 1);
+    auto snap = r.host->Labels();
+    REQUIRE(snap.labels.size() == 3);
+    CHECK(snap.gone.empty());
+    // load order, then slot
+    CHECK(snap.labels[0].mod_id == "alpha");
+    CHECK(snap.labels[0].slot == 0);
+    CHECK(snap.labels[0].text == "hi");
+    CHECK(snap.labels[0].rgb == 0x40C0FFu);
+    CHECK(snap.labels[0].at == std::array<float, 3>{1.0f, 2.0f, 3.0f});
+    CHECK(snap.labels[1].slot == 3);
+    CHECK(snap.labels[2].mod_id == "bee");
+    CHECK(snap.labels[2].slot == 7);
+    CHECK(snap.labels[2].mod == 2);   // (nope is between them in the load order)
+    // set again: replaced (text, colour, place)
+    CHECK(a->label_set(a, 0, "moved", 0x0000FFu, 9.0f, 8.0f, 7.0f) == 1);
+    snap = r.host->Labels();
+    CHECK(snap.labels[0].text == "moved");
+    CHECK(snap.labels[0].at == std::array<float, 3>{9.0f, 8.0f, 7.0f});
+    // refused: 0, one line per reason
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    CHECK(a->label_set(a, 8, "x", 0, 0, 0, 0) == 0);
+    CHECK(a->label_set(a, 8, "x", 0, 0, 0, 0) == 0);
+    CHECK(a->label_set(a, 1, nullptr, 0, 0, 0, 0) == 0);
+    CHECK(a->label_set(a, 1, "", 0, 0, 0, 0) == 0);
+    CHECK(a->label_set(a, 1, "\x0E\x01", 0, 0, 0, 0) == 0);   // nothing left once cleaned
+    CHECK(a->label_set(a, 1, std::string(49, 'x').c_str(), 0, 0, 0, 0) == 0);
+    CHECK(a->label_set(a, 1, std::string(48, 'x').c_str(), 0, 0, 0, 0) == 1);
+    CHECK(a->label_set(a, 2, "x", 0, nan, 0, 0) == 0);
+    CHECK(a->label_set(a, 2, "x", 0, 0, 0, std::numeric_limits<float>::infinity()) == 0);
+    CHECK(r.Count("mod alpha: label_set refused: a slot is 0 to 7 (said once)") == 1);
+    CHECK(r.Count("mod alpha: label_set refused: no text") == 1);
+    CHECK(r.Count("mod alpha: label_set refused: the text is empty") == 1);
+    CHECK(r.Count("mod alpha: label_set refused: longer than 48 bytes") == 1);
+    CHECK(r.Count("mod alpha: label_set refused: the point is not finite") == 1);
+    CHECK(r.host->Labels().labels.size() == 4);
+}
+
+TEST_CASE("mod plugins v5: label_clear, a drop and a crash take labels away with why, Stop takes them all") {
+    Run r;
+    const CoopModApi* a = g.api[0];
+    const CoopModApi* b = g.api[1];
+    const CoopModApi* c = g.api[3];   // the mod that crashes in its frame callback
+    CHECK(a->label_set(a, 0, "a0", 0, 0, 0, 0) == 1);
+    CHECK(a->label_set(a, 1, "a1", 0, 0, 0, 0) == 1);
+    CHECK(b->label_set(b, 0, "b0", 0, 0, 0, 0) == 1);
+    CHECK(c->label_set(c, 0, "c0", 0, 0, 0, 0) == 1);
+    CHECK(r.host->Labels().labels.size() == 4);
+    CHECK(a->label_clear(a, 1) == 1);
+    CHECK(a->label_clear(a, 1) == 0);
+    CHECK(a->label_clear(a, 9) == 0);
+    auto snap = r.host->Labels();
+    CHECK(snap.labels.size() == 3);
+    REQUIRE(snap.gone.size() == 1);
+    CHECK(snap.gone[0].mod_id == "alpha");
+    CHECK(snap.gone[0].slot == 1);
+    CHECK(snap.gone[0].why == "cleared");
+    CHECK(r.host->Labels().gone.empty());   // (said once)
+    // the crash mod switched off: its label goes at the next snapshot, "mod off"; it cannot set one again
+    r.host->Frame();
+    snap = r.host->Labels();
+    CHECK(snap.labels.size() == 2);
+    REQUIRE(snap.gone.size() == 1);
+    CHECK(snap.gone[0].mod_id == "crash");
+    CHECK(snap.gone[0].why == "mod off");
+    CHECK(c->label_set(c, 0, "c0", 0, 0, 0, 0) == 0);
+    // one dropped (phase 2's actor gone), then all (a scene change)
+    r.host->DropLabel(2, 0, "actor gone");
+    snap = r.host->Labels();
+    CHECK(snap.labels.size() == 1);
+    REQUIRE(snap.gone.size() == 1);
+    CHECK(snap.gone[0].why == "actor gone");
+    CHECK(b->label_set(b, 0, "b0", 0, 0, 0, 0) == 1);
+    r.host->DropLabels("scene change");
+    snap = r.host->Labels();
+    CHECK(snap.labels.empty());
+    CHECK(snap.gone.size() == 2);
+    // Stop: none left, none kept after
+    CHECK(a->label_set(a, 0, "a0", 0, 0, 0, 0) == 1);
+    r.host->Stop();
+    CHECK(r.host->Labels().empty());
+    CHECK(a->label_set(a, 0, "a0", 0, 0, 0, 0) == 0);
 }

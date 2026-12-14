@@ -208,13 +208,13 @@ native_on_once() {
 # start-oot-coop.sh goes when MANIFEST.txt no longer has it. Runs on every start (start.sh: update.sh --tidy) and after
 # every update or going back. OOT_COOP_SHORTCUT_DIRS (':'-separated) and OOT_COOP_STEAM_DIR replace the places (tests);
 # with OOT_COOP_SHORTCUT_DIRS alone no Steam list is touched.
-# A menu or desktop entry that starts revert.sh or a Character Select file of this kit where it was before the layout
+# A menu or desktop entry that starts revert.sh, a Character Select file or another Tools file of this kit where it was before the layout
 # changed now starts it where it is (Tools/ in a clean kit, the top in an old one); update.ps1's "moved, same name" rule.
 tidy_tools_links() {
     local dirs=() d f c n name a b
     if [[ -n ${OOT_COOP_SHORTCUT_DIRS-} ]]; then IFS=: read -r -a dirs <<<"$OOT_COOP_SHORTCUT_DIRS"
     else dirs=("${XDG_DATA_HOME:-$HOME/.local/share}/applications" "$(xdg-user-dir DESKTOP 2>/dev/null || echo "$HOME/Desktop")"); fi
-    for name in revert.sh uninstall-character-select.sh reinstall-character-select.sh; do
+    for name in revert.sh uninstall-character-select.sh reinstall-character-select.sh uninstall-squadala.sh choose-game-file.sh; do
         if [[ -f $TOP/$KIT_TOOLS_NAME/$name && ! -f $TOP/$name ]]; then a=$TOP/$name b=$TOP/$KIT_TOOLS_NAME/$name
         elif [[ -f $TOP/$name && ! -f $TOP/$KIT_TOOLS_NAME/$name ]]; then a=$TOP/$KIT_TOOLS_NAME/$name b=$TOP/$name
         else continue; fi
@@ -529,7 +529,7 @@ fi
 for rel in "${NEW_PFX}MANIFEST.txt" "${NEW_PFX}VERSION.txt"; do
     [[ -f $new/$rel ]] && { put "$rel" "$new/$rel" || restore; }
 done
-chmod +x "$TOP"/start-*.sh "$TOP"/collect-logs.sh "$TOP/$KIT_TOOLS_NAME"/*.sh "$TOP"/*-character-select.sh "$TOP/revert.sh" "$NEWH"/scripts/*.sh 2>/dev/null || true
+chmod +x "$TOP"/start-*.sh "$TOP"/collect-logs.sh "$TOP/$KIT_TOOLS_NAME"/*.sh "$TOP"/*-character-select.sh "$TOP/revert.sh" "$TOP/uninstall-squadala.sh" "$TOP/choose-game-file.sh" "$NEWH"/scripts/*.sh 2>/dev/null || true
 rm -f "$MARKERF"
 # previous/<version>/, the last $KEEP_PREV of them.
 if [[ -n $part && -d $part ]]; then

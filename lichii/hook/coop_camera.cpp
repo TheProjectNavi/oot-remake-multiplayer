@@ -10,13 +10,14 @@ namespace {
 
 std::atomic<bool> g_wanted{false};       // the hook: name tags while Ocarina runs with co-op on
 std::atomic<bool> g_tool_wanted{false};  // the play-test bridge's `move` (coop_playtest.cpp)
+std::atomic<bool> g_label_wanted{false}; // the mods' labels (hookshot coop_mod_labels.h), solo too
 std::mutex g_mutex;
 std::optional<Frame> g_pending;  // the frame the renderer is drawing
 std::optional<Frame> g_latest;   // the last finished one
 
 // Forgets the camera once neither side wants it, so a stale one is never steered or drawn by.
-void Turned(std::atomic<bool>& mine, const std::atomic<bool>& other, bool wanted) {
-    if (mine.exchange(wanted) && !wanted && !other.load()) {
+void Turned(std::atomic<bool>& mine, bool wanted) {
+    if (mine.exchange(wanted) && !wanted && !g_wanted.load() && !g_tool_wanted.load() && !g_label_wanted.load()) {
         std::lock_guard lock(g_mutex);
         g_pending.reset();
         g_latest.reset();
@@ -26,15 +27,20 @@ void Turned(std::atomic<bool>& mine, const std::atomic<bool>& other, bool wanted
 } // namespace
 
 void SetWanted(bool wanted) {
-    Turned(g_wanted, g_tool_wanted, wanted);
+    Turned(g_wanted, wanted);
 }
 
 void SetToolWanted(bool wanted) {
-    Turned(g_tool_wanted, g_wanted, wanted);
+    Turned(g_tool_wanted, wanted);
+}
+
+void SetLabelWanted(bool wanted) {
+    Turned(g_label_wanted, wanted);
 }
 
 bool Wanted() {
-    return g_wanted.load(std::memory_order_relaxed) || g_tool_wanted.load(std::memory_order_relaxed);
+    return g_wanted.load(std::memory_order_relaxed) || g_tool_wanted.load(std::memory_order_relaxed) ||
+           g_label_wanted.load(std::memory_order_relaxed);
 }
 
 bool Better(std::uint64_t frame, float width, float height) {

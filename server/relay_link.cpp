@@ -383,6 +383,7 @@ void RelayLink::close_flow(std::uint16_t flow, bool tell_relay) {
   if (it == flows_.end()) return;
   enet_socket_destroy(it->second.socket);
   flows_.erase(it);
+  if (flows_.size() < config_.max_flows) said_full_ = false;
   if (tell_relay) {
     Message m;
     m.kind = Kind::kLinkClose;
@@ -445,7 +446,16 @@ void RelayLink::handle(const Message& m, std::uint64_t now) {
       last_heard_ms_ = now;
       auto it = flows_.find(m.flow);
       if (it == flows_.end()) {
-        if (flows_.size() >= config_.max_flows) return;
+        if (flows_.size() >= config_.max_flows) {
+          // fix-net-silent-drops-0143: the guest only times out (the relay has no word for it after its lookup's
+          // kOk); the host hears it once each time the link fills.
+          ++flows_refused_;
+          if (!std::exchange(said_full_, true)) {
+            say("the relay link is full: " + std::to_string(flows_.size()) +
+                " guests; a new guest's datagrams are not taken (it times out joining)");
+          }
+          return;
+        }
         Flow flow;
         flow.socket = enet_socket_create(ENET_SOCKET_TYPE_DATAGRAM);
         if (flow.socket == ENET_SOCKET_NULL) return;

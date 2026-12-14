@@ -190,6 +190,17 @@ public:
     std::size_t Adopted() const { return adopted_; }  // own rolls kept as another's
     std::optional<coop::protocol::ObjectId> IdOf(std::uint64_t address) const;
     std::vector<std::string> TakeNotes() { return std::exchange(notes_, {}); }
+    // design-shared-pickups-0143 P2: the drops our own Link picked up, by the name of the drop actor and the last time
+    // it was seen lying (CoopPickupShare's confirm). Only the fresh takes, when their DROP_TAKE is told (after
+    // kTakeHoldUs; an unload calls them off first): a made drop gone beside our Link (reason picked_up), a placed drop
+    // our Link stood on. Never the re-tell of placed takes for a player who came into the scene (an old pickup), never
+    // a blink-out (reason gone), never another game's take.
+    struct Picked {
+        std::string name;
+        std::uint64_t seen_us = 0;
+        bool operator==(const Picked&) const = default;
+    };
+    std::vector<Picked> TakePicked() { return std::exchange(picked_, {}); }
 
 private:
     enum class State : std::uint8_t {
@@ -215,6 +226,7 @@ private:
         std::uint64_t key = 0;      // the director's, once a create was asked
         bool made = false;          // the director reported it
         unsigned missed = 0;
+        std::uint64_t seen_us = 0;  // the last walk our actor of it was on the list
         std::uint64_t done_us = 0;  // when it stopped being live
     };
 
@@ -243,6 +255,7 @@ private:
         std::string name;
         Vec3 position{};
         unsigned missed = 0;
+        std::uint64_t seen_us = 0;  // the last walk it was on the list
     };
     std::map<std::uint64_t, PlacedDrop> placed_;               // hash: our actor of it
     std::set<std::uint64_t> placed_taken_;                     // hashes taken in this scene
@@ -264,6 +277,7 @@ private:
     struct HeldTake {
         coop::protocol::DropTake take;
         std::uint64_t since_us = 0;
+        Picked picked;  // (name empty: not a pickup of ours)
     };
     std::vector<HeldTake> held_;
     std::uint64_t last_now_ = 0;  // `now` never goes back inside Tick
@@ -323,6 +337,7 @@ private:
     std::size_t kept_own_ = 0;
     std::size_t adopted_ = 0;
     std::vector<std::string> notes_;
+    std::vector<Picked> picked_;  // TakePicked
 
     mutable std::mutex inbox_mutex_;
     std::vector<coop::protocol::Message> inbox_;
@@ -361,5 +376,7 @@ void Frame(Core::System& system, coop::host::Session* session,
            const std::optional<std::string>& scene, std::uint64_t server_now_us);
 // Network thread, from the session's on_event.
 void OnEvent(const coop::net::Event& event);
+// Present thread, after Frame: our own Link's pickups since the last call (Sync::TakePicked; design-shared-pickups-0143).
+std::vector<Sync::Picked> TakePicked();
 
 } // namespace CoopDrops

@@ -147,6 +147,10 @@ struct Seen {
     // Boss turns (0.11.8): an enemy's attack as its own game says (CoopBossNative::AttackFlagsAt: its BSA's current
     // action verb attribute Attack). nullopt: not read (no BSA, not an enemy).
     std::optional<bool> attacking;
+    // fix-boss-stall-waits-0143: its current action verbs' own Attack or Interrupt attribute this frame (addr::IsAttack),
+    // no reaction memory
+    // (CoopBossNative::Boss::own_attack, the stall check). nullopt: not read.
+    std::optional<bool> own_attack;
     // design-boss-part-targets 6a: one of ours whose game has a joined order out to its parts (CoopBrainState
     // Table::PartsJoin: Bongo Bongo's clap); object_state::parts_join in its samples.
     bool parts_join = false;
@@ -894,6 +898,9 @@ struct LifeRouted {
                               // given tied to the replay (LifeTable::Give's tied_to), dropped if the replay lands
 };
 LifeRouted RouteLife(const LifeAsk& a);
+// fix-false-lost-lines-0143 (row 990): a change no game step took is lost only when our life (read) differs from
+// the one to reach: equal (an actor already dead here, 0 and 0) there was nothing to take. Unread (-1): lost.
+inline bool LifeChangeLost(const LifeAsk& a) { return a.old < 0 || a.old != a.life; }
 
 // enemy-late-kill (lane NEXT5b): what becomes of a life change given to the game's Life step (patch 0007) that no
 // step took in its wait (CoopObjects' kGivenWaitUs). A Deku Baba runs neither its damage step nor its Life step
@@ -991,6 +998,11 @@ public:
     static constexpr std::uint64_t kPresentEveryUs = 2'000'000;
     static constexpr std::uint64_t kSampleEveryUs = 50'000;     // 20 a second
     static constexpr std::uint64_t kStillEveryUs = 1'000'000;
+    // design-boss-zero-life-lasting-0142: a boss (or boss part) copy takes its owner's life 0 as the owner's death only
+    // once the owner's samples said 0 for this long by their own stamps (a phase change or a refill reads 0 a moment).
+    // Two 0 samples further apart than kZeroGapUs (a pause, a lost run) restart the wait at the newer one.
+    static constexpr std::uint64_t kZeroLastUs = 500'000;
+    static constexpr std::uint64_t kZeroGapUs = kStillEveryUs + 250'000;
     static constexpr std::uint64_t kDamageSumUs = 100'000;
     // No healing back after our hit: the DAMAGE leaves 100 ms later, the
     // owner's game may take 400 ms over it, then its sample comes back.
@@ -1517,6 +1529,13 @@ public:
     // kHitHoldUs: the DAMAGE is sent again for the life the owner shows, at
     // most this many times, and the copy is not healed back.
     static constexpr int kResendMax = 2;
+    // fix-lost-kill-split-0143: after the resends our copy's death goes to the server for everyone (a kill claim,
+    // Session kill_claim_us). Still shown alive by its owner this long after it: a split, counted (SplitKills).
+    static constexpr std::uint64_t kClaimWaitUs = 2'000'000;
+    // fix-lost-kill-split-0143: a DAMAGE for an enemy of ours not on our walk (it unloaded, our Link left the room
+    // at the hit) is kept this long and applied if it comes back while still ours; at most kLateDamageMax kept.
+    static constexpr std::uint64_t kLateDamageKeepUs = 2'000'000;
+    static constexpr std::size_t kLateDamageMax = 32;
     // A copy whose owner said it died (OBJECT_REMOVE, reason dead) and that
     // is still on our walk this long after is deleted with the game's delete
     // request (its own death, if the life we wrote started one, is done).
@@ -1580,7 +1599,7 @@ public:
     // scene change (docs/items.md, "Chests").
     void Take(std::uint64_t hash);
     // Present thread (Tick): a Gold Skulltula placement whose token is taken
-    // (from Take, also for its key + 2). Its copies go and none is made again;
+    // (from Take, also for its twin key). Its copies go and none is made again;
     // our own one leaving is its death for everyone (skulltula-0118).
     void GoldTaken(std::uint64_t placement);
     bool IsGoldTaken(std::uint64_t placement) const { return gold_taken_.contains(placement); }
@@ -1688,6 +1707,9 @@ public:
     // The player who owns the object at `address` (0: the server, none: not
     // known). For coop_enemy_shots.
     std::optional<std::uint8_t> OwnerOf(std::uint64_t address) const;
+    // design-battle-stance-per-player-0142 P0: whether the object at `address` is flagged targeting us by the chase /
+    // wake rule at `now_us` (server time, as the walk's flags: OBJECT_PRESENT bit 2). One map find. Read only.
+    bool TargetingUs(std::uint64_t address, std::uint64_t now_us) const;
     // Its ownership's epoch (0: not known): another one is another ownership, also of the same player.
     std::uint16_t EpochOf(std::uint64_t address) const;
     // Row 178: boss copies' places not taken so far because the owner's was kBossFallBelowStartM below (Poses).
@@ -1732,8 +1754,13 @@ public:
     // boss-body-life: such kills that came while the owner's part still lived here (its Life step held the copy at
     // 1): not given then; the owner's death replays the killing hit again.
     std::size_t PartKillsHeld() const { return part_kills_held_; }
-    // Copies dead here whose owner still showed life after every resend (a lost kill: the games stay split).
+    // Copies dead here whose owner still showed life after every resend and kClaimWaitUs after the kill claim
+    // (the server refused it: the games stay split).
     std::size_t SplitKills() const { return split_kills_; }
+    // design-copy-most-life-0142 P0: boss copies whose most differed from their owner's for kMostHoldUs (once per
+    // difference), and those of them that read level again; both since the start (the 30 s count line says each window).
+    std::size_t MostDiffers() const { return most_differs_; }
+    std::size_t MostLevelAgain() const { return most_level_again_; }
     std::size_t HurtsLate() const { return hurt_late_; }
 
 private:
@@ -1867,6 +1894,8 @@ private:
         // reads its life at 0 before this time (its game took it); a lost kill leaves it alive.
         std::uint64_t kill_given_until = 0;
         bool split_said = false;  // "dead here, owner alive after the resends" noted once
+        // fix-lost-kill-split-0143: when our kill claim went (an OBJECT_REMOVE dead after the resends); 0: none.
+        std::uint64_t claim_at = 0;
         // With life events (SetLifeEvents). step_new: the game's hits
         // since the last Tick; step_wait: hits whose fall is not seen yet;
         // loose: a fall no hit explained yet; step_given: what we put
@@ -1939,7 +1968,12 @@ private:
         // review-dc-0118: the player whose game said it died (its owner then; the remove's sender if no owner was
         // named to us). The dead ObjectRemove forgets the owner, and a room event's kept last kill still needs it.
         std::uint8_t death_owner = 0;
-        bool owner_life_zero = false;  // its owner's samples said life 0 (OwnerSaysDead)
+        bool owner_life_zero = false;  // its owner's samples said life 0 (OwnerSaysDead); a boss's: for kZeroLastUs
+        // design-boss-zero-life-lasting-0142: a boss copy's wait for a lasting 0: the stamp of the first 0 sample of
+        // this run and of the newest one (0: no 0 sample since the owner's life was last above 0).
+        std::uint64_t owner_zero_since_us = 0;
+        std::uint64_t owner_zero_last_us = 0;
+        bool owner_zero_waiting = false;
         std::int32_t boss_stand_in_life = 0;   // a boss copy: the owner's life its stand-in hit was replayed for (once each)
         std::optional<std::int32_t> owner_life;  // its owner's last life, from the owner's samples (KeepBossLives)
         bool owner_life_rose = false;  // a boss copy: its owner's life went back up (a refill) and ours has not followed yet
@@ -1947,7 +1981,15 @@ private:
         // dropped when the raise is asked; the copy is behind until its game took it). Only a rise of the owner's
         // life marks a copy behind: one below it by our own hit not yet in the owner's samples is not.
         bool refill_behind = false;
+        // design-copy-most-life-0142 P0 (count only): a boss copy's owner's most life, from its samples (component
+        // 16 max), and since when it differs from the copy's own most (0: level); most_noted: said once for it.
+        std::optional<std::int32_t> owner_max;
+        std::uint64_t most_differs_since = 0;
+        bool most_noted = false;
         bool death_given = false;      // a dying copy boss's remaining life went to its own Life step (once)
+        // fix-jabu-jellyfish-unstick-crash-0143: a boss part's death decided here (its life given to its own Life step, or
+        // its owner's dead remove written) while it still reads alive: its boss is held from then (BossesWithPartsDying).
+        std::uint64_t death_due_at = 0;
         // row 342 P3 / design-form-unlock-counts 2b: the players a KILL_CREDIT was sent to for its death. CreditKill
         // (the last hitter) puts in the first and only killer; the shared-kill fan-out (Flush) every other player in
         // the scene, each once (review x1: the killer's credit never blocks the fan-out).
@@ -2364,7 +2406,22 @@ private:
     std::size_t boss_hits_stepped_ = 0;  // of those, another player's hits on our boss given to its Life step
     std::size_t part_kills_stepped_ = 0;  // of those, another game's kills of a boss part copy (rows 257/258)
     std::size_t part_kills_held_ = 0;     // boss-body-life: rows 257/258 kills waiting for the owner's death
-    std::size_t split_kills_ = 0;  // copies dead here, owner alive after the resends
+    std::size_t split_kills_ = 0;  // copies dead here, owner alive after the resends and the kill claim
+    struct LateDamage {
+        coop::protocol::Damage damage;
+        std::uint64_t at = 0;
+    };
+    std::vector<LateDamage> late_damage_;  // kLateDamageKeepUs
+    // design-copy-most-life-0142 P0: the count (totals, and the window the 30 s count line said last).
+    static constexpr std::uint64_t kMostHoldUs = 2'000'000;
+    static constexpr std::uint64_t kMostCountUs = 30'000'000;
+    std::size_t most_differs_ = 0;
+    std::size_t most_level_again_ = 0;
+    std::size_t most_differs_said_ = 0;
+    std::size_t most_level_said_ = 0;
+    std::uint64_t most_count_at_ = 0;
+    void NoteMost(Object& o, std::int32_t owner_max, std::uint64_t now_us);
+    void CountMost(std::uint64_t now_us);
     BlastNear blast_near_;
     BlastNear shot_hit_near_;
     std::size_t blast_drops_ = 0;

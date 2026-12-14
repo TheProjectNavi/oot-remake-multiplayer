@@ -12,6 +12,7 @@
 #include <random>
 #include <set>
 
+#include "coop/host/game_items.hpp"
 #include "coop/protocol/traffic_crypto.hpp"
 
 namespace CoopGoldMode {
@@ -101,7 +102,7 @@ void OnHostSettings(const std::vector<proto::ModSetting>& settings) {
         g_told.store(true);
     }
     for (const proto::ModSetting& s : settings) {
-        if (s.mod_id == kModId && s.key == kRaceKey && IsRaceId(s.value)) {
+        if (s.mod_id == kModId && (s.key == kRaceKey || s.key == kGameKey) && IsRaceId(s.value)) {
             std::lock_guard lock(g_race_mutex);
             g_race = s.value;
         }
@@ -250,9 +251,25 @@ bool RaceSendDue() {
     return g_host_own && !g_race.empty() && g_race != g_race_sent;
 }
 
+bool GameIdSendDue() {
+    std::lock_guard lock(g_race_mutex);
+    return g_host_own && !g_race.empty() && g_race != g_race_sent;
+}
+
+bool HostsOwn() {
+    std::lock_guard lock(g_race_mutex);
+    return g_host_own;
+}
+
 std::string RaceId() {
     std::lock_guard lock(g_race_mutex);
     return g_race;
+}
+
+std::optional<proto::ModSetting> GameSetting() {
+    std::string id = RaceId();
+    if (id.empty()) return std::nullopt;
+    return proto::ModSetting{std::string(kModId), std::string(kGameKey), std::move(id)};
 }
 
 std::optional<proto::ModSetting> RaceSetting() {
@@ -382,7 +399,7 @@ GoldKept KeepRaceIn(std::vector<std::uint8_t>& host, const Race* race,
     std::set<std::uint64_t> gold;
     for (const std::uint64_t k : skulltula_keys) {
         gold.insert(k);
-        gold.insert(k + 2);
+        gold.insert(coop::host::gold_skulltula_twin(k));
     }
     const auto h = ReadSave(host, count_hash, get_hash, flag_hashes, out.why);
     if (!h) {
@@ -630,7 +647,7 @@ std::optional<Race> ReadRace(coop::host::FlagStore& game, std::span<const std::u
     race.count = static_cast<std::int32_t>(count->value);
     if (const auto get = game.read(proto::FlagKey(get_hash, std::uint16_t{0}))) race.get = get->value != 0;
     for (const std::uint64_t k : skulltula_keys) {
-        for (const std::uint64_t key : {k, k + 2}) {
+        for (const std::uint64_t key : {k, coop::host::gold_skulltula_twin(k)}) {
             const auto now = game.read(proto::FlagKey::key64_flag(key));
             if (now && now->value != 0) race.keys.insert(key);
         }

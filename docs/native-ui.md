@@ -20,6 +20,29 @@ Everything is on the game's banner, `SimpleInfo_00`: the frame `W_Bg_00` and the
 | What you type (T) | "you: hello_" (the end of what you type, a caret, "(not sent)" in red after a send that failed), changing as you type |
 | A held line (down but not out: "You are down  0:32", from `coop_dbno_draw`) | kept up while held, in the game's own colour; chat waits |
 
+### The chat log (0.14.3, design-chat-global-private-0143)
+
+Since 0.14.3 chat lines are not on the banner nor in the talk window but in the bottom left corner, on the pack's own
+screen `CoopChat_00` (`tools/puppet_pack/coop_chat.py`: the talk window's layout `MessageDialog_00` on a screen of
+the banner's class, its dialog hidden, with part copies of the game's own HUD line, the dialogue log's backing and
+scroll mark; `hookshot/src/coop_chat_log.*`, `coop_chatbox.*`).
+
+| Co-op | Where |
+|---|---|
+| A line to everyone (`CHAT`) | a row bottom left: the name (`Pa_CoopChatName_N`) in the speaker's colour, what was said right after it (`Pa_CoopChatText_N`) in the game's own; 5 rows, a line wraps to 3, 10 s then a 0.5 s fade |
+| A private line to you (`WHISPER`) | the talk window `CoopTalk_00`, the sender on the name plate, as all chat was in 0.14.2 |
+| What you type (T) | the open box: 8 rows over the backing, the scroll mark, the typing line `All: hello_` / `To Saria: hello_` |
+| H | the same 8 rows without a typing line, for 10 s; no key taken |
+| A room notice, the held line | the banner, as below |
+
+The name is placed by `CoopNativeUi::Width` (the game's font table): the drawn width the game keeps at +0x13c is
+filled a frame late and stays 0 on these panes (row 429). The rows hide (lines kept) during loads, the title, the
+game's menus, cutscenes and talk, game over, and while the game's place title or a tip shows in that corner: shown =
+its screen open (state != 0), its visible bit and the game's own draw test (+0x78 x own alpha, a stale +0x78 not
+counted), and a pane that shows for 6 s without a break stops counting until it hides once.
+`LICHII_COOP_CHAT_LOG=0`, or a pack with no `CoopChat_00`, keeps 0.14.2's path: every chat line in the talk window,
+the typed line there, H replays the last lines there.
+
 ### Why not the "message window" `MessageInGame_00`
 
 0.11.12's first version put chat lines and the typed line on `MessageInGame_00`. Proof-01112-c run 3 showed them as a
@@ -103,6 +126,8 @@ own layout (`W_Bg_00`, shown), no option, and the game shows its own short notic
 - `LICHII_COOP_NATIVE_UI=0`, or a game that gives no memory for the texts: the chat is drawn as before, as text only
   (no box behind the lines or the chat box, no red frame: a send that failed shows in red).
 - On the title and during loads the game may have no banner: lines wait (up to 20 s) for it.
+- `LICHII_COOP_CHAT_LOG=0` (ON when unset, 0.14.3) or no `CoopChat_00` in the pack: chat in the talk window as in
+  0.14.2 (the log line `coop: chat log: ... no CoopChat_00 found ...: chat as before`).
 
 ## Log lines
 

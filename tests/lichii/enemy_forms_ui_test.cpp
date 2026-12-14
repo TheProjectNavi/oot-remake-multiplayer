@@ -148,7 +148,7 @@ TEST_CASE("design-ootrr-buttons: as plain Link the D-pad is the game's and OOTRR
     CHECK((o.eat_mask & stick_l) != 0);
     o = s.Step(p, 5000 + Strip::kOpenMs, true, 4, false, 0);
     REQUIRE(o.open);
-    CHECK((o.eat_mask & kEatenWhileOpen) == kEatenWhileOpen);
+    CHECK((o.eat_mask & pad::EatenWhileOpen(pad::stick_l)) == pad::EatenWhileOpen(pad::stick_l));
     // The stick let go with D-pad Down held (the open strip had it): Down stays kept until let go, never a new press
     // for the game's boots toggle under the strip.
     p = Hold();
@@ -169,7 +169,7 @@ TEST_CASE("forms-strip-fix: no D-pad press reaches the game under the open strip
     s.Step(Hold(), 0, true, 4, false, 0);
     auto o = s.Step(Hold(), Strip::kOpenMs, true, 4, false, 0);
     REQUIRE(o.open);
-    CHECK((o.eat_mask & kEatenWhileOpen) == kEatenWhileOpen);
+    CHECK((o.eat_mask & pad::EatenWhileOpen(pad::stick_l)) == pad::EatenWhileOpen(pad::stick_l));
     // D-pad Right steps to the Stalchild; the stick let go with Right still held: the pick, and Right stays kept
     // from the game until it is let go (no new press for the game: Navi's talk).
     auto p = Hold();
@@ -397,7 +397,7 @@ TEST_CASE("R3: the right stick pressed in before the open makes the hold the gam
     Strip s;
     s.Step(Hold(), 0, true, 3, false, 0);
     auto p = Hold();
-    p.stick_r = true;
+    p.other = true;
     auto o = s.Step(p, 200, true, 3, false, 0);
     CHECK(StickToGame(o));
     o = s.Step(p, Strip::kOpenMs, true, 3, false, 0);
@@ -413,6 +413,56 @@ TEST_CASE("R3: the right stick pressed in before the open makes the hold the gam
     o = s.Step(p, 5000 + Strip::kOpenMs + 16, true, 3, false, 0);
     CHECK(o.open);
     CHECK_FALSE(StickToGame(o));
+}
+
+// design-form-buttons-0143: the same strip for either forms button; only the opener's bit is kept, the other stick's
+// press is never the strip's (R1).
+TEST_CASE("design-form-buttons-0143: either opener: tap nothing, hold opens, its own bit kept, the other stick's chord") {
+    for (const std::uint64_t bit : {pad::stick_l, pad::stick_r}) {
+        CAPTURE(bit);
+        const std::uint64_t other_bit = bit == pad::stick_l ? pad::stick_r : pad::stick_l;
+        StripPad h;
+        h.opener = true;
+        h.opener_bit = bit;
+        StripPad none;
+        none.opener_bit = bit;
+        Strip s;
+        auto o = s.Step(h, 0, true, 3, false, 0);
+        CHECK((o.eat_mask & bit) == bit);
+        CHECK((o.eat_mask & other_bit) == 0);
+        CHECK_FALSE(CoopEnemyFormsUi::StickToGame(true, o.eat_mask, bit));
+        o = s.Step(none, 100, true, 3, false, 0);  // (a tap: nothing)
+        CHECK_FALSE(o.pick);
+        CHECK(o.eat_mask == 0);
+        s.Step(h, 1000, true, 3, false, 0);
+        o = s.Step(h, 1000 + Strip::kOpenMs, true, 3, false, 0);
+        REQUIRE(o.open);
+        CHECK(o.eat_mask == pad::EatenWhileOpen(bit));
+        CHECK((o.eat_mask & other_bit) == 0);  // (the other press is the game's even while it is open)
+        // D-pad Right moves, the let go takes
+        StripPad r = h;
+        r.right = true;
+        CHECK(s.Step(r, 1000 + Strip::kOpenMs + 16, true, 3, false, 0).moved);
+        o = s.Step(none, 1000 + Strip::kOpenMs + 32, true, 3, false, 0);
+        CHECK(o.closed);
+        CHECK(o.pick == std::optional<std::size_t>{1});
+        // R1: the other stick in before the open: the hold is the game's, never an open
+        Strip c;
+        c.Step(h, 3000, true, 3, false, 0);
+        StripPad both = h;
+        both.other = true;
+        o = c.Step(both, 3100, true, 3, false, 0);
+        CHECK(CoopEnemyFormsUi::StickToGame(true, o.eat_mask, bit));
+        o = c.Step(h, 3000 + 2 * Strip::kOpenMs, true, 3, false, 0);
+        CHECK_FALSE(o.open);
+        CHECK(CoopEnemyFormsUi::StickToGame(true, o.eat_mask, bit));
+        // Not armed: the press as it comes, for either button
+        Strip u;
+        CHECK(CoopEnemyFormsUi::StickToGame(true, u.Step(h, 0, false, 3, false, 0).eat_mask, bit));
+    }
+    // (the default is the left stick: an old StripPad reads as before)
+    CHECK(StripPad{}.opener_bit == pad::stick_l);
+    CHECK(pad::EatenWhileOpen(pad::stick_l) == (pad::kEatenWhileOpenBase | pad::stick_l));
 }
 
 TEST_CASE("the strip shrinking while open keeps the cursor on a slot, a bad current slot is Link") {
@@ -977,7 +1027,7 @@ TEST_CASE("fix-owner8-swap-camera: not armed or the game's hold (R3): the right 
     CHECK_FALSE(s.Step(p, Strip::kOpenMs, false, 4, false, 0).keep_right);
     Strip r;
     auto q = Hold();
-    q.stick_r = true;   // (both sticks in: OOTRR's Spawn enemies chord, the hold is the game's)
+    q.other = true;     // (both sticks in: OOTRR's Spawn enemies chord, the hold is the game's)
     q.stick_rx = 0.9f;
     CHECK_FALSE(r.Step(q, 0, true, 4, false, 0).keep_right);
     CHECK_FALSE(r.Step(q, Strip::kOpenMs, true, 4, false, 0).keep_right);

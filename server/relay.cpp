@@ -133,6 +133,14 @@ LookupResult Relay::let_in(Endpoint from, std::optional<std::uint64_t> token, co
   }
   Session& s = sessions_.at(*token);
   const bool known = s.guests.find(from.host) != s.guests.end();
+  // fix-net-silent-drops-0143: a host with max_flows_per_session flows takes no new one (from_guest): the guest hears
+  // kFull now, not a time-out after kOk.
+  if (s.flows.size() >= config_.max_flows_per_session) {
+    ++stats_.lookups_full;
+    say("a guest from " + address_text(from.host) + " asked for " + what + ": that host has " +
+        std::to_string(s.flows.size()) + " guest flows already (the most it takes)");
+    return LookupResult::kFull;
+  }
   if (!known && s.guests.size() >= config_.max_guest_addresses) {
     ++stats_.lookups_full;
     say("a guest from " + address_text(from.host) + " asked for " + what + ": that host has " +
@@ -428,9 +436,15 @@ void Relay::from_guest(Endpoint from, std::span<const std::uint8_t> bytes, std::
     }
     s = &sessions_.at(let_in->second);
     if (s->flows.size() >= config_.max_flows_per_session) {
-      ++stats_.not_let_in;
+      // fix-net-silent-drops-0143: said once each time the host fills (was counted as "without a code").
+      ++stats_.flows_full;
+      if (!std::exchange(s->said_flows_full, true)) {
+        say("a guest from " + address_text(from.host) + " is not let in: its host has " +
+            std::to_string(s->flows.size()) + " guest flows already (the most it takes)");
+      }
       return;
     }
+    s->said_flows_full = false;
     do {
       flow = s->next_flow++;
     } while (flow == 0 || s->flows.count(flow) != 0);

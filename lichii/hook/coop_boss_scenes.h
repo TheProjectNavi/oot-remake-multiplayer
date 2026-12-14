@@ -169,6 +169,9 @@ public:
     static constexpr std::uint64_t kSkipForUs = 6'000'000;
     static constexpr std::uint64_t kMoveEveryUs = 3'000'000;
     static constexpr unsigned kMoveTries = 3;
+    // fix-boss-entry-giveup-0143: a move that worked (read in the room after it) starts the tries over, at most this
+    // many times a fight (a game that keeps putting us back out is no loop).
+    static constexpr unsigned kMoveRounds = 3;
     static constexpr std::int32_t kContainer = 4;  // one heart container: 4 quarter hearts
     // Another's death while our copy lives: how long the setting waits for our released copy to read dead before
     // the death flow alone. A fault guard, not the usual path: the released copy is given its whole life on the next
@@ -202,6 +205,9 @@ public:
     // intro starts a new fight). Present thread.
     bool IntroRan(std::uint8_t boss) const { return boss < fights_.size() && fights_[boss].intro_ran; }
     bool OutroRan(std::uint8_t boss) const { return boss < fights_.size() && fights_[boss].outro_ran; }
+    // design-unstuck-row-0143: the boss room of a fight in its intro or fight phase (ours or a partner's) whose room is
+    // in that scene, or null. Present thread.
+    const CoopBoss::Room* FightRoomIn(std::string_view scene) const;
 
 private:
     struct Fight {
@@ -214,6 +220,7 @@ private:
         std::uint64_t asked_at = 0;  // we asked our game for its event (0: not)
         bool chatted = false;
         unsigned moves = 0;
+        unsigned move_rounds = 0;  // fix-boss-entry-giveup-0143: times the tries started over (kMoveRounds)
         std::uint64_t moved_at = 0;
         bool claimed = false;      // we sent our heart claim (or our pickup was seen)
         std::int32_t base = 0;     // our maximum when the boss's death was heard or started (0: unread)

@@ -51,6 +51,8 @@ const std::vector<Command>& Commands();
 // The help of the main page's rows that open a page (Local co-op, Settings, Customize Link, Commands): the same words
 // on the - page's Settings and look rows (CoopPauseTab::MenuTabHelp), one source.
 inline constexpr const char* kLocalHelp = "Two players on this PC.";
+inline constexpr const char* kLocalLeaveHelp =
+    "Local co-op starts its own game: stop hosting or leave this game on the Your game page.";
 inline constexpr const char* kSettingsHelp = "Your name, Link's look, players, voice, the chat key, controls and the map.";
 inline constexpr const char* kCustomizeHelp = "A colour for each part of your gear. Left and Right try colours; A picks your own.";
 inline constexpr const char* kCommandsHelp = "The chat's commands, and the key that opens the chat.";
@@ -88,8 +90,9 @@ std::string TitleGameName(const std::string& name, const std::string& host, std:
 constexpr int kDifficultyRows = 4;   // the Level row: Easy, Normal, Hard, Custom
 // The Find a game page (Hookshot's menu, F1) lists this many games a page, under a "Page  < 2/3 >" row that Left and
 // Right (or A) turn, round (row 264, coop_list_pages.h: every game list pages; none runs on under the menu's scroll).
-// The title's own Join list pages on its buttons instead (CoopTitleNative::LookFor).
-inline constexpr int kFindPerPage = 8;
+// The title's own Join list pages on its buttons instead (CoopTitleNative::LookFor). Five: with List options and the
+// Page row the page is the sheet's 7 rows (fix-menu-nits-pages-0141 M12; 8 made 10, the last 3 under the card).
+inline constexpr int kFindPerPage = 5;
 int DifficultyIndex(const coop::protocol::DifficultyChoice& choice);
 coop::protocol::DifficultyChoice DifficultyAt(const coop::protocol::DifficultyChoice& now, int index);
 // The session's difficulty as CoopDifficulty::Get says it (its State, field for field).
@@ -140,7 +143,8 @@ struct Request {
                       kSeedYes, kSeedNo, kSeedOk,
                       kOpenLobby,   // (G2b) Your game's Players row: the module shows the Lobby tab; text "let-in":
                                     // the "NAME asks to join" row, the Lobby's Let in page (Let in / Refuse)
-                      kResync };    // (G2b) a guest's Resync from host
+                      kResync,      // (G2b) a guest's Resync from host
+                      kUnstuck };   // design-unstuck-row-0143: Your game's Unstuck (the module sends "/unstuck")
     Kind kind = Kind::kHost;
     std::string text;
 };
@@ -163,6 +167,9 @@ struct Session {
     // kJoined: why Resync from host is held off now ("" it can be pressed: CoopSave::ResyncHeld). The page's state is
     // the join's; this is the save's own answer (row 620: a host migration, a reconnect, a fixed save folder, race mode).
     std::string resync_held;
+    // design-unstuck-row-0143: in a live session, why Unstuck is held off now ("" it can be pressed:
+    // CoopTeleport::UnstuckHeld, the hook's last plan).
+    std::string unstuck_held;
     // kJoined: the server's HOST message names this game (CoopLobby's seen.host == seen.self, never 0): a host migration
     // made it the session's host (fix-host-migration-page-0141). The server is another game's or a coop_server: no code,
     // password, port or player cap of its own (RoleOf: Role::kHostNow).
@@ -182,6 +189,7 @@ struct Session {
     bool gold_own = false;   // Gold Skulltulas not shared in this session (CoopGoldMode::InForce)
     bool race = false;       // race mode in this session (CoopRaceMode::InForce)
     bool floor_switches = true;   // shared floor switches in this session (CoopSwitchStandMode::InForce)
+    bool pickups_shared = false;  // the host's item pickup rule in this session (CoopPickupShare::Setting)
     bool pause_world = false;     // the world runs in menus in this session (CoopPauseWorldMode::InForce)
     coop::protocol::HvSettings hv;   // Heroes vs Villains in this session (CoopHvMode::InForce)
     coop::protocol::HvSide side = coop::protocol::HvSide::hero;   // this player's side (the server's SIDE_STATE)
@@ -195,6 +203,7 @@ struct Session {
     bool round_running = false;                                     // a Heroes vs Villains round runs
     bool dbno = true;
     int dbno_bleed_s = 45, dbno_revive_tenths = 50, dbno_revive_life = 12;
+    bool dbno_boss = true;   // design-dbno-boss-revive-grow-0142: revives take longer in boss fights (boss_grow != 0)
 
     bool operator==(const Session&) const = default;
 };
@@ -329,6 +338,11 @@ public:
     void SetSession(Session session);
     // This PC's games (the Local co-op page's rows follow them).
     void SetLocal(LocalGames local);
+    // This game's player (0 game 1, else 2..) and whether it can start the others, known while the menu stands on another page (the module counts the games
+    // only while the Local co-op page itself shows): the - menu's tree previews that page from its first one
+    // (Menu::Child), and its list takes the pad only on a row it can pick. Unknown there, an in-game page never opened
+    // before showed the by-hand steps, notes only, and could not be entered (0.14.1, a player's shot).
+    void SetLocalKnown(int player, bool offered);
     const LocalGames& local() const { return local_; }
     bool local_reshape() const { return local_reshape_; }   // row R2: Place's next press confirms local().confirm
     int local_count() const { return local_count_; }
@@ -464,7 +478,7 @@ private:
         kOpenCustomize, kNgPlus, kSaveSet,
         kOpenFind, kFindList, kFindSearch, kFindGame, kFindFilter, kFindSort, kFindRefresh, kFindPage,
         kShowPassword, kNewPassword, kLetIn, kRefuse, kListRoom, kAutoRejoin, kDamageTaken, kOriginal,
-        kApproveJoins, kGoldSkulltulas, kRace, kFloorSwitches, kPauseWorld, kPvp, kPartyWait, kDbno, kDbnoTime, kDbnoHold, kDbnoHearts,
+        kApproveJoins, kGoldSkulltulas, kRace, kFloorSwitches, kPickups, kPauseWorld, kPvp, kPartyWait, kDbno, kDbnoTime, kDbnoHold, kDbnoHearts, kDbnoBoss,
         kDifficulty, kDifficultyScale, kDifficultyLife, kDifficultyDamage, kDifficultyCount,
         kDifficultyBossLife, kDifficultyBossDamage, kDifficultyNow, kOpenCustomDifficulty,
         kCharAges, kCharChild, kCharAdult,
@@ -472,7 +486,7 @@ private:
         kSeedYes, kSeedNo, kSeedOk,
         kOpenYourGame, kOpenInvite, kOpenConnection, kOpenRules,
         kOpenSetYou, kOpenSetVoice, kOpenSetControls, kOpenSetMap, kOpenSetHosting, kOpenSetGame,
-        kYes, kNo, kPasteJoin, kOpenLobby, kResync,
+        kYes, kNo, kPasteJoin, kOpenLobby, kResync, kUnstuck,
         kOpenLetIn, kOpenWhoCanJoin, kOpenDownButNotOut, kOpenSharedItems, kOpenDifficulty,
         kOpenGameModes, kHvPage, kHvSide, kHvRoundGo, kHv, kHvPreset, kHvLook, kHvArea, kHvSwap, kHvHearts, kHvScore, kHvFanfare, kHvVillains, kHvLives, kHvRespawns, kHvBonus, kHvFriendlyFire, kHvRounds, kHvGoal,
         kHvRoundMin, kHvInfection, kHvEject, kHvLeave, kHvHop, kHvNear, kHvSeeHeroes, kHvShowNames,

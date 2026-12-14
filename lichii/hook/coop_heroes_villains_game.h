@@ -45,5 +45,8 @@ void Frame(coop::host::Session* session);
 std::vector<std::string> TakeLines();
 // Any thread: player `player` struck our form (the killer if it dies within 5 s).
 void NoteFormHit(std::uint8_t player) noexcept;
+// Any thread: the enemy our form holds hidden (0: none). NEXT2-13 row 6: the form's own swing hit it where it is
+// carried (on the form's place) and killed it, which ended the possession; its Life step takes nothing while held.
+std::uint64_t HeldActor() noexcept;
 
 }  // namespace CoopHvGame

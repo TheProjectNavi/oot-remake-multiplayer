@@ -1,11 +1,13 @@
 // Tests for /teleport <player> (lichii/hook/coop_teleport.cpp).
 #include <doctest/doctest.h>
 
+#include <optional>
 #include <ostream>
 #include <string>
 #include <vector>
 
 #include "coop/protocol/codec.hpp"
+#include "coop_boss.h"
 #include "coop_teleport.h"
 
 namespace proto = coop::protocol;
@@ -1261,4 +1263,294 @@ TEST_CASE("teleport: a move's result goes only to the one who asked it") {
     r.Done(true);
     r.Ask(Asker::dbno);
     CHECK_FALSE(r.Take(Asker::dbno).has_value());
+}
+
+
+// ---- design-unstuck-row-0143 phase 1: PlanUnstuck, UnstuckWant, FallLoop ----
+namespace {
+
+using CoopTeleport::FallLoop;
+using CoopTeleport::PlanUnstuck;
+using CoopTeleport::UnstuckIn;
+using CoopTeleport::UnstuckNo;
+using CoopTeleport::UnstuckPlan;
+using CoopTeleport::UnstuckWant;
+
+UnstuckIn Free(const char* scene, float x, float y, float z) {
+    UnstuckIn in;
+    in.local = At(scene, x, y, z);
+    in.now_us = 1000 * kS;
+    in.main_verb = 0;  // standing
+    return in;
+}
+
+std::optional<UnstuckNo> No(const UnstuckIn& in) {
+    const auto r = PlanUnstuck(in);
+    if (const auto* no = std::get_if<UnstuckNo>(&r)) return *no;
+    return std::nullopt;
+}
+
+UnstuckPlan Plan(const UnstuckIn& in) {
+    const auto r = PlanUnstuck(in);
+    REQUIRE(std::holds_alternative<UnstuckPlan>(r));
+    return std::get<UnstuckPlan>(r);
+}
+
+} // namespace
+
+TEST_CASE("unstuck: /unstuck is a command of its own, no argument needed") {
+    const auto c = CoopTeleport::Parse("/unstuck");
+    REQUIRE(c);
+    CHECK(c->kind == Command::Kind::unstuck);
+    const auto loud = CoopTeleport::Parse("  /UNSTUCK please ");
+    REQUIRE(loud);
+    CHECK(loud->kind == Command::Kind::unstuck);
+    CHECK_FALSE(CoopTeleport::Parse("/unstuckx"));
+    CHECK(CoopTeleport::Parse("/teleport")->kind == Command::Kind::list);  // /teleport unchanged
+}
+
+TEST_CASE("unstuck: each refusal alone (cases 1 to 7)") {
+    const UnstuckIn ok = Free("IceCavern", 0, 100, 0);
+    CHECK_FALSE(No(ok));
+    {
+        UnstuckIn in = ok;
+        in.local.scene.reset();
+        CHECK(No(in) == UnstuckNo::loading);
+        in = ok;
+        in.local.position.reset();
+        CHECK(No(in) == UnstuckNo::loading);
+        in = ok;
+        in.local.loading_banc = true;
+        CHECK(No(in) == UnstuckNo::loading);
+        in = ok;
+        in.local.reserved_banc = "SpiritTemple";  // a load reserved, not begun (row 329)
+        CHECK(No(in) == UnstuckNo::loading);
+    }
+    UnstuckIn in = ok;
+    in.local.event = true;
+    CHECK(No(in) == UnstuckNo::event);
+    in = ok;
+    in.hv_round = true;
+    CHECK(No(in) == UnstuckNo::round);
+    in = ok;
+    in.hv_spirit = true;
+    CHECK(No(in) == UnstuckNo::round);
+    for (const std::int32_t verb : {234, 141, 85}) {
+        in = ok;
+        in.main_verb = verb;
+        CHECK(No(in) == UnstuckNo::down);
+    }
+    in = ok;
+    in.down_view = true;
+    CHECK(No(in) == UnstuckNo::down);
+    in = ok;
+    in.carried = true;
+    CHECK(No(in) == UnstuckNo::carried);
+    in = ok;
+    in.carrying = true;
+    CHECK(No(in) == UnstuckNo::carrying);
+    for (const std::int32_t verb : {33, 84, 18, 24, 70, 35, 114, 156, 159}) {  // Fall, Swim, dive, Ride, Climb, Slide ...
+        in = ok;
+        in.main_verb = verb;
+        CHECK(No(in) == UnstuckNo::not_ground);
+    }
+    in = ok;
+    in.main_verb.reset();  // an unread verb counts as ground (as the boss pull)
+    CHECK_FALSE(No(in));
+    CHECK(CoopTeleport::UnstuckLine(UnstuckNo::not_ground, ok) == "unstuck: stand on the ground first");
+    CHECK(CoopTeleport::UnstuckLine(UnstuckNo::event, ok) == "unstuck: not during a cutscene or a talk");
+}
+
+TEST_CASE("unstuck: the first case that applies wins") {
+    UnstuckIn in = Free("IceCavern", 0, 100, 0);
+    in.local.loading_banc = true;
+    in.local.event = true;
+    CHECK(No(in) == UnstuckNo::loading);
+    in.local.loading_banc = false;
+    in.hv_round = true;
+    CHECK(No(in) == UnstuckNo::event);
+    in.local.event = false;
+    in.main_verb = 234;
+    CHECK(No(in) == UnstuckNo::round);
+    in.hv_round = false;
+    in.carried = true;
+    CHECK(No(in) == UnstuckNo::down);
+    in.main_verb = 33;
+    in.last_move_us = in.now_us - kS;
+    CHECK(No(in) == UnstuckNo::carried);
+    in.carried = false;
+    CHECK(No(in) == UnstuckNo::cooldown);  // before "stand on the ground first"
+    in.last_move_us = 0;
+    CHECK(No(in) == UnstuckNo::not_ground);
+}
+
+TEST_CASE("unstuck: PvP: refused 15 s after a PvP hit, on the server's clock") {
+    UnstuckIn in = Free("IceCavern", 0, 100, 0);
+    in.pvp_on = true;
+    in.pvp_hurt_server_us = 100 * kS;
+    in.server_now_us = 100 * kS + 14'900'000;
+    in.now_us = 5 * kS;  // the local clock plays no part (review fix 4)
+    CHECK(No(in) == UnstuckNo::pvp_hit);
+    in.server_now_us = 115 * kS;
+    CHECK_FALSE(No(in));
+    in.server_now_us = 100 * kS + kS;
+    in.pvp_on = false;  // no PvP switch: a hit never holds it
+    CHECK_FALSE(No(in));
+    in.pvp_on = true;
+    in.server_now_us = 0;  // clock not known: not refused
+    CHECK_FALSE(No(in));
+    in.server_now_us = 101 * kS;
+    in.pvp_hurt_server_us = 0;  // never hurt
+    CHECK_FALSE(No(in));
+}
+
+TEST_CASE("unstuck: cooldown: refused at 29.9 s after a move, free at 30 s") {
+    UnstuckIn in = Free("IceCavern", 0, 100, 0);
+    in.last_move_us = 500 * kS;
+    in.now_us = in.last_move_us + 29'900'000;
+    CHECK(No(in) == UnstuckNo::cooldown);
+    CHECK(CoopTeleport::UnstuckLine(UnstuckNo::cooldown, in) == "unstuck: wait 1 s");
+    in.now_us = in.last_move_us + kS;
+    CHECK(CoopTeleport::UnstuckLine(UnstuckNo::cooldown, in) == "unstuck: wait 29 s");
+    in.now_us = in.last_move_us + CoopTeleport::kUnstuckCooldownUs;
+    CHECK_FALSE(No(in));
+    // A refusal never starts it: PlanUnstuck reads the last move only; the hook sets it after a move it asked
+    in.last_move_us = 0;
+    in.local.event = true;
+    CHECK(No(in) == UnstuckNo::event);
+    in.local.event = false;
+    CHECK_FALSE(No(in));
+}
+
+TEST_CASE("unstuck: 8a: a fight here and our game made its boss: our own arrival spot of the room") {
+    for (const auto& room : CoopBoss::Rooms()) {
+        INFO(room.scene);
+        UnstuckIn in = Free(std::string(room.scene).c_str(), room.arrive.x + 3, room.arrive.y, room.arrive.z);
+        in.fight_room = &room;
+        in.boss_made = true;
+        in.local.fighting = true;
+        for (const std::uint8_t self : {1, 5, 9}) {
+            in.self = self;
+            const UnstuckPlan p = Plan(in);
+            const CoopBoss::Vec want = CoopBoss::ArrivalFor(room, self);
+            CHECK(p.kind == UnstuckPlan::Kind::fight_arrival);
+            CHECK(p.place.x == want.x);
+            CHECK(p.place.y == want.y);
+            CHECK(p.place.z == want.z);
+            CHECK(CoopTeleport::UnstuckDoneLine(p) == "unstuck: at your spot in the boss room");
+        }
+        // A fight room of another scene is no fight here
+        UnstuckIn other = Free("IceCavern", 0, 100, 0);
+        other.fight_room = &room;
+        other.boss_made = true;
+        if (room.scene != "IceCavern") CHECK(Plan(other).kind == UnstuckPlan::Kind::entrance);
+    }
+}
+
+TEST_CASE("unstuck: 8b: our game has not made the boss: a start point outside the room, never its own start") {
+    int planned = 0;
+    for (const auto& room : CoopBoss::Rooms()) {
+        if (CoopBoss::AppearBodies(room).empty()) continue;  // (Gohma: placed, always made)
+        for (const std::optional<bool> made : {std::optional<bool>(false), std::optional<bool>()}) {
+            INFO(room.scene);
+            UnstuckIn in = Free(std::string(room.scene).c_str(), room.arrive.x, room.arrive.y, room.arrive.z);
+            in.fight_room = &room;
+            in.boss_made = made;
+            const auto r = PlanUnstuck(in);
+            if (const auto* no = std::get_if<UnstuckNo>(&r)) {
+                CHECK(*no == UnstuckNo::no_entrance);
+                continue;
+            }
+            const UnstuckPlan& p = std::get<UnstuckPlan>(r);
+            ++planned;
+            CHECK(p.kind == UnstuckPlan::Kind::entrance);
+            CHECK(p.walk_in);
+            CHECK(p.start != room.start);
+            CHECK_FALSE(CoopBoss::Inside(room, CoopBoss::Vec{p.place.x, p.place.y, p.place.z}));
+            CHECK(CoopTeleport::UnstuckDoneLine(p) ==
+                  "unstuck: at the entrance of this place: walk in through the boss door");
+        }
+    }
+    CHECK(planned > 0);
+}
+
+TEST_CASE("unstuck: 8c: our boss fight with no room of it here is refused") {
+    UnstuckIn in = Free("IceCavern", 0, 100, 0);
+    in.local.fighting = true;
+    CHECK(No(in) == UnstuckNo::boss_fight);
+    CHECK(CoopTeleport::UnstuckLine(UnstuckNo::boss_fight, in) == "unstuck: not during your boss fight");
+}
+
+TEST_CASE("unstuck: 8d: the entrance respawn's start point, Spirit Temple and Ice Cavern only their front door") {
+    // a scene of one kind: the same place as the entrance respawn
+    UnstuckIn in = Free("InsideTheDekuTree", 10, 0, 10);
+    const auto respawn = CoopTeleport::PlanEntranceRespawn(in.local);
+    REQUIRE(respawn);
+    REQUIRE(respawn->place);
+    const UnstuckPlan p = Plan(in);
+    CHECK(p.kind == UnstuckPlan::Kind::entrance);
+    CHECK_FALSE(p.walk_in);
+    CHECK(p.start == respawn->start);
+    CHECK(p.place.x == respawn->place->x);
+    CHECK(p.place.y == respawn->place->y);
+    CHECK(p.place.z == respawn->place->z);
+    CHECK(CoopTeleport::UnstuckDoneLine(p) == "unstuck: at the entrance of this place");
+    // review fix 2: standing at the hand / back-door exits, still the front door (never a forward skip)
+    CHECK(Plan(Free("SpiritTemple", -55.75f, 132.12f, 39.25f)).start == "SpiritTemple_Entrance");
+    CHECK(Plan(Free("SpiritTemple", 55.75f, 132.12f, 39.25f)).start == "SpiritTemple_Entrance");
+    CHECK(Plan(Free("IceCavern", -46.87f, 97.56f, 68.70f)).start == "IceCavern_FromZoraFountain");
+    // (the entrance respawn itself is unchanged: it still takes the nearest)
+    CHECK(CoopTeleport::PlanEntranceRespawn(At("IceCavern", -46.87f, 97.56f, 68.70f))->start ==
+          "IceCavern_FromZoraFountain_Backdoor");
+    CHECK(No(Free("NoSuchScene", 0, 0, 0)) == UnstuckNo::no_entrance);
+}
+
+TEST_CASE("unstuck: the press waits for the menu to close, at most 10 s, a form is left first") {
+    UnstuckWant w;
+    const std::optional<std::string> scene = "IceCavern";
+    CHECK(w.Tick(false, false, false, scene, 0) == UnstuckWant::Step::none);
+    w.Press(100 * kS, scene);
+    CHECK(w.Tick(true, false, false, scene, 101 * kS) == UnstuckWant::Step::wait);
+    CHECK(w.Tick(true, false, false, scene, 109 * kS + 900'000) == UnstuckWant::Step::wait);
+    CHECK(w.Tick(false, false, false, scene, 109 * kS + 950'000) == UnstuckWant::Step::go);
+    CHECK_FALSE(w.Pending());
+    CHECK(w.Tick(false, false, false, scene, 110 * kS) == UnstuckWant::Step::none);
+    // dropped at 10 s under a menu
+    w.Press(200 * kS, scene);
+    CHECK(w.Tick(true, false, false, scene, 205 * kS) == UnstuckWant::Step::wait);
+    CHECK(w.Tick(true, false, false, scene, 210 * kS) == UnstuckWant::Step::dropped_menu);
+    CHECK(w.Tick(false, false, false, scene, 211 * kS) == UnstuckWant::Step::none);
+    // formed: leave the form once, wait for it to end, then the plan
+    w.Press(300 * kS, scene);
+    CHECK(w.Tick(false, true, false, scene, 301 * kS) == UnstuckWant::Step::end_form);
+    CHECK(w.Tick(false, true, false, scene, 302 * kS) == UnstuckWant::Step::wait);
+    CHECK(w.Tick(false, false, false, scene, 303 * kS) == UnstuckWant::Step::go);
+    w.Press(400 * kS, scene);
+    CHECK(w.Tick(false, true, false, scene, 401 * kS) == UnstuckWant::Step::end_form);
+    CHECK(w.Tick(false, true, false, scene, 410 * kS) == UnstuckWant::Step::dropped_form);
+    // a scene change or a load drops it
+    w.Press(500 * kS, scene);
+    CHECK(w.Tick(true, false, false, std::string("SpiritTemple"), 501 * kS) == UnstuckWant::Step::dropped_scene);
+    w.Press(600 * kS, scene);
+    CHECK(w.Tick(true, false, true, scene, 601 * kS) == UnstuckWant::Step::dropped_scene);
+}
+
+TEST_CASE("unstuck: void falls: one count per PreAbyss edge, 30 s window, per scene (phase 1 logs only)") {
+    FallLoop f;
+    const std::optional<std::string> scene = "IceCavern";
+    CHECK_FALSE(f.Add(0, scene, 1 * kS));
+    CHECK(f.Add(156, scene, 2 * kS) == 1);
+    CHECK_FALSE(f.Add(156, scene, 2 * kS + 16'000));  // still the same fall
+    CHECK_FALSE(f.Add(std::nullopt, scene, 3 * kS));  // unread: no edge, the fall is kept
+    CHECK_FALSE(f.Add(156, scene, 3 * kS + 16'000));
+    CHECK_FALSE(f.Add(0, scene, 5 * kS));
+    CHECK(f.Add(156, scene, 6 * kS) == 2);
+    CHECK_FALSE(f.Due());
+    CHECK_FALSE(f.Add(0, scene, 7 * kS));
+    CHECK(f.Add(156, scene, 8 * kS) == 3);
+    CHECK(f.Due());
+    CHECK_FALSE(f.Add(0, scene, 33 * kS));  // the first two leave the window
+    CHECK(f.Add(156, scene, 37 * kS) == 2);
+    CHECK_FALSE(f.Add(0, std::string("SpiritTemple"), 38 * kS));  // another scene empties it
+    CHECK(f.Add(156, std::string("SpiritTemple"), 39 * kS) == 1);
 }

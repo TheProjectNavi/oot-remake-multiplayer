@@ -100,7 +100,7 @@ struct CommandLine {
   // --same-network-open: players from a private address join without the
   // join password (docs/protocol.md "Same network").
   bool same_network_open = false;
-  // --test-delay-ms / --test-jitter-ms: TEST ONLY (test_delay.hpp); main
+  // --test-delay-ms / --test-jitter-ms / --test-loss-pct / --test-rate-kbps: TEST ONLY (test_delay.hpp); main
   // refuses them unless the environment has OOT_COOP_TEST=1.
   TestDelay test_delay;
   bool help = false;

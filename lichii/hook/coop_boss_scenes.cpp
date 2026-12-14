@@ -17,17 +17,28 @@ namespace {
 // death event of its own (no Dm_ flow names one), so none is listed.
 // The settings a boss's logic asks (intro_asks/outro_asks) are from
 // RSDB/EventSetting and each boss pack's DungeonBossCommonParam (2026-11-14).
+// fix-boss-intro-unmade-0143: the appear setting of every event-appear boss (intro_asks), read from RSDB EventSetting
+// and its flow (2026-12-13): each is the room asker's setting that makes the boss (EventWaitForActorPresence with a
+// create request, or the boss's own appear flag) and then plays the room's Dm_*_BossIn by EventTransition. Our game's
+// own ask of it is the fight's start in our game (never skipped, Skip). Barinade's stays empty: Jabu-Jabu's boss
+// shutter asks Get_StoneOfWater_BossAppear at every pass (NomralEvent and ShutterEvent), and after the fight's start
+// (Get_StoneOfWater_IsAfter_Step13_01_Exp) that flow only opens the door: no intro, so the name cannot say one.
 constexpr std::array<Boss, kBossCount> kBosses{{
     {"Queen Gohma", "Dm_Deku_BossIn", "Dm_Deku_BossOut", 0, {"InsideTheDekuTree_BossAppear"},
      {"InsideTheDekuTree_BossDie", "InsideTheDekuTree_BossDie_DreamWorld"}},
-    {"King Dodongo", "Dm_DodongoCave_BossIn", "Dm_DodongoCave_BossOut", 1, {}, {"Get_StoneOfFire_DefeatBoss"}},
+    {"King Dodongo", "Dm_DodongoCave_BossIn", "Dm_DodongoCave_BossOut", 1, {"Get_StoneOfFire_AppearBoss"},
+     {"Get_StoneOfFire_DefeatBoss"}},
     {"Barinade", "Dm_InsideJabu_Jabu_BossIn", "Dm_InsideJabu_Jabu_BossOut", 2, {}, {"Get_StoneOfWater_DestroyBoss"}},
-    {"Phantom Ganon", "Dm_ForestTemple_BossIn", "Dm_ForestTemple_BossOut", 3, {},
+    {"Phantom Ganon", "Dm_ForestTemple_BossIn", "Dm_ForestTemple_BossOut", 3,
+     {"ForestTemple_SageOfForest_PhantomGanonAppearance"},
      {"ForestTemple_SageOfForest_PhantomGanonDefeat"}},
-    {"Volvagia", "Dm_FireTemple_BossIn", "Dm_FireTemple_BossOut", 4, {}, {"SageOfFire_DefeatBoss"}},
-    {"Morpha", "Dm_WaterTemple_BossIn", "Dm_WaterTemple_BossOut", 5, {}, {"Demo_SageOfWater_BossDefeat"}},
-    {"Bongo Bongo", "Dm_ShadowTemple_BossIn", "Dm_ShadowTemple_BossOut", 6, {}, {"ShadowTemple_BossWin"}},
-    {"Twinrova", "Dm_SpiritTemple_BossIn", "Dm_SpiritTemple_BossOut", 7, {}, {"SageOfSpirit_BossEnd"}},
+    {"Volvagia", "Dm_FireTemple_BossIn", "Dm_FireTemple_BossOut", 4, {"SageOfFire_BossAppear"}, {"SageOfFire_DefeatBoss"}},
+    {"Morpha", "Dm_WaterTemple_BossIn", "Dm_WaterTemple_BossOut", 5, {"Demo_SageOfWater_BossAppears"},
+     {"Demo_SageOfWater_BossDefeat"}},
+    {"Bongo Bongo", "Dm_ShadowTemple_BossIn", "Dm_ShadowTemple_BossOut", 6, {"ShadowTemple_BossAppear"},
+     {"ShadowTemple_BossWin"}},
+    {"Twinrova", "Dm_SpiritTemple_BossIn", "Dm_SpiritTemple_BossOut", 7, {"SageOfSpirit_BossStart"},
+     {"SageOfSpirit_BossEnd"}},
     {"Ganondorf", "Dm_InsideGanonCastle_BossIn", "Dm_InsideGanonCastle_BossOut", -1, {},
      {"InsideGanonCastle_Dungeon_BossDie_1"}},
     // (Ganon's first half asks InsideGanonCastle_Dungeon_Boss_GetMasterSword at 1% life: mid-fight, not its death)
@@ -158,6 +169,19 @@ bool Director::DeathBegunHere(std::uint8_t boss, const Local& local) const {
     return boss < fights_.size() && fights_[boss].phase >= Phase::outro && Here(boss, local);
 }
 
+const CoopBoss::Room* Director::FightRoomIn(std::string_view scene) const {
+    for (std::size_t i = 0; i < fights_.size(); ++i) {
+        if (fights_[i].phase != Phase::intro && fights_[i].phase != Phase::fight) {
+            continue;
+        }
+        const CoopBoss::Room* room = RoomOf(kBosses[i]);
+        if (room != nullptr && room->scene == scene) {
+            return room;
+        }
+    }
+    return nullptr;
+}
+
 bool Director::Here(std::uint8_t b, const Local& local) const {
     const Fight& f = fights_[b];
     return local.scene && local.position && InArea(kBosses[b], f.scene, f.starter_at, *local.scene, *local.position);
@@ -213,6 +237,24 @@ void Director::Join(std::uint8_t b, Kind kind, const Local& local, std::uint64_t
     }
     if (playing_ && playing_->boss == b && playing_->kind == kind) {
         return;  // our own game has it running already
+    }
+    // fix-boss-intro-unmade-0143: no intro asked in its room's dungeon while our game has not made the boss (an
+    // event-appear boss: CoopBoss::MayMoveIn, row 361). Only our own door's appear setting makes it, and the intro
+    // flow asked alone left our save with the intro played and no boss: Fire Temple room 26's logic deletes its appear
+    // asker once HavePlayedEvent.Dm_FireTemple_BossIn is set, and makes Volvagia only from her own appear flag. One
+    // chat line says to walk in; the door's event then makes the boss and plays its intro here as a late one (Ours).
+    // (Elsewhere, as in a boss rush stage, the intro is played as before.)
+    if (const CoopBoss::Room* room = RoomOf(boss);
+        kind == Kind::intro && room != nullptr && local.scene == room->scene &&
+        !CoopBoss::MayMoveIn(*room, local.boss_made)) {
+        if (!std::exchange(f.chatted, true)) {
+            out.chat.push_back({f.starter, "started the fight with " + std::string(boss.name) +
+                                               ": walk in through the boss door"});
+        }
+        out.log.push_back(std::string(boss.intro) +
+                          ": not played here: our game has not made the boss (only our own door's event makes it); "
+                          "walk in through the boss door (player " + std::to_string(f.starter) + " started it)");
+        return;
     }
     // The death setting only when our game has the boss (our walk saw its body): a save that beat it already
     // (no boss here, its warp there) would get its Complete quest set back by the setting's step (King Dodongo's
@@ -526,15 +568,25 @@ Actions Director::Tick(const Local& local, const std::vector<Request>& ours, std
         // way to the door, so "in the room" alone does not say past it); during the fight one who
         // stands in the area outside the room.
         const CoopBoss::Room* room = RoomOf(kBosses[b]);
-        if (room != nullptr && local.scene == room->scene && Here(b, local) && f.moves < kMoveTries &&
-            (f.moves == 0 || now_us - f.moved_at >= kMoveEveryUs) && !out.move_to) {
+        if (room != nullptr && local.scene == room->scene && Here(b, local)) {
             const Vec to = CoopBoss::ArrivalFor(*room, local.self);
             const float dx = local.position->x - to.x, dy = local.position->y - to.y, dz = local.position->z - to.z;
             const bool move = f.phase == Phase::intro
                                   ? f.starter != local.self && dx * dx + dy * dy + dz * dz > kNearStart * kNearStart
                                   : f.phase == Phase::fight &&
                                         !InRoom(kBosses[b], f.scene, f.starter_at, *local.scene, *local.position);
-            if (move && !CoopBoss::MayMoveIn(*room, local.boss_made)) {
+            const bool may_try = f.moves < kMoveTries && (f.moves == 0 || now_us - f.moved_at >= kMoveEveryUs) &&
+                                 !out.move_to;
+            if (!move && f.moves > 0 && f.move_rounds < kMoveRounds &&
+                (f.phase == Phase::intro || f.phase == Phase::fight)) {
+                // fix-boss-entry-giveup-0143: read where the move puts us after it (at our spot in the intro, in the
+                // room in the fight): it worked, so a later step out (a knock-back past the door) gets its own tries.
+                f.moves = 0;
+                ++f.move_rounds;
+                out.log.push_back(std::string(kBosses[b].name) +
+                                  ": in the room after our move: move tries start over (" +
+                                  std::to_string(f.move_rounds) + " of " + std::to_string(kMoveRounds) + ")");
+            } else if (may_try && move && !CoopBoss::MayMoveIn(*room, local.boss_made)) {
                 // Row 361 (meeshmouse, 3 players: no Barinade for player 3): the move put a Link past the door,
                 // whose event is the only thing that makes an event-appear boss in that game. Walked in through the
                 // door, the game makes the boss and asks its intro, skipped as a late one (Ours).
@@ -543,7 +595,7 @@ Actions Director::Tick(const Local& local, const std::vector<Request>& ours, std
                                       ": not moving in to the room's start: our game has not made the boss (it "
                                       "comes only with our own event at the door); walk in through it");
                 }
-            } else if (move) {
+            } else if (may_try && move) {
                 ++f.moves;
                 f.moved_at = now_us;
                 out.move_to = to;

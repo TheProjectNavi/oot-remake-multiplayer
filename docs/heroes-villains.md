@@ -1,9 +1,31 @@
-# Heroes vs Villains (partly built, not playable yet)
+# Heroes vs Villains (in Squadala!, unfinished)
 
-Status (2026-12-08): built and covered by unit tests: the messages, the server's rules (sides, takes, rounds, who may
-hurt whom), the host's options in the menus, and `/side` and `/round`. Built, not yet proven in a game (MVP step 3):
-the spirit and taking an enemy. Not built: the life hand-over between the enemy and the form. The mode is off unless the host turns it on. Every point marked
-**[game]** can only be proven by a game run.
+Status (2026-12-13): a host option since 0.14.1. It is covered by unit tests only and has not been proven in a game.
+It is off unless the host turns it on. Points marked **[game]** below can only be proven by a game run.
+
+**Turning it on:** Host a game (or Your game in a session) > Game rules > Game modes > Heroes vs Villains. It cannot be
+on together with Race mode.
+
+**What a player can do** (the spirit's climbing and text boxes, the hidden Link and the longer kind list are in from
+0.14.3):
+
+- Pick a side with the Your side row on that page or `/side villain` / `/side hero`, unless the host assigns sides.
+- As a Villain, fly as a fairy spirit (X rises, B sinks), take an enemy by running into it, fight the Heroes with the
+  enemy's own moves, and leave it with one press of the forms button. Enemy forms does not need to be on.
+- Take 14 kinds (more than five from 0.14.3): Stalchild, Moblin, Stalfos, Wolfos, White Wolfos, Dinolfos, Torch Slug,
+  ReDead, Gibdo, Dodongo, baby Dodongo, Freezard, and the blue and red Tektite.
+- As a spirit, climb ladders, vines and crawlspaces and close text boxes; picking a side with a Hero in the scene moves
+  nobody.
+- Play free or in rounds (`/round` says the time left or who won), with the host's values on the Game modes pages.
+
+**Open:**
+
+- A Villain is meant to collect nothing; this is not yet so in every case.
+- Mini-bosses, bosses, Iron Knuckles, Like Like and the other enemy kinds cannot be taken.
+- The enemy's life is not handed to the form and back, so the Bonus life option does nothing.
+- Malice is counted but cannot be spent: the Malice spawns option raises no enemy.
+- A spirit cannot fly through a boss door, even with a Hero already in the boss room.
+- Invasion and Dungeon-entrance spawn are designs only.
 
 ## The idea
 
@@ -164,19 +186,32 @@ loads dungeon rooms around him, takes loading zones and holds the camera; the fa
 - **The pad**: the stick flies, **X rises, B sinks**, the camera stick, Z-target, the pause buttons and the forms button
   (hop, below). Y, R items and the shield are kept from the game. A is let through only at a ladder, climb or crawl
   prompt, so a spirit never talks, opens, lifts or picks up: a Villain changes no story flag and no item.
+- **The spirit yields** (design-hv-villain-world-0143 V1, rows 941 942; `CoopHvSpirit::Yield`): while the game owns
+  our Link the spirit takes its hands off. In an event or a menu (a text box, a pickup's text, a shop, the pause menu)
+  the whole pad but the forms button goes to the game, so the text closes with A or B. A at a ladder, vine or
+  crawlspace prompt starts Link's own climb or crawl: his controller leaves the Free move state, his gravity is 1 and no
+  speed of ours is written, and the fairy rides along with hidden Link until he has stood on the ground again for 10
+  frames (or 1 s when the climb never started; a void-out ends it at once). Link stays hidden and no-hit throughout.
+  The log says "hv spirit: yield on (event_or_menu | act)" and "yield off".
+- **Buttons line**: becoming a spirit puts "Spirit: stick flies, X up, B down, A at a ladder or crawlspace, left stick
+  press hops to a Hero" in the chat (not again within 30 s). Stairs and ledges do not lift a spirit by themselves: X
+  rises.
 
 ### The spirit's movement (human decisions 2026-12-08)
 
 The pure rules are built (`lichii/hook/coop_hv_spirit.{h,cpp}`, `tests/lichii/hv_spirit_test.cpp`); the game glue that
 feeds them is MVP step 3.
 
-1. **It starts beside a Hero**: on picking Villain, after being thrown out (its enemy died) and so also when that
-   happens far from the Heroes. It is moved beside the nearest Hero in the same place, else the lowest player number,
+1. **It starts beside a Hero**: on picking Villain with no Hero in our scene, after being thrown out (its enemy died)
+   and so also when that happens far from the Heroes. A pick with a Hero in our scene moves nobody: the new spirit stays
+   where it stands (Q3 of design-hv-villain-world-0143; a move into another dungeon room loaded it and the room left
+   was made again, its enemies back). Each side change logs one "hv side: now ...; moved ...; difficulty count a -> b;
+   enemies live n / m" line 2 s after it. It is moved beside the nearest Hero in the same place, else the lowest player number,
    by the path down but not out uses to put a player up beside a teammate (`CoopTeleport::Beside`, which `/teleport`
    uses too). Within 8 m of a Hero already, nothing moves. A move the game refuses (the Hero is in a cutscene or a boss
    fight, or is the other age) is tried again after 2 s. With teleport off for the session the spirit stays where it
    is. Leaving an enemy on purpose does not move it.
-2. **Hop**: the forms button (left stick pressed in) moves the spirit to the next Hero by player number, the order the
+2. **Hop**: the forms button (the left stick pressed in, or the right one: Mods > Enemy forms > Forms button) moves the spirit to the next Hero by player number, the order the
    down-but-not-out spectator uses. Downed Heroes and Heroes of the other age are passed over. The host sets the wait
    between hops (3 s; 0 is none).
 3. **Flight**: free in all directions, 7 m/s along the camera's ground and 4 m/s up or down. Walls, floors and
@@ -216,15 +251,18 @@ game's normal camera, on its hidden Link.
 
 ### First kinds
 
-The possessable kinds are the forms kinds that have a Foe copy in the pack (`enemy_forms.py` KINDS, Foe from
-`make_foe_variant`; Like Like has none, `FOE_REFUSED`). MVP: five.
+The possessable kinds (`kHvKinds`, coop/protocol heroes_villains.hpp) are the forms kinds whose Foe copy in the pack
+swings its attacks (`enemy_forms.py` KINDS, Foe from `make_foe_variant`), but for the mini-bosses and the Iron
+Knuckles: 14 since 0.14.3 (design-hv-villain-world-0143 V3; `tools/puppet_pack/tests/test_hv_kinds.py` keeps the list
+in step with KINDS). MVP: five. A Villain touching any other live enemy is told in the chat: "Not taken: <name> (not a
+kind a Villain takes)", once per enemy per 5 s.
 
 | Kind | Why | Where to meet it |
 |---|---|---|
 | **Stalchild** (MVP) | The first form, the most run; endless spawns at night, so a Villain always has a body | Hyrule Field, child, night |
 | **Moblin** (MVP) | Big, readable attacks (rush, dodge); both ages | Sacred Forest Meadow (child), Lost Woods |
 | Stalfos, Wolfos, Dinolfos (MVP), Iron Knuckles | Already kinds; good duel enemies; the dungeon cases | Stalfos, Wolfos, Dinolfos in the MVP (dungeons on); Iron Knuckles later |
-| Tektites, Dodongos, Freezard, Torch Slug, Gibdo, ReDead | Already kinds; ReDead and Gibdo grab (design-form-grab) | Phase 3 |
+| White Wolfos, Tektites, Dodongos, Freezard, Torch Slug, Gibdo, ReDead | Already kinds; ReDead and Gibdo grab (design-form-grab) | Phase 3 (0.14.3) |
 
 Hard or not possible now, and why:
 
@@ -232,7 +270,8 @@ Hard or not possible now, and why:
   `check_form` refuses them; they need a "turret" driver (aim and shoot from one place). A ceiling Skulltula also has
   its own owner rule (objects.md). Phase 3 at the earliest.
 - **Keese, Guay, Peahat, flying**: forms phase 4 (flying families) is not built.
-- **Like Like**: no Foe copy (`FOE_REFUSED`), so its attacks could not reach a Hero.
+- **Like Like**: its Foe swings no attack (`FOE_ATTACK_OFF`: where its swallow keeps the shield / tunic is not read), so
+  it could not reach a Hero.
 - **Bosses and mini-bosses**: groups with parts, the boss room move (`BOSS_ROOM`), boss native sync, intros and
   cutscenes, and the dungeon's own flags. Never in the MVP; mini-bosses (two are form kinds) only behind a host
   setting later.
@@ -290,7 +329,7 @@ Hard or not possible now, and why:
   on a Hero ("Malice for a hit", 25 %, at most once a second). The Villain's meter and the ask to raise will be types 586 and 587.
 - Only a calm enemy is taken: Villains set up ahead of the Heroes, not in the middle of a fight. For the game glue:
   an enemy must not notice a Villain's spirit, or it counts as in a fight.
-- **Leave**: one press of the forms button (left stick pressed in): the enemy is let go at once and the Villain is a
+- **Leave**: one press of the forms button (the left stick pressed in, or the right one: Forms button): the enemy is let go at once and the Villain is a
   spirit. Keep it held (half a second) to go to the nearest Hero as one action. The forms' leave rules end it too
   (loading zone, event, door, ladder, crawlspace, talk prompt, deep water, void out). The enemy goes back to its own
   AI where the form stood. The game sends such a leave as reason 14 (forced), which the server always takes; reason 0
@@ -487,7 +526,8 @@ again on `POSSESS_STATE` released sent by the server for the leaver).
 
 **Version**: protocol 24 (22 is part_orders', 23 PR #363's difficulty). An older game would skip 580-585 and 588 and so keep showing, and fighting, the hidden
 enemy while the Villain's form attacks it; and an older server would not filter PvP by side. Both must refuse each
-other at `HELLO`. (No release has this; the bump goes in with the MVP.)
+other at `HELLO`. (Released since
+0.14.1, in protocol 25.)
 
 ## UI (the game's own only)
 
@@ -620,7 +660,7 @@ In plain co-op (the mode off), a Villain place opens now and then.
   invader and the Heroes can hurt each other. Shared progress is untouched.
 - It ends when the time runs out, the life is used or the invader leaves; they are a Hero again where they were.
 - Needs no probe of its own: it is the mode switched on for one player. It does need two `SideReason` values (open,
-  closed), which fits protocol 24 only while no release has it.
+  closed): releases already have this protocol, so they need a new protocol number.
 
 ### Dungeon-entrance spawn
 

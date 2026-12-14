@@ -48,6 +48,11 @@
 //   is then carried by our node's own shoot, as any given record), made ours it is kept for our AI as before. It is
 //   put back with the game's sleep only when our own AI asks prepare of that key again (its node holds no record
 //   any more) or after kOrphanMs unclaimed (so no record stays awake for good).
+// - Row 1005 (Ganon, Ganondorf, Phantom Ganon, Barinade: a copy's prepare refused from the owner's seq 1 on): what a
+//   copy's own AI prepares before the owner's first list came is tracked (own_open) and, when the list comes, a
+//   record its node still holds is kept awake as an orphan (boss-3p G3: the owner's prepare of that key takes it, else
+//   it goes back). Untracked, it stayed awake for good (our AI's own sleep is not run from then on) and used up the
+//   key's records. A refused call's note says the asked record, the game's answer and what of the key is held.
 // Solo, or a maker that is no synced boss part: nothing is read, kept or skipped.
 #pragma once
 
@@ -117,6 +122,7 @@ struct Counts {
     std::uint64_t orphan_kept = 0;    // boss-3p G3: a record our node holds kept awake at a copy change
     std::uint64_t orphan_taken = 0;   // boss-3p G3: an owner's prepare that took such a record (no call made)
     std::uint64_t orphan_put_back = 0;  // boss-3p G3: such a record put back (our AI asked again, or unclaimed)
+    std::uint64_t before_list_kept = 0;  // a copy's own record from before the owner's list, kept awake as an orphan
 };
 
 // A game's own call as phase 0 saw it, for phase 1 (same thread).
@@ -129,6 +135,9 @@ struct Seen {
     std::array<std::uint8_t, kTailSize> tail{};
     // A copy's own shoot that carries the owner's (the owner's seq; local: our record it shoots).
     bool carry = false;
+    // A copy's own call before the owner's first list came (it ran): its records are tracked (own_open), so the one
+    // its node still holds when the list comes waits as an orphan instead of using up the key's records for good.
+    bool before_list = false;
     Shot owner{};
     std::int32_t local = -1;
 };

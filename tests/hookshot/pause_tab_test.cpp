@@ -1991,6 +1991,16 @@ TEST_CASE("pause tab: an A on Title Screen just after the cursor left Longshot S
     CHECK_FALSE(CoopPauseTab::CursorOnState(5));
 }
 
+TEST_CASE("pause tab: the - page's words read again while a Lobby press waits for the frame site (lobby nav delay 0.14.3)") {
+    // The Lobby's presses are queued and run a frame site later: words read from a snapshot without them are read
+    // again at the next update (not 250 ms later); once the snapshot holds every press, the clock again.
+    CHECK(CoopPauseTab::MinusWordsAgain(true, false));
+    CHECK_FALSE(CoopPauseTab::MinusWordsAgain(true, true));
+    // Every other tab's presses run at once (the tree: CoopPause::NativeInput; Mods: g_mods_sent): never.
+    CHECK_FALSE(CoopPauseTab::MinusWordsAgain(false, false));
+    CHECK_FALSE(CoopPauseTab::MinusWordsAgain(false, true));
+}
+
 TEST_CASE("pause tab: one cursor a page, the frame on the one row or line lit or on none (player report 276)") {
     const std::uint32_t all = (1u << kRows) - 1;
     // The rows have the pad: the frame on the row the cursor is on, the rows not dimmed, no line framed.
@@ -2172,6 +2182,23 @@ TEST_CASE("pause tab: co-op's menu's list says its count when it scrolls (row 36
     CHECK(foot.name.find('<') == std::string::npos);
     CHECK(foot.value.starts_with("< 1 of "));
     CHECK(foot.value.ends_with(" >"));
+}
+
+// fix-local-coop-not-offered-ingame-0143: a note of co-op's menu draws as a note (no strip, no right arrow), not as a
+// button no pad or mouse can pick.
+TEST_CASE("pause tab: co-op's menu's notes draw as notes, without the button's arrow") {
+    using CoopPauseMenu::Row;
+    using CoopPauseMenu::RowKind;
+    CoopPauseMenu::View v;
+    v.rows.push_back(Row{"", "Steps: PLAY-LAN.md.", RowKind::kNote});
+    v.rows.push_back(Row{"Start the games", "", RowKind::kAction});
+    const MenuList ml = FrameMenuLines(v, 0, 0, false, kMenuMost);
+    const FrameMap f = MapLines(ml.lines, false, false, false);
+    REQUIRE(f.line_pane[1] >= 0);
+    REQUIRE(f.line_pane[2] >= 0);
+    CHECK(f.kind[static_cast<std::size_t>(f.line_pane[1])] == CoopTabLayout::Kind::kNote);
+    CHECK_FALSE(CoopTabLayout::LookOf(f.kind[static_cast<std::size_t>(f.line_pane[1])]).arrow_r);
+    CHECK(f.kind[static_cast<std::size_t>(f.line_pane[2])] == CoopTabLayout::Kind::kButton);
 }
 
 TEST_CASE("pause tab (native-tabs P1): the list's lines in the frame's slots, line 0 at FOOT") {
@@ -2823,4 +2850,92 @@ TEST_CASE("pause tab: the tree is up only while the pad's last read showed it (L
     CHECK_FALSE(TreeSeenUp(stamp, 1020));
     CHECK_FALSE(TreeSeenUp(stamp, 1100));
     CHECK(TreeSeenStamp(true, 0) != 0);                    // (a clock at 0 still stamps "shown")
+}
+
+// fix-emerald-menu-stuck-0141: the Key Items open performance an event opens the - menu for closes only at step 6
+// (SeqQueryIsClosableMinusMenuByBbutton). Each change is said once; a step stuck below 6 for kPerformanceStuckMs is set
+// to 6 only when B or A is pressed, at most once per stuck spell.
+TEST_CASE("pause tab: the Key Items open performance: said per step, unstuck only when stuck and pressed (#emerald)") {
+    using CoopPauseTab::PerformanceAct;
+    CoopPauseTab::PerformanceWatch w;
+    CHECK(CoopPauseTab::PerformanceNext(w, false, -1, true, 1000) == PerformanceAct::kNone);   // (no performance)
+    CHECK(CoopPauseTab::PerformanceNext(w, true, 0, false, 1000) == PerformanceAct::kSay);     // it began
+    CHECK(CoopPauseTab::PerformanceNext(w, true, 1, false, 1500) == PerformanceAct::kSay);     // each step said
+    CHECK(CoopPauseTab::PerformanceNext(w, true, 1, false, 1600) == PerformanceAct::kNone);    // once
+    // A press before the step is stuck long enough: nothing (the original game's performance takes a few seconds).
+    CHECK(CoopPauseTab::PerformanceNext(w, true, 1, true, 1500 + CoopPauseTab::kPerformanceStuckMs - 1) ==
+          PerformanceAct::kNone);
+    // Stuck long enough but no press: nothing (the player's B or A asks for it).
+    CHECK(CoopPauseTab::PerformanceNext(w, true, 1, false, 1500 + CoopPauseTab::kPerformanceStuckMs) ==
+          PerformanceAct::kNone);
+    CHECK(CoopPauseTab::PerformanceNext(w, true, 1, true, 1500 + CoopPauseTab::kPerformanceStuckMs) ==
+          PerformanceAct::kUnstick);
+    // Once per stuck spell: the next press right after does nothing.
+    CHECK(CoopPauseTab::PerformanceNext(w, true, 1, true, 1501 + CoopPauseTab::kPerformanceStuckMs) ==
+          PerformanceAct::kNone);
+    // The written 6 is read back: said; at 6 nothing more is done (B or A closes it in the game's own way).
+    CHECK(CoopPauseTab::PerformanceNext(w, true, CoopPauseTab::kPerformanceDone, false, 20000) == PerformanceAct::kSay);
+    CHECK(CoopPauseTab::PerformanceNext(w, true, CoopPauseTab::kPerformanceDone, true, 99000) == PerformanceAct::kNone);
+    // Its end said once, then nothing.
+    CHECK(CoopPauseTab::PerformanceNext(w, false, -1, false, 99100) == PerformanceAct::kSay);
+    CHECK(CoopPauseTab::PerformanceNext(w, false, -1, true, 99200) == PerformanceAct::kNone);
+    // An unreadable step (-1) is never written, however long.
+    CoopPauseTab::PerformanceWatch u;
+    CHECK(CoopPauseTab::PerformanceNext(u, true, -1, false, 0) == PerformanceAct::kSay);
+    CHECK(CoopPauseTab::PerformanceNext(u, true, -1, true, 60000) == PerformanceAct::kNone);
+    // A step that keeps moving is never written.
+    CoopPauseTab::PerformanceWatch g;
+    std::uint64_t t = 0;
+    for (int step = 0; step <= CoopPauseTab::kPerformanceDone; ++step, t += 1500) {
+        CHECK(CoopPauseTab::PerformanceNext(g, true, step, true, t) == PerformanceAct::kSay);
+    }
+}
+
+TEST_CASE("pause tab: a sound whose game call could not be made is kept for the next update, once") {
+    Page p = LongshotPage();
+    OnSystem(p, 1000);
+    Open(p, 1032);
+    const char* s = p.TakePagesSound();
+    REQUIRE(s != nullptr);
+    p.KeepPagesSound(s);   // (row 777: no call ran, nothing played)
+    CHECK(std::string(p.TakePagesSound()) == "button_decide");
+    CHECK(p.TakePagesSound() == nullptr);
+    p.Sound("button_on");   // (a newer press since: that one plays, the kept one does not too)
+    p.KeepPagesSound("button_decide");
+    CHECK(std::string(p.TakePagesSound()) == "button_on");
+    CHECK(p.TakePagesSound() == nullptr);
+    p.KeepStripSound("mc_TabToRight");
+    CHECK(std::string(p.TakeStripSound()) == "mc_TabToRight");
+    CHECK(p.TakeStripSound() == nullptr);
+}
+
+// The Characters hop under CoopNavLock (coop_pause_tab_module.cpp OnPad): its L taps only while it runs; the player's
+// L, B, Minus and A reach the page again the read after it arrives or gives up.
+#include "coop_nav_lock.h"
+
+TEST_CASE("Characters hop: the player's presses wait while it runs, and are theirs right after") {
+    using namespace CoopPauseTab;
+    const std::uint64_t player = kPadL | kPadB | kPadMinus | kPadA;
+    CoopNavLock::Track lock;
+    CharactersHop h;
+    bool on = true;
+    const auto read = [&](bool ours, int lit, std::uint64_t now) {
+        std::uint64_t in = player;
+        bool held = false;
+        lock.Note(on, player, now, &held);
+        if (held) in = 0;
+        if (on) {
+            const HopStep s = CharactersHopNext(h, ours, true, lit, now);
+            if (s == HopStep::kTapL) in |= kPadL;
+            else if (s != HopStep::kWait) on = false;
+        }
+        return in;
+    };
+    CHECK(read(true, 2, 1000) == kPadL);            // (its L)
+    CHECK(read(true, 2, 1100) == 0);                // (its gap: none of the player's)
+    CHECK(read(false, 2, 1500) == kPadL);
+    CHECK(read(false, 0, 2000) == 0);               // (Characters: done this read)
+    CHECK_FALSE(on);
+    CHECK(read(false, 0, 2016) == player);          // (the next read: the player's)
+    CHECK_FALSE(lock.Held(2016));
 }

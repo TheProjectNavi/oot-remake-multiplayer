@@ -12,6 +12,7 @@
 // one is skipped for the mods).
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <filesystem>
@@ -84,6 +85,32 @@ struct ScreenUpdate {
     bool focused_ready = false;   // the focused button takes a choice now
 };
 
+// (API v5) One mod's label (label_set), as Host::Labels hands it over.
+struct Label {
+    std::size_t mod = 0;          // the mod's place in the load order
+    std::string mod_id;
+    std::uint32_t slot = 0;       // 0 .. COOP_MOD_LABEL_SLOTS - 1
+    std::string text;             // as the mod gave it (at most COOP_MOD_LABEL_MAX_BYTES; cleaned where it is shown)
+    std::uint32_t rgb = 0xFFFFFF;
+    std::array<float, 3> at{};    // the world point under the text's bottom centre
+};
+// (API v5) A label taken away since the last Host::Labels, and why ("cleared", "mod off", "scene change", ...).
+struct LabelGone {
+    std::size_t mod = 0;
+    std::string mod_id;
+    std::uint32_t slot = 0;
+    std::string why;
+};
+struct LabelSnapshot {
+    std::vector<Label> labels;    // load order, then slot
+    std::vector<LabelGone> gone;
+    bool empty() const { return labels.empty() && gone.empty(); }
+};
+// (API v5) label_set's check of a text: "" when kept, else why not. Its bytes are checked as CoopNativeTags::Clean
+// keeps them (every byte below 0x20 and DEL dropped; anything else stays, a bad UTF-8 sequence as '?'): empty after
+// that is refused.
+std::string LabelTextProblem(const char* text);
+
 // A hold ends when the menu screen it was set on has not updated for this long.
 inline constexpr std::uint64_t kHoldLapseMs = 500;
 
@@ -125,6 +152,14 @@ public:
     // The ids of the mods running now, in load order.
     std::vector<std::string> Running() const;
 
+    // (API v5) The labels of the mods running now, and those taken away since the last call (a mod switched off
+    // after a crash: its labels are erased here, "mod off"). Any thread.
+    LabelSnapshot Labels();
+    // (API v5) Every label of every mod dropped (a scene change, the title), with why.
+    void DropLabels(const std::string& why);
+    // (API v5) One label dropped (phase 2: its actor is gone).
+    void DropLabel(std::size_t mod, std::uint32_t slot, const std::string& why);
+
     struct Slot;  // one loaded mod (coop_mod_plugins.cpp)
 
 private:
@@ -139,6 +174,8 @@ private:
     std::atomic<bool> started_{false};
     std::atomic<bool> stopped_{false};
     std::mutex screen_mutex_;                    // one screen update at a time
+    std::mutex labels_mutex_;                    // (API v5) every slot's labels and the gone list
+    std::vector<LabelGone> labels_gone_;         // (labels_mutex_)
 };
 
 // Runs fn(arg); false when it crashed (an access violation or an exception leaving it). Without structured

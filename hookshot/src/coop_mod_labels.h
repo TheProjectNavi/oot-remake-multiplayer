@@ -1,0 +1,77 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// The code mods' labels (mod API v5, coop_mod_api.h label_set; design-mod-balloon-text-api): from the mods' labels
+// (CoopModPlugins::Host::Labels) and their world points placed by the camera (CoopHook::PlaceNow), the spots the one
+// Balloons::Step shows after the players' tags (CoopNativeTags::PlanParts), what became of each label and why, and
+// the log lines. Pure: no game access (tests/hookshot/mod_labels_test.cpp). NativeTags (coop_hookshot.cpp) runs it on
+// the game's calc thread.
+#pragma once
+
+#include "coop_mod_plugins.h"
+#include "coop_native_tags.h"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <map>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace CoopModLabels {
+
+// Why a label is not shown (the log's words, "hidden (<why>)"). Hidden, not dropped: it shows again by itself.
+inline constexpr const char* kOffPicture = "off the picture";
+inline constexpr const char* kBehind = "behind the camera";
+inline constexpr const char* kMenu = "menu";
+inline constexpr const char* kEvent = "event";
+inline constexpr const char* kNoCamera = "no camera";
+inline constexpr const char* kTitleOrLoad = "title or load";
+inline constexpr const char* kOverCap = "over the cap";
+inline constexpr const char* kInHud = "in the HUD";
+// Dropped (Host::DropLabels / the gone list): the mod sets it again when it wants it.
+inline constexpr const char* kSceneChange = "scene change";
+
+// One label's state: "" shown, else why it is hidden.
+using State = std::string;
+
+struct Plan {
+    std::vector<CoopNativeTags::Spot> spots;   // for Balloons::Step, nearest first
+    std::vector<std::size_t> label_of;         // spots[i] is labels[label_of[i]]
+    std::vector<State> state;                  // one per label: "" = handed to the step (its fate decides)
+};
+// `hide`: a reason that hides every label this step (in the order title or load, menu, event, no camera), else
+// nullptr. `placed`: one per label, {x, y, depth} in the picture's pixels or nothing (behind the camera). Ties in
+// depth keep the labels' order (load order, then slot).
+Plan PlanLabels(const std::vector<CoopModPlugins::Label>& labels,
+                const std::vector<std::optional<std::array<float, 3>>>& placed, const char* hide);
+// What the step did with the spots (Balloons::label_fates, one per spot; empty: no balloon screen, "title or load").
+void TakeFates(Plan& plan, const std::vector<CoopNativeTags::LabelFate>& fates);
+
+// The log: "mod <id>: label <slot> shown" / "... hidden (<why>)" on each change, at most one line a second per label
+// (its newest state); "labels: N shown, M over the cap" when either number changes, at most once a second. The
+// caller adds "coop: ".
+class Log {
+public:
+    static constexpr std::uint64_t kEveryMs = 1000;
+    // `gone` (taken away since the last call) first, then the labels now and their states (one each).
+    std::vector<std::string> Update(const std::vector<CoopModPlugins::LabelGone>& gone,
+                                    const std::vector<CoopModPlugins::Label>& labels,
+                                    const std::vector<State>& state, std::uint64_t now_ms);
+    // Nothing left to say: every label logged as gone and the counts said as 0.
+    bool Idle() const { return entries_.empty() && said_shown_ == 0 && said_over_ == 0; }
+
+private:
+    struct Entry {
+        std::string mod_id;
+        std::optional<State> said;   // the state the log last gave (none yet)
+        State want;
+        bool gone = false;
+        std::uint64_t said_ms = 0;
+    };
+    std::map<std::pair<std::size_t, std::uint32_t>, Entry> entries_;
+    std::size_t said_shown_ = 0, said_over_ = 0;
+    std::optional<std::uint64_t> summary_ms_;
+};
+
+}  // namespace CoopModLabels

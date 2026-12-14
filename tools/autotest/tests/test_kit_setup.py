@@ -173,7 +173,7 @@ class Presets(unittest.TestCase):
             calls = ks.plan(ks.load_preset(name))
             kinds = [c[0] for c in calls]
             self.assertEqual(kinds.count("warp"), 1, name)
-            self.assertTrue(all(k in ("wear", "place") for k in kinds[kinds.index("warp") + 1:]), name)   # a wear, a place
+            self.assertTrue(all(k in ("wear", "place", "settime") for k in kinds[kinds.index("warp") + 1:]), name)   # a wear, a place
             scene, start = calls[kinds.index("warp")][1], calls[kinds.index("warp")][2]
             self.assertIn('{"%s", "%s"' % (scene, start), starts, name)
             for c in calls:
@@ -210,6 +210,30 @@ class Presets(unittest.TestCase):
                      "Gohma_IsLightingForBattle", "Gohma_DefeatBoss", "HavePlayedEvent.InsideTheDekuTree_BossDie"):
             self.assertEqual(flags.get(name), 0, name)
         self.assertEqual(flags.get("0x7d776b61"), "DefeatBoss")
+
+    def test_time_is_the_last_call_and_the_field_night_presets_open_on_the_grass(self):
+        # field-night: the time is set after the warp and the place; the field presets name the open-grass start
+        calls = ks.plan({"time": "night", "place": {"x": 1, "y": 2, "z": 3},
+                         "warp": {"scene": "HyruleField_Child", "entrance": "HyruleField_FrontOfKakarikoVillage"}})
+        self.assertEqual([c[0] for c in calls], ["warp", "place", "settime"])
+        self.assertEqual(calls[-1], ("settime", 0))
+        for value, seconds in (("20:00", 72000), ("0:00", 0), ("23:59:59", 86399), (72000, 72000), ("72000", 72000),
+                               ("Dusk", 64800), ("noon", 43200), ("dawn", 21600), ("midnight", 0), (0, 0)):
+            self.assertEqual(ks.time_of_day(value), seconds, value)
+        for bad in ("", "24:00", "12:60", "12:00:60", "1:2:3:4", "86400", "-5", "12:", ":30", "7pm", 86400, -1, True,
+                    None, 1.5, "1e3"):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                ks.time_of_day(bad)
+        fake = Fake()
+        ks.apply(fake, {"time": "20:00"})
+        self.assertEqual(fake.log, [("act", "settime 72000")])
+        for name, scene in (("field-night-child", "HyruleField_Child"), ("field-night-adult", "HyruleField_Adult")):
+            spec = ks.load_preset(name)
+            calls = ks.plan(spec)
+            self.assertIn(("warp", scene, "HyruleField_FrontOfKakarikoVillage"), calls, name)
+            self.assertEqual(calls[-1][0], "settime", name)
+            self.assertEqual(calls[-1][1] // 3600 % 24 in range(0, 6) or calls[-1][1] >= 18 * 3600, True, name)
+        self.assertEqual(("flag", "Sequence_IsChildhood", 1) in ks.plan(ks.load_preset("field-night-child")), True)
 
     def test_age_sets_the_childhood_flag_just_before_the_warp_and_apply_lets_frames_run(self):
         # A warp loads Link at the age of Sequence_IsChildhood; the lane recipe is setflag, wait, then warp.

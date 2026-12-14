@@ -63,7 +63,7 @@ struct EnetLife {
 
 net::ClientConfig config_for(std::uint16_t port, const std::string& name, std::uint32_t timeout_ms = 0) {
   net::ClientConfig c;
-  if (timeout_ms != 0) c.timeout_ms = timeout_ms;  // the server's loss noticed sooner
+  if (timeout_ms != 0) c.timeout_ms = c.host_silence_timeout_ms = timeout_ms;  // the server's loss noticed sooner
   c.host = "127.0.0.1";
   c.port = port;
   c.hello.build_id = "coop-tests 0";

@@ -25,6 +25,7 @@ TEST_CASE("race mode: world messages stay in each game, the players' own do not"
   CHECK(proto::race_private(proto::DropTake{}));
   CHECK(proto::race_private(proto::SaveAsk{}));
   CHECK(proto::race_private(proto::SwitchState{}));
+  CHECK(proto::race_private(proto::PickupShare{}));  // design-shared-pickups-0143: a race shares no pickup
   CHECK(proto::race_private(proto::JoinPartner{}));
   CHECK_FALSE(proto::race_private(proto::Chat{}));
   CHECK_FALSE(proto::race_private(proto::PlayerSample{}));
@@ -52,16 +53,16 @@ constexpr bool kIn<T, List<U...>> = (std::is_same_v<T, U> || ...);
 using Private = List<FlagSet, FlagState, FlagSnapshot, FlagReset, FlagOrigin, SaveAsk, SavePart, ObjectPresent,
                      ObjectOwner, HandoverAsk, HandoverState, ObjectSpawn, ObjectSample, ObjectRemove, ObjectGroup,
                      Damage, BossRoom, BossScene, BossHeart, BossAlive, FishLure, WorldBreak, WorldMove, WorldPlace,
-                     WorldHit, SignCut, GrassCut, DropSpawn, DropTake, DropAsk, DungeonEvent, SwitchState,
+                     WorldHit, SignCut, GrassCut, DropSpawn, DropTake, DropAsk, DungeonEvent, StoryEnd, DoorPlay, SwitchState, PickupShare,
                      PlatformClock, PlatformCounter, TimeOfDay, BombTake, BombAnswer, BombShare, LiftAsk,
-                     LiftAnswer, LiftPlace, LiftShare, JoinPartner>;
+                     LiftAnswer, LiftPlace, LiftShare, JoinPartner, FlagDigest, FlagDigestAsk>;
 using Public = List<Hello, Welcome, Refused, PlayerJoined, PlayerLeft, Ping, Pong, PlayerStatus, Chat, PlayerSample,
                     TestPayload, Host, PlayerEquip, PlayerPose, JoinChallenge, JoinProof, PlayerLife, PvpMode, PvpHit,
                     PvpHurt, RejoinToken, RejoinClaim, PlayerRide, OcarinaNote, DbnoMode, DbnoStatus, DbnoRevive,
                     DbnoThreat, Difficulty, BossDifficulty, VoiceFrame, ModList, ModSettings, ModData, LobbyAction, LobbyMutes, LobbyResult,
                     LocalJoin, LocalJoined, LocalLeave, LinkSound, LinkEffect, PlayerLook, JoinKnock, JoinAllow, PvpStrike,
                     PvpResult, PvpNative, Emote, PartyWaitMode, NaviSample, NaviState, PlayerInput, PlayerForm, FormMoves, KillCredit,
-                    HorseHit, PlayerName, OcarinaSound, SidePick, SideState, PossessAsk, PossessState, RoundState, SideSet, HvScore, OcarinaBend>;
+                    HorseHit, PlayerName, OcarinaSound, SidePick, SideState, PossessAsk, PossessState, RoundState, SideSet, HvScore, OcarinaBend, Whisper>;
 using Envelope = List<LocalSample, LocalMessage>;   // judged by what they carry
 
 template <std::size_t I>

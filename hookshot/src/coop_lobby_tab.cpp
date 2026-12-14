@@ -164,7 +164,7 @@ void Tab::ChatLines(std::vector<Line>& out) const {
         std::vector<CH::Row> rows =
             CH::Build(lobby_.chat, kChatChars, CH::FirstNew(lobby_.chat, chat_mark_ms_), CoopI18n::Tr("New"));
         // (native-tabs P3, B8: typed with a keyboard the Quick message row is not shown: the history has its row)
-        const int window = chat_rows_ > 0 && typing_ && !pad_typing_ ? chat_rows_ + 1 : chat_rows_;
+        const int window = ChatView();
         if (window > 0) {
             const int total = static_cast<int>(rows.size());
             below = CH::Back(place_, total, window);
@@ -196,6 +196,19 @@ void Tab::ChatLines(std::vector<Line>& out) const {
         out.push_back(std::move(l));
     }
     if (typing_ && !pad_typing_) return;   // (B8: the keyboard's page ends on the typed text)
+    if (!lobby_.whisper_targets.empty()) {   // (P3: under Say something, so the typing history above it stays the chat's)
+        Line l;
+        l.row.name = "To";
+        l.row.value = "Everyone";
+        for (const Player& p : lobby_.players) {
+            if (to_ != 0 && p.number == to_) l.row.value = p.name, l.row.own_value = true;
+        }
+        l.row.kind = RowKind::kChoice;
+        l.row.left = l.row.right = true;   // (round)
+        l.act = Act::kTo;
+        l.help = "Left and Right pick who reads what you say: everyone, or one player alone.";
+        out.push_back(std::move(l));
+    }
     {
         Line l;
         l.row.name = "Quick message";
@@ -401,6 +414,7 @@ void Tab::Show() {
     selected_ = 0;
     players_page_ = 0;
     quick_ = 0;
+    to_ = 0;
     typing_ = false;
     typed_.clear();
     place_ = {};
@@ -435,7 +449,23 @@ void Tab::Set(Lobby lobby) {
     if (page_ == Page::kChat && (!lobby.connected || lobby.connected != was_connected)) {
         LeaveChat();   // (out of the game with the Chat page up: what it showed is seen, from the lines it showed)
     }
+    // (P3: the To row comes or goes with the first or last player to write to: the cursor stays on its row)
+    std::optional<Act> kept;
+    if (page_ == Page::kChat && lobby_.whisper_targets.empty() != lobby.whisper_targets.empty()) {
+        const auto before = Lines();
+        if (selected_ < before.size()) kept = before[selected_].act;
+    }
     lobby_ = std::move(lobby);
+    if (kept && *kept != Act::kNone) {
+        const auto after = Lines();
+        for (std::size_t i = 0; i < after.size(); ++i) {
+            if (after[i].act == *kept) selected_ = i;
+        }
+    }
+    if (to_ != 0 && std::find(lobby_.whisper_targets.begin(), lobby_.whisper_targets.end(), to_) ==
+                        lobby_.whisper_targets.end()) {
+        to_ = 0;   // (P3: the player written to left: to everyone again)
+    }
     if (!lobby_.connected || lobby_.connected != was_connected) {
         // In or out of a game: the top page again, cursor on button 1 (design-menu-ux 4.4).
         if (page_ != Page::kTop || lobby_.connected != was_connected) {
@@ -549,11 +579,11 @@ void Tab::Move(int step) {
         !lobby_.chat.empty()) {
         const int total = ChatTotal();
         if (step < 0) {
-            place_ = CH::Scroll(place_, total, chat_rows_, 1);
+            place_ = CH::Scroll(place_, total, ChatView(), 1);
             return;
         }
-        if (CH::MoreNewer(place_, total, chat_rows_)) {
-            place_ = CH::Scroll(place_, total, chat_rows_, -1);
+        if (CH::MoreNewer(place_, total, ChatView())) {
+            place_ = CH::Scroll(place_, total, ChatView(), -1);
             return;
         }
     }
@@ -576,12 +606,33 @@ void Tab::Turn(int dir) {
         selected_ = 0;
         Clamp();
     } else if (page_ == Page::kChat && chat_rows_ > 0 && !lobby_.chat.empty()) {
-        place_ = CH::Page(place_, ChatTotal(), chat_rows_, dir < 0 ? -1 : 1);
+        place_ = CH::Page(place_, ChatTotal(), ChatView(), dir < 0 ? -1 : 1);
     }
 }
 
 void Tab::SetChatRows(int rows) {
     chat_rows_ = std::max(0, rows);
+}
+
+int Tab::ChatView() const {
+    if (chat_rows_ <= 0) return 0;
+    if (typing_ && !pad_typing_) return chat_rows_ + 1;   // (B8: the Quick message row is not shown)
+    return std::max(1, chat_rows_ - (lobby_.whisper_targets.empty() ? 0 : 1));   // (P3: the To row's place)
+}
+
+void Tab::StepTo(int dir) {
+    const auto& t = lobby_.whisper_targets;   // (by number)
+    std::uint8_t next = 0;
+    if (dir >= 0) {
+        for (const std::uint8_t n : t) {
+            if (n > to_ && (next == 0 || n < next)) next = n;
+        }
+    } else {
+        for (const std::uint8_t n : t) {
+            if ((to_ == 0 || n < to_) && n > next) next = n;
+        }
+    }
+    to_ = next;
 }
 
 void Tab::Change(const Line& line, int side) {
@@ -620,6 +671,7 @@ void Tab::Decide(const Line& line) {
     switch (line.act) {
     case Act::kOpenPlayers: Open(Page::kPlayers); return;
     case Act::kOpenChat: Open(Page::kChat); return;
+    case Act::kTo: StepTo(1); return;   // (A steps through the players, as Right)
     case Act::kOpenLetIn: Open(Page::kLetIn); return;
     case Act::kPlayer: Open(Page::kPlayer, line.player); return;
     case Act::kPlayersPage: Turn(1); return;
@@ -666,6 +718,7 @@ void Tab::Decide(const Line& line) {
         Request r;
         r.kind = Request::Kind::kSay;
         r.name = CoopI18n::Tr(QuickMessage(quick_));   // (said in the player's language, as typed)
+        r.player = to_;
         request_ = std::move(r);
         place_ = {};   // (sending returns to the newest)
         return;
@@ -704,6 +757,7 @@ bool Tab::Press(Input input) {
                 Request r;
                 r.kind = Request::Kind::kSay;
                 r.name = std::move(text);
+                r.player = to_;
                 request_ = std::move(r);
             }
             place_ = {};   // (sending returns to the newest)
@@ -728,6 +782,8 @@ bool Tab::Press(Input input) {
             Turn(dir);
         } else if (line->act == Act::kQuick) {
             quick_ = std::clamp(quick_ + dir, 0, kQuickMessages - 1);
+        } else if (line->act == Act::kTo) {
+            StepTo(dir);
         } else if (line->row.kind == RowKind::kToggle) {
             Change(*line, dir);
         }
@@ -796,6 +852,8 @@ void Tab::Click(std::size_t row, int side) {
         Turn(side < 0 ? -1 : 1);   // (the value's left half: the page before; its right half or the name: after)
     } else if (line.act == Act::kQuick && side != 0) {
         quick_ = std::clamp(quick_ + side, 0, kQuickMessages - 1);
+    } else if (line.act == Act::kTo && side != 0) {
+        StepTo(side);
     } else if (line.row.kind == RowKind::kToggle && side != 0) {
         Change(line, side);
     } else {
@@ -941,11 +999,10 @@ Waiting WaitingText(int state, const std::string& answer, bool held, std::uint64
 
 std::string KnockBanner(const std::vector<std::string>& asking, bool short_form) {
     if (asking.empty()) return {};
-    const std::string who = asking.size() == 1
-                                ? asking.front()
-                                : asking.front() + " and " + std::to_string(asking.size() - 1) + " more";
-    const char* verb = asking.size() == 1 ? " asks to join" : " ask to join";
-    return who + verb + (short_form ? "." : ". Open the menu (-) to answer.");
+    // (in the menu's language, as the other banner lines: the name goes in as it is, never looked up)
+    const std::string more =
+        asking.size() == 1 ? std::string(" asks to join") : " and " + std::to_string(asking.size() - 1) + " more ask to join";
+    return CoopI18n::TrAround("", asking.front(), more + (short_form ? "." : ". Open the menu (-) to answer."));
 }
 
 }  // namespace CoopLobbyTab

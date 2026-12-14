@@ -14,6 +14,8 @@
 # --licenses: the CMake build folder that fetched ENet and fmt (_deps/enet-src, _deps/fmt-src): their
 # licence texts go in data/licenses/.
 # --layout clean|old: default linux-longshot/LAYOUT.txt (old = the Linux bridge, flat as up to 0.14.0).
+# --commit: the co-op commit for VERSION.txt and SOURCE.txt (default: this checkout's HEAD; tools/dev/kit.ps1 runs this
+# script from an export of the candidate, which has no .git).
 # Out: <out>/Squadala-<release>-linux/ and, unless --no-zip, <out>/Squadala-<release>-linux.zip and its checksum, -linux.sha256 (clean) or .zip.sha256 (old) (the
 # names scripts/update.sh looks for). No oot-coop-<release>-linux.zip copy from v0.11.4 on: the update.sh of the kits
 # up to v0.11.2 knows only that name, so it takes v0.11.3 (the last release with it), whose update.sh takes this one. The zip keeps the scripts' executable bit;
@@ -22,14 +24,16 @@
 # The kit:
 #   start-squadala.sh (the one start file; its old name start-oot-coop.sh is gone from v0.11.4 on: update.sh --tidy
 #   points the menu and Steam entries at start-squadala.sh), revert.sh (back to the version before the last update), uninstall-character-select.sh and reinstall-character-select.sh
-#   (Snail's mod out of the game, or made again: scripts/character-select.sh sets the answer, then the start runs), README.txt, VERSION.txt, MANIFEST.txt
-#   scripts/      start.sh, build.sh, charsel.sh, update.sh, collect-logs.sh, lib.sh, longshot-find.sh, longshot-install.sh, local-coop.sh,
+#   (Snail's mod out of the game, or made again: scripts/character-select.sh sets the answer, then the start runs),
+#   uninstall-squadala.sh (Squadala off this PC: scripts/uninstall.sh), choose-game-file.sh (start-squadala.sh --choose-game),
+#   README.txt, VERSION.txt, MANIFEST.txt
+#   scripts/      start.sh, build.sh, charsel.sh, update.sh, collect-logs.sh, lib.sh, longshot-find.sh, longshot-install.sh, local-coop.sh, uninstall.sh,
 #                 local_place.py, apply_patch.py, coop.ini.template, squadala-builders.json and zstd (with --builders)
 #   data/         coop-options.ini, server/coop_server, longshot/ (PIN, LINUX.txt, patches/, hookshot_coop.so),
 #                 tools/puppet_pack/, docs/ (SETUP-LINUX.md, KNOWN-ISSUES.md), licenses/
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/../.." && pwd)
-module='' server='' licenses='' release='' builders='' out=$repo/dist zip=1 layout=''
+module='' server='' licenses='' release='' builders='' out=$repo/dist zip=1 layout='' commit=''
 while (($#)); do
     case $1 in
         --module) module=$2; shift ;;
@@ -40,6 +44,7 @@ while (($#)); do
         --out) out=$2; shift ;;
         --no-zip) zip=0 ;;
         --layout) layout=$2; shift ;;
+        --commit) commit=$2; shift ;;
         *) echo "make_kit_linux: unknown option $1" >&2; exit 2 ;;
     esac
     shift
@@ -92,8 +97,8 @@ else
     tools=$top
     tr -d '\r' <"$src/Tools/README.txt" | sed -e '/^This folder: /d' -e 's#"Squadala files/\([^"]*\)"#\1#g' -e 's#Tools/##g' >"$top/README.txt"
 fi
-for f in revert.sh uninstall-character-select.sh reinstall-character-select.sh; do text "$src/Tools/$f" "$tools/$f"; done
-for f in start.sh build.sh charsel.sh update.sh collect-logs.sh lib.sh kit-layout.sh character-select.sh longshot-find.sh longshot-install.sh local-coop.sh; do
+for f in revert.sh uninstall-character-select.sh reinstall-character-select.sh uninstall-squadala.sh choose-game-file.sh; do text "$src/Tools/$f" "$tools/$f"; done
+for f in start.sh build.sh charsel.sh update.sh collect-logs.sh lib.sh kit-layout.sh character-select.sh longshot-find.sh longshot-install.sh local-coop.sh uninstall.sh; do
     text "$src/scripts/$f" "$kit/scripts/$f"
 done
 if [[ -n $builders ]]; then
@@ -201,7 +206,13 @@ text "$repo/THIRD_PARTY_NOTICES.md" "$kit/data/licenses/THIRD_PARTY_NOTICES.md"
 cp -- "$enet_licence" "$kit/data/licenses/ENet-MIT.txt"
 cp -- "$fmt_licence" "$kit/data/licenses/fmt-MIT.txt"
 
-commit=$(git -C "$repo" rev-parse HEAD)
+[[ -z $commit || $commit =~ ^[0-9a-f]{40}$ ]] || die "--commit: a full commit sha, not '$commit'"
+branch=export dirty=''
+if [[ -z $commit ]]; then
+    commit=$(git -C "$repo" rev-parse HEAD)
+    branch=$(git -C "$repo" rev-parse --abbrev-ref HEAD)
+    if [[ -n $(git -C "$repo" status --porcelain --untracked-files=no) ]]; then dirty=' with uncommitted changes'; fi
+fi
 ls_commit=$(sed -n 's/^commit=//p' "$pin")
 ls_tag=$(sed -n 's/^tag=//p' "$pin")
 cat >"$kit/data/licenses/SOURCE.txt" <<EOF
@@ -223,7 +234,7 @@ cat >"$kit/VERSION.txt" <<EOF
 kit: $name${release:+ (release $release)}
 kind: longshot-linux
 built: $(date '+%Y-%m-%d %H:%M:%S %z')
-co-op repo: $commit ($(git -C "$repo" rev-parse --abbrev-ref HEAD))$( [[ -n $(git -C "$repo" status --porcelain --untracked-files=no) ]] && echo ' with uncommitted changes')
+co-op repo: $commit ($branch)$dirty
 longshot pin: $ls_commit ($ls_tag)
 hookshot_coop.so: $(sha16 "$module") (sha256, first 16)
 coop_server: $(sha16 "$server") (sha256, first 16)

@@ -77,7 +77,9 @@ bool WriteAsked(const std::filesystem::path& reports, const std::string& text);
 // coop-stuck/: the names in it (none when it is not there); a record written (`text`: what the log said) or taken
 // back. False when it could not be.
 std::vector<std::string> StuckNames(const std::filesystem::path& reports);
-bool WriteStuck(const std::filesystem::path& reports, const std::string& name, const std::string& text);
+// Writes reports/coop-stuck/<name>; false when it could not be written, with the reason in *why (when given).
+bool WriteStuck(const std::filesystem::path& reports, const std::string& name, const std::string& text,
+                std::string* why = nullptr);
 bool RemoveStuck(const std::filesystem::path& reports, const std::string& name);
 
 // The record one stuck load made, taken back from the folder it was written to when the load ends after all
@@ -90,11 +92,17 @@ public:
     bool Write(const std::filesystem::path& reports, std::string name, const std::string& text);
     // Removes the record Write made (none: nothing to do); false when it is still there.
     bool Take();
+    // Adds text to the record Write made (tooling-stuck-load-record-0143: the left / still lines); false when there
+    // is none on disk (never written, or taken back).
+    bool Append(const std::string& text);
     const std::string& name() const { return name_; }
+    // Why the last Write failed ("" after a good one).
+    const std::string& why() const { return why_; }
 
 private:
     std::filesystem::path reports_;
     std::string name_;
+    std::string why_;
 };
 
 }  // namespace CoopProblemAsk

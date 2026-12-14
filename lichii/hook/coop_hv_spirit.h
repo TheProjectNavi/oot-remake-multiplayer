@@ -11,6 +11,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 
 #include "coop_dbno.h"
 
@@ -52,7 +53,7 @@ struct Input {
     bool villain = false;    // our side, with the mode on
     bool formed = false;     // in an enemy
     bool free = false;       // can be moved now: our Link in the game, no event, menu, load or trip under way
-    bool button = false;     // the forms button (left stick pressed in), as held
+    bool button = false;     // the forms button (CoopEnemyForms::OpenerNow: a stick pressed in), as held
     bool thrown_out = false; // one frame: the enemy we were in died
     bool void_out = false;   // one frame: our Link fell out of the world
     bool boss_room_alone = false;  // our Link is in a boss room that no Hero is in
@@ -89,9 +90,58 @@ private:
     std::optional<std::uint64_t> hold_since_;  // the press that left the enemy is still down
     std::uint64_t retry_at_ = 0;
     std::optional<std::uint64_t> hopped_at_;   // the last hop: the wait runs from it
+    // design-hv-villain-world-0143 V1 (Q3, row 941 "enemies in the room respawn"): the move owed is the side pick's
+    // own. A Hero in our scene then: nobody moves (a move into another dungeon room loads it and drops ours, whose
+    // enemies the game makes again). A throw-out, a fall, a held press or a boss room owe a real move all the same.
+    bool pick_ = false;
     std::optional<std::int32_t> held_life_;
     std::uint8_t at_ = 0;
 };
+
+// design-hv-villain-world-0143 V1 (rows 941 942): the spirit YIELDS while the game owns our Link: in an event or a
+// menu (a text box, a shop, a pickup's text: closed with the game's own A / B) and during one of Link's own acts
+// started by A at a Climb or Crawl prompt (a ladder, a vine, a crawlspace). Yielding, the whole pad goes to the game,
+// his controller is not in the Free move state, his gravity is 1 and no speed is written; Link stays hidden and no-hit,
+// the fairy rides along. An act lasts until his main verb has been one of the ground's (CoopBoss::MovableVerb) for
+// kActGroundFrames frames after leaving it, or kActNeverMs when it never left the ground (the climb did not start).
+inline constexpr int kActGroundFrames = 10;
+inline constexpr std::uint64_t kActNeverMs = 1000;
+enum class YieldWhy : std::uint8_t { none, event_or_menu, act };
+std::string_view YieldName(YieldWhy why);
+struct YieldInput {
+    std::uint64_t now_ms = 0;
+    bool spirit = false;    // a spirit this frame (SpiritOn)
+    bool free = false;      // no event, no menu (the frame's own `free`)
+    bool a_act = false;     // A pressed (an edge) while the game's A would climb or crawl (AReachesGame)
+    bool movable = true;    // our Link's main verb is one of the ground's (CoopBoss::MovableVerb; unread: true)
+    bool void_out = false;  // one frame: our Link fell out of the world
+};
+class Yield {
+public:
+    YieldWhy Step(const YieldInput& in);
+    bool InAct() const { return act_; }
+
+private:
+    bool act_ = false;
+    bool left_ground_ = false;
+    int ground_frames_ = 0;
+    std::uint64_t act_from_ms_ = 0;
+};
+
+// The chat line a player gets on becoming a spirit (Q5: no automatic rise on stairs or ledges, X rises).
+inline constexpr std::string_view kButtonsLine =
+    "Spirit: stick flies, X up, B down, A at a ladder or crawlspace, left stick press hops to a Hero";
+inline constexpr std::uint64_t kButtonsLineGapMs = 30000;  // (not again this soon: every possession's end is one)
+
+// design-hv-villain-world-0143 L2 (row 941: what a side change did), said once kSideLineMs after it.
+inline constexpr std::uint64_t kSideLineMs = 2000;
+struct SideMove {
+    std::uint8_t player = 0;
+    float distance_m = 0.0f;
+    bool same_scene = false;
+};
+std::string SideLine(bool villain, const std::optional<SideMove>& moved, std::size_t count_before,
+                     std::size_t count_after, std::size_t enemies_before, std::size_t enemies_after);
 
 // The speed the stick (x right, y forward, each -1..1), X (`up`) and B (`down`) ask for, in m/s. `forward_x`,
 // `forward_z`: the camera's way along the ground, length 1.

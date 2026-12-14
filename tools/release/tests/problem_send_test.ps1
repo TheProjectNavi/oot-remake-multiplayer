@@ -317,7 +317,9 @@ Check ($clash.Count -eq 0) "no dot-sourced script rebinds its caller's parameter
 # fix-stuck-load-0141: a load that never ended (the module's stuck record in coop-stuck) goes with the missing files of that load
 $stuckLog = New-Log 'longshot_log.5.txt' '55555555555555555555555555555555' @(
     '[hos Resource Memory] fs: OpenFile(content:/Tex/Before_Alb.bntx): not found: neither the game nor any mod has it (1 such opens so far)',
+    '[hos sead::MainThread] coop: native ui: the title''s menu is gone: screens handed out once the game''s HUD screen has run',
     '[hos sead::MainThread] coop: native ui: scene load began (Sequence_IsLoadingBanc): no screen''s layout is called into until it ends',
+    '[hos host] coop: save: the slot read from C:\Users\Testuser\saves',
     '[hos ARes Loading 1] fs: OpenFile(content:/Tex/Mt_Missing_Alb.bntx): not found: neither the game nor any mod has it (2 such opens so far)',
     '[hos Presentation Thread] warning: coop: stuck load: a scene load (the game''s Sequence_IsLoadingBanc) has run 120 s and not ended')
 New-Item -ItemType Directory -Path (Join-Path $game 'bug-reports\coop-stuck') -Force | Out-Null
@@ -327,13 +329,41 @@ $sf = if ($stuckZip) { Read-ZipText $stuckZip } else { @{} }
 $st = "$($sf['crash-record-1.txt'])"
 Check ($st.StartsWith('stuck-20261121T200000Z.txt') -and $st -match 'C:\\Users\\<user>\\x') 'a stuck-load record is sent as a record, masked'
 Check ($st -match 'not found'' lines of that load: 1' -and $st -match 'Mt_Missing_Alb' -and $st -notmatch 'Before_Alb') 'with the missing files of that load only'
+Check ($st -match "last 3 'coop:' line\(s\) before the stuck line" -and $st -match 'saves' -and $st -notmatch 'Testuser') 'and the coop: lines before it, masked'
 Check ((Test-ProblemSendZip $stuckZip 'Testuser' 'TESTPC-01') -eq '') 'the stuck record''s zip passes the gate'
 Check ($null -eq (Add-ProblemSendReport $kit 'kit: x' @($stuckLog) @($game) 'Testuser' 'TESTPC-01')) 'and is never sent twice'
 
-# tooling-devlost-context-0141: a 'device lost' crash record goes with the last 40 log lines of its run before it and the GPU line, masked
-$dlLines = @('[hos Presentation Thread] vulkan: GPU: NVIDIA Test 9000, driver 999.1, VRAM 2.6 of 30.7 GB') +
-    @(1..45 | ForEach-Object { "[hos host] frame line $_ of C:\Users\Testuser\game" }) +
-    @('[hos host] net: peer 192.168.7.8 gone', '[hos Presentation Thread] error: VK_ERROR_DEVICE_LOST (VkResult -4)')
+# tooling-stuck-load-record-0143 (row 952): a first load from the boot title: the boot's load ran on with no new 'began'
+# line, so its probes are not that load's; the load starts where the title's menu went away
+$bootLog = New-Log 'longshot_log.6.txt' '66666666666666666666666666666666' @(
+    '[hos sead::MainThread] coop: native ui: scene load began (Sequence_IsLoadingBanc): no screen''s layout is called into until it ends',
+    '[hos ARes Loading 1] fs: OpenFile(content:/Tex/Boot_Probe_Alb.bntx): not found: neither the game nor any mod has it (38 such opens so far)',
+    '[hos sead::MainThread] coop: native ui: the title''s menu is gone: screens handed out once the game''s HUD screen has run',
+    '[hos ARes Loading 1] fs: OpenFile(content:/Tex/After_Title_Alb.bntx): not found: neither the game nor any mod has it (39 such opens so far)',
+    '[hos Presentation Thread] warning: coop: stuck load: a scene load (the game''s Sequence_IsLoadingBanc) has run 120 s and not ended')
+$bl = Get-ProblemStuckLines @($bootLog)
+Check (@($bl.Fs).Count -eq 1 -and $bl.Fs[0] -match 'After_Title_Alb' -and $bl.Note -eq '') 'boot title: the boot''s probes are not sent; the load starts at the menu''s going'
+Check (@($bl.Coop).Count -eq 2 -and $bl.Coop[1] -match 'menu is gone') 'boot title: the coop: lines before the stuck line'
+$noTitleLog = New-Log 'longshot_log.7.txt' '77777777777777777777777777777777' @(
+    '[hos sead::MainThread] coop: native ui: scene load began (Sequence_IsLoadingBanc): no screen''s layout is called into until it ends',
+    '[hos ARes Loading 1] fs: OpenFile(content:/Tex/Boot_Probe_Alb.bntx): not found: neither the game nor any mod has it (38 such opens so far)',
+    '[hos Presentation Thread] warning: coop: stuck load: a scene load (the game''s Sequence_IsLoadingBanc) has run 120 s and not ended')
+$nt = Get-ProblemStuckLines @($noTitleLog)
+Check (@($nt.Fs).Count -eq 0 -and $nt.Note -eq 'no load start found after the title') 'no menu-gone line: no boot lines, said so'
+Remove-Item -LiteralPath $bootLog, $noTitleLog -Force -ErrorAction SilentlyContinue
+
+# tooling-devlost-context-0141: a 'device lost' crash record goes with the last 60 log lines of its run before it and the GPU lines, masked
+# (fix-igpu-wmma-network-stub-0143: 60 lines; the GPU path's start lines, the last allowance and memory lines among the GPU lines)
+$dlLines = @('[hos Presentation Thread] vulkan: GPU: NVIDIA Test 9000, driver 999.1, VRAM 2.6 of 30.7 GB',
+        '[hos Presentation Thread] vk: native matrix multiplies on (WMMA 16x16x16 through workgroup tiles, a, b)',
+        '[hos Presentation Thread] vk: GPU hang watch: work that finishes nothing for 30 s ends the game (gpu_hang_seconds)',
+        '[hos Presentation Thread] vk: RX_VK_CHECKPOINTS: VK_AMD_buffer_marker, a marker before each draw and dispatch (memory type 3)',
+        '[hos Presentation Thread] vk: integrated GPU or AMD RDNA 3: the Render resolution networks take the plain upscale (RX_VK_NETWORK_KEEP=all keeps them)',
+        "[hos Presentation Thread] vk: over the driver's video-memory allowance (2.5 of 2.0 GB)",
+        '[hos coop] coop: mem: commit_free=5000 ours=1 actors=2 notes=3') +
+    @(1..65 | ForEach-Object { "[hos host] frame line $_ of C:\Users\Testuser\game" }) +
+    @("[hos Presentation Thread] vk: over the driver's video-memory allowance (3.1 of 2.0 GB)", '[hos coop] coop: mem: commit_free=900 ours=1 actors=2 notes=3',
+      '[hos host] net: peer 192.168.7.8 gone', '[hos Presentation Thread] error: VK_ERROR_DEVICE_LOST (VkResult -4)')
 $dlLog = New-Log 'longshot_log.6.txt' '66666666666666666666666666666666' $dlLines
 $pend = Get-KitCrashPendingDir $game
 New-Item -ItemType Directory -Path $pend -Force | Out-Null
@@ -342,8 +372,10 @@ New-Item -ItemType Directory -Path $pend -Force | Out-Null
 $dlZip = Add-ProblemSendReport $kit 'kit: x' @($dlLog) @($game) 'Testuser' 'TESTPC-01'
 $df = if ($dlZip) { Read-ZipText $dlZip } else { @{} }
 $d1 = "$($df['crash-record-1.txt'])"; $d2 = "$($df['crash-record-2.txt'])"
-Check ($d1 -match 'device lost' -and $d1 -match 'frame line 45 ' -and $d1 -match 'frame line 7 ' -and $d1 -notmatch 'frame line 6 ' -and $d1 -match 'DEVICE_LOST') 'a device-lost record comes with the last 40 lines before it'
-Check ($d1 -match 'GPU / driver lines: 1' -and $d1 -match 'NVIDIA Test 9000, driver 999\.1') 'and the GPU and driver line'
+Check ($d1 -match 'device lost' -and $d1 -match 'frame line 65 ' -and $d1 -match 'frame line 9 ' -and $d1 -notmatch 'frame line 8 ' -and $d1 -match 'DEVICE_LOST') 'a device-lost record comes with the last 60 lines before it'
+Check ($d1 -match 'GPU / driver lines: 7' -and $d1 -match 'NVIDIA Test 9000, driver 999\.1') 'and the GPU and driver lines'
+Check ($d1 -match 'native matrix multiplies on \(WMMA' -and $d1 -match 'GPU hang watch: work' -and $d1 -match 'RX_VK_CHECKPOINTS: VK_AMD_buffer_marker' -and $d1 -match 'integrated GPU or AMD RDNA 3: the Render resolution') 'the GPU path start lines among them'
+Check ($d1 -match 'allowance \(3\.1 of' -and $d1 -notmatch 'allowance \(2\.5 of' -and $d1 -match 'commit_free=900 ' -and $d1 -notmatch 'commit_free=5000 ') 'the last allowance and memory lines, not the first'
 Check ($d1 -match 'C:\\Users\\<user>\\game' -and $d1 -notmatch 'Testuser' -and $d1 -notmatch '192\.168\.7\.8') 'masked (names, addresses)'
 Check ($d2 -notmatch 'frame line' -and $d2 -notmatch 'GPU / driver') 'another reason gets none'
 Check ((Test-ProblemSendZip $dlZip 'Testuser' 'TESTPC-01') -eq '') 'the device-lost zip passes the gate'
@@ -355,7 +387,7 @@ $ucZip = Add-ProblemSendReport $kit 'kit: x' @($dlLog) @($game) 'Testuser' 'TEST
 $uf = if ($ucZip) { Read-ZipText $ucZip } else { @{} }
 $u1 = "$($uf['crash-record-1.txt'])"
 Check (@($uf.Keys | Where-Object { $_ -like 'crash-record-*' }).Count -eq 1 -and $u1.StartsWith('unclean-20261122T120000Z.txt')) 'an unclean record with log_tail_device_lost: yes is sent; the one with no is not'
-Check ($u1 -match 'frame line 45 ' -and $u1 -match 'GPU / driver lines: 1' -and $u1 -notmatch 'Testuser' -and $u1 -notmatch '192\.168\.7\.8') 'with the log lines and the GPU line, masked'
+Check ($u1 -match 'frame line 65 ' -and $u1 -match 'GPU / driver lines: 7' -and $u1 -notmatch 'Testuser' -and $u1 -notmatch '192\.168\.7\.8') 'with the log lines and the GPU line, masked'
 Check ((Test-ProblemSendZip $ucZip 'Testuser' 'TESTPC-01') -eq '') 'its zip passes the gate'
 Check ($null -eq (Add-ProblemSendReport $kit 'kit: x' @($dlLog) @($game) 'Testuser' 'TESTPC-01')) 'and is never sent twice'
 
@@ -467,6 +499,74 @@ foreach ($c in @(@('v0.14.1', $true), @('v0.14.1-rc2', $true), @('Squadala kit v
     Check ((Test-ProblemReleaseVersion $c[0]) -eq $c[1]) "version '$($c[0])' sends by itself: $($c[1])"
 }
 
+# crash-context: a crash seen before makes no report; the run's lines still go with its new record
+$ctLines = @('[hos host] coop: native ui: scene load began', '[hos host] CRASH: exception 0xc0000005 (read 0x150) at longshot.exe+0x1a2b3c')
+$ct1 = New-Log 'longshot_log.ct1.txt' 'cccc0000cccc0000cccc0000cccc0000' $ctLines
+[void](Add-ProblemSendReport $kit 'kit: x' @($ct1) @($game) 'Testuser' 'TESTPC-01')
+$ct2 = New-Log 'longshot_log.ct2.txt' 'dddd0000dddd0000dddd0000dddd0000' $ctLines
+[System.IO.File]::WriteAllText((Join-Path $game 'bug-reports\pending\crash-20261121T191000Z.txt'), "Exception`r`n")
+$ctZip = Add-ProblemSendReport $kit 'kit: x' @($ct2) @($game) 'Testuser' 'TESTPC-01'
+$ctText = if ($ctZip) { (Read-ZipText $ctZip)['problem-report.txt'] } else { '' }
+Check ($ctText -match '1 crash record' -and $ctText -match 'Before the crash' -and $ctText -match 'scene load began') 'a crash seen before: the record goes with the lines before it'
+Check ((Test-ProblemSendZip $ctZip 'Testuser' 'TESTPC-01') -eq '') 'and that zip passes the gate'
+
+# kit-crash-next-start-hint-0143: the next start says the last crash in one line, once per record, from the record's text only
+$hk = Join-Path $tmp 'kit-hint'
+$hg = Join-Path $tmp 'game-hint'
+$hp = Join-Path $hg 'bug-reports\pending'
+New-Item -ItemType Directory -Path (Join-Path $hk 'logs'), $hp -Force | Out-Null
+[System.IO.File]::WriteAllText((Join-Path $hk 'VERSION.txt'), "Squadala 0.14.3`r`n")
+function Get-HintSaid([string[]]$Dirs = @($hg)) { (Show-ProblemCrashHint $hk 'Squadala 0.14.3' $Dirs 6>&1 | ForEach-Object { "$_" }) -join "`n" }
+function New-HintRecord([string]$Name, [string]$Body) {
+    [System.IO.File]::WriteAllText((Join-Path $hp $Name), "Longshot crash record 1`r`nversion: 0.14.3`r`nrun_id: 77777777777777777777777777777777`r`n$Body")
+}
+$table = @{}
+foreach ($l in @(Get-Content -LiteralPath (Join-Path $PSScriptRoot 'fixtures\crash-hints.txt'))) {
+    if ($l -and -not $l.StartsWith('#')) { $p = $l.Split([char]9, 2); $table[$p[0]] = $p[1] }
+}
+$setupDoc = [System.IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\..\..\docs\setup.md'))
+Check ($table.Count -eq $script:CrashHintText.Count -and @($table.Keys | Where-Object { $table[$_] -cne $script:CrashHintText[$_] }).Count -eq 0) 'hint: the kit says the shared table (fixtures/crash-hints.txt) word for word'
+Check (@($table.Values | Where-Object { -not $setupDoc.Contains($_) }).Count -eq 0) 'hint: docs/setup.md quotes each line'
+Check ((Get-HintSaid) -eq '') 'hint: no record, no output'
+New-HintRecord 'stuck-20261212T090000Z.txt' "reason: stuck load`r`n"
+Move-Item -LiteralPath (Join-Path $hp 'stuck-20261212T090000Z.txt') -Destination (New-Item -ItemType Directory -Path (Join-Path $hg 'bug-reports\coop-stuck') -Force).FullName
+Check ((Get-HintSaid) -eq '') 'hint: a stuck load is no crash: nothing said'
+New-HintRecord 'crash-20261212T100000Z.txt' "when: 2026-12-12T10:00:00Z`r`nreason: exception`r`nmodule_offset: graphics-hook64.dll+0x1a2b`r`nhost_backtrace: longshot.exe+0x10`r`n"
+$s1 = Get-HintSaid
+Check ($s1 -eq $table['overlay']) 'hint: a record naming graphics-hook64.dll gives the overlay line'
+Check ((Get-HintSaid) -eq '') 'hint: and not at the start after (said once per record)'
+Check ("$(Get-Content -LiteralPath (Get-ProblemCrashHintFile $hk) -TotalCount 1)" -eq 'crash-20261212T100000Z.txt') 'hint: the record kept in logs\crash-hint.txt'
+New-HintRecord 'crash-20261212T110000Z.txt' "reason: device lost`r`nmodule_offset: nvoglv64.dll+0x99`r`n"
+Check ((Get-HintSaid) -eq $table['overlay']) 'hint: nvoglv64.dll in the record: overlay (as known-issues.md)'
+New-HintRecord 'crash-20261212T120000Z.txt' "reason: device lost`r`nmodule_offset: longshot.exe+0x10`r`n"
+Check ((Get-HintSaid) -eq $table['device-lost']) 'hint: a device-lost record gives the driver line'
+[System.IO.File]::WriteAllText((Join-Path $hp 'unclean-20261212T130000Z.txt'), "version: 0.14.3`r`nreason: ended without a clean exit`r`nlog_tail_device_lost: yes`r`n")
+Check ((Get-HintSaid) -eq $table['device-lost']) 'hint: an unclean record with log_tail_device_lost: yes too'
+[System.IO.File]::WriteAllText((Join-Path $hp 'unclean-20261212T133000Z.txt'), "version: 0.14.3`r`nreason: ended without a clean exit`r`nlog_tail_device_lost: no`r`n")
+Check ((Get-HintSaid) -eq '') 'hint: a closed window (unclean, no device lost) is no crash'
+New-HintRecord 'crash-20261212T140000Z.txt' "reason: exception`r`nmodule_offset: longshot.exe+0x10`r`nhost_backtrace: my-graphics-hook64.dll.bak+0x1`r`n"
+Check ((Get-HintSaid) -eq $table['other']) 'hint: any other record: the neutral line (a DLL name inside another word is not one)'
+[System.IO.File]::WriteAllText((Join-Path $hp 'crash-20261212T150000Z.txt'), "Longshot crash record 1`r`nversion: 0.13.7`r`nwhen: 2026-12-12T15:00:00Z`r`nreason: device lost`r`n")
+# (its 'when:' is before the kit's install, VERSION.txt written above)
+Check ((Get-HintSaid) -eq '') 'hint: a record of an older game version is ignored (as Test-ProblemCrashCurrent)'
+Check ((Get-ProblemCrashHintId (Join-Path $tmp 'no-such-record.txt')) -eq 'other') 'hint: an unreadable record: the neutral id'
+$atStart = [System.IO.File]::ReadAllText((Join-Path $scripts 'problem-send.ps1'))
+$ai = $atStart.IndexOf('if ($AtStart) {')
+Check ($ai -gt 0 -and $atStart.IndexOf('Show-ProblemCrashHint $kit $version', $ai) -gt $ai -and $atStart.IndexOf('Show-ProblemCrashHint $kit $version', $ai) -lt $atStart.IndexOf('Read-ProblemSendAnswer', $ai)) 'hint: -AtStart says it first, before the question and whatever the sending choice'
+
+# filter-21: seen lines alone queue nothing; beside a new crash record they are sent with it (a kit of its own)
+$kit9 = Join-Path $tmp 'kit9'
+$game = Join-Path $tmp 'game9'
+New-Item -ItemType Directory -Path (Join-Path $kit9 'logs'), (Join-Path $kit9 'scripts'), (Join-Path $game 'bug-reports\pending') -Force | Out-Null
+[void](Set-ProblemSendChoice $kit9 $true)
+$seen1 = New-Log 'longshot_log.4.txt' '44444444444444444444444444444444' @('[hos host] coop: seen: p2 shown')
+Check ($null -eq (Add-ProblemSendReport $kit9 'kit: x' @($seen1) @($game) 'Testuser' 'TESTPC-01')) 'seen lines only: nothing queued'
+$seen2 = New-Log 'longshot_log.5.txt' '55555555555555555555555555555555' @('[hos host] coop: seen: p3 shown')
+[System.IO.File]::WriteAllText((Join-Path $game 'bug-reports\pending\crash-20261121T190500Z-1234-2.txt'), "Exception`r`n")
+$f9 = Read-ZipText (Add-ProblemSendReport $kit9 'kit: x' @($seen2) @($game) 'Testuser' 'TESTPC-01')
+Check ($f9['crash-record-1.txt'] -and $f9['problem-report.txt'] -match 'seen 1x \[hos host\] coop: seen: p3 shown') 'seen lines go with a new crash record'
+
 Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+
 if ($failed) { Write-Host "$failed check(s) failed"; exit 1 }
 Write-Host 'all problem-send checks passed'

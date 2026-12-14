@@ -174,6 +174,23 @@ void CancelPendingSwitch(std::string_view why);
 // goes again (the host's save, once in, is written and switched to on the title's menu).
 void ResumePendingSwitch();
 
+// Trial of Courage (design-rogue-core 3, P0): a run plays from a third save folder, <title>-trial
+// (save::trial_dir_of), so no save of the run can reach the story folder. Hookshot only (the folder switch); on the
+// title's menu with no file loaded only. SetTrial(true): the trial folder is mounted (its run file written BEFORE, while
+// it is not mounted: Longshot plays a work copy made at the mount); a run holds it, so HomeFrame leaves it. false: back
+// to today's choice (the own folder, or the co-op folder of a guest that chose it). False when it could not be done
+// (not on the title, a file loaded, no switch, the remount refused). Any thread.
+bool SetTrial(bool want);
+// A run holds the trial folder (SetTrial(true) and no SetTrial(false) since).
+bool TrialOn();
+// The folder SetTrial last asked for is mounted, on the title's menu with no file loaded: for a run, the trial folder
+// with a slot in it; after a run, a folder that is not the trial folder. The title's auto-load waits for it.
+bool TrialFolderReady();
+// The folder the game's account save is mounted from now ("" none known yet). Any thread.
+std::string FolderNow();
+// The slot folder our game plays (patch 0025's opens), else the newest slot of the folder mounted now; "" none.
+std::string PlayedSlotDir();
+
 // The emulator's save folder path for a user's account save (relative to the
 // NAND, "/user/save/0000000000000000/<user>/<title>"): with the co-op folder
 // on, the same path with "-coop" added. Any thread (the game's file service).

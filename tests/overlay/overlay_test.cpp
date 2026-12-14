@@ -333,3 +333,44 @@ TEST_CASE("overlay: collect takes what presence shows") {
   CHECK(r.items[0].marker.x == doctest::Approx(400));
   CHECK(r.items[0].marker.depth == doctest::Approx(10));
 }
+
+TEST_CASE("overlay: place() puts a world point where build() puts a marker, behind the camera nothing") {
+  // (the mods' labels, design-mod-balloon-text-api: one math for both, held equal here)
+  int compared = 0;
+  for (const Camera& c : {straight_camera(), [] {
+         Camera m;
+         m.view = look_at({100, 0, 0}, {100, 0, 50}, {0, 1, 0});
+         m.projection = perspective(kPi / 2, 2.0f, 0.1f, 1000.0f);
+         m.viewport_width = 1600;
+         m.viewport_height = 800;
+         return m;
+       }()}) {
+    for (const Vec3 p : {Vec3{0, 0, -10}, Vec3{3, -2, -7}, Vec3{-5, 4, -20}, Vec3{110, 3, 30}, Vec3{95, -1, 12}}) {
+      const Result r = Overlay().build(c, "field", {player(1, p)});
+      const auto at = place(c, p);
+      if (r.items.empty() || r.items[0].edge) {
+        continue;   // (not in this camera's view: covered by the other camera)
+      }
+      ++compared;
+      REQUIRE(at);
+      CHECK(at->x == r.items[0].marker.x);
+      CHECK(at->y == r.items[0].marker.y);
+      CHECK(at->depth == r.items[0].marker.depth);
+    }
+  }
+  CHECK(compared >= 5);
+  const Camera c = straight_camera();
+  CHECK_FALSE(place(c, {0, 0, 10}));          // behind
+  CHECK_FALSE(place(c, {0, 0, 0}));           // at the eye: w 0
+  CHECK_FALSE(place(c, {kNaN, 0, -10}));
+  Camera bad = c;
+  bad.viewport_width = 0;
+  CHECK_FALSE(place(bad, {0, 0, -10}));
+  bad = c;
+  bad.projection[0] = kInf;
+  CHECK_FALSE(place(bad, {0, 0, -10}));
+  // off the screen is still placed (the caller leaves it out)
+  const auto off = place(c, {50, 0, -10});
+  REQUIRE(off);
+  CHECK(off->x > 800.0f);
+}

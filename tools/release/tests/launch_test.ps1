@@ -1271,6 +1271,13 @@ try {
         Check (-not (Read-KitCharacterSelectAnswer 5 { [pscustomobject]@{ Key = 'N' } })) 'Character Select question: N is no'
         Check (-not (Read-KitCharacterSelectAnswer 5 { [pscustomobject]@{ Key = 'Enter' } })) 'Character Select question: Enter is no (the NPC characters are opt-in)'
         Check (-not (Read-KitCharacterSelectAnswer 1 { $null })) 'Character Select question: no key in time is no'
+        # fix-snail-mod-not-downloaded-0142: only a key pressed is an answer (kept); no key in time is not
+        $csAns = $true; [void](Read-KitCharacterSelectAnswer 1 { $null } 0 ([ref]$csAns))
+        Check (-not $csAns) 'Character Select question: no key in time is no answer (nothing kept, asked again next start)'
+        $csAns = $false; [void](Read-KitCharacterSelectAnswer 5 { [pscustomobject]@{ Key = 'N' } } 0 ([ref]$csAns))
+        Check $csAns 'Character Select question: N is an answer (kept)'
+        $csAns = $false; [void](Read-KitCharacterSelectAnswer 5 { [pscustomobject]@{ Key = 'Y' } } 0 ([ref]$csAns))
+        Check $csAns 'Character Select question: Y is an answer (kept)'
         Check (Read-KitCharacterSelectAnswer 5 { [pscustomobject]@{ Key = 'Y' } }) 'Character Select question: Y is yes'
         Check (Read-KitCharacterSelectToggle 'no' 2 { [pscustomobject]@{ Key = 'N' } }) 'Character Select toggle: N at the start changes it'
         # (launcher-clarity: off, N (the in-game page's "press N at the kit's start") or Y downloads them; on, only N takes them out)
@@ -1278,7 +1285,7 @@ try {
         Check (Read-KitCharacterSelectToggle 'yes' 2 { [pscustomobject]@{ Key = 'N' } }) 'Character Select toggle: on, N takes them out'
         Check (-not (Read-KitCharacterSelectToggle 'yes' 2 { [pscustomobject]@{ Key = 'Y' } })) 'Character Select toggle: on, Y changes nothing (they stay)'
         $csSaid = @(& { [void](Read-KitCharacterSelectAnswer 1 { $null }) } 6>&1 | ForEach-Object { "$_" }) -join ' '
-        Check ($csSaid -like '*press Y to download them, N to skip*' -and $csSaid -like '*no key in 1 s: skip*' -and $csSaid -like '*no key*') "Character Select question: says what Y, N and no key do [$csSaid]"
+        Check ($csSaid -like '*press Y to download them, N to skip*' -and $csSaid -like '*no key in 1 s: skip this start, asked again next start*' -and $csSaid -like '*no key*') "Character Select question: says what Y, N and no key do [$csSaid]"
         $csSaid = @(& { [void](Read-KitCharacterSelectToggle 'no' 1 { $null }) } 6>&1 | ForEach-Object { "$_" }) -join ' '
         Check ($csSaid -like '*not downloaded*press N or Y within 1 s*no key: the game starts without them*') "Character Select toggle: off, says which key downloads them and what no key does [$csSaid]"
         Check (-not (Read-KitCharacterSelectToggle 'yes' 1 { $null })) 'Character Select toggle: no key, no change'
@@ -1367,9 +1374,18 @@ try {
         if ($csZipHad) { Copy-Item -LiteralPath $csZipNow -Destination "$csZipNow.kept" -Force }
         Check ((Set-KitCharacterSelectFiles $ck $cg 'reinstall') -eq '' -and (Get-KitCharacterSelectChoice $ck) -eq 'ask' -and -not (Test-Path -LiteralPath $csDir) -and
                (Test-Path -LiteralPath $csPrev) -and -not (Test-Path -LiteralPath $csZipNow)) 'Reinstall Character Select: the copy set aside, its zip gone (fetched again), asked again'
-        # (review-pool-b2: the answer replaces the ask line, so the next start does not ask again)
+        # fix-snail-mod-not-downloaded-0142 (owner, rc-0141-3: a start minimized without focus never got its key, kept 'no'
+        # for good, and the game said the NPC characters were not downloaded): no key keeps nothing, asked again next start
         $env:OOT_COOP_OFFLINE = '1'
+        $csSaid = @(& { [void](Invoke-KitCharacterSelectStep $ck $cg 1 -ReadKey { $null }) } 6>&1 | ForEach-Object { "$_" }) -join ' '
+        Check ((Get-KitCharacterSelectChoice $ck) -eq 'ask' -and -not (Test-Path -LiteralPath (Join-Path $ck 'hookshot\character-select-answer.txt')) -and
+               @(Get-Content -LiteralPath (Join-Path $ck 'coop-options.ini')) -contains 'character_select = ask' -and
+               $csSaid -like '*No answer: you play as Link this start, and the question comes back at the next start*') "Character Select question: no key keeps nothing (ask stays; asked again next start) [$csSaid]"
+        # (no console: the same, nothing kept)
         [void](Invoke-KitCharacterSelectStep $ck $cg 1)
+        Check ((Get-KitCharacterSelectChoice $ck) -eq 'ask' -and -not (Test-Path -LiteralPath (Join-Path $ck 'hookshot\character-select-answer.txt'))) 'Character Select question: no console keeps nothing (asked again next start)'
+        # (review-pool-b2: the answer replaces the ask line, so the next start does not ask again)
+        [void](Invoke-KitCharacterSelectStep $ck $cg 1 -ReadKey { [pscustomobject]@{ Key = 'N' } })
         $env:OOT_COOP_OFFLINE = '0'
         Check ((Get-KitCharacterSelectChoice $ck) -eq 'no' -and @(Get-Content -LiteralPath (Join-Path $ck 'coop-options.ini')) -contains 'character_select = no') 'Reinstall Character Select: the answer replaces ask in coop-options.ini (the next start does not ask again)'
         Check ((Undo-KitCharacterSelect $ck $cm) -and (Test-Path -LiteralPath $csDir)) 'Reinstall Character Select: a failed build puts the old copy back'
@@ -2152,6 +2168,31 @@ $sk = Join-Path "$env:SystemDrive\" ('ost-' + [Guid]::NewGuid().ToString('N').Su
 try { New-Item -ItemType Directory -Force -Path $sk -ErrorAction Stop | Out-Null }
 catch { $sk = Join-Path ([System.IO.Path]::GetTempPath()) ('ost-' + [Guid]::NewGuid().ToString('N').Substring(0, 6)) }
 try {
+    # Free memory (RAM + page file) for the games about to start: one line when short, nothing when enough or unread.
+    $auto = { @{ ByHand = $false; Drive = 'C:'; DriveFree = 500GB } }
+    Check ((Get-KitMemoryProblem 1 12GB $auto) -eq '') 'memory: enough for 1 game (a 16 GB PC with 12 GB free): nothing said'
+    Check ((Get-KitMemoryProblem 4 40GB $auto) -eq '') 'memory: exactly the need: nothing said'
+    Check ((Get-KitMemoryProblem 1 7.6GB $auto) -eq 'Not enough free memory for 1 game (about 10 GB needed, 7 GB free: RAM + page file). The game may close: close other programs.') 'memory: short for 1'
+    Check ((Get-KitMemoryProblem 4 25GB $auto) -eq 'Not enough free memory for 4 games (about 40 GB needed, 25 GB free: RAM + page file). The game may close: close other programs.') 'memory: short for 4'
+    Check ((Get-KitMemoryProblem 2 8GB { @{ ByHand = $true; Drive = 'C:'; DriveFree = 500GB } }) -match 'or let Windows manage the page file \(it is set by hand\)\.$') 'memory: page file set by hand'
+    Check ((Get-KitMemoryProblem 2 8GB { @{ ByHand = $false; Drive = 'D:'; DriveFree = 3GB; Room = 30GB } }) -match 'or free space on drive D: \(too full for the page file to grow\)\.$') 'memory: the page file''s drive is full'
+    Check ((Get-KitMemoryProblem 4 20GB { @{ ByHand = $false; Drive = 'C:'; DriveFree = 500GB; Room = 40GB } }) -eq '') 'memory: 4 fit once Windows grows its page file: nothing said'
+    Check ((Get-KitMemoryProblem 4 10GB { @{ ByHand = $false; Drive = 'C:'; DriveFree = 500GB; Room = 12GB } }) -match '22 GB free: RAM \+ page file\)\. The game may close: close other programs\.$') 'memory: short even after the page file grows'
+    Check ((Get-KitPageFileLimit @() $false 16GB 1000GB) -eq 48GB) 'page file limit: managed, 3 x RAM'
+    Check ((Get-KitPageFileLimit @() $false 16GB 64GB) -eq 8GB) 'page file limit: managed, an eighth of a small drive'
+    Check ((Get-KitPageFileLimit @('d:\pagefile.sys 1024 4096') $true 16GB 1000GB) -eq 4GB) 'page file limit: by hand, its maximum'
+    Check ((Get-KitPageFileLimit @('') $true 16GB 1000GB) -eq 0) 'page file limit: off'
+    Check ((Get-KitMemoryProblem 2 8GB { throw 'no registry' }) -match 'close other programs\.$') 'memory: page file unread: the line without it'
+    Check ((Get-KitMemoryProblem 2 $null $auto) -eq '') 'memory: a failed read says nothing'
+    Check ((Get-KitMemoryProblem 0 1GB $auto) -eq '') 'memory: no game to start: nothing said'
+    Check ((Get-KitPageFile @('?:\pagefile.sys') @('\??\C:\pagefile.sys')).ByHand -eq $false) 'page file: managed by Windows'
+    Check ((Get-KitPageFile @('c:\pagefile.sys 0 0') @()).ByHand -eq $false) 'page file: system-managed size on one drive'
+    $byHand = Get-KitPageFile @('d:\pagefile.sys 1024 4096') @()
+    Check ($byHand.ByHand -and $byHand.Drive -eq 'D:') 'page file: fixed size, its drive'
+    Check ((Get-KitPageFile @('') @()).ByHand) 'page file: turned off counts as set by hand'
+    $real = Get-KitFreeMemory
+    Check ($real -gt 0) "memory: this PC's own read ($([math]::Floor($real / 1GB)) GB free)"
+    Check ($null -ne (Get-KitPageFile).Drive) 'page file: this PC''s own setting is read'
     # Still in the zip: Windows' temp copy of an open zip, a folder named like the zip, anywhere under TEMP.
     Check (Test-KitInZip 'C:\Users\x\AppData\Local\Temp\Temp1_oot-coop-v1.zip\oot-coop-v1' '') 'in zip: Temp1_<zip> folder'
     Check (Test-KitInZip 'C:\Downloads\oot-coop-v1.zip\oot-coop-v1' '') 'in zip: a folder named .zip'

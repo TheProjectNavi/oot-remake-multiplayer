@@ -229,6 +229,32 @@ TEST_CASE("boss beaten: record") {
     CHECK(r.Rooms().empty());
 }
 
+TEST_CASE("boss beaten: record, a death told after the host's FLAG_RESET came in outlives that reset's clear") {
+    // fix-rejoin-stale-save-0143 round 2: a rejoiner is told the load it missed, then the deaths since it.
+    CoopBossBeaten::Record r;
+    CHECK(r.Add(0));    // before the load: gone with it
+    r.MarkReset();      // the FLAG_RESET came in (network thread)
+    CHECK(r.Add(3));    // the group beat it after the load
+    CHECK(!r.Add(0));   // told again after the load: kept too
+    r.Clear(true);      // the frame takes the reset (as a guest)
+    CHECK((r.Rooms() == std::vector<std::uint8_t>{3, 0}));
+    CHECK(r.SeenMask() == 0x0009);
+    r.Clear(true);      // a later reset with no mark: all gone
+    CHECK(r.Rooms().empty());
+    r.MarkReset();      // a mark left from our guest time, then our own load as host: all gone, the mark too
+    CHECK(r.Add(5));
+    r.Clear();
+    CHECK(r.Rooms().empty());
+    CHECK(r.Add(6));
+    r.Clear(true);
+    CHECK(r.Rooms().empty());
+    r.MarkReset();
+    r.ForgetSession();  // out of the session: the mark goes too
+    CHECK(r.Add(2));
+    r.Clear(true);
+    CHECK(r.Rooms().empty());
+}
+
 TEST_CASE("boss beaten: given one way, once per scene load, never in the boss's area") {
     const BeatenSet& s = Gohma();
     const std::vector<std::uint8_t> beaten{0};

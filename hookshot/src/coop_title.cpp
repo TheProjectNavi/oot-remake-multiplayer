@@ -22,6 +22,7 @@
 #include "common/logging.h"
 #include "coop_auto_press.h"
 #include "coop_game_clock.h"
+#include "coop_nav_lock.h"
 #include "coop_hook.h"
 #include "coop_i18n.h"
 #include "coop_lobby.h"
@@ -203,6 +204,7 @@ bool ClickThrough() {
 }
 std::atomic<std::uint64_t> g_auto_load_until{0};   // LoadHostSaveOnTitle: Continue chosen once the host's save is in
 std::atomic<bool> g_auto_load_test{false};          // (a test's: no session to wait for)
+std::atomic<bool> g_auto_load_trial{false};   // LoadHostSaveOnTitle(.., trial): the run file (CoopSave::TrialFolderReady)
 std::atomic<std::uint64_t> g_auto_press_ms{0};      // the presses that load it began (0: none)
 // (the game's Continue, then its save list's newest save (the host's, the co-op folder's only one), then Load: an A
 // each, at CoopAutoPress::kAtMs after the focus went to Continue; the player's pad, keys and mouse wait meanwhile)
@@ -822,9 +824,15 @@ void ShowColumn(void* ctx, std::uint64_t screen, int buttons, bool hint,
 // first play, and each change of what it did, says so in the log once.
 // Row 424: "act" is one of ours (CoopMenuNav::kSound*); the title's sound user knows its own names only
 // (CoopMenuNav::SoundOn: mc_button_on for a step, button_decide; no back), so an act it has none for asks nothing.
+// Row 777: a sound whose game call could not be made (nothing played) is kept for the next step (g_sound), unless a
+// newer press queued one since (that one plays; never both, never twice).
 void TitleSound(void* ctx, std::uint64_t screen, const char* act) {
     const char* name = CoopMenuNav::SoundOn(CoopMenuNav::SoundScreen::kTitle, act);
     const int got = name == nullptr ? -1 : static_cast<int>(CoopModsRuntime::ScreenSound(g_api, ctx, screen, name));
+    if (name != nullptr && static_cast<CoopModScreens::Sound>(got) == CoopModScreens::Sound::kNoCall) {
+        std::lock_guard lock(g_mutex);
+        if (g_sound == nullptr) g_sound = act;
+    }
     static std::vector<std::pair<std::string, int>> said;   // (the title's step only)
     auto it = std::find_if(said.begin(), said.end(), [&](const auto& s) { return s.first == act; });
     if (it != said.end() && it->second == got) return;
@@ -833,8 +841,9 @@ void TitleSound(void* ctx, std::uint64_t screen, const char* act) {
     if (name == nullptr) {
         LOG_INFO(Core, "coop: title: the menu sound for {}: none (the title's sound user has no such sound)", act);
     } else {
-        LOG_INFO(Core, "coop: title: the menu sound {} ({}) {}", name, act,
-                 CoopModScreens::SoundSaid(static_cast<CoopModScreens::Sound>(got)));
+        LOG_INFO(Core, "coop: title: the menu sound {} ({}) {}{}", name, act,
+                 CoopModScreens::SoundSaid(static_cast<CoopModScreens::Sound>(got)),
+                 static_cast<CoopModScreens::Sound>(got) == CoopModScreens::Sound::kNoCall ? " (kept for the next step)" : "");
     }
 }
 
@@ -1519,11 +1528,16 @@ void SaveLook(const CoopLook::Look& look) {
     const bool kit = KitOptionsFile() || PlayerOptionsFile();
     std::string coop = ReadText(CoopIni());
     std::string options = kit ? ReadKitOptions() : std::string();
-    const bool ok = !CoopLook::WriteSettings(look, coop, kit ? &options : nullptr) ||
-                    (kit ? WriteKitOptions(options) : WriteText(CoopIni(), coop));
+    std::string failed;
+    CoopFileWrite::Failure why;
+    bool ok = !CoopLook::WriteSettings(look, coop, kit ? &options : nullptr);
+    if (!ok) {
+        ok = kit ? WriteKitOptions(options, &failed) : WriteText(CoopIni(), coop, &why);
+        if (!kit && !ok) failed = why.file;
+    }
     const std::string colour = CoopLook::ColourText(look[CoopLook::Part::tunic]);
     LOG_INFO(Core, "coop: look: colour {} saved to {}{}", colour.empty() ? std::string("by player number") : colour,
-             Utf8Path(LookFile().filename()), ok ? "" : " (the file could not be written)");
+             Utf8Path(LookFile().filename()), ok ? "" : " (the file could not be written: " + failed + ")");
 }
 
 std::optional<fs::path> PlayerOptionsFile() {
@@ -1544,19 +1558,31 @@ std::string ReadKitOptions() {
     return player ? CoopTitleMenu::WithPlayerOptions(text, ReadText(*player)) : text;
 }
 
-bool WriteKitOptions(const std::string& text) {
+// `text` written to `p`; when it could not be, the file's name added to *failed (WriteKitOptions).
+static bool WriteNamed(const fs::path& p, const std::string& text, std::string* failed) {
+    CoopFileWrite::Failure why;
+    if (WriteText(p, text, &why)) {
+        return true;
+    }
+    if (failed != nullptr) {
+        *failed += (failed->empty() ? "" : ", ") + why.file;
+    }
+    return false;
+}
+
+bool WriteKitOptions(const std::string& text, std::string* failed) {
     const auto kit = KitOptionsFile();
     const auto player = PlayerOptionsFile();
     if (!player) {
-        return kit ? WriteText(*kit, text) : false;
+        return kit ? WriteNamed(*kit, text, failed) : false;
     }
     std::string kit_text = kit ? ReadText(*kit) : std::string();
     const std::string before = kit_text;
     std::string own;
     CoopTitleMenu::SplitPlayerOptions(text, kit_text, own);
-    bool ok = WriteText(*player, own);
+    bool ok = WriteNamed(*player, own, failed);
     if (kit && kit_text != before) {
-        ok = WriteText(*kit, kit_text) && ok;   // (the other games of this PC read it too: written only when it changed)
+        ok = WriteNamed(*kit, kit_text, failed) && ok;   // (the other games of this PC read it too: written only when it changed)
     }
     return ok;
 }
@@ -1985,7 +2011,16 @@ void WatchHostSave(bool title) {
     }
 }
 
-std::uint64_t OnPad(std::uint64_t buttons, std::int32_t stick[4]) {
+// The save the auto-load presses Continue for is there: the host's save (a join), or the folder a run asked for (Trial
+// of Courage, CoopSave::TrialFolderReady); a test presses at once.
+static bool AutoLoadReady(bool test) {
+    if (test) return true;
+    return g_auto_load_trial.load() ? CoopSave::TrialFolderReady() : CoopSave::HostSaveReady();
+}
+
+// OnPad's work; *nav: the host's save loads by itself (its presses run, or come for certain): the player's input held
+// (CoopNavLock, OnPad).
+static std::uint64_t OnPadRun(std::uint64_t buttons, std::int32_t stick[4], bool* nav) {
     {   // (first: a Join from co-op's page on the title's buttons waits for the host's save while that page stays open)
         std::lock_guard lock(g_mutex);
         WatchHostSave(TitleUp());
@@ -2000,6 +2035,7 @@ std::uint64_t OnPad(std::uint64_t buttons, std::int32_t stick[4]) {
             LOG_INFO(Core, "coop: title: the host's save: the presses that load it are done ({})",
                      InGame() ? "Link is in the game" : "the player has the pad again");
         } else {
+            *nav = true;
             return CoopAutoPress::Pad(e, kA);   // (only the presses' A: the player's buttons wait)
         }
     }
@@ -2019,7 +2055,7 @@ std::uint64_t OnPad(std::uint64_t buttons, std::int32_t stick[4]) {
     // (the host's save in after a join made on co-op's page: the page is shut here, before NativePad takes the pad,
     // and the presses that load it follow on the title's rows; with the page open the step below never ran, a test
     // run 2026-11-20)
-    if (g_auto_load_until.load() != 0 && g_native_page.load() >= 0 && TitleUp() && CoopSave::HostSaveReady()) {
+    if (g_auto_load_until.load() != 0 && g_native_page.load() >= 0 && TitleUp() && AutoLoadReady(false)) {
         {
             std::lock_guard lock(g_mutex);
             g_native_page = -1;
@@ -2055,14 +2091,14 @@ std::uint64_t OnPad(std::uint64_t buttons, std::int32_t stick[4]) {
         else if (g_title_since == 0) g_title_since = NowMs();
         if (const std::uint64_t until = g_auto_load_until.load(); until != 0) {
             const bool test = g_auto_load_test.load();
-            if (!test && CoopSave::KeepsOwnSaves()) {
+            if (!test && !g_auto_load_trial.load() && CoopSave::KeepsOwnSaves()) {
                 g_auto_load_until = 0;
                 LOG_INFO(Core, "coop: title: race mode: no host's save comes: the player loads their own");
-            } else if (NowMs() > until || (!test && (!CoopSave::SessionLive() || CoopSave::HostHasNoSave()))) {
+            } else if (NowMs() > until || (!test && !g_auto_load_trial.load() &&
+                                           (!CoopSave::SessionLive() || CoopSave::HostHasNoSave()))) {
                 g_auto_load_until = 0;
                 LOG_INFO(Core, "coop: title: the host's save did not come to load by itself: the player loads one");
-            } else if (title && (g_sub.load() || g_native_page >= 0) && !InGame() &&
-                       (test || CoopSave::HostSaveReady())) {
+            } else if (title && (g_sub.load() || g_native_page >= 0) && !InGame() && AutoLoadReady(test)) {
                 // (a join made on the title: its page or Multiplayer's rows still up. The title's own rows again,
                 // the cursor on Continue; the presses come once they are there)
                 g_native_page = -1;
@@ -2072,9 +2108,13 @@ std::uint64_t OnPad(std::uint64_t buttons, std::int32_t stick[4]) {
                 g_title_view_ms = NowMs();
                 g_close_native_asked = true;
                 LOG_INFO(Core, "coop: title: the host's save is in: co-op's page closed for its Continue");
-            } else if (title && !g_sub.load() && g_native_page < 0 && !InGame() && (test || CoopSave::HostSaveReady()) &&
-                       g_any_save && !g_list_open.load() && NowMs() - g_title_since >= 1500 &&
-                       NowMs() - g_title_view_ms.load() >= 1000) {
+            } else if (title && !g_sub.load() && g_native_page < 0 && !InGame() && AutoLoadReady(test) &&
+                       g_any_save && !g_list_open.load()) {
+                // (the save in, the title's own rows up: the presses come for certain, in at most 1.5 s. The player's
+                // input is held from now (CoopNavLock), or a press or hover moved the focus off Continue before them)
+                *nav = true;
+            }
+            if (*nav && NowMs() - g_title_since >= 1500 && NowMs() - g_title_view_ms.load() >= 1000) {
                 g_auto_load_until = 0;
                 g_focus_to = 0;   // (the game's first button, Continue; then the A presses: OnPad's start)
                 g_auto_press_ms = CoopGameClock::NowMs();
@@ -2082,6 +2122,7 @@ std::uint64_t OnPad(std::uint64_t buttons, std::int32_t stick[4]) {
                                "the player");
             }
         }
+        if (*nav) return 0;   // (the presses' wait: the game gets nothing of the player's; OnPad)
         const std::uint64_t down = buttons & ~g_pad_last;
         g_pad_last = buttons;
         g_swallow &= buttons;   // (let go: the game gets it again)
@@ -2195,6 +2236,15 @@ std::uint64_t OnPad(std::uint64_t buttons, std::int32_t stick[4]) {
     return buttons & ~keep;
 }
 
+std::uint64_t OnPad(std::uint64_t buttons, std::int32_t stick[4]) {
+    bool nav = false;
+    const std::uint64_t out = OnPadRun(buttons, stick, &nav);
+    const bool held = CoopNavLock::Step(CoopNavLock::kTitleLoad, nav, buttons, CoopGameClock::NowMs(),
+                                        [](const std::string& line) { LOG_INFO(Core, "{}", line); });
+    if (held) return CoopNavLock::Locked(out, stick);   // (only the presses' A, no stick)
+    return nav ? out | buttons : out;                   // (past the lock's cap: the player's pad too)
+}
+
 std::string TestState() {
     const bool up = TitleUp();
     return fmt::format("title={} sub={} native_page={} title_focus={} auto_load={} auto_press={}", up ? 1 : 0,
@@ -2226,13 +2276,14 @@ void StopSaveWait() {
 }
 
 bool MenuMouseHeld() {
-    const std::uint64_t t0 = g_auto_press_ms.load();
-    return CoopAutoPress::Running(t0, CoopGameClock::NowMs()) && !InGame();
+    return CoopNavLock::AnyHeld(CoopGameClock::NowMs());   // (any run's presses: CoopNavLock, not the title's only)
 }
 
-void LoadHostSaveOnTitle(bool test) {
+void LoadHostSaveOnTitle(bool test, bool trial) {
     g_auto_load_test = test;
+    g_auto_load_trial = trial;
     g_auto_load_until = NowMs() + kAutoLoadMs;
+    if (trial) LOG_INFO(Core, "coop: title: the trial folder's save loads by itself once it is mounted");
     LOG_INFO(Core, "coop: title: the host's save loads by itself once it is in (back from a join with a file loaded)");
 }
 

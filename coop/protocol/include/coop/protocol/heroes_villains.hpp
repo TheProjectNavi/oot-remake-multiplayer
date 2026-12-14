@@ -83,9 +83,15 @@ std::vector<ModSetting> hv_wire_entries(const HvSettings& s);
 // The Hero respawns in force: kHvUnlimited, or 0 to 20.
 std::uint8_t hv_hero_respawns(const HvSettings& s);
 
-// The enemies a Villain may take in the MVP (actor names, as POSSESS_ASK's kind).
-inline constexpr std::array<std::string_view, 5> kHvKinds = {"Enemy_Stalchild", "Enemy_Moblin", "Enemy_Stalfos",
-                                                             "Enemy_Wolfos", "Enemy_Dinolfos"};
+// The enemies a Villain may take (actor names, as POSSESS_ASK's kind). design-hv-villain-world-0143 V3 (owner Q2, 12-13):
+// every enemy forms kind (tools/puppet_pack/enemy_forms.py KINDS, the order kept) whose Foe copy swings its attacks, but
+// for the mini-bosses (Enemy_MiddleBoss_*) and the Iron Knuckles (docs/heroes-villains.md "First kinds": later). Left out
+// so: Enemy_LikeLike (FOE_ATTACK_OFF: its Foe swings none), the three Iron Knuckles, Enemy_MiddleBoss_Lizalfos and
+// Enemy_MiddleBoss_BigOcto. tools/puppet_pack/tests/test_hv_kinds.py checks this list against KINDS by that rule.
+inline constexpr std::array<std::string_view, 14> kHvKinds = {
+    "Enemy_Stalchild", "Enemy_Moblin",       "Enemy_Stalfos",      "Enemy_Wolfos",   "Enemy_Dinolfos",
+    "Enemy_TorchSlug", "Enemy_ReDead",       "Enemy_Gibdo",        "Enemy_Wolfos_White", "Enemy_Dodongo",
+    "Enemy_BabyDodongo", "Enemy_Freezard",   "Enemy_Tektite_Blue", "Enemy_Tektite_Red"};
 bool hv_kind(std::string_view actor);
 
 }  // namespace coop::protocol

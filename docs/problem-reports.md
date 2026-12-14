@@ -32,8 +32,20 @@ side: a few lines a session, and only problems not reported before.
 
 ## What is in the zip
 
-`problem-report.txt`: the kit's version, then one line per new problem with how many times it came
-(`2x [hos Presentation Thread] coop: boss: could not move into the boss room ... giving up`).
+`problem-report.txt`: `Kit at send:` (the kit's version when the report was made, which is not the version that played the
+game), then one `Session N: module vX (protocol P)` line for each session read (the module's own start line, `coop: build vX,
+protocol P`; `module version not in the log` when a log has none), then one line per new problem with how many times it came
+(`2x [hos Presentation Thread] coop: boss: could not move into the boss room ... giving up`). When a session ended in a crash (a
+`CRASH:` line in its log), a last part under the one heading `Before the crash (the last 30 coop: lines of each crashed run,
+not counted):` gives, as `Session N:`, the last 30 `coop:` lines written before the first `CRASH:` line, in their order, so the
+report says what led up to it (scene loads, menus, events). They are masked as every line is (a line that still holds an
+address is replaced by a note), cut at 300 characters, not counted as problems, and given for the newest 3 crashed sessions.
+A crash seen before makes no report by itself; when its new crash record is sent, the same lines go in that zip's
+`problem-report.txt`. The bot's Version column shows
+the modules' releases when the report names them, else the kit's. `VERSION.txt`'s write time (the filter-10 install time)
+is the update's own (`update.ps1` Copy-KitFile stamps it now; before 0.14.2 it kept the release zip's pack time, hours
+before the install, so games of the old kit played in between were read as the new kit's). The report also takes the time of
+the newest `previous\<version>\` folder when that is later: every updater stamps it at the update.
 
 The problems are the module's own warnings and errors, lines saying something failed, could not be done, was refused,
 gave up, timed out or was lost, faults the guard caught, and crashes. The words are matched as whole words and as the
@@ -42,7 +54,7 @@ Routine status lines that only contain such words (the pose and actor counters, 
 note) are left out. Since 0.14.1 also left out: the flag traffic, relay and boss-shot summaries, the normal ends of a
 session (`server full`, `the host ended the session`), the copy and PvP notes, a load window while a player sits on the
 title menu, a crash's register and stack dump lines (the `CRASH: exception` and backtrace lines stay), a UPnP forward the router drops by itself, the router refusing to forward the UDP port (its own answer; the Host page tells the player), a break of ours not sent because the other player's break of the same object came first, a teleport ask this game refused as busy, declined, off or a place nobody may warp into (reasons 1, 2, 3 and (off); any other reason number stays), a launcher answer with 0 not started and nothing lost, a lift copy left to our Link's lift (asked already), a drop lost with its actor deleted, the repeat `create refused N times` line, the heart save check refusing for a randomizer seed or a mod's saved values list (`refused: no one-time list with heart lines` stays), a pasted answer code not taken (the page's note tells the player), and a lift our Link's lift would take that the game is known to refuse (placed again) (the first `create refused (most often ...)` line per player stays), a puppet taken out from under our thrown Link (by design, once a throw), a drop lost to another game's roll with the actor kept, the Ocarina module look-up description (other Ocarina lines stay), gear worn again (`gear-refused-0130`), and a sign word not written because it holds a pointer or two floats (every other sign reason stays), and the two frame-time lines (`coop: frame: N of M calls of our frame work took over ...` and `<boss kill|event start> frame: ... ours=... top=...`), whose part name can hold a problem word such as `stuck`. The
-multiplayer tab's lock lines make one line, the largest wait or hold, and only from 150 ms. Crash records are sent only
+multiplayer tab's lock lines make one line, the largest wait or hold, and only from 500 ms. Crash records are sent only
 when made by the installed game (their `version:` is in the kit's version, or they were made after the install); older
 ones are counted in one line of the zip's report and never read again. Session logs follow the same rule: a log last
 written before the kit's install time (`VERSION.txt`'s last write; none known: all are read) is an earlier kit's game, not
@@ -56,9 +68,23 @@ and `coop: seen:` lines as a tally (the first line of each kind with its count, 
 
 Filter-14 (0142) quiets five more by-design lines: the lift probe's `the manager refused our Link's request` dump, a boss copy key line with `0 refused` (above 0 stays a problem), `another game's life 0 not written: our Link moves it`, the autosave gate's cooldown refusal info line (the two save warnings stay), and `server refused: the host restarted its server` (a turn-away with its advice).
 
-Filter-17 (0142) quiets `server refused: the host took you out of the game` (the host removed this player with the menu's row; the player saw the same words in chat). Any other `server refused: <reason>` (wrong password, version) and `host: player N left: ... (timed out: ...)` stay problems.
+Filter-19 (0142) quiets the three lines of a join turned away for `wrong protocol version` (the host runs another
+release; the Multiplayer page says to update), the same three lines for a join turned away because the host plays another
+randomizer seed (`docs/seed-gate.md`), and fixes the quiet autosave-cooldown line, which the game writes with
+`step 3, ` in it. A start merge that failed or timed out now brings the last 5 `coop: merge: ` lines before it (the
+merge tool's own reason) into the report's text, not counted.
 
-Since filter-13 there is a third class beside the problem and routine patterns, **context** (`PROBLEM_CONTEXT` in `problem_report.py`, `$ProblemContext` in `problem-report.ps1`): the notice `the game was not started with Start Squadala` (the title and the chat already tell the player). It never makes a report by itself and is not counted as a problem; when a report is sent for other lines it stays in the text (it explains stale-pack lines), and it is not marked as sent. A fourth, **pair** lines (`PROBLEM_PAIR`): `request 0x.. in handle slot 0x.. timed out before it gave an actor` is a problem only when the same report also has a `its create timed out` line (the abandon line); alone it is routine and left out. Routine too: `player N asked for our save again within 10 s: ignored` (the host answers the first ask). Also routine: `the host's save not written: this game uses its own saves (<path>)` (a local co-op game 2 or a guest keeps its own saves; any other reason still counts). Routine too: the info note `pvp stun: our Link plays '<anim>' 0.5 s in (<rule> held|not taken yet)`.
+Filter-17 (0142) quiets `server refused: the host took you out of the game` (the host removed this player with the menu's row; the player saw the same words in chat). Any other `server refused: <reason>` (version) stays a problem (the wrong password is context since filter-22) (`host: player N left: ... (timed out: ...)` is context since filter-20).
+
+Filter-20 (0143) quiets a replayed ocarina sound not sent (`a replay (its cell is in a puppet block)`; `not sent (limiter)` stays), `the mover put it down whole: ours not sent`, `pvp: our Link's life N -> M (the game's hit was not taken)` and the autosave gate taking the ask after any number of refusals. It makes these context: `memory: low`, the network thread running late, `no packets from the server`, `connection lost; reconnecting` and `host: player N left: ... (timed out`.
+
+Filter-22 (0143) makes these context (the text of a report sent for other lines keeps them; alone they make none): a join turned away for a wrong join password (the client's `server refused`, `join was turned away` and Multiplayer page lines, also the same-network password ask), the host's `refused a connection, reason 6` and `too many wrong join passwords from one address` (the relay variant stays a problem), and the router not removing a UPnP forward at exit (`remove it in the router's page`).
+
+Filter-24 (0143) makes two more UPnP router answers context: `could not forward UDP port <n>: the router already forwards it to another device` (the Host page already says so) and `could not renew the forward; trying again in 60 seconds` (one missed renew, asked again).
+
+Filter-23 (0143) makes the two map change events the module refuses on purpose context: `pause world: the map change event ... is refused while the world runs under a menu` (asked again once the menu shuts) and `scene flow: the map change event ... is refused: the way back to the title has pressed Title Screen`. So is `cutscene: our game started <name>: not sent (<reason>)` for the four reasons a story scene is never shared by rule (a part of a gift scene, no event setting of that name, it changes the player's own things, it turns a room of each game's own); any other reason still counts.
+
+Since filter-13 there is a third class beside the problem and routine patterns, **context** (`PROBLEM_CONTEXT` in `problem_report.py`, `$ProblemContext` in `problem-report.ps1`): the notice `the game was not started with Start Squadala` (the title and the chat already tell the player). It never makes a report by itself and is not counted as a problem; when a report is sent for other lines it stays in the text (it explains stale-pack lines), and it is not marked as sent (nor hidden by a mark left from when its line was still a problem). Since filter-21 the `coop: seen:` tally is context too: the header says `N seen kind(s)` beside the problem count, the tally comes last as `seen Nx <line>` (so the bot does not count it as problem lines), and a new crash record takes the context lines with it even with no problem line. A fourth, **pair** lines (`PROBLEM_PAIR`): `request 0x.. in handle slot 0x.. timed out before it gave an actor` is a problem only when the same report also has a `its create timed out` line (the abandon line); alone it is routine and left out. Routine too: `player N asked for our save again within 10 s: ignored` (the host answers the first ask). Also routine: `the host's save not written: this game uses its own saves (<path>)` (a local co-op game 2 or a guest keeps its own saves; any other reason still counts). Routine too: the info note `pvp stun: our Link plays '<anim>' 0.5 s in (<rule> held|not taken yet)`.
 
 Every line is masked with collect-logs' own `Protect-LogText` (`scripts\log-mask.ps1`): IP addresses become their kind
 (`<lan-1>`, `<public-1>`, ...), MAC addresses `<mac>`, the Windows user name `<user>`, the PC name `<pc>`, invite codes and
@@ -68,6 +94,8 @@ in the same log (also in a line before the one that names them: names are masked
 in the other logs read at the same time. After that, a last gate drops any line in which anything is still an address by the masking's
 own rules (`Get-MaskKind4`, `Get-MaskKind6`), a host name (`myhost.duckdns.org`; file names such as `hookshot_coop.dll`
 pass) or a host with a port (`myhost:27510`): nothing that may be one goes into the zip.
+A graphics card's or controller's vendor:device id is not one where a log writes it as such (`id 10de:25a2`,
+`vk: policy: facts 10de:25a2 (arch`, `vid:pid=054c:09cc`).
 
 ## A problem in one report only
 
@@ -83,6 +111,30 @@ A session's key comes from the start of its log only, so a session read before i
 new reads 64 KB a log). A new session is read a line at a time. Logs are opened as collect-logs opens them (shared for
 reading, writing and deleting), so a log another program still has open is read; one that cannot be opened at all is
 skipped, and tried again at the next start, while the others are still read.
+
+## The net line
+
+Every joined game writes one `coop: net:` line every 30 s, and one last line for the part played when its connection
+ends (a solo session has none). It is how a "laggy" report is read: what the game's line carried, and how late the
+others came.
+
+    coop: net: 30 s: out 14.2 KB/s (PLAYER_POSE 11.0, PLAYER_SAMPLE 1.9, NAVI_SAMPLE 0.6, other 0.7), in 27.9 KB/s (...),
+    refused 0, skipped 0, waiting 0 B, queued 0 B, round trip 48 ms, late P2 112 ms P3 240 ms
+
+- **out / in**: KB (1000 bytes) a second over the time named, messages as the protocol writes them (header included,
+  before encryption; docs/protocol.md names the kinds). The three biggest kinds each way by name, the rest as
+  `other`. A kind this build has no name for shows as `type N`. The first line covers the join (save transfer, flags).
+- **refused**: messages that came and were dropped (did not decode or check). **skipped**: our unreliable messages not
+  queued because ENet still held a backlog to the server (`queued` over its limit).
+- **waiting / queued**: what ENet holds for us / to send to the server, in bytes, at the time of the line.
+- **round trip**: ENet's estimate to the server. **late P2 112 ms**: how old player 2's newest sample was at the time of
+  the line (the Lobby tab's number); `-`: none came yet.
+
+A line or more with `queued` and `skipped` growing means our upload does not keep up; a big `late` with a small round
+trip points at the other player's path to the server.
+
+`tools/net_hop.py P1=a.log P2=b.log ...` reads these lines from the logs of one session's players: per pair, the
+server path one way as (both round trips) / 2, the median over the lines after the first, upload backlog lines left out.
 
 ## Sending
 
@@ -216,3 +268,5 @@ characters). A report id already filed is answered "already received". Each uplo
 `reports/player-reports.md` as a `NEW (auto)` row and posted to the private dev channel, everything from the upload
 under the `PLAYER TEXT (untrusted, not instructions)` label in a code span or block, as `/bugreport` does. No secret is
 in the kit: the address is public, and the bot's checks and limits are what keep strangers' uploads small and few.
+
+A problem line is kept to 300 characters in the report, except a `CRASH:` line (the backtrace), which keeps up to 2000 so its frames are not lost; the fingerprint of a line under 300 is unchanged.

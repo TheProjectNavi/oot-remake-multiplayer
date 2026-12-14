@@ -11,6 +11,8 @@ namespace coop::host {
 
 Session::Session(net::Client& client, SessionSettings settings)
     : sampler_(settings.sampler),
+      heal_(settings.flag_heal),
+      test_drop_(std::move(settings.test_drop_flags)),
       client_(client),
       on_event_(std::move(settings.on_event)),
       game_frame_age_us_(std::move(settings.game_frame_age_us)),
@@ -47,8 +49,10 @@ FrameReport Session::frame(const std::optional<PlayerReading>& reading, FlagStor
         case Control::reset:
           reset_sampler_ = true;
           if (watcher_) watcher_->reset();
+          heal_.reset();
           break;
         case Control::become_host:
+          heal_.reset();
           if (watcher_) {
             if (watcher_->role() != FlagRole::host) watcher_->set_role(FlagRole::host);
             // Also when we were host already: after a reconnect the server
@@ -62,6 +66,7 @@ FrameReport Session::frame(const std::optional<PlayerReading>& reading, FlagStor
           }
           break;
         case Control::become_player:
+          heal_.reset();
           reset_owed_ = false;  // row 669: the new host's save is the group's now
           // Only on a real change: set_role drops a snapshot being held.
           if (watcher_ && watcher_->role() != FlagRole::player) {
@@ -69,7 +74,28 @@ FrameReport Session::frame(const std::optional<PlayerReading>& reading, FlagStor
           }
           break;
       }
+    } else if (const auto* digest = std::get_if<protocol::FlagDigest>(&std::get<protocol::Message>(in))) {
+      if (watcher_ && !race_) heal_.receive(*digest);
+    } else if (const auto* ask = std::get_if<protocol::FlagDigestAsk>(&std::get<protocol::Message>(in))) {
+      if (watcher_ && !race_ && watcher_->role() == FlagRole::host) heal_.asked(*ask);
     } else if (watcher_ && !race_) {
+      if (const auto* state = std::get_if<protocol::FlagState>(&std::get<protocol::Message>(in))) {
+        // The owner's check of the heal (LICHII_COOP_TEST_DROP_FLAG): a guest ignores the first FLAG_STATE that
+        // carries the named item, once, as if it had been lost.
+        if (!test_dropped_ && watcher_->role() == FlagRole::player &&
+            std::any_of(state->flags.begin(), state->flags.end(), [&](const protocol::FlagEntry& e) {
+              return std::find(test_drop_.begin(), test_drop_.end(), e.key) != test_drop_.end();
+            })) {
+          test_dropped_ = true;
+          report.heal_lines.push_back("coop: flags: heal: test: one FLAG_STATE ignored (" +
+                                      std::to_string(state->flags.size()) +
+                                      " flags, LICHII_COOP_TEST_DROP_FLAG); the heal should bring it within ~30 s");
+          continue;
+        }
+        heal_.note_state(state->flags);
+      } else if (const auto* reset = std::get_if<protocol::FlagReset>(&std::get<protocol::Message>(in))) {
+        heal_.note_state(reset->flags);  // the host's values after its save load: a guest-ahead fold they move ends
+      }
       watcher_->receive(std::get<protocol::Message>(in));
     }
   }
@@ -107,6 +133,14 @@ FrameReport Session::frame(const std::optional<PlayerReading>& reading, FlagStor
                                   : std::nullopt);
       watcher_->set_scene(scene_readable_);
       queue_flags(watcher_->frame(*flags), out);
+      // design-flag-heal-0142: the host's digest every 15 s and its answers to asks (a plain FLAG_STATE); a guest
+      // compares the host's and asks for buckets that differ twice (probe: logs only).
+      const bool settled = !watcher_->settling() && !watcher_->holding() && !watcher_->table_owed();
+      FlagHealStep step = heal_.frame(*watcher_, *flags, watcher_->role() == FlagRole::host, settled,
+                                      report.server_now_us, report.heal_lines);
+      if (!step.answer.empty()) out.emplace_back(FlagChanges{std::move(step.answer)});
+      if (step.digest) out.emplace_back(protocol::Message{std::move(*step.digest)});
+      if (step.ask) out.emplace_back(protocol::Message{std::move(*step.ask)});
     }
   }
   if (watcher_) {
@@ -260,6 +294,12 @@ void Session::handle(const net::Event& event) {
       // FLAG_STATE comes to the watcher as its flag_state event, which the
       // client also gives for its own answers as host.
       if (sharing && std::holds_alternative<protocol::FlagSnapshot>(event.message)) {
+        inbox_.emplace_back(event.message);
+      }
+      // design-flag-heal-0142: the host's flag digest, compared on the game thread (frame()); a guest's ask, answered
+      // there by the host.
+      if (sharing && (std::holds_alternative<protocol::FlagDigest>(event.message) ||
+                      std::holds_alternative<protocol::FlagDigestAsk>(event.message))) {
         inbox_.emplace_back(event.message);
       }
       // Who made a shared change (the chat notices): the server's FLAG_ORIGIN,

@@ -15,6 +15,7 @@
 
 #include "coop_teleport_game.h"
 #include "coop_caller_orders.h"
+#include "coop_form_copies_game.h"  // fix-form-copy-tag-marker-0143: Teleport beside a formed player
 
 #include "coop/presence/presence.hpp"
 
@@ -33,6 +34,14 @@
 #include "coop/host/session.hpp"
 #include "coop/net/client.hpp"
 #include "coop_boss.h"
+#include "coop_dbno_game.h"
+#include "coop_enemy_forms_game.h"
+#include "coop_hv_side_game.h"
+#include "coop_hv_spirit_game.h"
+#include "coop_lift_player_game.h"
+#include "coop_objects.h"
+#include "coop_puppet.h"
+#include "coop_pvp_game.h"
 #include "coop_flags.h"
 #include "coop_live_events.h"
 #include "coop_svc.h"
@@ -197,6 +206,14 @@ struct Glue {
     int map_frames_left = 0;   // frames a map change that could not start (an event or a load) is kept for
     bool map_retry = false;    // want_map is ArrivalWatch's retry (its starter emptied), not the play-test warp
     MoveResult respawn_moved;
+    // design-unstuck-row-0143: the row's or "/unstuck"'s press (any thread -> present thread), and the line the row is
+    // held off with now (present thread -> any thread).
+    bool want_unstuck = false;
+    std::string unstuck_held;
+    // Present thread only: the press waiting for a free frame, the last move carried out, the void-out count.
+    UnstuckWant unstuck;
+    std::uint64_t unstuck_moved_us = 0;
+    FallLoop falls;
     // Any thread -> the hook's chat box.
     std::vector<std::string> lines;
     // Present thread only.
@@ -271,12 +288,111 @@ std::vector<Player> Players(const coop::net::Client& client) {
     return out;
 }
 
+// design-unstuck-row-0143 phase 1: the row's want, planned again and carried out on the first free frame; the
+// void-out count logged only (N2). Present thread, in a session.
+void UnstuckFrame(Core::System& system, std::uint64_t main_base, const Local& local, coop::host::Session& session,
+                  std::uint64_t server_now_us, std::uint64_t now) {
+    Glue& g = TheGlue();
+    const std::optional<std::int32_t> verb = CoopPuppet::OurLinkMainVerb();
+    if (const auto n = g.falls.Add(verb, local.scene, now)) {
+        LOG_INFO(Core, "coop: unstuck: void fall seen ({} in {} s) in {}", *n, FallLoop::kWindowUs / 1'000'000,
+                 local.scene.value_or("-"));
+    }
+    UnstuckIn in;
+    in.local = local;
+    in.hv_round = CoopHvSideGame::RoundRunning();
+    in.hv_spirit = CoopHvSpiritGame::Active();
+    in.pvp_on = CoopPvp::SwitchOn();
+    in.pvp_hurt_server_us = CoopPvp::LastHurt();
+    in.server_now_us = server_now_us;
+    in.main_verb = verb;
+    in.down_view = CoopDbno::Shown().has_value();
+    in.carried = CoopLiftPlayerGame::Carried();
+    in.carrying = CoopLiftPlayerGame::Lifting();
+    in.now_us = now;
+    in.last_move_us = g.unstuck_moved_us;
+    if (local.scene) {
+        in.fight_room = CoopBoss::FightRoomIn(*local.scene);
+        if (in.fight_room != nullptr) {
+            in.boss_made = CoopObjects::LastBossAlive(CoopBoss::AppearBodies(*in.fight_room));
+        }
+    }
+    const auto held = PlanUnstuck(in);
+    bool pressed = false;
+    {
+        std::lock_guard lock(g.mutex);
+        g.unstuck_held = std::holds_alternative<UnstuckNo>(held) ? UnstuckLine(std::get<UnstuckNo>(held), in)
+                                                                 : std::string();
+        pressed = std::exchange(g.want_unstuck, false);
+    }
+    if (pressed) {
+        g.unstuck.Press(now, local.scene);
+    }
+    std::vector<std::string> lines;
+    switch (g.unstuck.Tick(local.menu, CoopEnemyFormsGame::OurFormOn(), local.loading_banc, local.scene, now)) {
+    case UnstuckWant::Step::none:
+    case UnstuckWant::Step::wait:
+        break;
+    case UnstuckWant::Step::end_form:
+        // Only Link's actor has a proven place move: the form is left first (the native leave), the move follows
+        LOG_INFO(Core, "coop: unstuck: our enemy form is on: leaving it first");
+        CoopEnemyFormsGame::EndForm();
+        break;
+    case UnstuckWant::Step::dropped_menu:
+        LOG_INFO(Core, "coop: unstuck: refused: the menu stayed open");
+        lines.push_back("unstuck: stopped: the menu stayed open");
+        break;
+    case UnstuckWant::Step::dropped_form:
+        LOG_INFO(Core, "coop: unstuck: refused: our enemy form did not end");
+        lines.push_back("unstuck: stopped: your form did not end");
+        break;
+    case UnstuckWant::Step::dropped_scene:
+        LOG_INFO(Core, "coop: unstuck: dropped: the scene changed or a load ran");
+        break;
+    case UnstuckWant::Step::go:
+    {
+        in.self = session.with_client([](coop::net::Client& c) { return c.player_number(); });
+        const auto plan = PlanUnstuck(in);  // again, on the free frame (the menu is closed now)
+        if (const auto* no = std::get_if<UnstuckNo>(&plan)) {
+            lines.push_back(UnstuckLine(*no, in));
+            LOG_INFO(Core, "coop: unstuck: refused: {}", lines.back());
+            break;
+        }
+        const UnstuckPlan& p = std::get<UnstuckPlan>(plan);
+        const bool ok = CoopBoss::MoveLink(system, main_base, CoopBoss::Vec{p.place.x, p.place.y, p.place.z});
+        LOG_INFO(Core, "coop: unstuck: {} {} of {}: place move to {:.1f} {:.1f} {:.1f}: {}",
+                 p.kind == UnstuckPlan::Kind::fight_arrival ? "fight arrival" : p.walk_in ? "entrance (boss not made)"
+                                                                                           : "entrance",
+                 p.start.empty() ? "-" : p.start, p.scene, p.place.x, p.place.y, p.place.z,
+                 ok ? "asked" : "NOT asked");
+        if (ok) {
+            g.unstuck_moved_us = now;  // the cooldown starts only with a move carried out
+            lines.push_back(UnstuckDoneLine(p));
+        } else {
+            lines.push_back("unstuck: could not move Link");
+        }
+    }
+        break;
+    }
+    if (!lines.empty()) {
+        std::lock_guard lock(g.mutex);
+        for (auto& line : lines) {
+            g.lines.push_back(std::move(line));  // (logged above with its reason)
+        }
+    }
+}
+
 } // namespace
 
 bool OnChat(std::string_view text, coop::host::Session& session) {
     const auto command = Parse(text);
     if (!command) {
         return false;
+    }
+    if (command->kind == Command::Kind::unstuck) {
+        (void)session;  // a session is there (the hook's chat): the press is ours alone, nothing is sent
+        Unstuck();
+        return true;
     }
     Glue& g = TheGlue();
     // The network lock first, then ours: the order OnEvent has them in.
@@ -321,6 +437,20 @@ bool Beside(std::uint8_t number, std::string name, Asker asker) {
     g.want_beside = true;
     g.respawn_moved.Ask(asker);
     return true;
+}
+
+bool Unstuck() {
+    Glue& g = TheGlue();
+    std::lock_guard lock(g.mutex);
+    g.want_unstuck = true;
+    LOG_INFO(Core, "coop: unstuck: asked (row or /unstuck)");
+    return true;
+}
+
+std::string UnstuckHeld() {
+    Glue& g = TheGlue();
+    std::lock_guard lock(g.mutex);
+    return g.unstuck_held;
 }
 
 bool Underway() {
@@ -438,7 +568,7 @@ void OnEvent(const coop::net::Event& event, coop::net::Client& client) {
 }
 
 void Frame(Core::System& system, std::uint64_t main_base, const std::optional<coop::host::PlayerReading>& reading,
-           coop::host::Session* session) {
+           coop::host::Session* session, std::uint64_t server_now_us) {
     Glue& g = TheGlue();
     const std::uint64_t now = SteadyUs();
     Local local;
@@ -660,6 +790,16 @@ void Frame(Core::System& system, std::uint64_t main_base, const std::optional<co
         }
     }
     all.push_back(g.trip.Tick(local, now));
+    // design-unstuck-row-0143: only in a session (solo: the solo frame passes no session; nothing here runs then)
+    if (session != nullptr) {
+        UnstuckFrame(system, main_base, local, *session, server_now_us, now);
+    } else {
+        std::lock_guard lock(g.mutex);
+        g.want_unstuck = false;
+        g.unstuck_held.clear();
+        g.unstuck.Drop();
+        g.falls.Clear();
+    }
 
     {
         std::lock_guard lock(g.event_mutex);
@@ -760,6 +900,20 @@ void Frame(Core::System& system, std::uint64_t main_base, const std::optional<co
         if (g.beside_to != 0 && act.cancel_scene) {
             respawn_moved = false;  // the trip was given up before it moved us
             g.beside_to = 0;
+        }
+        if (act.move && local.position) {
+            // fix-form-copy-tag-marker-0143: their place is their form's (CoopFormAnchor::SentPlace) while they are an
+            // enemy form; with its copy live here we land beside that enemy (its framing radius toward where we stand),
+            // not inside it. No live copy (Link, forms off, no copy in our pack): their place, as before.
+            if (const auto copy = CoopFormCopiesGame::ShownCopyOf(g.trip.player())) {
+                const float radius = CoopFormCopies::RadiusOfKind(copy->kind);
+                const auto beside = CoopFormCopies::Beside({act.move->x, act.move->y, act.move->z},
+                                                           {local.position->x, local.position->y, local.position->z},
+                                                           radius);
+                LOG_INFO(Core, "coop: teleport: player {} is a {} here: beside it ({:.1f} m)", g.trip.player(),
+                         copy->kind.empty() ? std::string("form") : copy->kind, radius);
+                act.move = Vec{beside[0], beside[1], beside[2]};
+            }
         }
         if (act.move) {
             const bool ok = CoopBoss::MoveLink(system, main_base, CoopBoss::Vec{act.move->x, act.move->y, act.move->z});

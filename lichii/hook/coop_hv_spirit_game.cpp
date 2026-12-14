@@ -13,10 +13,12 @@
 #include "common/logging.h"
 #include "coop/host/session.hpp"
 #include "coop/net/client.hpp"
+#include "coop/protocol/scene_place.hpp"
 #include "coop_boss.h"
 #include "coop_caller_orders.h"
 #include "coop_dbno_body.h"
 #include "coop_dbno_game.h"
+#include "coop_enemy_forms.h"  // design-form-buttons-0143: the forms button (OpenerBit)
 #include "coop_form_anchor.h"
 #include "coop_form_camera.h"
 #include "coop_form_copies.h"
@@ -64,6 +66,9 @@ struct DoorActor {
 
 struct Shared {
     std::atomic<bool> active{false};
+    // fix-hv-link-never-shown-0143: our Link kept hidden (CoopFormAnchor::SpiritHidesLink): flying, or a Villain's
+    // possession started or live (Frame's).
+    std::atomic<bool> hide{false};
     // Heroes vs Villains on, or a spirit still to undo (Frame's): off, the caller does nothing (Solo and plain co-op).
     std::atomic<bool> on{false};
     // The pad thread's.
@@ -71,6 +76,12 @@ struct Shared {
     std::atomic<std::int32_t> stick_x{0}, stick_y{0};
     std::atomic<std::uint32_t> do_action{0};
     std::atomic<bool> do_known{false};
+    // design-hv-villain-world-0143 V1: the spirit yields (Frame's), the pad thread's A edge at a Climb / Crawl prompt
+    // (for Frame), and the objects walk's count of live enemies (L2).
+    std::atomic<bool> yield{false};
+    std::atomic<bool> a_was{false};
+    std::atomic<bool> a_act{false};
+    std::atomic<std::size_t> enemies_live{0};
     // Frame -> caller, and the walk -> caller.
     std::mutex mutex;
     std::uint64_t main = 0;
@@ -79,6 +90,7 @@ struct Shared {
     std::vector<DoorActor> door_actors;
     // Caller -> Frame.
     std::vector<sp::Door> doors;
+    std::vector<std::string> lines;  // -> our chat (TakeLines)
 };
 
 Shared& TheShared() {
@@ -168,6 +180,8 @@ private:
         }
         main_ = main;
         active_ = main != 0 && s.active.load(std::memory_order_acquire);
+        yield_ = active_ && s.yield.load(std::memory_order_acquire);
+        hide_ = main != 0 && s.hide.load(std::memory_order_acquire);
         link_ = main != 0 ? CoopObjects::OurLinkActor().value_or(0) : 0;
         door_actors_ = std::move(door_actors);
         pending_ = Pending::none;
@@ -176,7 +190,11 @@ private:
         calls_.clear();
         // fix-hv-spirit-415-0141 (issue 415: X and B never changed the height): his controller in the game's Free move
         // state as under a form; in the ground state the game kept him on the floor and the speed we set lost its up.
-        anchor_.BeginHidden(guest, main_, link_, active_ && link_ != 0, true);
+        // design-hv-villain-world-0143 V1: not while the spirit yields (an event, a menu, a climb or crawl of his own):
+        // the anchor gives the ground state back and the game's own moves hold; Link stays hidden.
+        // fix-hv-link-never-shown-0143: a Villain's possession keeps him hidden (no Show while the form is made), with
+        // no flight (the Free move state only while the spirit flies; the form's anchor asks its own once live).
+        anchor_.BeginHidden(guest, main_, link_, hide_ && link_ != 0, active_ && !yield_);
     }
 
     void Build(CoopPuppet::Guest& guest) {
@@ -245,21 +263,22 @@ private:
         if (gravity_link_ != 0 && gravity_link_ != link_) {
             gravity_link_ = 0;  // (another Link: the game's own 1)
         }
-        if (!active_ && gravity_link_ == 0) return;
+        const bool weightless = active_ && !yield_;  // (yielding: the game's gravity 1 for its own climb or event)
+        if (!weightless && gravity_link_ == 0) return;
         const auto controller = Controller(guest, cg::kSlotSetGravityScale, false);
         if (!controller) return;
         CoopPuppet::Call c;
         c.function = controller->second;
         c.x[0] = controller->first;
-        c.s0 = active_ ? 0.0f : 1.0f;
+        c.s0 = weightless ? 0.0f : 1.0f;
         calls_.push_back(c);
-        if (active_ && gravity_link_ == 0) Say("flight on (gravity 0)");
-        if (!active_) Say("flight off (gravity 1)");
-        gravity_link_ = active_ ? link_ : 0;
+        if (weightless && gravity_link_ == 0) Say("flight on (gravity 0)");
+        if (!weightless) Say("flight off (gravity 1)");
+        gravity_link_ = weightless ? link_ : 0;
     }
 
     void Velocity(CoopPuppet::Guest& guest) {
-        if (!active_ || link_ == 0 || block_ == 0) return;
+        if (!active_ || yield_ || link_ == 0 || block_ == 0) return;
         const auto controller = Controller(guest, tv::kSlotSetLinearVelocity, true);
         if (!controller || !guest.Write(block_ + kBlockVelocity, velocity_.data(), sizeof velocity_)) return;
         CoopPuppet::Call c;
@@ -299,7 +318,8 @@ private:
     std::uint64_t main_ = 0, link_ = 0, block_ = 0;
     std::uint64_t gravity_link_ = 0;    // the Link given gravity 0 (0: none)
     std::uint64_t unseen_emitter_ = 0;  // the emitter our key is in (0: none)
-    bool active_ = false, malloc_asked_ = false, built_ = false;
+    bool active_ = false, yield_ = false, malloc_asked_ = false, built_ = false;
+    bool hide_ = false;  // (fix-hv-link-never-shown-0143: Shared::hide this frame)
     std::array<float, 3> velocity_{};
     std::optional<std::int32_t> set_life_;
     std::vector<DoorActor> door_actors_;
@@ -332,6 +352,15 @@ struct Game {
     // fix-hv-barrier (lane NEXT2-110: the spirit held at every height by something unseen): the stick or X/B asks to
     // move and our Link makes little of that way (sp::Stuck): said once with what the lane needs.
     sp::Stuck stuck;
+    // design-hv-villain-world-0143 V1: the yield, the buttons line's last time, and L2 (a side change's line).
+    sp::Yield yield;
+    sp::YieldWhy yield_why = sp::YieldWhy::none;
+    std::optional<std::uint64_t> buttons_line_ms;
+    std::optional<proto::HvSide> side;
+    bool side_due = false;
+    std::uint64_t side_at_ms = 0;
+    std::size_t count_before = 0, enemies_before = 0;
+    std::optional<sp::SideMove> side_move;
 };
 
 Game& TheGame() {
@@ -349,6 +378,7 @@ std::uint64_t OnPad(std::uint64_t buttons, const std::int32_t stick[4]) noexcept
     Shared& s = TheShared();
     if (!s.active.load(std::memory_order_acquire) || stick == nullptr) {
         s.buttons.store(0, std::memory_order_relaxed);
+        s.a_was.store(false, std::memory_order_relaxed);
         return buttons;
     }
     s.buttons.store(buttons, std::memory_order_relaxed);
@@ -356,10 +386,33 @@ std::uint64_t OnPad(std::uint64_t buttons, const std::int32_t stick[4]) noexcept
     s.stick_y.store(stick[1], std::memory_order_relaxed);
     const bool a = s.do_known.load(std::memory_order_acquire) &&
                    sp::AReachesGame(s.do_action.load(std::memory_order_relaxed));
-    return SpiritPad(buttons, a);
+    // design-hv-villain-world-0143 V1: A pressed at a Climb / Crawl prompt starts one of Link's own acts (Frame's
+    // Yield); latched here, as a short press may fall between two frames.
+    const bool a_now = (buttons & pad::a) != 0;
+    if (a_now && !s.a_was.exchange(a_now, std::memory_order_relaxed) && a) {
+        s.a_act.store(true, std::memory_order_release);
+    } else {
+        s.a_was.store(a_now, std::memory_order_relaxed);
+    }
+    return YieldPad(buttons, s.yield.load(std::memory_order_acquire), a,
+                    CoopEnemyForms::OpenerBit(CoopEnemyForms::OpenerNow()));  // (design-form-buttons-0143)
+}
+
+std::vector<std::string> TakeLines() {
+    Shared& s = TheShared();
+    std::lock_guard lock(s.mutex);
+    return std::exchange(s.lines, {});
 }
 
 void NoteActors(const std::unordered_map<std::uint64_t, std::pair<std::string, std::uint64_t>>& names) {
+    Shared& shared = TheShared();
+    if (shared.on.load(std::memory_order_acquire)) {  // (L2's count; the mode off: nothing)
+        std::size_t live = 0;
+        for (const auto& [actor, known] : names) {
+            if (known.first.starts_with("Enemy_")) ++live;
+        }
+        shared.enemies_live.store(live, std::memory_order_relaxed);
+    }
     if (!Active()) return;
     std::vector<DoorActor> doors;
     for (const auto& [actor, known] : names) {
@@ -380,8 +433,14 @@ void Frame(Core::System& system, std::uint64_t main_base, const std::optional<st
         // Mode off and no spirit to undo: nothing collected, no caller (Solo and plain co-op pay nothing).
         s.on.store(false, std::memory_order_release);
         s.active.store(false, std::memory_order_release);
+        s.hide.store(false, std::memory_order_release);
         g.spirit.Step(sp::Input{});  // (not a Villain: the spirit's own state starts again)
         g.was_formed = false;
+        g.yield.Step(sp::YieldInput{});
+        g.yield_why = sp::YieldWhy::none;
+        s.yield.store(false, std::memory_order_release);
+        g.side.reset();
+        g.side_due = false;
         return;
     }
     s.on.store(true, std::memory_order_release);
@@ -393,6 +452,27 @@ void Frame(Core::System& system, std::uint64_t main_base, const std::optional<st
                                                CoopLiftPlayerGame::Carried() || CoopLiftPlayerGame::OurInputOff(),
                                                CoopLiftPlayerGame::Lifting());
     s.active.store(active, std::memory_order_release);
+    s.hide.store(CoopFormAnchor::SpiritHidesLink(active, villain, formed), std::memory_order_release);
+
+    // design-hv-villain-world-0143 V1 (rows 941 942): the spirit yields to the game in an event or a menu and during
+    // Link's own climb or crawl (sp::Yield): text boxes close, ladders, vines and crawlspaces work.
+    {
+        sp::YieldInput yi;
+        yi.now_ms = now;
+        yi.spirit = active;
+        yi.free = free;
+        yi.a_act = s.a_act.exchange(false, std::memory_order_acq_rel) && active;
+        yi.movable = CoopBoss::MovableVerb(CoopPuppet::OurLinkMainVerb());
+        const sp::YieldWhy why = g.yield.Step(yi);
+        if (why != g.yield_why) {
+            Say(why != sp::YieldWhy::none
+                    ? "yield on (" + std::string(sp::YieldName(why)) + ")"
+                    : "yield off (" + std::string(sp::YieldName(g.yield_why)) + " over)");
+            g.yield_why = why;
+        }
+        s.yield.store(why != sp::YieldWhy::none, std::memory_order_release);
+    }
+    const bool yielding = g.yield_why != sp::YieldWhy::none;
 
     // The Heroes, as down but not out builds its teammates (coop_dbno_game.cpp).
     std::vector<CoopDbno::Teammate> heroes;
@@ -416,13 +496,14 @@ void Frame(Core::System& system, std::uint64_t main_base, const std::optional<st
         }
     }
 
-    const Asks asks = AsksOf(s.buttons.load(std::memory_order_relaxed));
+    const Asks asks =
+        AsksOf(s.buttons.load(std::memory_order_relaxed), CoopEnemyForms::OpenerBit(CoopEnemyForms::OpenerNow()));
     sp::Input in;
     in.now_ms = now;
     in.villain = villain;
     in.formed = formed;
-    in.free = free && position.has_value() && !CoopTeleport::Underway();
-    in.button = active && asks.hop;
+    in.free = free && position.has_value() && !CoopTeleport::Underway() && !yielding;
+    in.button = active && asks.hop && !yielding;
     in.thrown_out = g.was_formed && !formed && CoopEnemyFormsGame::OurFormDied();
     in.life = CoopObjects::OurLinkLife();
     if (g.hop_asked) {
@@ -440,13 +521,27 @@ void Frame(Core::System& system, std::uint64_t main_base, const std::optional<st
         if (CoopTeleport::Beside(out.hop_to, "player " + std::to_string(out.hop_to), CoopTeleport::Asker::hv_spirit)) {
             g.hop_asked = true;
             Say("hop to player " + std::to_string(out.hop_to));
+            if (g.side_due && !g.side_move) {
+                sp::SideMove m;
+                m.player = out.hop_to;
+                for (const CoopDbno::Teammate& t : heroes) {
+                    if (t.number != out.hop_to) continue;
+                    m.same_scene = t.scene && scene && proto::same_place(*t.scene, *scene);
+                    if (t.position && position) {
+                        const float dx = (*t.position)[0] - (*position)[0], dy = (*t.position)[1] - (*position)[1],
+                                    dz = (*t.position)[2] - (*position)[2];
+                        m.distance_m = std::sqrt(dx * dx + dy * dy + dz * dz);
+                    }
+                }
+                g.side_move = m;
+            }
         }
     }
 
     // Flight: the stick along the camera's ground, X up, B down (the controller in the Free move state flies the
     // speed's y; fix-pr-416-420-428-on-dev: no place move for the height, so floors and ceilings stay solid).
     proto::Vec3 velocity{};
-    if (active) {
+    if (active && !yielding) {  // (yielding: the game's own moves, no speed of ours)
         const float yaw = CoopFormCamera::LatestViewYaw().value_or(0.0f);
         velocity = sp::Velocity(static_cast<float>(s.stick_x.load(std::memory_order_relaxed)) / pad::kStickMax,
                                 static_cast<float>(s.stick_y.load(std::memory_order_relaxed)) / pad::kStickMax,
@@ -462,7 +557,7 @@ void Frame(Core::System& system, std::uint64_t main_base, const std::optional<st
     }
 
     // Doors: flying at one, through it.
-    if (active && in.free && now - g.door_at_ms >= kDoorGapMs) {
+    if (active && in.free && !yielding && now - g.door_at_ms >= kDoorGapMs) {
         for (const sp::Door& d : doors) {
             const auto to = sp::PassDoor(d, *position, velocity, false);  // (no Hero-in-boss-room state yet)
             if (to && CoopBoss::MoveLink(system, main_base, CoopBoss::Vec{(*to)[0], (*to)[1], (*to)[2]})) {
@@ -475,7 +570,7 @@ void Frame(Core::System& system, std::uint64_t main_base, const std::optional<st
 
     // Held while asking to move (fix-hv-barrier, fix-hv-barrier2): one line, with what holds the spirit there.
     const proto::Vec3 asked = velocity;  // (the stick along the ground, X or B as y)
-    if (active && position) {
+    if (active && position && !yielding) {
         if (const auto held_ms = g.stuck.Step(now, *position, asked)) {
             const auto& p = *position;
             Say(fmt::format("stuck at ({:.2f}, {:.2f}, {:.2f}) for {} ms: asks ({:.1f}, {:.1f}, {:.1f}) m/s, {}, free {}, "
@@ -492,6 +587,42 @@ void Frame(Core::System& system, std::uint64_t main_base, const std::optional<st
     if (active && !g.was_active) {
         g.epoch = kEpochBase + ++g.spells;
         Say("a spirit (our Link hidden, a fairy shown)");
+        // Q5: the buttons, in the chat (no automatic rise on stairs: X rises).
+        if (!g.buttons_line_ms || now - *g.buttons_line_ms >= sp::kButtonsLineGapMs) {
+            g.buttons_line_ms = now;
+            std::lock_guard lock(s.mutex);
+            s.lines.emplace_back(sp::kButtonsLine);
+        }
+    }
+    // L2 (row 941 "enemies in the room respawn"): once per side change, kSideLineMs after it, what it did.
+    {
+        const proto::HvSide side = CoopHvSideGame::MySide();
+        const auto heroes_count = [&]() -> std::size_t {
+            std::size_t players = 0;
+            if (session != nullptr) {
+                session->with_client([&](coop::net::Client& c) {
+                    players = c.players().size();
+                    return true;
+                });
+            }
+            return CoopHvSideGame::Heroes(players);
+        };
+        if (!g.side) {
+            g.side = side;
+        } else if (*g.side != side) {
+            g.side = side;
+            g.side_due = true;
+            g.side_at_ms = now;
+            const std::size_t count = heroes_count();
+            g.count_before = side == proto::HvSide::villain ? count + 1 : (count > 0 ? count - 1 : 0);
+            g.enemies_before = s.enemies_live.load(std::memory_order_relaxed);
+            g.side_move.reset();
+        }
+        if (g.side_due && now - g.side_at_ms >= sp::kSideLineMs) {
+            g.side_due = false;
+            Say(sp::SideLine(side == proto::HvSide::villain, g.side_move, g.count_before, heroes_count(),
+                             g.enemies_before, s.enemies_live.load(std::memory_order_relaxed)));
+        }
     }
     // fix-hv-spirit-415-0141 (issue 415 U14 proof, one line a hold): how far X or B moved our Link while held.
     const int vertical = active ? (asks.up ? 1 : 0) - (asks.down ? 1 : 0) : 0;

@@ -44,6 +44,7 @@
 //   would only remake its world.
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <mutex>
 #include <optional>
@@ -143,7 +144,33 @@ public:
 
     void Reset();
 
+    // Issue 385 (tests only, the play-test bridge's settime): our game opened its clock gate for an asked set. From
+    // then on every TIME_OF_DAY we send carries time_of_day::test_gate, and a game that hears the bit (a jump or the
+    // host's plain word: a guest who joins later too) opens its own gate (GateWanted), so its clock moves to the set
+    // time and runs instead of staying pinned to day. Our own TestGateOpened is kept through Reset (the flags stay
+    // written in our game, so a session we host later opens its joiners' gates as well); a bit we only heard is
+    // cleared on Reset, so a game that once joined a test session does not open the gates of later sessions' joiners.
+    void TestGateOpened() { test_gate_own_ = true; }
+    bool GateWanted() const { return test_gate_own_ || test_gate_heard_; }
+    // PR #385 review 2: a heard bit counts only in a test run (CoopTime::SetTestRun, the play-test bridge on). In a
+    // player's game it is ignored: no GateWanted (so no clock-gate save flags written, nothing relayed) and a held
+    // host's rule for a jump stays as for any jump. Kept through Reset (it is the game's, not the session's).
+    void SetTestRun(bool on) { test_run_ = on; }
+    // Issue 385, in-game run of 92496dff2: a guest's settime set only its own clock. Its own set was left to be read
+    // as a jump, and a guest's jump is not sent within kAfterLoadUs of a load or while a game set covers it, so the
+    // host never heard it. The rule: a settime (host's or guest's) is the group's time. AskedSet (present thread, the
+    // asked set handed to the setter) sends it as a jump at the next Tick, whatever the read jump rules say (dropped
+    // when no Tick comes within kSetCoversUs), and our clock's jump to it in that time is not sent again or taken
+    // back as a guest's reload.
+    void AskedSet(std::uint32_t seconds, std::uint64_t now_us);
+
 private:
+    std::optional<std::uint32_t> asked_;       // AskedSet's time, for kSetCoversUs from asked_at_
+    std::uint64_t asked_at_ = 0;
+    bool asked_send_ = false;                  // asked_ still to go out as a jump
+    bool test_gate_own_ = false;    // TestGateOpened: kept through Reset
+    bool test_gate_heard_ = false;  // the bit heard this session (test runs only): cleared on Reset
+    bool test_run_ = false;         // SetTestRun: honour a heard test gate bit
     std::optional<std::uint32_t> last_;  // our clock at the last tick
     std::uint64_t last_at_ = 0;
     std::uint64_t sent_at_ = 0;
@@ -244,5 +271,72 @@ std::optional<bool> ClockGateHolds(const GameTimeLocks& locks);
 // and an input that holds was read (NEXT130: the host's quest was not read,
 // Hyrule Field arrived 0). Sync says "held" only if the clock also stands.
 bool ClockGateMayHold(const GameTimeLocks& locks);
+
+// A set of the clock asked from outside the session's flow (the play-test bridge's `settime`, tests only): any thread
+// asks, the present thread takes it once, in solo as well (the Setter's own call does the set; the host's clock then
+// goes to the other games as any time set does).
+class AskedSet {
+public:
+    // False (and nothing kept) for a time not under one day.
+    bool Ask(std::uint32_t seconds) {
+        if (seconds >= coop::protocol::kSecondsPerDay) {
+            return false;
+        }
+        word_.store(kWaiting | seconds, std::memory_order_release);
+        return true;
+    }
+    std::optional<std::uint32_t> Take() {
+        const std::uint64_t w = word_.exchange(0, std::memory_order_acq_rel);
+        if (w == 0) {
+            return std::nullopt;
+        }
+        return static_cast<std::uint32_t>(w & 0xFFFFFFFFu);
+    }
+
+private:
+    static constexpr std::uint64_t kWaiting = 1ull << 63;
+    std::atomic<std::uint64_t> word_{0};
+};
+
+
+// The game's clock gate (docs/time.md "Clock gate"): its clock is pinned to a fixed daytime while HyruleField_ArriveEntrance
+// (0x804aec99, the owl's flag) is 0 or HrlField_HasEnteredFirstTime_Adult (0x8592aa82) is 1. A kit save that never met the
+// owl is gated, so an asked set (`settime`) took (the log said so) and the sky stayed day. A flag that cannot be read
+// counts as open, so a build without the flag table is not held for nothing.
+// The flags are kArrivedFlag and kFirstNightFlag above; LiftGate also takes the quest at Ready as open (ClockGateHolds).
+inline bool ClockGateOpen(std::optional<bool> arrive, std::optional<bool> adult) {
+    return arrive != std::optional<bool>(false) && adult != std::optional<bool>(true);
+}
+
+// An asked set waits until the gate is open (our test hook lifts it, then reads it back), at least a short moment so the
+// game's own calc has run with it open, and at most a few seconds (then the set goes anyway, said in the log).
+class AskedHold {
+public:
+    static constexpr std::uint64_t kMinUs = 500'000;
+    static constexpr std::uint64_t kMaxUs = 3'000'000;
+    void Hold(std::uint32_t seconds, std::uint64_t now_us) {
+        seconds_ = seconds;
+        since_ = now_us;
+    }
+    bool Holding() const { return seconds_.has_value(); }
+    // The time to set now, or nothing yet. `timed_out` is set when the set goes with the gate still shut.
+    std::optional<std::uint32_t> Release(std::uint64_t now_us, bool gate_open, bool& timed_out) {
+        timed_out = false;
+        if (!seconds_) {
+            return std::nullopt;
+        }
+        const std::uint64_t waited = now_us - since_;
+        if ((gate_open && waited >= kMinUs) || waited >= kMaxUs) {
+            timed_out = !gate_open;
+            const auto out = seconds_;
+            seconds_.reset();
+            return out;
+        }
+        return std::nullopt;
+    }
+private:
+    std::optional<std::uint32_t> seconds_;
+    std::uint64_t since_ = 0;
+};
 
 } // namespace CoopTime

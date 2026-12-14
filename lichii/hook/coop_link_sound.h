@@ -32,6 +32,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <algorithm>
 #include <array>
 #include <deque>
 #include <functional>
@@ -254,6 +255,11 @@ bool MuteOurLink(std::uint64_t user, std::string_view name);
 // The emit wrap's phase 0 while our form is on (any game thread): true = answer the call (x0 = 0, the game's function
 // not run). Reads the asset's name only on our sound user (the OwnOnly test). Counts each answer for the form's line.
 bool AnswerFormEmit(std::uint64_t user, std::uint64_t asset_cell, const Read& read);
+// design-form-swap-effect-0143: the form swap effect's own block (CoopFormSwapEffect::Starter, the game's malloc): an
+// emit whose asset cell is in it is our own swap swirl / sound on our Link, never answered by the form mute above and
+// never caught for LINK_EFFECT / LINK_SOUND (each other game plays its own on our Link copy). 0 size: none yet.
+void SetSwapBlock(std::uint64_t block, std::uint64_t size);
+bool InSwapBlock(std::uint64_t asset_cell);
 // The emits answered since the form began (reset by a new form body).
 std::uint64_t FormEmitsAnswered();
 // An actor's sound link user [[[actor + 0x270] + 0x68] + 0x78] (0: none).
@@ -554,6 +560,16 @@ void Finish(Player& player, std::uint64_t result, CoopPuppet::Guest& guest, std:
             const std::string& who, const Say& say, bool debug);
 // Whether `name` is one of the names in a ", "-joined Playing list.
 bool AlreadyPlaying(std::string_view playing, std::string_view name);
+// Row 707 phase 2: the step names our Link's footstep component emits and the sender relays (host log
+// tributoo-20261211-202024: 'FootStep', 'EquipmentNoise_FootStep'); a body that steps by itself plays its own.
+inline constexpr std::array<std::string_view, 2> kOwnSteps{"FootStep", "EquipmentNoise_FootStep"};
+inline bool OwnStep(std::string_view name) {
+    return std::find(kOwnSteps.begin(), kOwnSteps.end(), name) != kOwnSteps.end();
+}
+// The caller (Director::HeardCall), before Next on a body that steps by itself: its waiting step names go.
+inline void DropOwnSteps(Heard& heard) {
+    for (const auto name : kOwnSteps) heard.Remove(name);
+}
 
 // --- Row 316: her Navi's red (Status_Red) ----------------------------------------------------------------------
 // The game's own Navi turns red at low life (AI/Navi.utility.root.ainb in Pack/Actor/Npc_Navi: OneShotASPlay of the

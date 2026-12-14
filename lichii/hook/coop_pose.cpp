@@ -84,14 +84,68 @@ Rows QuatToRows(const Quat& in) {
             2 * (x * z - y * w),     2 * (y * z + x * w),     1 - 2 * (x * x + y * y)};
 }
 
-std::array<std::int16_t, 4> Pack(const Quat& in) {
-    const Quat q = Normalised(in);
-    return {ToS16(q[0], 32767.0f), ToS16(q[1], 32767.0f), ToS16(q[2], 32767.0f),
-            ToS16(q[3], 32767.0f)};
+std::uint32_t PackRot32(const Quat& in) {
+    Quat q = Normalised(in);
+    std::uint32_t largest = 0;
+    for (std::uint32_t i = 1; i < 4; ++i) {
+        if (std::fabs(q[i]) > std::fabs(q[largest])) largest = i;
+    }
+    if (q[largest] < 0.0f) {
+        for (float& v : q) v = -v;
+    }
+    // The floor of each sent part (at most kRot32Steps - 1, so floor + 1 is still a value).
+    std::array<std::uint32_t, 3> low{};
+    std::size_t k = 0;
+    for (std::uint32_t i = 0; i < 4; ++i) {
+        if (i == largest) continue;
+        const float unit = (std::clamp(q[i], -kRot32Range, kRot32Range) + kRot32Range) / (2.0f * kRot32Range);
+        const float at = std::floor(unit * static_cast<float>(kRot32Steps));
+        low[k++] = std::min(static_cast<std::uint32_t>(std::max(0.0f, at)), kRot32Steps - 1);  // max(0, NaN) = 0: no cast of NaN
+    }
+    // The 8 floor/ceil choices (bit 2: the first sent part, bit 0: the last); plain rounding is one of them.
+    std::uint32_t best = 0;
+    float best_off = 8.0f;  // above any distance of two unit quaternions (at most 4)
+    for (std::uint32_t choice = 0; choice < 8; ++choice) {
+        std::uint32_t packed = largest << (3 * kRot32Bits);
+        for (std::size_t p = 0; p < 3; ++p) {
+            const std::uint32_t v = low[p] + ((choice >> (2 - p)) & 1u);
+            packed |= v << ((2 - p) * kRot32Bits);
+        }
+        // The nearest by the squared distance to q or -q (= 2 - 2|dot|, but exact in float where 1 - |dot| is ~1e-7).
+        const Quat d = UnpackRot32(packed);
+        float same = 0.0f, flipped = 0.0f;
+        for (std::size_t i = 0; i < 4; ++i) {
+            same += (q[i] - d[i]) * (q[i] - d[i]);
+            flipped += (q[i] + d[i]) * (q[i] + d[i]);
+        }
+        const float off = std::min(same, flipped);
+        if (off < best_off) {
+            best_off = off;
+            best = packed;
+        }
+    }
+    return best;
 }
 
-Quat Unpack(const std::array<std::int16_t, 4>& in) {
-    return Normalised({in[0] / 32767.0f, in[1] / 32767.0f, in[2] / 32767.0f, in[3] / 32767.0f});
+Quat UnpackRot32(std::uint32_t packed) {
+    const std::uint32_t largest = (packed >> (3 * kRot32Bits)) & 3u;
+    constexpr std::uint32_t kMask = (1u << kRot32Bits) - 1u;
+    Quat q{};
+    float sum = 0.0f;
+    int shift = 2 * kRot32Bits;
+    for (std::uint32_t i = 0; i < 4; ++i) {
+        if (i == largest) continue;
+        const std::uint32_t v = std::min((packed >> shift) & kMask, kRot32Steps);
+        q[i] = static_cast<float>(v) / static_cast<float>(kRot32Steps) * (2.0f * kRot32Range) - kRot32Range;
+        sum += q[i] * q[i];
+        shift -= kRot32Bits;
+    }
+    q[largest] = std::sqrt(std::max(0.0f, 1.0f - sum));
+    q = Normalised(q);
+    if (q[3] < 0.0f) {
+        for (float& v : q) v = -v;
+    }
+    return q;
 }
 
 std::array<std::int16_t, 3> PackUnit(const Vec3& v) {
@@ -359,7 +413,21 @@ int BonePicker::Change(const proto::PoseBone& then, const proto::PoseBone& now) 
             most = std::max(most, std::abs(int{(*a)[k]} - int{(*b)[k]}));
         }
     };
-    part(then.rotation, now.rotation);
+    if (then.rotation.has_value() != now.rotation.has_value()) {
+        most = kFar;
+    } else if (then.rotation && *then.rotation != *now.rotation) {
+        // pose-rot32: two u32s cannot be diffed part by part (the left-out part may differ): compare the unpacked
+        // rotations (q and -q are one). Measured in the old s16 units (1/32767 of a part), so a rotation weighs against
+        // translation and age in the pick order as before; one packing step is ~45 of them (> kBoneStep), so any
+        // change of the packed rotation counts.
+        const Quat a = UnpackRot32(*then.rotation), b = UnpackRot32(*now.rotation);
+        float same = 0.0f, flipped = 0.0f;
+        for (std::size_t k = 0; k < 4; ++k) {
+            same = std::max(same, std::fabs(a[k] - b[k]));
+            flipped = std::max(flipped, std::fabs(a[k] + b[k]));
+        }
+        most = std::max(most, static_cast<int>(std::min(same, flipped) * 32767.0f));
+    }
     part(then.translation, now.translation);
     part(then.scale, now.scale);
     if (then.flags != now.flags) most = std::max(most, kBoneStep + 1);
@@ -367,7 +435,7 @@ int BonePicker::Change(const proto::PoseBone& then, const proto::PoseBone& now) 
 }
 
 std::size_t WireBytes(const proto::PoseBone& bone) {
-    return 4 + (bone.rotation ? 8 : 0) + (bone.translation ? 6 : 0) + (bone.scale ? 6 : 0);
+    return 4 + (bone.rotation ? 4 : 0) + (bone.translation ? 6 : 0) + (bone.scale ? 6 : 0);
 }
 
 std::size_t WireBytes(const proto::PlayerPose& pose) {
@@ -389,7 +457,7 @@ std::size_t BudgetFor(std::size_t watchers) {
 StreamPlan PlanFor(std::size_t watchers) {
     const std::size_t share = ShareFor(watchers);  // bytes a second, our stream
     StreamPlan plan;
-    if (share >= static_cast<std::size_t>(kFastHz) * kFullBodyBones * kBoneBytes) {
+    if (share >= static_cast<std::size_t>(kFastHz) * kFullBodyBones * kPlanBoneBytes) {
         plan.hz = kFastHz;
     }
     plan.bytes = std::max(share * static_cast<std::size_t>(plan.IntervalMs()) / 1000, kFloorSendBytes);
@@ -1029,6 +1097,76 @@ std::optional<Pose> ReadLocal(State& s, CoopPuppet::Guest& guest, std::uint64_t 
     return pose;
 }
 
+// design-pose-rot32 P0 proof: LICHII_COOP_POSE_CAPTURE=<file> writes our Link's whole local pose (every bone: the
+// rotation as RowsToQuat gives it to the packing, translation, scale) at most every 1000 / kSendHz ms, kCaptureFrames
+// poses (~30 s), with the skeleton's bone names and parents first (BoneTableOf), for tests/lichii/pose_test.cpp's
+// "rot32 on a captured pose stream" (POSE_CAPTURE=<file>). Off (no read, no file) without the variable. Log lines:
+// "pose: capture <file>: started (<model>, <n> bones)" and "pose: capture <file>: <n> poses written, closed".
+inline constexpr int kCaptureFrames = 450;
+struct PoseCapture {
+    std::FILE* file = nullptr;
+    std::string path;
+    std::uint32_t skeleton = 0;
+    int frames = 0;
+    std::uint64_t last_ms = 0;
+    bool done = false;
+};
+PoseCapture& Capture() {
+    static PoseCapture capture = [] {
+        PoseCapture c;
+        const char* v = std::getenv("LICHII_COOP_POSE_CAPTURE");
+        if (v == nullptr || *v == '\0' || std::strcmp(v, "0") == 0) c.done = true;
+        else c.path = v;
+        return c;
+    }();
+    return capture;
+}
+
+// Calc thread, under the lock, after ReadLocal (s.still_outbox: every bone of this frame).
+void CaptureFrame(State& s, CoopPuppet::Guest& guest, std::uint64_t player, std::uint64_t now_ms) {
+    PoseCapture& c = Capture();
+    if (c.done || !s.still_outbox) return;
+    const Pose& pose = *s.still_outbox;
+    if (c.file != nullptr && now_ms - std::min(now_ms, c.last_ms) < 1000 / kSendHz) return;
+    if (c.file == nullptr || c.skeleton != pose.skeleton) {
+        const auto table = BoneTableOf(guest, player);
+        if (!table || table->skeleton != pose.skeleton) return;  // (again next frame)
+        if (c.file == nullptr) {
+            c.file = std::fopen(c.path.c_str(), "w");
+            if (c.file == nullptr) {
+                c.done = true;
+                Say(s, "capture " + c.path + ": cannot open, no capture");
+                return;
+            }
+            std::fprintf(c.file, "# squadala pose capture 1 (design-pose-rot32 P0)\n");
+        }
+        c.skeleton = pose.skeleton;
+        std::fprintf(c.file, "skeleton %u %s %zu\n", static_cast<unsigned>(pose.skeleton), s.local_model.c_str(),
+                     table->names.size());
+        for (std::size_t i = 0; i < table->names.size(); ++i) {
+            std::fprintf(c.file, "bone %zu %d %s\n", i, table->parents[i], table->names[i].c_str());
+        }
+        Say(s, "capture " + c.path + ": started (" + s.local_model + ", " + std::to_string(table->names.size()) +
+                   " bones)");
+    }
+    c.last_ms = now_ms;
+    std::fprintf(c.file, "frame %llu\n", static_cast<unsigned long long>(now_ms));
+    for (const BonePose& b : pose.bones) {
+        if (!b.rotation || !b.translation || !b.scale) continue;
+        const Quat& q = *b.rotation;
+        const Vec3& t = *b.translation;
+        const Vec3& k = *b.scale;
+        std::fprintf(c.file, "%u %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g\n", static_cast<unsigned>(b.bone),
+                     q[0], q[1], q[2], q[3], t[0], t[1], t[2], k[0], k[1], k[2]);
+    }
+    if (++c.frames >= kCaptureFrames) {
+        std::fclose(c.file);
+        c.file = nullptr;
+        c.done = true;
+        Say(s, "capture " + c.path + ": " + std::to_string(c.frames) + " poses written, closed");
+    }
+}
+
 inline constexpr std::uint64_t kNaviSearchMs = 500;  // as CoopFairy::Wings::kSearchMs
 static_assert(kNaviMinGapMs * 2 < kFreshMs, "her slot comes well inside kFreshMs");
 
@@ -1353,6 +1491,7 @@ void OnCalcFrame(CoopPuppet::Guest& guest, std::uint64_t main_base,
             s.last_size = local->bones.size();
             s.outbox = std::move(local);
             s.outbox_ms = now_ms;
+            CaptureFrame(s, guest, player, now_ms);  // design-pose-rot32 P0: LICHII_COOP_POSE_CAPTURE only
             s.pieces_outbox.clear();
             for (const std::uint64_t piece : HeldPieces(guest, player)) {
                 if (const auto skel = FindSkeleton(guest, piece)) {
@@ -1748,7 +1887,7 @@ std::vector<proto::PoseBone> Encode(const Pose& pose) {
         proto::PoseBone out;
         out.bone = b.bone;
         out.flags = b.flags;
-        if (b.rotation) out.rotation = Pack(*b.rotation);
+        if (b.rotation) out.rotation = PackRot32(*b.rotation);
         if (b.translation) out.translation = PackUnit(*b.translation);
         if (b.scale) out.scale = PackUnit(*b.scale);
         bones.push_back(out);
@@ -1957,7 +2096,7 @@ void Receive(const proto::PlayerPose& m, std::uint64_t now_ms) {
         BonePose out;
         out.bone = b.bone;
         out.flags = b.flags;
-        if (b.rotation) out.rotation = Unpack(*b.rotation);
+        if (b.rotation) out.rotation = UnpackRot32(*b.rotation);
         if (b.translation) out.translation = UnpackUnit(*b.translation);
         if (b.scale) out.scale = UnpackUnit(*b.scale);
         pose.bones.push_back(out);
@@ -1996,6 +2135,30 @@ void Receive(const proto::PlayerPose& m, std::uint64_t now_ms) {
     }
     std::erase_if(s.heard[m.player_number], [&](const auto& kv) { return !tracks.contains(kv.first); });
     ++s.received;
+}
+
+std::optional<Quat> LocalRotation(CoopPuppet::Guest& guest, std::uint64_t actor, std::uint16_t bone) {
+    const auto skel = actor != 0 ? FindSkeleton(guest, actor) : std::nullopt;
+    LocalMtx m{};
+    if (!skel || bone >= skel->count ||
+        !guest.Read(skel->local + std::uint64_t{bone} * addr::kLocalStride, &m, sizeof m)) {
+        return std::nullopt;
+    }
+    return RowsToQuat(RowsOf(m));
+}
+
+std::optional<Quat> HeardRotation(std::uint8_t number, std::uint32_t skeleton, std::uint16_t bone) {
+    State& s = S();
+    std::lock_guard lock(s.mutex);
+    if (number >= s.tracks.size()) return std::nullopt;
+    const auto it = s.tracks[number].find(skeleton);
+    if (it == s.tracks[number].end()) return std::nullopt;
+    Pose none;
+    none.skeleton = skeleton;
+    for (const BonePose& b : it->second.Fill(std::move(none)).bones) {
+        if (b.bone == bone) return b.rotation;
+    }
+    return std::nullopt;
 }
 
 std::vector<std::uint16_t> BonesHeard(std::uint8_t number, std::uint32_t skeleton, std::uint64_t since_ms) {

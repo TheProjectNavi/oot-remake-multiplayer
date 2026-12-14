@@ -405,6 +405,8 @@ std::string HeardLine(std::uint8_t player, bool heard, std::optional<float> dist
 #include "coop/protocol/messages.hpp"
 #include "coop/voice/spatial.hpp"
 #include "coop_camera.h"
+#include "coop_enemy_forms.h"  // design-form-buttons-0143 R5b: the forms button and switch
+#include "coop_pad_claims.h"
 
 namespace CoopVoice {
 
@@ -423,6 +425,7 @@ std::atomic<bool> g_mic_open{false};   // g_mic_on for any thread (MicOpen: our 
 std::atomic<bool> g_host_muted{false};   // the host muted our voice (SetHostMuted)
 bool g_tip_given = false;   // the turned-on tip: once a run
 bool g_pad_said = false;    // LICHII_COOP_VOICE_PAD with no pad word from the game: said once
+bool g_pad_forms_said = false;  // LICHII_COOP_VOICE_PAD is the forms button (design-form-buttons-0143 R5b): said once
 int g_local_seat = 0;       // SetLocalSeat: 2 to 9, this PC's local co-op player whose voice is off for the run
 std::string g_notice;       // for the chat (TakeNotice)
 std::string g_mic_notice;   // the chosen microphone not connected at the start (TakeNotice, after g_notice)
@@ -776,7 +779,18 @@ void Frame(const std::optional<std::array<float, 3>>& our_feet,
         const bool key_held = ptt && g_backend.key_down && g_backend.key_down(g_settings.key);
         // (design-voice-linux P3: LICHII_COOP_VOICE_PAD, read only in push to talk with a session to send on)
         std::optional<std::uint64_t> pad_now;
-        if (ptt && can_send && g_settings.pad != 0) {
+        // design-form-buttons-0143 R5b (coop_pad_claims.h VoicePadBit): the pad button is never the forms button
+        // while the forms are on: push to talk is the key only then (one line).
+        Settings ptt_set = g_settings;
+        ptt_set.pad = CoopPadClaims::VoicePadBit(
+            g_settings.pad, CoopEnemyForms::OpenerBit(CoopEnemyForms::OpenerNow()),
+            CoopEnemyForms::SwitchOn(std::getenv("LICHII_COOP_ENEMY_FORMS"), CoopEnemyForms::TabSwitch()));
+        if (ptt && g_settings.pad != 0 && ptt_set.pad == 0 && !g_pad_forms_said) {
+            g_pad_forms_said = true;
+            LOG_WARNING(Core, "coop: voice: LICHII_COOP_VOICE_PAD {} is the forms button: push to talk on the key only",
+                        PadButtonName(g_settings.pad));
+        }
+        if (ptt && can_send && ptt_set.pad != 0) {
             pad_now = g_backend.pad_buttons ? g_backend.pad_buttons() : std::nullopt;
             if (!pad_now && !g_pad_said) {
                 g_pad_said = true;
@@ -784,7 +798,7 @@ void Frame(const std::optional<std::array<float, 3>>& our_feet,
                                   "buttons; push to talk is the key only", PadButtonName(g_settings.pad));
             }
         }
-        const bool key = PushToTalkHeld(g_settings, key_held, pad_now);
+        const bool key = PushToTalkHeld(ptt_set, key_held, pad_now);
         const bool want = MicWanted(g_settings, can_send, key, e->talking(), g_host_muted.load());
         if (want && !g_mic_on) {
             g_mic_on = g_backend.mic_start();

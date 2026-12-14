@@ -88,19 +88,23 @@ inline constexpr std::uint64_t kBoneRefreshMs = 500;
 // second), and its bytes are sized by that interval, not by hz, so a second never holds more.
 //   1 watcher: 30 Hz x 3960 B; 2: 15 Hz x 2640 B; 3: 15 Hz x 1320 B; 4+: 15 Hz x 864 B (the floor).
 inline constexpr std::size_t kPoseRelayBytes = 240'000;  // bytes a second, all pose streams
-inline constexpr std::size_t kBoneBytes = 18;            // a bone with rotation and translation
+inline constexpr std::size_t kBoneBytes = 14;            // a bone with rotation and translation (pose-rot32)
+// pose-rot32: the plans keep the BYTES they were sized in when a bone was 18 B (rotation 4 x s16): the floor and the
+// 30 Hz test below count bones at this old size, so the smaller bone buys more bones a send (floor 61 instead of 48),
+// not a smaller stream, and no session changes its send rate.
+inline constexpr std::size_t kPlanBoneBytes = 18;
 inline constexpr int kFastHz = 30;
 inline constexpr std::size_t kFullBodyBones = 160;       // ~120 move in a walk, and a margin
 // One PLAYER_POSE on the wire (coop/protocol codec): u16 type + u16 length, then u8 player,
 // u64 time, u32 sequence, u32 skeleton, u16 bone count; per bone u16 bone, u8 parts, u8 flags,
-// then 4 x s16 rotation, 3 x s16 translation, 3 x s16 scale as it has them.
+// then the rotation as one u32 (PackRot32), 3 x s16 translation, 3 x s16 scale as it has them.
 inline constexpr std::size_t kPoseHeaderBytes = 4 + 1 + 8 + 4 + 4 + 2;
-inline constexpr std::size_t kWholeBoneBytes = 4 + 8 + 6 + 6;
+inline constexpr std::size_t kWholeBoneBytes = 4 + 4 + 6 + 6;
 std::size_t WireBytes(const coop::protocol::PoseBone& bone);
 std::size_t WireBytes(const coop::protocol::PlayerPose& pose);
-// The 16-player floor in bytes (about 13 KB/s at kSendHz): kMaxSendBones x kBoneBytes a send,
+// The 16-player floor in bytes (about 13 KB/s at kSendHz): kMaxSendBones x kPlanBoneBytes (864) a send,
 // headers, whole bones and pieces included. A send never has less.
-inline constexpr std::size_t kFloorSendBytes = kMaxSendBones * kBoneBytes;
+inline constexpr std::size_t kFloorSendBytes = kMaxSendBones * kPlanBoneBytes;
 struct StreamPlan {
     int hz = kSendHz;
     std::size_t bytes = kFloorSendBytes;  // every pose of one send together
@@ -116,7 +120,9 @@ std::size_t BudgetFor(std::size_t watchers);
 StreamPlan PlanFor(std::size_t watchers);
 inline constexpr std::size_t kRefreshBones = 8;
 // A bone is changed once a packed part moved more than this (in the packed
-// units: 1/32767 of a quaternion part, 1/kPoseUnit of a translation or scale).
+// units: 1/kPoseUnit of a translation or scale). A rotation is compared unpacked (BonePicker::Change)
+// in 1/32767 of a quaternion part, as the old s16 packing; one step of its packing (kRot32Step)
+// is ~45 of these, so any change of its packed value (one unit of the packing) makes it changed.
 inline constexpr int kBoneStep = 8;
 // A part counts as moving once it differs from the first read by more than this.
 inline constexpr float kMoved = 1e-4f;
@@ -163,8 +169,19 @@ struct Pose {
 
 Quat RowsToQuat(const Rows& m);  // normalised, w >= 0
 Rows QuatToRows(const Quat& q);  // q normalised first; identity if it is 0
-std::array<std::int16_t, 4> Pack(const Quat& q);
-Quat Unpack(const std::array<std::int16_t, 4>& q);
+// design-pose-rot32: a rotation on the wire (PLAYER_POSE, protocol 26) is ONE u32, "smallest three". The unit quaternion is turned so its largest part is positive; bits 31-30 say which part that is (left out,
+// rebuilt as sqrt(1 - the others squared)); the other three, in x y z w order without it, go as kRot32Bits bits each
+// (bits 29-20, 19-10, 9-0), each over -kRot32Range .. +kRot32Range in kRot32Steps steps (0 exactly at the middle
+// value; the top value 1023 is never made). UnpackRot32 gives the quaternion normalised with w >= 0, as RowsToQuat
+// does on the sender. PackRot32 does not round each part on its own (the rebuilt part would carry the others' error,
+// up to 0.27 degrees): it tries the 8 floor/ceil choices of the three parts, decodes each with UnpackRot32 and keeps
+// the nearest to q (largest |dot|; ties: the lowest choice, so one q always packs the same). Worst 0.159 degrees a bone.
+inline constexpr int kRot32Bits = 10;
+inline constexpr std::uint32_t kRot32Steps = (1u << kRot32Bits) - 2;  // 1022: values 0..1022, 511 is 0
+inline constexpr float kRot32Range = 0.70710678f;                   // 1 / sqrt 2: a smaller part never exceeds it
+inline constexpr float kRot32Step = 2.0f * kRot32Range / static_cast<float>(kRot32Steps);  // one step of a part
+std::uint32_t PackRot32(const Quat& q);
+Quat UnpackRot32(std::uint32_t packed);
 std::array<std::int16_t, 3> PackUnit(const Vec3& v);  // scaled by protocol::kPoseUnit
 Vec3 UnpackUnit(const std::array<std::int16_t, 3>& v);
 // Shortest-path normalised lerp from a to b; t in [0, 1].
@@ -202,6 +219,10 @@ struct BoneTable {
     std::vector<int> parents;
 };
 std::optional<BoneTable> BoneTableOf(CoopPuppet::Guest& guest, std::uint64_t actor);
+// fix-ocarina-puppet-upside-down-0143 (reads only): bone `bone`'s local rotation in `actor`'s skeleton now, and the
+// newest one heard of player `number`'s skeleton `skeleton` (Track::Fill's newest, unblended); nullopt not read.
+std::optional<Quat> LocalRotation(CoopPuppet::Guest& guest, std::uint64_t actor, std::uint16_t bone);
+std::optional<Quat> HeardRotation(std::uint8_t number, std::uint32_t skeleton, std::uint16_t bone);
 
 // jitter-3: a pose with its sample time is shown at the place's own time:
 // presence shows the place Settings::show_delay_us (100 ms) behind the server

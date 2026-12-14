@@ -139,6 +139,10 @@ public:
     bool Set(std::string_view name, std::string_view key, std::string_view value, std::string* problem = nullptr);
     // A setting's value by the mod's id (the plugin interface); empty when there is no such setting.
     std::string Value(std::string_view id, std::string_view key) const;
+    // The player's own saved value of a setting by the mod's id (not the host's, not the manifest's default): nullopt
+    // when none was ever saved (or the saved one is no longer valid). For a one-time move to a new default
+    // (design-form-kill-gate-on-0143 phase 3: a player who had Enemy forms on keeps All open).
+    std::optional<std::string> Saved(std::string_view id, std::string_view key) const;
     // Called after every Set that changed a value, on the thread that made the change, with no lock held.
     using SettingFn = std::function<void(const std::string& id, const std::string& key, const std::string& value)>;
     void OnSetting(SettingFn fn);

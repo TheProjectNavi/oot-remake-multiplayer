@@ -7,8 +7,10 @@
   python tools/dev/pytools.py --list              print the selection, run nothing
 
 Each step is one process, exactly the command build.yml's python-tools job ran ('python' = this interpreter, a
-'*' argument is expanded from the repository root like the shell did). Steps run side by side (-j, default the
-number of CPU threads); a step that runs pytest with '-n auto' uses pytest-xdist inside. Exit 1 when any step failed.
+'*' argument is expanded from the repository root like the shell did). Steps run side by side (-j; default scales with
+memory: 1 job per 3 GB of free commit (Linux: MemAvailable), at least 1, at most half the CPU threads and
+COOP_PYTOOLS_MAX_JOBS); a step that runs pytest with '-n auto' uses pytest-xdist inside, and each such step gets at
+most max(2, jobs) workers (with an explicit -j too). Exit 1 when any step failed.
 --changed picks the whole list when a changed path matches a 'full' glob or matches no area at all.
 Writes the seconds of each step to --times (default: build/pytools-times.json) so 'cost' can be refreshed.
 Standard library only."""
@@ -97,11 +99,72 @@ def shard(steps, i, n):
     return [steps[k] for k in sorted(part[i - 1])]
 
 
+GB_PER_JOB = 3.0
+
+
+def free_memory_gb():
+    """(GB, what) a new process tree can still commit: free commit on Windows, MemAvailable on Linux; else None."""
+    try:
+        if os.name == "nt":
+            import ctypes
+
+            class Status(ctypes.Structure):   # MEMORYSTATUSEX
+                _fields_ = [("length", ctypes.c_uint32), ("load", ctypes.c_uint32)] + [
+                    (n, ctypes.c_uint64) for n in ("total_phys", "avail_phys", "total_page", "avail_page",
+                                                   "total_virtual", "avail_virtual", "avail_extended")]
+            s = Status(length=ctypes.sizeof(Status))
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(s)):
+                return s.avail_page / 2.0 ** 30, "free commit"
+        else:
+            with open("/proc/meminfo", encoding="ascii") as f:
+                for line in f:
+                    if line.startswith("MemAvailable:"):
+                        return int(line.split()[1]) / 2.0 ** 20, "MemAvailable"
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def auto_jobs(memory, cpus, cap=None):
+    """(jobs, why) for a run without --jobs. memory: free_memory_gb(); cap: COOP_PYTOOLS_MAX_JOBS."""
+    top = max(1, (cpus or 4) // 2)
+    try:
+        if int(cap or 0) > 0:
+            top = min(top, int(cap))
+    except ValueError:
+        pass
+    if memory is None:
+        return top, "auto: free memory unknown, max %d" % top
+    gb, what = memory
+    return (max(1, min(top, int(gb // GB_PER_JOB))),
+            "auto: %.1f GB %s, 1 job per %d GB, max %d" % (gb, what, GB_PER_JOB, top))
+
+
+def limit_workers(jobs, env, cpus):
+    """Each xdist step gets at most max(2, jobs) workers (auto or --jobs), so few jobs means a small whole tree."""
+    for name, unset in (("COOP_XDIST_MAX", None), ("PYTEST_XDIST_AUTO_NUM_WORKERS", max(2, (cpus or 4) // 2))):
+        try:
+            now = int(env.get(name) or unset or 0)
+        except ValueError:
+            now = 0
+        env[name] = str(min(now, max(2, jobs)) if now > 0 else max(2, jobs))
+
+
+def xdist_workers(step):
+    """A step's xdist workers, at most COOP_XDIST_MAX when set (tools/dev/gate.ps1 sets it: machine slots, 0143)."""
+    n = int(step["xdist"])
+    try:
+        cap = int(os.environ.get("COOP_XDIST_MAX", "0"))
+    except ValueError:
+        cap = 0
+    return max(1, min(n, cap)) if cap > 0 else n
+
+
 def argv_of(step):
     if step.get("xdist"):
         # a plain unittest file ('python FILE -v') run by pytest with that many xdist workers: same TestCases,
         # proven equal counts (pytools_selftest checks the file has no load_tests)
-        return [sys.executable, "-m", "pytest", step["run"][1], "-q", "-n", str(step["xdist"]), "-p", "no:cacheprovider"]
+        return [sys.executable, "-m", "pytest", step["run"][1], "-q", "-n", str(xdist_workers(step)), "-p", "no:cacheprovider"]
     out = []
     for k, a in enumerate(step["run"]):
         if k == 0 and a == "python":
@@ -208,8 +271,8 @@ def main(argv=None):
     ap.add_argument("--changed", metavar="BASE", help="only steps matching paths changed since BASE's merge base")
     ap.add_argument("--shard", metavar="I/N", help="run shard I of N")
     ap.add_argument("--os", default=this_os(), help="steps for this OS (default: this machine's)")
-    ap.add_argument("-j", "--jobs", type=int, default=max(2, (os.cpu_count() or 4) // 2),
-                    help="steps side by side (default half the CPU threads: the xdist steps use the rest)")
+    ap.add_argument("-j", "--jobs", type=int,
+                    help="steps side by side (default: by free memory, 1 per 3 GB, at most half the CPU threads)")
     ap.add_argument("--timeout", type=int, default=1200, help="seconds per step")
     ap.add_argument("--list", action="store_true", help="print the selection, run nothing")
     ap.add_argument("--only", metavar="REGEX", help="only steps whose command matches REGEX")
@@ -244,6 +307,12 @@ def main(argv=None):
         print("pytools: nothing to run")
         return 0
 
+    if a.jobs is None:
+        a.jobs, why = auto_jobs(free_memory_gb(), os.cpu_count(), os.environ.get("COOP_PYTOOLS_MAX_JOBS"))
+    else:
+        why = "--jobs"
+    limit_workers(a.jobs, os.environ, os.cpu_count())   # --jobs alone does not bound the tree: its xdist workers would
+    print("pytools: -j %d (%s)" % (a.jobs, why), flush=True)
     t0, results = time.monotonic(), []
     order = sorted(steps, key=lambda s: -float(s.get("cost", 1)))   # longest first: the wall time is the longest step
     with cf.ThreadPoolExecutor(max_workers=max(1, a.jobs)) as ex:
@@ -265,8 +334,8 @@ def main(argv=None):
     if a.write_costs:
         write_costs({" ".join(s["run"]): t for s, st, t, _ in results if st == "PASS"})
     skipped = sum(1 for r in results if r[1] == "SKIP")
-    print("pytools: %d passed, %d failed, %d skipped in %.1f s wall (%.1f s of step time, -j %d)"
-          % (len(results) - len(bad) - skipped, len(bad), skipped, wall, sum(r[2] for r in results), a.jobs))
+    print("pytools: %d passed, %d failed, %d skipped in %.1f s wall (%.1f s of step time, -j %d: %s)"
+          % (len(results) - len(bad) - skipped, len(bad), skipped, wall, sum(r[2] for r in results), a.jobs, why))
     return 1 if bad else 0
 
 

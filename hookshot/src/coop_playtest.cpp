@@ -55,6 +55,7 @@
 #include "coop_screen_watch.h"
 #include "coop_puppet.h"  // row 499: equip_slot_ours (CoopPuppet::TheDirector().EquipSlotOurs)
 #include "coop_talk_text.h"
+#include "coop_time.h"       // SetTestRun: a heard settime's test gate is honoured only with the bridge on
 #include "coop_teleport_game.h"
 #include "coop_testinput.h"
 #include "hos_coop_pane_body.h"
@@ -985,6 +986,7 @@ void Start(Core::System& system, const std::filesystem::path& game_dir) {
     // others keep a still puppet of this player (docs/playtest.md "Frame control").
     g_gate->OnHeld([](bool held) { CoopHook::SetHeld(held); });
     g_enabled.store(true);
+    CoopTime::SetTestRun(true);  // PR #385: only a test run opens its clock gate for another game's settime
     CoopCamera::SetToolWanted(true);  // `move` steers by the camera when solo or before a session too
     CoopWorldSnapshot::TheStore().Enable(&BridgeFrame);  // the object walk fills the `world` list from now on
     g_verbs_runner = EnvIsOn(Env("LICHII_COOP_PLAYTEST_VERBS"));

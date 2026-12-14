@@ -7,7 +7,10 @@
 $ErrorActionPreference = 'Stop'
 $release = Split-Path -Parent $PSScriptRoot
 $scripts = Join-Path $release 'kit\scripts'
+$env:KIT_FREE_MEMORY_GB = '999'   # (a CI runner short of memory must not fill the problem line)
 . (Join-Path $scripts 'local-coop.ps1')
+# (no card read, so the starts below are not refused by this PC's own card: the share tests set one)
+$script:KitGpuMemoryOf = { @() }
 
 $failed = 0
 function Check([bool]$Ok, [string]$What) {
@@ -740,6 +743,29 @@ try {
     Remove-Item -Path env:LICHII_COOP_PAD -ErrorAction SilentlyContinue
     Initialize-KitLocalWin32
     Check (-not [KitLocalWin32]::FillsScreen([IntPtr]::Zero)) 'from the game: no window is not a full-screen one (game 1''s window is placed only when not full screen)'
+    # fix-local-fullscreen-0143: the game's full screen is shown = no caption OR the property "Longshot.FramedFullscreen"
+    # (Longshot v4.1 framed full screen keeps the caption bits). Real windows made here (never shown), test-only SetProp.
+    Add-Type -AssemblyName System.Windows.Forms
+    if (-not ('KitLocalTestProp' -as [type])) {
+        Add-Type -Name KitLocalTestProp -Namespace '' -MemberDefinition @'
+[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern bool SetProp(IntPtr h, string name, IntPtr data);
+[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr RemoveProp(IntPtr h, string name);
+'@
+    }
+    $fsCap = New-Object System.Windows.Forms.Form
+    $fsBare = New-Object System.Windows.Forms.Form; $fsBare.FormBorderStyle = 'None'
+    try {
+        $hc = $fsCap.Handle; $hb = $fsBare.Handle
+        Check (-not [KitLocalWin32]::FullScreenShown($hc)) 'full screen shown: a window with a caption and no framed property is not full screen'
+        [void][KitLocalTestProp]::SetProp($hc, 'Longshot.FramedFullscreen', [IntPtr]1)
+        Check ([KitLocalWin32]::FullScreenShown($hc)) 'full screen shown: caption + "Longshot.FramedFullscreen" (framed full screen) is full screen'
+        [void][KitLocalTestProp]::RemoveProp($hc, 'Longshot.FramedFullscreen')
+        Check (-not [KitLocalWin32]::FullScreenShown($hc)) 'full screen shown: the property removed (the game left full screen) is not full screen'
+        Check ([KitLocalWin32]::FullScreenShown($hb)) 'full screen shown: no caption (plain full screen) is full screen'
+        Check (-not [KitLocalWin32]::FullScreenShown([IntPtr]::Zero)) 'full screen shown: no window is not full screen'
+    } finally { $fsCap.Dispose(); $fsBare.Dispose() }
+    $lcFs = Read-File (Join-Path $scripts 'local-coop.ps1')
+    Check ($lcFs.Contains('"Longshot.FramedFullscreen"') -and -not $lcFs.Contains('Captionless')) 'local-coop.ps1 reads full screen with the framed property and has no caption-only check (Captionless)'
     Check ((Read-File (Join-Path $scripts 'collect-logs.ps1')).Contains("local-players")) 'collect-logs takes the local players'' logs'
     Check ((Read-File (Join-Path $release 'kit\coop-options.ini')) -match '(?m)^#\s*local_fps') 'coop-options.ini explains local_fps'
     # Row 446: Start from a game 1 started alone restarts it with its part's shape (Restart-KitLocalHost), into the same
@@ -1014,6 +1040,126 @@ try {
     Check ((Get-KitLocalGpuText) -eq 'GPU memory unknown') 'fix-508-nucleus B2: no GPU read: says unknown'
     $script:KitGpuMemoryOf = $null
     Check (@(Get-KitGpuMemory | Where-Object { -not $_.Name -or $_.GB -le 0 }).Count -eq 0) 'fix-508-nucleus B2: Get-KitGpuMemory on this PC: only named adapters with memory, no throw'
+    $script:KitGpuMemoryOf = { @() }   # (the starts below: no card read, so no share; fix-local-games-memory-share-0143)
+    # ---- fix-local-games-memory-share-0143: each game of a local session gets its share of the card ----
+    $card = { param([double]$Gb) $g = $Gb; { @([pscustomobject]@{ Name = 'Intel UHD'; GB = 0.1 }, [pscustomobject]@{ Name = 'Test GPU'; GB = $g }) }.GetNewClosure() }
+    $script:KitGpuMemoryOf = & $card 4
+    Check ((Get-KitLocalVramShare 2) -eq 2048) "vram share: 4 GB card, 2 games = 2048 MB ($(Get-KitLocalVramShare 2))"
+    Check ((Get-KitLocalVramShare 1) -eq 0) 'vram share: one game = 0 (nothing set)'
+    $script:KitGpuMemoryOf = & $card 8
+    Check ((Get-KitLocalVramShare 2) -eq 4096) "vram share: 8 GB card, 2 games = 4096 MB (the largest adapter, not the 0.1 GB one)"
+    $script:KitGpuMemoryOf = & $card 24
+    Check ((Get-KitLocalVramShare 4) -eq 6144) 'vram share: 24 GB card, 4 games = 6144 MB'
+    $script:KitGpuMemoryOf = & $card 6
+    Check ((Get-KitLocalVramShare 3) -eq 2048) 'vram share: 6 GB card, 3 games = 2048 MB (floor)'
+    $script:KitGpuMemoryOf = { @() }
+    Check ((Get-KitLocalVramShare 2) -eq 0 -and (Get-KitLocalVramVerdict 2).Line -eq '' -and -not (Get-KitLocalVramVerdict 2).Refuse) 'vram share: no card read = 0, no line, no refusal'
+    $script:KitGpuMemoryOf = { @([pscustomobject]@{ Name = 'Intel UHD'; GB = 0.1 }) }
+    Check ((Get-KitLocalVramShare 2) -eq 0) 'vram share: 0.1 GB integrated only = 0 (Longshot''s own shared rule)'
+    $script:KitGpuMemoryOf = & $card 4
+    $v = Get-KitLocalVramVerdict 2
+    Check ($v.Refuse -and $v.Line -eq "Local co-op: 2 games need about 4 GB of video memory each; this PC's Test GPU has 4 GB. Play with fewer players on this PC, or online with a second PC.") "vram verdict: 4 GB card, 2 games: refused with the plain line ($($v.Line))"
+    $script:KitLocalVramRefuse = $false
+    Check (-not (Get-KitLocalVramVerdict 2).Refuse -and (Get-KitLocalVramVerdict 2).Share -eq 2048) 'vram verdict: the one switch (KitLocalVramRefuse off) makes it a warning with the share'
+    $script:KitLocalVramRefuse = $true
+    $script:KitGpuMemoryOf = & $card 8
+    $v = Get-KitLocalVramVerdict 2
+    Check (-not $v.Refuse -and $v.Line -eq 'Local co-op: each of the 2 games gets 4096 MB of video memory (Test GPU, 8 GB).') "vram verdict: 8 GB card, 2 games: the share said ($($v.Line))"
+    # (Set-KitLocalEnvironment: the share set; the player's own value, environment or file, kept; one game: nothing)
+    $vramWas = $script:KitLocalVramAtLoad
+    $script:KitLocalVramAtLoad = $null
+    $vg = Join-Path $root 'vramgame'; $vp = Join-Path $root 'vramprof'
+    New-Item -ItemType Directory -Force -Path $vg, $vp | Out-Null
+    Set-KitLocalEnvironment 2 27561 'pw' 0 -VramMB 2048 -GameDir $vg -ProfileDir $vp
+    Check ($env:RX_VK_TEST_VRAM_MB -eq '2048') 'vram env: a game of a local session starts with its share'
+    Set-KitLocalEnvironment 1 27561 'pw' 0 -GameDir $vg
+    Check ($null -eq $env:RX_VK_TEST_VRAM_MB) 'vram env: no share (one game): the name is not set'
+    Write-File (Join-Path $vg 'config\longshot_env.txt') "# RX_VK_TEST_VRAM_MB=1`r`nRX_VK_NOOPT=1`r`n"
+    Set-KitLocalEnvironment 2 27561 'pw' 0 -VramMB 2048 -GameDir $vg
+    Check ($env:RX_VK_TEST_VRAM_MB -eq '2048') 'vram env: a note line naming it is not the player''s value'
+    Write-File (Join-Path $vg 'config\longshot_env.txt') "RX_VK_TEST_VRAM_MB = 3000  # mine`r`n"
+    Set-KitLocalEnvironment 2 27561 'pw' 0 -VramMB 2048 -GameDir $vg
+    Check ($null -eq $env:RX_VK_TEST_VRAM_MB) 'vram env: the player''s config\longshot_env.txt value is kept (the environment would beat it)'
+    Write-File (Join-Path $vp 'longshot_env.txt') "RX_VK_NOOPT=1`r`n"
+    Set-KitLocalEnvironment 2 27561 'pw' 0 -VramMB 2048 -GameDir $vg -ProfileDir $vp
+    Check ($env:RX_VK_TEST_VRAM_MB -eq '2048') 'vram env: the profile''s file is the one the game reads (game_env file_of): no value there, the share'
+    Write-File (Join-Path $vp 'longshot_env.txt') "RX_VK_TEST_VRAM_MB=5000`r`n"
+    Set-KitLocalEnvironment 2 27561 'pw' 0 -VramMB 2048 -ProfileDir $vp
+    Check ($null -eq $env:RX_VK_TEST_VRAM_MB) 'vram env: the player''s profile longshot_env.txt value is kept'
+    $script:KitLocalVramAtLoad = '1500'
+    Set-KitLocalEnvironment 2 27561 'pw' 0 -VramMB 4096
+    Check ($env:RX_VK_TEST_VRAM_MB -eq '1500') 'vram env: the player''s own environment value is kept, never raised'
+    Set-KitLocalEnvironment 1 27561 'pw' 0
+    Check ($env:RX_VK_TEST_VRAM_MB -eq '1500') 'vram env: one game: the player''s own environment value stays'
+    $script:KitLocalVramAtLoad = $null
+    Remove-Item env:RX_VK_TEST_VRAM_MB -ErrorAction SilentlyContinue
+    Check ($script:KitLocalRunKeys -contains 'RX_VK_TEST_VRAM_MB') 'vram env: a run key, put back after the starts'
+    # (v3 start, 8 GB card, 2 games: each game starts with 4096; the name is gone after)
+    $global:vramSeen = @{}
+    $launchVram = { param($exe, $p) $global:vramSeen[$p] = "$env:RX_VK_TEST_VRAM_MB"; & $launch508 $exe $p }
+    $global:l508 = @(); $global:l508Dead = @()
+    [void](Start-KitLocalCoop $kit $exe508 2 -Pause 0 -Launch $launchVram -PlaceSeconds 1 -Settle 0 6>$null)
+    Check ($global:vramSeen[1] -eq '4096' -and $global:vramSeen[2] -eq '4096') "vram v3 start: games 1 and 2 start with 4096 ($($global:vramSeen[1]), $($global:vramSeen[2]))"
+    Check ($null -eq $env:RX_VK_TEST_VRAM_MB) 'vram v3 start: the name is gone from the launcher after the starts'
+    # (4 GB card: refused, no game started, the line on the screen and in logs\local-coop.log)
+    $script:KitGpuMemoryOf = & $card 4
+    $global:l508 = @(); $global:vramSeen = @{}
+    Remove-Item -LiteralPath (Join-Path $kit 'logs\local-coop.log') -Force -ErrorAction SilentlyContinue
+    $all = @(Start-KitLocalCoop $kit $exe508 2 -Pause 0 -Launch $launchVram -PlaceSeconds 1 -Settle 0 6>&1)
+    $txt = (@($all | Where-Object { $_ -is [System.Management.Automation.InformationRecord] } | ForEach-Object { "$_" }) -join "`n")
+    Check ($global:l508.Count -eq 0 -and @($all | Where-Object { $_ -isnot [System.Management.Automation.InformationRecord] }).Count -eq 0) 'vram v3 start: 4 GB card, 2 games: no game started'
+    Check ($txt -match "2 games need about 4 GB of video memory each; this PC's Test GPU has 4 GB" -and (Read-File (Join-Path $kit 'logs\local-coop.log')) -match 'need about 4 GB of video memory') 'vram v3 start: the refusal said and logged'
+    # (Add-KitLocalCoop: refused with the result file's problem line; 24 GB card, 3 games: 8192 each)
+    $resV = Join-Path $root 'vram-result.txt'
+    $global:l508 = @()
+    $null = @(Add-KitLocalCoop $kit $exe508 2 27561 'pw508' 0 $resV -Pause 0 -Launch $launchVram -Settle 0 -PlaceSeconds 1 6>$null)
+    Check ($global:l508.Count -eq 0 -and (Read-File $resV) -match '(?m)^failed=2\r?$' -and (Read-File $resV) -match '(?m)^problem=Local co-op: 2 games need about 4 GB') "vram v3 add: 4 GB card: no game started, failed=2 and the line as the page's problem"
+    $script:KitGpuMemoryOf = & $card 24
+    $global:l508 = @(); $global:vramSeen = @{}
+    $null = @(Add-KitLocalCoop $kit $exe508 3 27561 'pw508' 0 $resV -Pause 0 -Launch $launchVram -Settle 0 -PlaceSeconds 1 6>$null)
+    Check ($global:vramSeen[2] -eq '8192' -and $global:vramSeen[3] -eq '8192') "vram v3 add: 24 GB card, 3 games: games 2 and 3 start with 8192 ($($global:vramSeen[2]), $($global:vramSeen[3]))"
+    Check ($null -eq $env:RX_VK_TEST_VRAM_MB) 'vram v3 add: the name is gone after'
+    # (v4 start: each profile's builder starts with the share; 4 GB card: none is started)
+    & {
+        function Get-KitV4ProfileDir($Install, [int]$Player) { Join-Path $root "v4prof$Player" }
+        function Get-KitV4Layout($Install, [string]$Profile = '', [switch]$Fresh) {
+            [pscustomobject]@{ GameDir = (Join-Path $root 'v4game'); Profile = $Profile; ProfileCoopDir = (Join-Path $Profile 'squadala'); CoopIni = (Join-Path $Profile 'squadala\coop.ini'); RunLog = ''; GameExe = '' }
+        }
+        function Get-KitV4RunningGames($Dir) { @() }
+        function Initialize-KitV4LocalProfile($Install, [int]$Player) { $d = Get-KitV4ProfileDir $Install $Player; New-Item -ItemType Directory -Force -Path $d | Out-Null; $d }
+        function Get-KitLocalLayout { @{ Full = @($false, $false, $false, $false) } }
+        function Get-KitLocalPlayerShape { @{} }
+        function Start-KitV4Play($Layout, $Set) { $global:vramSeen[(Split-Path -Leaf $Layout.Profile)] = "$env:RX_VK_TEST_VRAM_MB"; $null }
+        function Set-KitLocalWindows { @{ Placed = 0; Closed = @() } }
+        function Get-KitV4GameProcess($b, $s) { [pscustomobject]@{ HasExited = $false; Id = 0 } }
+        function Wait-KitV4LocalHost { $true }
+        $script:KitGpuMemoryOf = & $card 8
+        $global:vramSeen = @{}
+        [void](Start-KitLocalCoopV4 $kitV 'install' 2 6>$null)
+        Check ($global:vramSeen['v4prof1'] -eq '4096' -and $global:vramSeen['v4prof2'] -eq '4096') "vram v4 start: both profiles' builders start with 4096 ($($global:vramSeen['v4prof1']), $($global:vramSeen['v4prof2']))"
+        $script:KitGpuMemoryOf = & $card 4
+        $global:vramSeen = @{}
+        [void](Start-KitLocalCoopV4 $kitV 'install' 2 6>$null)
+        Check ($global:vramSeen.Count -eq 0) 'vram v4 start: 4 GB card, 2 games: no builder started'
+    }
+    Check ($null -eq $env:RX_VK_TEST_VRAM_MB) 'vram v4 start: the name is gone after'
+    # (every start and restart of a local session passes the share: v3/v4 restarts of game 1, seats, adds)
+    $lcV = [System.IO.File]::ReadAllText((Join-Path $scripts 'local-coop.ps1'))
+    Check (([regex]::Matches($lcV, 'Set-KitLocalEnvironment [^\r\n]*-VramMB ')).Count -eq 6 -and ([regex]::Matches($lcV, '(?m)^\s+[^#\r\n]*Set-KitLocalEnvironment ')).Count -eq 6) 'vram: all 6 game starts of Set-KitLocalEnvironment pass -VramMB'
+    Check (([regex]::Matches($lcV, 'Restart-KitLocal(Host|HostV4|SeatV4) [^\r\n]*-VramMB \$vram\.Share')).Count -eq 3) 'vram: the restarts of game 1 (v3, v4) and of a seat (v4) pass the session''s share'
+    # (Solo / online / one game: the name is set nowhere else in the kit)
+    $other = @(Get-ChildItem -LiteralPath $scripts -Filter '*.ps1' | Where-Object { $_.Name -ne 'local-coop.ps1' -and ([System.IO.File]::ReadAllText($_.FullName)).Contains('RX_VK_TEST_VRAM_MB') } | ForEach-Object { $_.Name })
+    Check ($other.Count -eq 0) "vram: no other kit script sets RX_VK_TEST_VRAM_MB (Solo and online untouched) ($($other -join ', '))"
+    # (pin: Longshot's switch must still be there; a PIN-v4 bump re-checks vk_memory.cpp test_vram_bytes and updates this)
+    $pinC = ((Get-Content -LiteralPath (Join-Path (Split-Path -Parent (Split-Path -Parent $release)) 'hookshot\PIN-v4')) | Where-Object { $_ -like 'commit=*' } | Select-Object -First 1).Substring(7).Trim()
+    Check ($script:KitLocalVramPin -eq $pinC) "vram pin: RX_VK_TEST_VRAM_MB checked for hookshot/PIN-v4's commit ($pinC); a bump re-checks vk_memory.cpp test_vram_bytes"
+    $lsSrc = $env:SQUADALA_LONGSHOT_SRC
+    if ($lsSrc -and (Test-Path -LiteralPath (Join-Path $lsSrc 'gpu\vk\vk_memory.cpp'))) {
+        $vm = [System.IO.File]::ReadAllText((Join-Path $lsSrc 'gpu\vk\vk_memory.cpp'))
+        Check ($vm -match 'uint64_t test_vram_bytes\(uint64_t heap\)\s*\{[^}]*getenv\("RX_VK_TEST_VRAM_MB"\)') 'vram pin: vk_memory.cpp test_vram_bytes reads RX_VK_TEST_VRAM_MB'
+    } else { Write-Host 'skip vk_memory.cpp check (no SQUADALA_LONGSHOT_SRC)' }
+    $script:KitGpuMemoryOf = { @() }
+    $script:KitLocalVramAtLoad = $vramWas
     $script:KitLocalBlockEvents = { param($s) @() }
     $global:l508 = @(); $global:l508Dead = @()
     $script:KitLocalProtectedOf = { param($k) 'C:\Users\someone\Desktop' }
@@ -1086,7 +1232,7 @@ try {
     Check ($said -match '(?m)^started=2,3\r?$' -and $said -notmatch 'working=') 'rows 557/562: Add-KitLocalCoop: the answer replaces the working line'
     $lcWork = Read-File (Join-Path $scripts 'local-coop.ps1')
     $v4Body = [regex]::Match($lcWork, 'function Add-KitLocalCoopV4[\s\S]*?\n}').Value
-    Check (([regex]::Matches($v4Body, 'Write-KitLocalWorking \$Result')).Count -eq 5 -and $v4Body.IndexOf('Write-KitLocalWorking') -lt $v4Body.IndexOf('WriteAllText($Result')) 'rows 557/562: Add-KitLocalCoopV4: a working line before game 1''s restart, each seat''s restart, profile, start and the placing, all before the answer'
+    Check (([regex]::Matches($v4Body, 'Write-KitLocalWorking \$Result')).Count -eq 5 -and $v4Body.IndexOf('Write-KitLocalWorking') -lt $v4Body.LastIndexOf('WriteAllText($Result')) 'rows 557/562: Add-KitLocalCoopV4: a working line before game 1''s restart, each seat''s restart, profile, start and the placing, all before the answer'
     # (a restarted game 1 that closes during its wait: nothing more is started, the player is told)
     $global:told508 = @()
     $script:KitLocalNotify = { param($t) $global:told508 += $t }
@@ -1471,6 +1617,73 @@ try {
     Check ($outV3.Count -eq 0 -and -not (Test-Path -LiteralPath $resV3)) 'R2: v3 -PlaceOnly: nothing, no result file'
     $lcs = Read-File (Join-Path $scripts 'local-coop-start.ps1')
     Check ($lcs -match '\[string\]\$Reshape' -and $lcs -match '\[switch\]\$KeepHost' -and $lcs -match '\[switch\]\$PlaceOnly' -and $lcs -match '-Reshape \$Reshape -KeepHost:\$KeepHost -PlaceOnly:\$PlaceOnly' -and $lcs -match 'if \(\$Result -and -not \$PlaceOnly\)') 'R2: local-coop-start.ps1 takes -Reshape, -KeepHost, -PlaceOnly and passes them on'
+    # --- Window memory (design-local-coop-remember-0143 phase 1, patch-v4 0049): window-now.txt folded per plan slot ---
+    $wn = ConvertFrom-KitLocalWindowNow "rect=-1900,10,960,1040`r`nfull=1`r`nmonitor_id=\\?\DISPLAY#X#1`r`nmonitor_rect=-1920,0,1920,1080`r`ndpi=144`r`n"
+    Check ($wn -and ($wn.Rect -join ',') -eq '-1900,10,960,1040' -and $wn.Full -and ($wn.MonitorRect -join ',') -eq '-1920,0,1920,1080' -and $wn.Dpi -eq 144 -and $wn.MonitorId -eq '\\?\DISPLAY#X#1') 'memory: window-now.txt read'
+    Check (-not (ConvertFrom-KitLocalWindowNow "rect=0,0,63,400`nfull=0") -and -not (ConvertFrom-KitLocalWindowNow "rect=0,0,640,400") -and -not (ConvertFrom-KitLocalWindowNow "rect=0,0,640,400`nfull=2") -and -not (ConvertFrom-KitLocalWindowNow '')) 'memory: a window-now.txt with no valid rect= and full= is none (the patch''s rule)'
+    $memMon = @((New-FakeMonitor 1 0 0 1920 1080 96 $true 40), (New-FakeMonitor 2 1920 0 2560 1440 144))
+    $lay = Get-KitLocalLayout 2 -Monitors $memMon
+    $k2 = $lay.Plan.Slots[1].Key
+    Check ($k2 -eq '2|tile|\\.\DISPLAY1|960,0,960,1040|0' -and $lay.Plan.Slots[0].Key -eq '2|tile|\\.\DISPLAY1|0,0,960,1040|0' -and ($lay.Plan.Slots[1].SlotRect -join ',') -eq '960,0,960,1040') "memory: each plan slot has its key (players|layout|monitor|slot from the monitor's corner|full) [$k2]"
+    $moved = @((New-FakeMonitor 1 100 0 1920 1080 96 $true 40), (New-FakeMonitor 2 2020 0 2560 1440 144))
+    Check ((Get-KitLocalLayout 2 -Monitors $moved).Plan.Slots[1].Key -eq $k2 -and (Get-KitLocalLayout 3 -Monitors $memMon).Plan.Slots[1].Key -ne $k2) 'memory: the same slot on a moved monitor keeps its key; another player count is another slot'
+    $seat = @{ slot = $k2; slot_rect = '960,0,960,1040'; slot_full = '0' }
+    $nowAt = { param($r, $f) @{ Rect = $r; Full = $f; MonitorRect = @(0, 0, 1920, 1080); Dpi = 96; MonitorId = 'id1' } }
+    $old = @(@{ Key = 'other'; Rect = @(1, 2, 640, 480); Full = $false; MonitorRect = @(0, 0, 1920, 1080); Dpi = 96; MonitorId = '' })
+    $mg = Merge-KitLocalPlace $old (& $nowAt @(200, 100, 800, 600) $false) $seat
+    Check ($mg.Count -eq 2 -and $mg[0].Key -eq $k2 -and ($mg[0].Rect -join ',') -eq '200,100,800,600' -and $mg[1].Key -eq 'other') 'memory: a moved window: its slot''s entry, newest first, the others kept'
+    $mg2 = Merge-KitLocalPlace $mg (& $nowAt @(963, 4, 958, 1040) $false) $seat
+    Check ($mg2.Count -eq 1 -and $mg2[0].Key -eq 'other') 'memory [note 2]: a window at its slot''s place (WM_CLOSE writes always; a few px off) forgets the slot''s entry'
+    Check ((Merge-KitLocalPlace @() (& $nowAt @(960, 0, 960, 1040) $true) $seat).Count -eq 1) 'memory: full screen by hand on a window slot is remembered'
+    Check ((Merge-KitLocalPlace @() (& $nowAt @(0, 0, 1920, 1040) $true) @{ slot = 'f'; slot_rect = '0,0,1920,1040'; slot_full = '1' }).Count -eq 0) 'memory: a full-screen slot still full screen: nothing to remember'
+    $nowM2 = @{ Rect = @(2100, 200, 1280, 760); Full = $true; MonitorRect = @(1920, 0, 2560, 1440); Dpi = 144; MonitorId = 'id2' }
+    $mgF = Merge-KitLocalPlace @() $nowM2 @{ slot = 'f'; slot_rect = '0,0,1920,1040'; slot_full = '1' }
+    Check ($mgF.Count -eq 1 -and $mgF[0].Full -and ($mgF[0].MonitorRect -join ',') -eq '1920,0,2560,1440') 'memory: a full-screen slot put full screen on another monitor by hand is remembered there'
+    Check ((Merge-KitLocalPlace $old (& $nowAt @(200, 100, 800, 600) $false) @{ rect = '1,1,640,480' }).Count -eq 1) 'memory: no slot= in run-shape.txt (an older start): nothing folded'
+    $many = @(1..9 | ForEach-Object { @{ Key = "k$_"; Rect = @(0, 0, 640, 480); Full = $false; MonitorRect = $null; Dpi = 0; MonitorId = '' } })
+    $profM = Join-Path $root 'memseat\profileB'
+    Save-KitLocalPlaces $profM $many
+    $rd = Read-KitLocalPlaces $profM
+    Check ($rd.Count -eq 8 -and $rd[0].Key -eq 'k1') "memory: window-places.txt keeps the newest 8 [$($rd.Count)]"
+    Save-KitLocalPlaces $profM @()
+    # (end to end: a start records the slot, the game writes window-now.txt, the next layout folds it and takes the place)
+    $bM = [pscustomobject]@{ Id = 99; StartTime = [datetime]'2026-12-12T10:00:00' }
+    Check (Save-KitLocalSeatShape $profM $bM @{ HOS_COOP_WINDOW_RECT = '960,0,960,1040' } $false '' $lay.Plan.Slots[1]) 'memory: run-shape.txt written with its slot'
+    $rsM = Read-File (Join-Path $profM 'squadala\run-shape.txt')
+    Check ($rsM.Contains("slot=$k2") -and $rsM -match '(?m)^slot_rect=960,0,960,1040\r?$' -and $rsM -match '(?m)^slot_full=0\r?$') 'memory: run-shape.txt slot=, slot_rect=, slot_full='
+    $nowF = Join-Path $profM 'squadala\window-now.txt'
+    Write-File $nowF "rect=2100,200,1280,760`nfull=0`nmonitor_id=id2`nmonitor_rect=1920,0,2560,1440`ndpi=144`n"
+    $lay = Get-KitLocalLayout 2 -Monitors $memMon -Profiles @('', $profM)
+    $s2 = $lay.Plan.Slots[1]
+    Check ($s2.Own -and ($lay.Rects[1] -join ',') -eq '2100,200,1280,760' -and $s2.Monitor -eq 2 -and $lay.Dpis[1] -eq 144 -and -not $lay.Full[1] -and -not (Test-Path -LiteralPath $nowF)) "memory: game 2 moved to monitor 2 by hand comes back there (folded, window-now.txt removed) [$($lay.Rects[1] -join ',')]"
+    Check (-not $lay.Plan.Slots[0].Own -and ($lay.Rects[0] -join ',') -eq '0,0,960,1040') 'memory: game 1 with no profile given keeps the plan''s place'
+    $shM = Get-KitLocalPlayerShape $lay 2 $root
+    Check ($shM['HOS_COOP_WINDOW_RECT'] -eq '2100,200,1280,760' -and ($lay.Clients[1] -join ',') -eq ((Get-KitLocalClient @(2100, 200, 1280, 760) (Get-KitLocalFrame 144)) -join ',')) "memory: the own place is the start's rect and picture size [$($shM['HOS_COOP_WINDOW_RECT'])]"
+    $lay2 = Get-KitLocalLayout 2 -Monitors $memMon -Profiles @('', $profM)
+    Check ($lay2.Plan.Slots[1].Own -and ($lay2.Rects[1] -join ',') -eq '2100,200,1280,760') 'memory: still there at the start after (no window-now.txt: the remembered entry)'
+    Check (-not (Get-KitLocalLayout 3 -Monitors $memMon -Profiles @('', $profM)).Plan.Slots[1].Own) 'memory: another setup (3 players): the plan''s place; the entry is kept for its slot'
+    $lay3 = Get-KitLocalLayout 2 -Monitors @($memMon[0]) -Profiles @('', $profM)
+    Check (-not $lay3.Plan.Slots[1].Own -and $lay3.OwnNotes.Count -eq 1 -and $lay3.OwnNotes[0] -match 'not connected' -and (Read-KitLocalPlaces $profM).Count -eq 1) "memory: its monitor unplugged: the plan's place, said why, the entry kept [$($lay3.OwnNotes -join ' | ')]"
+    Save-KitLocalPlaces $profM @(@{ Key = $k2; Rect = @(1880, 200, 640, 480); Full = $false; MonitorRect = @(0, 0, 1920, 1080); Dpi = 96; MonitorId = '' })
+    $lay4 = Get-KitLocalLayout 2 -Monitors $memMon -Profiles @('', $profM)
+    Check (-not $lay4.Plan.Slots[1].Own -and $lay4.OwnNotes[0] -match 'not on the screen') 'memory: a place with less than 100 px on its monitor is not used'
+    Save-KitLocalPlaces $profM @(@{ Key = $k2; Rect = @(980, 20, 900, 1000); Full = $true; MonitorRect = @(0, 0, 1920, 1080); Dpi = 96; MonitorId = '' })
+    $lay5 = Get-KitLocalLayout 2 -Monitors $memMon -Profiles @('', $profM)
+    Check ($lay5.Plan.Slots[1].Own -and $lay5.Full[1] -and (Get-KitLocalSlotFull $lay5 2) -and ($lay5.Plan.Slots[1].Screen -join ',') -eq '0,0,1920,1080' -and ($lay5.Clients[1] -join ',') -eq '1920,1080') 'memory: full screen remembered: a full slot on its monitor (started windowed at its place first)'
+    Write-File $nowF "rect=5,5,700,500`nfull=0`nmonitor_rect=0,0,1920,1080`n"
+    $lay6 = Get-KitLocalLayout 2 -Monitors $memMon -Profiles @('', $profM) -Forget
+    Check (-not $lay6.Plan.Slots[1].Own -and ($lay6.Rects[1] -join ',') -eq '960,0,960,1040' -and -not (Test-Path -LiteralPath $nowF) -and (Read-KitLocalPlaces $profM).Count -eq 0) 'memory: Place the windows (-Forget): the setup''s place, window-now.txt removed unread, the slot''s entry gone'
+    Set-KitLocalSeatPlaced $profM @(0, 0, 960, 1040) (Get-KitLocalLayout 3 -Monitors $memMon).Plan.Slots[0]
+    $rsM = Read-File (Join-Path $profM 'squadala\run-shape.txt')
+    Check ($rsM -match '(?m)^slot=3\|tile\|' -and ([regex]::Matches($rsM, '(?m)^slot=')).Count -eq 1 -and $rsM -match '(?m)^placed=0,0,960,1040\r?$') 'memory: a seat the mover put in another slot is folded under that slot'
+    Set-KitLocalEnvironment 2 27561 'pw' 0 @{} -ProfileDir $profM
+    Check ($env:HOS_COOP_WINDOW_STATE -eq (Join-Path $profM 'squadala\window-now.txt')) 'memory: a v4 local co-op game gets HOS_COOP_WINDOW_STATE'
+    Set-KitLocalEnvironment 2 27561 'pw' 0
+    Check (-not $env:HOS_COOP_WINDOW_STATE -and $script:KitLocalRunKeys -contains 'HOS_COOP_WINDOW_STATE') 'memory: no profile (v3, split screen): none; a run key, so no game started alone inherits it'
+    $lcMem = [System.IO.File]::ReadAllText((Join-Path $scripts 'local-coop.ps1'))
+    $addBody = [regex]::Match($lcMem, 'function Add-KitLocalCoopV4[\s\S]*?\n}').Value
+    Check ($addBody -match '\$placePress = -not \$PlaceOnly' -and $addBody -match '-Forget:\$placePress' -and $addBody.Contains('.Own) { $v = ''move'' }')) 'memory [note 1]: Start missing games folds the running seats first; Place the windows forgets; an own place is never a restart'
+    Check (([regex]::Matches($lcMem, '-ProfileDir \$')).Count -eq 3) 'memory: every v4 local co-op start sets the state file (start, start missing, restart)'
 } finally {
     if (Test-Path -LiteralPath $root) {
         # (the junctions first: removing a junction leaves what it names)

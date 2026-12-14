@@ -15,11 +15,14 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <string>
 #include <vector>
 
@@ -62,7 +65,7 @@ struct Scenes {
 
 class Watch {
 public:
-    // One walk at `now_us` (server time): `reads` holds every boss of the walk (a boss missing from it has left
+    // One walk at `now_us` (steady; an earlier time than the last step's counts as that one): `reads` holds every boss of the walk (a boss missing from it has left
     // our walk), `our_event`: our Link is in an event. Returns the lines to log ("boss watch: ...").
     // bsc-scenes-ledger: `scenes` by boss index (empty: none known). A tally whose Read names a fight in it ends with
     // " intro=yes|no outro=yes|no beaten=yes|no" (each once seen stays yes), and its death's end line waits until
@@ -96,6 +99,225 @@ private:
     static std::string EndLine(const Tally& t, const char* why);
     static std::string ScenesText(const Tally& t);
     std::map<std::uint64_t, Tally> tallies_;
+    std::uint64_t last_us_ = 0;  // the latest step's time: no length is measured backwards
+};
+
+// ---- design-boss-target-steer-0142 phase 0 (proof N1-N3): the boss aim watch -----------------------------------
+// Read-only, on the boss OWNER's game only (a boss of ours in a shared walk: never solo, never a copy): each calc
+// frame the hook reads the boss's Target slot 0 (who its AI goes at now) and, once a second per boss, logs one
+// "boss aim:" line: who slot 0 names (our Link, player N's real-Player copy, player N's pack puppet, another actor,
+// nothing), the slot's raw words (N1), how often its actor changed and how often the game set it again (N3), and the
+// hits of the boss on another player's body in our game (N2, AimContacts below). At the fight's end (the boss left
+// our owned list) one summary line. Nothing is written; no slot is set (phase 1 sets).
+namespace aim_addr {
+// N1, read from dump/main.plain (capstone; main+X): the node QueryTargetGetTargetInfoActor (vtable main+0x4aef2f8,
+// run slot 39 main+0x2aee610) reads slot = [[actor+0x270]+0x418] + 0x28 + n*0x130 and answers only when the u8 at
+// slot+0x12a is 2 (an actor target). The actor is the game's ActorLink at slot+0x08 (as the Navi slot's,
+// CoopNaviPos::addr::kSlotActorId): its record at slot+0x10, its generation (u32, -1 none) at slot+0x18; the record
+// names the actor at +0x40 while its +0x48 equals that generation (main+0x9df6c0's own check; coop_lift_player.h
+// third_hold's kRecordActor / kRecordGeneration). Its outputs bind (slot 28, main+0x59ce20, in order):
+// FrameTimeSinceLastUpdate = f32 slot+0xc8, FrameTimeSinceTargetSet = f32 slot+0x124, Affinity = u8 slot+0xdf.
+inline constexpr std::uint64_t kActorComponents = 0x270;
+inline constexpr std::uint64_t kComponentTarget = 0x418;  // CoopBrainState::addr::kComponentTarget
+inline constexpr std::uint64_t kSlots = 0x28;
+inline constexpr std::uint64_t kSlotSize = 0x130;
+inline constexpr std::uint64_t kSlotLinkRecord = 0x10;      // u64: the ActorLink's record
+inline constexpr std::uint64_t kSlotLinkGeneration = 0x18;  // u32: its generation (-1: none)
+inline constexpr std::uint64_t kSlotAffiliation = 0xdf;     // u8 (3 Player, 1 Enemy: CoopNaviPos)
+inline constexpr std::uint64_t kSlotFlags = 0x120;          // u32 (bit 1: a place, CoopBrainState)
+inline constexpr std::uint64_t kSlotSinceSet = 0x124;       // f32 FrameTimeSinceTargetSet
+inline constexpr std::uint64_t kSlotKind = 0x12a;           // u8: 2 an actor target
+inline constexpr std::uint8_t kKindActor = 2;
+inline constexpr std::uint64_t kRecordActor = 0x40;
+inline constexpr std::uint64_t kRecordGeneration = 0x48;
+// The game's own calls that put an actor in a slot (named for phase 1; nothing here calls them):
+// - main+0x9dfe50 (slot*, const slot* src): the run of OneShotTargetSetTargetInfoByPtr (main+0x2953cf0) calls it
+//   with slot = main+0x2ec2720(component, TargetSlot) and src = the node's TargetInfoPtr; it clears the slot and,
+//   for a src of kind 2, tail-calls main+0x9df6c0 (slot, src), the copy of src's ActorLink (bound only while the
+//   src record's generation still holds).
+// - main+0x88eb10 (slot*, perceive data*, options*): the run of OneShotTargetSetFromPerceptionID (main+0x2952ca0),
+//   the perceive data of one emitter id from the actor's Perception ([actor+0x270]+0x330, sense list +0x40, by
+//   main+0xa011a0). The perception path is the AI's own choice of a seen target.
+inline constexpr std::uint64_t kSetFromTargetInfo = 0x9dfe50;
+inline constexpr std::uint64_t kSetActorFromTargetInfo = 0x9df6c0;
+inline constexpr std::uint64_t kSetFromPerceiveData = 0x88eb10;
+}  // namespace aim_addr
+
+inline constexpr std::uint64_t kAimSayEveryUs = 1'000'000;  // one line per boss per second
+inline constexpr std::uint32_t kAimContactLines = 16;       // each contact said up to this many per boss, then 2^n
+
+enum class AimWho : std::uint8_t { none, ours, copy, puppet, other };
+inline constexpr std::size_t kAimWhos = 5;
+const char* AimWhoName(AimWho who);
+
+// Another player's body in our game: their real-Player copy (`real`) or their pack puppet / _Pvp donor.
+struct AimBody {
+    std::uint64_t actor = 0;
+    std::uint64_t life = 0;  // its Life component ([[actor+0x270]+0x2b8]; 0 none)
+    std::uint8_t player = 0;
+    bool real = false;
+};
+// Who `target` is: our Link, one of `bodies` (its player in `player`), another actor, or none (0).
+AimWho Classify(std::uint64_t target, std::uint64_t our_link, std::span<const AimBody> bodies, std::uint8_t* player);
+
+// One owned boss's slot 0 in one frame.
+struct AimRead {
+    std::uint64_t key = 0;  // the boss's actor
+    std::string actor;      // its name
+    std::uint8_t kind = 0;
+    std::uint8_t affiliation = 0;
+    std::uint32_t flags = 0;
+    std::uint64_t record = 0;
+    std::uint32_t generation = 0xffffffffu;
+    std::uint64_t target = 0;  // the actor the link names now (0: none / not kind 2 / generation gone)
+    float since_set = 0.0f;
+    AimWho who = AimWho::none;
+    std::uint8_t player = 0;  // who copy/puppet: their number
+};
+// A hit of an owned boss (or own-owner part) on another player's body in our game (the Life step's record).
+struct AimContact {
+    std::uint64_t boss = 0;  // the attacker the game names
+    std::uint8_t player = 0;
+    bool real = false;
+    std::int32_t sum = 0;  // the step's damage sum (0: no life taken)
+};
+
+class AimWatch {
+public:
+    // One frame at `now_us` (steady): every owned boss's slot 0 (a boss missing has left: its end line), and the
+    // contacts the Life step noted since. Returns the lines ("boss aim: ...").
+    std::vector<std::string> Step(std::uint64_t now_us, std::span<const AimRead> reads,
+                                  std::span<const AimContact> contacts);
+    void Forget() { tallies_.clear(); }
+    std::size_t Watched() const { return tallies_.size(); }
+
+private:
+    struct Tally {
+        std::string actor;
+        std::uint64_t since = 0;
+        std::uint64_t next_say = 0;
+        bool seen = false;
+        std::uint64_t target = 0;
+        float since_set = 0.0f;
+        std::uint32_t frames = 0;
+        std::array<std::uint32_t, kAimWhos> by_who{};
+        std::uint32_t changes = 0, sets = 0, contacts = 0;
+        std::uint32_t changes_s = 0, sets_s = 0, contacts_s = 0;  // since the last line
+        std::map<std::uint8_t, std::uint32_t> real_hits, puppet_hits;
+    };
+    static std::string EndLine(const Tally& t, std::uint64_t now_us);
+    std::map<std::uint64_t, Tally> tallies_;
+};
+
+// The Life step's side (N2): the bodies of other players and the owned bosses, published by the calc thread each
+// frame; the game thread's Life step asks Holds(life) (lock-free; false with nothing published: solo, no copy, no
+// boss of ours) and Notes a step that took a new hit record. Take() hands the contacts to the next frame.
+class AimContacts {
+public:
+    static constexpr std::size_t kBodies = 24;
+    static constexpr std::size_t kBosses = 16;
+    static constexpr std::size_t kQueue = 64;
+    void Publish(std::span<const AimBody> bodies, std::span<const std::uint64_t> bosses);
+    bool Holds(std::uint64_t life) const;
+    // `print`: the step's record fingerprint (one hit is noted once); `attacker`: the actor the record names.
+    void Note(std::uint64_t life, std::uint64_t print, std::uint64_t attacker, std::int32_t sum);
+    std::vector<AimContact> Take();
+
+private:
+    struct Body {
+        std::atomic<std::uint64_t> life{0};
+        std::atomic<std::uint8_t> player{0};
+        std::atomic<bool> real{false};
+        std::atomic<std::uint64_t> print{0};
+    };
+    std::array<Body, kBodies> bodies_{};
+    std::array<std::atomic<std::uint64_t>, kBosses> bosses_{};
+    std::mutex mutex_;
+    std::vector<AimContact> queue_;
+};
+AimContacts& TheAimContacts();
+
+// design-boss-event-flag-0142 phase 0 ("who asks"): one line per rise of a boss's own ask flag (BossCommon.StartEvent's
+// IsRequestEvent, CoopBrainState::kAskKeys), owner and copy alike, with the event requests our game made after it as the
+// request wrap names them (CoopLiveEvents::GameRequests): which of the boss's scenes it asked (kAskScenes, from each
+// pack's DungeonBossCommonParam EventStartParameters), how often it asked (a refused request is asked again by the
+// game's every-frame node), whether one was taken and when, and whether the flag fell before. Log only: nothing here
+// reads or writes game memory, and with no session (Solo) nothing is fed.
+inline constexpr std::uint64_t kAskWindowUs = 10'000'000;  // a rise's line waits this long at most for a taken request
+inline constexpr std::size_t kMaxAsks = 16;                 // rises held at once
+
+// One scene a boss asks through BossCommon.StartEvent: its actor (a name that starts with it), the StartEvent's
+// EventParamKey and its EventSettingParam's file name (docs/boss-multiplayer.md "Who asks which scene").
+struct AskScene {
+    std::string_view actor;
+    std::string_view key;
+    std::string_view setting;
+};
+inline constexpr std::array kAskScenes{
+    AskScene{"Enemy_DungeonBoss_Gohma", "Appear", "InsideTheDekuTree_BossAppear"},
+    AskScene{"Enemy_DungeonBoss_Gohma", "Die", "InsideTheDekuTree_BossDie"},
+    AskScene{"Enemy_DungeonBoss_Gohma", "Die", "InsideTheDekuTree_BossDie_DreamWorld"},
+    AskScene{"Enemy_DungeonBoss_Dodongo", "Die", "Get_StoneOfFire_DefeatBoss"},
+    AskScene{"Enemy_DungeonBoss_Barinade", "Die", "Get_StoneOfWater_DestroyBoss"},
+    AskScene{"Enemy_DungeonBoss_PhantomGanon", "Die", "ForestTemple_SageOfForest_PhantomGanonDefeat"},
+    AskScene{"Enemy_DungeonBoss_Volvagia", "Die", "SageOfFire_DefeatBoss"},
+    AskScene{"Enemy_DungeonBoss_Morpha", "Die", "Demo_SageOfWater_BossDefeat"},
+    AskScene{"Enemy_DungeonBoss_BongoBongo", "Die", "ShadowTemple_BossWin"},
+    AskScene{"Enemy_DungeonBoss_Kotake", "MiddleDemo", "SageOfSpirit_BossChange"},
+    AskScene{"Enemy_DungeonBoss_Koume", "MiddleDemo", "SageOfSpirit_BossChange"},
+    AskScene{"Enemy_DungeonBoss_Twinrova", "Die", "SageOfSpirit_BossEnd"},
+    AskScene{"Enemy_DungeonBoss_Ganondorf", "Die", "InsideGanonCastle_Dungeon_BossDie_1"},
+    AskScene{"Enemy_DungeonBoss_Ganon", "Die", "InsideGanonCastle_Dungeon_Boss_GetMasterSword"},
+    AskScene{"Enemy_DungeonBoss_Ganon", "Die", "InsideGanonCastle_Dungeon_BossDie_2"},
+    AskScene{"Enemy_DungeonBoss_Ganon", "MiddleDemo", "InsideGanonCastle_Dungeon_BossBind0"},
+    AskScene{"Enemy_MiddleBoss_GerudoThief", "Arrest", "GerudoFortress_MiddleBossLose"},
+    AskScene{"Enemy_MiddleBoss_GerudoThief", "Arrest", "GerudoFortress_MiddleBossLose_02"},
+    AskScene{"Enemy_MiddleBoss_GerudoThief", "Arrest", "GerudoFortress_MiddleBossLose_03"},
+    AskScene{"Enemy_MiddleBoss_GerudoThief", "Death", "GerudoFortress_MiddleBossDefeat_01"},
+    AskScene{"Enemy_MiddleBoss_GerudoThief", "Death", "GerudoFortress_MiddleBossDefeat_02"},
+    AskScene{"Enemy_MiddleBoss_GerudoThief", "Death", "GerudoFortress_MiddleBossDefeat_03"},
+    AskScene{"Enemy_MiddleBoss_GerudoThief", "Death", "GerudoFortress_MiddleBossDefeat_Dream"},
+    AskScene{"Enemy_MiddleBoss_IronKnuckle_Nabooru", "Die", "SageOfSpirit_MiddleBossEnd"},
+};
+// A request name's setting: the part after its last '/' up to its first '.' ("Work/Event/EventSetting/X.engine__..." and
+// "X" both give "X").
+std::string_view SettingOf(std::string_view request);
+// The boss's scene a request names (nothing: none of the actor's).
+std::optional<AskScene> SceneOf(std::string_view actor, std::string_view request);
+
+class Asks {
+public:
+    // A boss's ask flag rose (0->1) or fell, as read at `now_us`.
+    void Rise(std::uint64_t now_us, std::uint64_t key, std::string_view actor, bool copy, std::uint8_t owner);
+    void Fall(std::uint64_t now_us, std::uint64_t key);
+    // An event request our game made at `now_us` (the wrap's name), taken or not.
+    void Request(std::uint64_t now_us, std::string_view name, bool taken);
+    // The lines of the rises done by `now_us` ("boss ask: ..."): a request of its scenes taken, or kAskWindowUs.
+    std::vector<std::string> Step(std::uint64_t now_us);
+    // A save loaded, or the session ended: every rise dropped, no line.
+    void Forget() { asks_.clear(); }
+    std::size_t Pending() const { return asks_.size(); }
+
+private:
+    struct Ask {
+        std::uint64_t key = 0;
+        std::string actor;
+        bool copy = false;
+        std::uint8_t owner = 0;
+        std::uint64_t risen_at = 0;
+        std::uint64_t fell_at = 0;     // its flag fell (0: still up)
+        std::uint32_t rises = 1;       // rises in its window (a fall and a new rise before the line)
+        std::string name;              // the first request of its scenes (empty: none yet)
+        std::string_view scene;        // that request's EventParamKey
+        std::uint32_t asked = 0;       // requests of that name
+        std::uint32_t refused = 0;     // of them not taken
+        std::uint64_t taken_at = 0;    // one was taken (0: none)
+        std::uint32_t others = 0;      // requests of other names in its window
+        std::string first_other;
+        bool done = false;
+    };
+    static std::string Line(const Ask& a);
+    std::vector<Ask> asks_;
 };
 
 } // namespace CoopBossWatch

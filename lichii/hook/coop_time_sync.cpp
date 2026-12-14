@@ -49,7 +49,21 @@ void Sync::GameSet(std::uint32_t seconds) {
     if (seconds < proto::kSecondsPerDay) game_set_ = seconds;
 }
 
+void Sync::AskedSet(std::uint32_t seconds, std::uint64_t now_us) {
+    if (seconds >= proto::kSecondsPerDay) return;
+    asked_ = seconds;
+    asked_at_ = now_us;
+    asked_send_ = true;
+    set_at_ = now_us;  // our set: quiet, and no resync to the host's old clock for a while
+    set_once_ = true;
+    rejoin_ = false;   // our set is the group's time now, not a reload's to take back
+}
+
 void Sync::Reset() {
+    asked_.reset();
+    asked_at_ = 0;
+    asked_send_ = false;
+    test_gate_heard_ = false;  // issue 385: only our own test set's gate outlives the session
     game_set_.reset();
     game_set_at_.reset();
     last_.reset();
@@ -89,16 +103,26 @@ void Sync::SetPaused(bool paused, [[maybe_unused]] std::uint64_t now_us) {
 std::optional<std::uint32_t> Sync::Tick(std::optional<std::uint32_t> now, bool host,
                                         std::uint64_t now_us,
                                         std::vector<proto::Message>& send) {
-    std::vector<proto::TimeOfDay> inbox;
-    {
-        std::lock_guard lock(inbox_mutex_);
-        inbox.swap(inbox_);
-    }
     if (!now) {
         last_.reset();  // a load: the next read is no jump
         running_since_.reset();
         stood_since_.reset();
+        // Issue 385: a jump waits for the next read (it is sent once). Only the newest jump is kept: plain words come
+        // again every second, and a full inbox (256) would keep the oldest and drop the newest words.
+        std::lock_guard lock(inbox_mutex_);
+        std::optional<proto::TimeOfDay> jump;
+        for (const auto& t : inbox_) {
+            if (test_run_ && (t.flags & proto::time_of_day::test_gate) != 0) test_gate_heard_ = true;
+            if ((t.flags & proto::time_of_day::jump) != 0) jump = t;
+        }
+        inbox_.clear();
+        if (jump) inbox_.push_back(*jump);
         return std::nullopt;
+    }
+    std::vector<proto::TimeOfDay> inbox;
+    {
+        std::lock_guard lock(inbox_mutex_);
+        inbox.swap(inbox_);
     }
     const bool quiet = set_once_ && now_us - set_at_ < kQuietAfterSetUs;
     // A guest just loaded a save: its clock is the save's now. Not the
@@ -132,6 +156,23 @@ std::optional<std::uint32_t> Sync::Tick(std::optional<std::uint32_t> now, bool h
         if (catch_up_us_ != 0 || pause_from_moving_) ++catch_up_dropped_;
         catch_up_us_ = 0;
         pause_from_moving_ = false;
+    }
+    // Issue 385: our asked set's own jump (the read or the game's set event) is not sent again or taken back.
+    const bool asked_recent = asked_ && now_us >= asked_at_ && now_us - asked_at_ < kSetCoversUs;
+    if (jumped && asked_recent &&
+        static_cast<std::uint32_t>(std::abs(Ahead(jumped_to, *asked_))) <= kDriftSeconds) {
+        jumped = false;
+    }
+    if (asked_send_) {
+        asked_send_ = false;
+        if (asked_recent) {
+            proto::TimeOfDay t;
+            t.seconds = *asked_;
+            t.flags = proto::time_of_day::jump;
+            send.emplace_back(t);
+            sent_at_ = now_us;
+            sent_once_ = true;
+        }
     }
     if (jumped && !quiet && after_load) {
         rejoin_ = true;  // a guest's reload: not the group's time; take the host's again
@@ -184,11 +225,16 @@ std::optional<std::uint32_t> Sync::Tick(std::optional<std::uint32_t> now, bool h
     std::optional<std::uint32_t> target;
     std::optional<std::uint32_t> host_word;  // the host's latest plain word this tick
     for (const auto& t : inbox) {
+        // Issue 385: a test set's gate, honoured only in a test run (a player's game ignores the bit, PR #385 review 2).
+        const bool test_gate = test_run_ && (t.flags & proto::time_of_day::test_gate) != 0;
+        if (test_gate) test_gate_heard_ = true;
         const auto off = static_cast<std::uint32_t>(std::abs(Ahead(*now, t.seconds)));
         if ((t.flags & proto::time_of_day::jump) != 0) {
             // A held host's clock cannot move. A guest whose host's last word was held skips a jump too (issue 399:
             // with 3+ players another guest's Sun's Song would cost it a time change now and a set back later).
-            if (off > kDriftSeconds && !held_) {
+            // Issue 385 (PR #385 on clock-gate): a play-test settime's jump (test gate) is taken even when held: the
+            // gate is opened for it (coop_time.cpp, LiftGate), so the guest's settime reaches a host whose gate held.
+            if (off > kDriftSeconds && (!held_ || test_gate)) {
                 target = t.seconds;
             }
             continue;
@@ -219,7 +265,8 @@ std::optional<std::uint32_t> Sync::Tick(std::optional<std::uint32_t> now, bool h
     // Issue 192: a smaller drift is nudged, not set (no time change).
     // clock-gate: a held host's clock does not move, so its last word holds on every tick, not once a second.
     if (!host && held_ && !host_word) host_word = host_last_;
-    if (!host && !target && host_word && joined_) {
+    const bool asked_window = asked_ && now_us >= asked_at_ && now_us - asked_at_ < kSetCoversUs;
+    if (!host && !target && host_word && joined_ && !asked_window) {  // issue 385: the host may not have taken it yet
         const std::int32_t ahead = Ahead(*now, *host_word);
         const auto off = static_cast<std::uint32_t>(std::abs(ahead));
         if (off <= kNudgeSeconds) {
@@ -272,6 +319,10 @@ std::optional<std::uint32_t> Sync::Tick(std::optional<std::uint32_t> now, bool h
         send.emplace_back(t);
         sent_at_ = now_us;
         sent_once_ = true;
+    }
+
+    if (GateWanted()) {  // issue 385: every game that hears us opens its clock gate too
+        for (auto& m : send) std::get<proto::TimeOfDay>(m).flags |= proto::time_of_day::test_gate;
     }
 
     if (target) {

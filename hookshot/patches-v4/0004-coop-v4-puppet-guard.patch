@@ -2,6 +2,10 @@ coop: v4 puppet guard (v3 0002): coop.puppetHair jump sites + the null page
 
 Base: Longshot v4.1.0 + patches-v4 0001-0003. Apply with: git apply hookshot/patches-v4/0004-coop-v4-puppet-guard.patch
 
+Since patches-v4 0057 (row 1113) the null page is no longer only for games with co-op puppets: 0035's draw job guard
+starts it at the game's start, Solo too (a null READ gives 0 and one log line instead of a close; a write still faults).
+The site below then finds it started. host/coop_null_page.c's head comment says so after 0057.
+
 diff --git a/builder/crates/sites/tests/site_owners.txt b/builder/crates/sites/tests/site_owners.txt
 index b91428158..8fbd96347 100644
 --- a/builder/crates/sites/tests/site_owners.txt

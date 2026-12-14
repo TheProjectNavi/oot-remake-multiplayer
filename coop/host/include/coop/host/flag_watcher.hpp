@@ -600,6 +600,11 @@ class FlagWatcher {
   }
   // Events were lost: the next frame reads the whole list.
   void game_wrote_all() { wrote_all_ = true; }
+  // The flag census (flag_census.hpp): a list of ours has this key (shared, pickups, one-way, containers, down-only,
+  // up-only, or kept local: one player's own on purpose). A key on none is what game_wrote ignores.
+  bool listed(FlagKey key) const;
+  // The census counts no write while a load window is open or a join snapshot is held (a load writes thousands).
+  bool in_load_window() const { return window_ || holding_; }
   static constexpr std::size_t kAuditFrames = 240;
   static constexpr std::size_t kMaxWrote = 1u << 16;
 
@@ -634,6 +639,16 @@ class FlagWatcher {
   std::size_t pending() const { return pending_.size(); }
   const FlagStats& stats() const { return stats_; }
   const SharedFlags& shared() const { return shared_; }
+
+  // design-flag-heal-0142 (flag_digest.hpp), read only: how the heal digest takes a shared key. monotone: a value
+  // that only ever goes up for the group (an up-only gate, an item of the any or max rule); pickup: a one-time
+  // pickup, as monotone, but shared as the object walk sees it, so left out of the digest's list id; none: not in
+  // the digest (counts, mirror and per-player values, one-way room flags, down-only gates, unshared keys).
+  enum class DigestClass : std::uint8_t { none, monotone, pickup };
+  DigestClass digest_class(FlagKey key) const;
+  // A key this game keeps lower than the group on purpose now: a reset or cap hold (held_lower), or a load
+  // window's put-back over a higher value of ours (window_lowered_). Its digest bucket is not compared.
+  bool digest_held(FlagKey key) const { return held_lower(key).has_value() || window_lowered_.contains(key); }
 
  private:
   using Incoming = std::variant<protocol::FlagSet, protocol::FlagState, protocol::FlagSnapshot,

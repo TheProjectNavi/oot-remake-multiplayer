@@ -158,10 +158,36 @@ SwapView MakeSwapView(const std::vector<Entry>& entries, std::size_t cursor,
 // The entry the player is now (`enemy` empty or not in the strip: Link, 0).
 std::size_t IndexOf(const std::vector<Entry>& entries, std::string_view enemy);
 
+// The pad bits the strip takes from the game (the glue clears Out::eat_mask; hookshot's pad bits:
+// coop_pause_tab.h kPadB, kPadLeft, kPadUp, kPadRight, kPadDown, and the left stick's direction bits; the stick
+// presses are Longshot's B_LS = 4 / B_RS = 5, ls32-src/host/nn_hid.c:51, the word's bit i = button i, :1442).
+namespace pad {
+inline constexpr std::uint64_t a = 1ull << 0;   // (hookshot/src/coop_pause_tab.h kPadA)
+inline constexpr std::uint64_t b = 1ull << 1;
+inline constexpr std::uint64_t stick_l = 1ull << 4;  // the left stick pressed in (the default forms button)
+inline constexpr std::uint64_t stick_r = 1ull << 5;  // the right stick pressed in
+inline constexpr std::uint64_t left = 1ull << 12;
+inline constexpr std::uint64_t up = 1ull << 13;
+inline constexpr std::uint64_t right = 1ull << 14;
+inline constexpr std::uint64_t down = 1ull << 15;
+inline constexpr std::uint64_t stick_l_dirs = 0xFull << 16;
+inline constexpr std::uint64_t stick_r_dirs = 0xFull << 20;  // (coop_enemy_forms_game.h pad::stick_r_dirs)
+inline constexpr std::uint64_t kDpad = left | up | right | down;
+// While the hold is the strip's (open, or closed by B / A with the stick still held in): these and the opener's own
+// bit (design-form-buttons-0143: CoopEnemyForms::OpenerBit, StripPad::opener_bit); the other stick's press is not
+// kept (it never was: R3 with the left stick opener, L3 with the right one).
+inline constexpr std::uint64_t kEatenWhileOpenBase = a | b | kDpad | stick_l_dirs | stick_r_dirs;
+constexpr std::uint64_t EatenWhileOpen(std::uint64_t opener_bit) { return kEatenWhileOpenBase | opener_bit; }
+// The buttons that stay kept from the game after the strip let them go, until each is let go (a D-pad Right still
+// held when the stick is let go must not reach the game as a new press: forms-strip-fix, Navi's talk on rc17).
+inline constexpr std::uint64_t kKeptUntilLetGo = a | b | kDpad;
+}  // namespace pad
+
 // The pad as the strip reads it: what is held this read.
 struct StripPad {
-    bool opener = false;  // the left stick pressed in (pad::stick_l): the forms button
-    bool stick_r = false; // the right stick pressed in (pad::stick_r): R3, no open while it is held
+    bool opener = false;  // the forms button held in (design-form-buttons-0143: the left stick by default, or the right)
+    bool other = false;   // the OTHER stick held in (R3 with the left stick opener, L3 with the right): no open while held
+    std::uint64_t opener_bit = pad::stick_l;  // the opener's pad bit (CoopEnemyForms::OpenerBit): the one kept
     bool down = false;    // D-pad Down (the game's and OOTRR's; moves nothing, kept only while the open strip has it)
     bool left = false;    // D-pad Left
     bool right = false;   // D-pad Right
@@ -173,33 +199,17 @@ struct StripPad {
     float stick_ry = 0;   // the right stick, -1 down .. 1 up (only to know it is back at the centre: Out::keep_right)
 };
 
-// The pad bits the strip takes from the game (the glue clears Out::eat_mask; hookshot's pad bits:
-// coop_pause_tab.h kPadB, kPadLeft, kPadUp, kPadRight, kPadDown, and the left stick's direction bits; the stick
-// presses are Longshot's B_LS = 4 / B_RS = 5, ls32-src/host/nn_hid.c:51, the word's bit i = button i, :1442).
-namespace pad {
-inline constexpr std::uint64_t a = 1ull << 0;   // (hookshot/src/coop_pause_tab.h kPadA)
-inline constexpr std::uint64_t b = 1ull << 1;
-inline constexpr std::uint64_t stick_l = 1ull << 4;  // the left stick pressed in: the forms button
-inline constexpr std::uint64_t stick_r = 1ull << 5;  // the right stick pressed in
-inline constexpr std::uint64_t left = 1ull << 12;
-inline constexpr std::uint64_t up = 1ull << 13;
-inline constexpr std::uint64_t right = 1ull << 14;
-inline constexpr std::uint64_t down = 1ull << 15;
-inline constexpr std::uint64_t stick_l_dirs = 0xFull << 16;
-inline constexpr std::uint64_t stick_r_dirs = 0xFull << 20;  // (coop_enemy_forms_game.h pad::stick_r_dirs)
-inline constexpr std::uint64_t kDpad = left | up | right | down;
-// While the hold is the strip's (open, or closed by B / A with the stick still held in).
-inline constexpr std::uint64_t kEatenWhileOpen = a | b | stick_l | kDpad | stick_l_dirs | stick_r_dirs;
-// The buttons that stay kept from the game after the strip let them go, until each is let go (a D-pad Right still
-// held when the stick is let go must not reach the game as a new press: forms-strip-fix, Navi's talk on rc17).
-inline constexpr std::uint64_t kKeptUntilLetGo = a | b | kDpad;
-}  // namespace pad
 
 // Row 483: the game gets the stick press only while it is really held and the strip does not keep it (a press the
-// pad did not have reads as Event.module HoldLSPush = hide the text box, so every talk hung with no text).
-constexpr bool StickToGame(bool held, std::uint64_t eat_mask) { return held && (eat_mask & pad::stick_l) == 0; }
+// pad did not have reads as Event.module HoldLSPush = hide the text box, so every talk hung with no text). `opener_bit`:
+// the forms button's (design-form-buttons-0143).
+constexpr bool StickToGame(bool held, std::uint64_t eat_mask, std::uint64_t opener_bit = pad::stick_l) {
+    return held && (eat_mask & opener_bit) == 0;
+}
 
-// Hold the left stick in to open, move with the right stick (or the D-pad / left stick), let go to take: the game's own
+// Hold the forms button in to open (the left stick by default, or the right one: design-form-buttons-0143, StripPad::
+// opener_bit; read "the stick" below as that button), move with the right stick (or the D-pad / left stick), let go to
+// take: the game's own
 // equipment swap (row 467, owner 12-04; its R item choice shows while R is held, ls32-src/host/oot_menu.c:436).
 // The button: design-ootrr-buttons 2.5 / 4.3 (owner 12-04 "holding the left stick down"). One Step per pad read.
 //
@@ -211,8 +221,8 @@ constexpr bool StickToGame(bool held, std::uint64_t eat_mask) { return held && (
 // - Armed: the stick press is kept from the game from the hold's first read until let go (no game action reads it in
 //   free play, design-ootrr-buttons B0). A tap does nothing. Held kOpenMs the strip opens on `open_on`
 //   (design-form-unlock-counts 4.3 quick swap: the glue gives Link's slot in a form, so back to Link is hold and let
-//   go; the last form's slot as Link, so the last form is hold and let go). The right stick pressed in before it opens: the hold is the game's (R3:
-//   OOTRR's Spawn enemies chord), never an open. In a form with nothing else to take, the hold is back to Link.
+//   go; the last form's slot as Link, so the last form is hold and let go). The other stick pressed in before it opens: the hold is the game's (R3
+//   / R1: OOTRR's Spawn enemies chord), never an open. In a form with nothing else to take, the hold is back to Link.
 // - After the strip's hold: A, B and the D-pad that the open strip kept from the game stay kept until each is let go
 //   (pad::kKeptUntilLetGo), so a button still held at the let go is never a new press.
 // - Open (only while the stick stays held in): D-pad Left / Right or a stick past kStickOn (the right one, row 467, or
@@ -236,8 +246,8 @@ public:
     struct Out {
         bool eat = false;           // this hold is the strip's (open, or closed by B / A with the stick still
                                     // held in): the glue keeps both sticks' moves from the game too
-        std::uint64_t eat_mask = 0; // the pad bits the glue keeps from the game this read (pad::kEatenWhileOpen
-                                    // while `eat`; pad::stick_l for an armed hold; kKeptUntilLetGo after)
+        std::uint64_t eat_mask = 0; // the pad bits the glue keeps from the game this read (pad::EatenWhileOpen
+                                    // while `eat`; the opener's bit for an armed hold; kKeptUntilLetGo after)
         bool open = false;          // the strip shows
         bool opened = false;        // it opened this read
         bool closed = false;        // it closed this read (with or without a pick)

@@ -493,6 +493,9 @@ bool OnEmit(std::uint64_t user, std::uint64_t asset_cell, const Read& read) {
     if (user == 0 || (!probe && user != ours && user != our_effects && piece == 0)) {
         return false;  // nearly every call: not our Link
     }
+    if (InSwapBlock(asset_cell)) {
+        return false;  // design-form-swap-effect-0143: our own swap effect is never sent (each game plays its own)
+    }
     std::string name = NameAt(asset_cell, read);
     if (counting && user == ours) {
         g_count.ours.fetch_add(1, std::memory_order_relaxed);
@@ -714,9 +717,29 @@ bool MuteOurLink(std::uint64_t user, std::string_view name) {
     return !(user == OurUser() && OwnOnly(name));  // the low-health beep, hearts and Lens stay (row 163)
 }
 
+namespace {
+std::atomic<std::uint64_t> g_swap_block{0};
+std::atomic<std::uint64_t> g_swap_size{0};
+}  // namespace
+
+void SetSwapBlock(std::uint64_t block, std::uint64_t size) {
+    g_swap_size.store(0, std::memory_order_relaxed);
+    g_swap_block.store(block, std::memory_order_relaxed);
+    g_swap_size.store(block != 0 ? size : 0, std::memory_order_release);
+}
+
+bool InSwapBlock(std::uint64_t asset_cell) {
+    const std::uint64_t size = g_swap_size.load(std::memory_order_acquire);
+    const std::uint64_t block = g_swap_block.load(std::memory_order_relaxed);
+    return size != 0 && asset_cell >= block && asset_cell - block < size;
+}
+
 bool AnswerFormEmit(std::uint64_t user, std::uint64_t asset_cell, const Read& read) {
     if (!OurLinkUser(user)) {
         return false;  // nearly every call: one compare per user
+    }
+    if (InSwapBlock(asset_cell)) {
+        return false;  // design-form-swap-effect-0143: our own swap swirl / sound plays
     }
     const std::string name = user == OurUser() ? NameAt(asset_cell, read) : std::string();
     if (!MuteOurLink(user, name)) {

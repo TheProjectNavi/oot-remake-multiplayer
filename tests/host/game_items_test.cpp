@@ -1197,6 +1197,43 @@ TEST_CASE("ocarina_bools_mend: a shared ocarina gets the Bools a real get sets (
   CHECK(oc::kPrepared == protocol::flag_hash("HavePreparedToPlayOcarina"));
 }
 
+TEST_CASE("sword_equip_mend: another player's Kokiri Sword is equipped on a child with no weapon (fix-chest-item-not-shared-0143)") {
+  namespace sw = coop::host::sword;
+  using coop::host::sword_equip_mend;
+  // The names hash as the game's flags (items.md: Weapon_Sword_Kokiri's StockNum, PlayerStatus.EquipWeapon).
+  CHECK(sw::kKokiri == protocol::flag_hash("PouchData.Weapon_Sword_Kokiri.StockNum"));
+  CHECK(sw::kEquip == protocol::flag_hash("PlayerStatus.EquipWeapon"));
+  // The reported case: the sword came from the other player's chest, nothing on the attack button.
+  CHECK(sword_equip_mend(true, 1, "") == std::optional<std::string_view>(sw::kKokiriName));
+  // An equipped weapon is never changed.
+  CHECK_FALSE(sword_equip_mend(true, 1, "Weapon_Sword_Kokiri"));
+  CHECK_FALSE(sword_equip_mend(true, 1, "Weapon_Sword_Master"));
+  // No sword held, an adult, or the age unknown: nothing.
+  CHECK_FALSE(sword_equip_mend(true, 0, ""));
+  CHECK_FALSE(sword_equip_mend(false, 1, ""));
+  CHECK_FALSE(sword_equip_mend(std::nullopt, 1, ""));
+}
+
+TEST_CASE("OcarinaEquip for the sword: slot 0 once, its own note (fix-chest-item-not-shared-0143)") {
+  using coop::host::OcarinaEquip;
+  OcarinaEquip e{{coop::host::sword::kEquipSlot}, "sword"};
+  e.want("Weapon_Sword_Kokiri");
+  for (int i = 0; i < OcarinaEquip::kSettleFrames; ++i) e.arm("Weapon_Sword_Kokiri", true, false);
+  CHECK(e.step(false) == std::optional<std::uint32_t>(0));
+  CHECK_FALSE(e.step(true));
+  const auto notes = e.take_notes();
+  REQUIRE(notes.size() == 1);
+  CHECK(notes[0] == "sword 'Weapon_Sword_Kokiri' equipped by the game from its flags (slot 0)");
+  // The ocarina's note is unchanged.
+  OcarinaEquip o;
+  o.want("Item_Ocarina_Fairy");
+  for (int i = 0; i < OcarinaEquip::kSettleFrames; ++i) o.arm("Item_Ocarina_Fairy", true, false);
+  CHECK(o.step(false) == std::optional<std::uint32_t>(13));
+  CHECK(o.step(true) == std::optional<std::uint32_t>(16));
+  CHECK_FALSE(o.step(true));
+  CHECK(o.take_notes() == std::vector<std::string>{"ocarina 'Item_Ocarina_Fairy' equipped by the game from its flags (slots 13, 16)"});
+}
+
 TEST_CASE("OcarinaEquip: the game equips a shared ocarina from its flags once (rows 93, 103)") {
   using coop::host::OcarinaEquip;
   namespace oc = coop::host::ocarina;

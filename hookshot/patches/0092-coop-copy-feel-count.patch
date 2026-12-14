@@ -1,0 +1,161 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: coop-fetch <coop-fetch@localhost>
+Date: Sun, 13 Dec 2026 01:33:53 -0900
+Subject: [PATCH] Co-op copy feel: count the rumble, camera shake and HUD
+ notice requests made inside another player's update (count only)
+
+oot-remake-multiplayer's design-copy-feel-guards-0142 phase 1: the
+Player's code asks the one pad, camera and HUD of this game for rumble,
+a camera shake and a HUD notice with no "is this the viewer's Player"
+test. nx2/coop_copy_feel.py puts three more rows in patch 0005's wrap
+table (words and build id checked, main e0f3ccfa):
+- 53: main+0xa44760, the rumble preset request (85 callers, 8 in the
+  Player's action step main+0x4aaa80; x0 -> {flag, preset name, ...},
+  0:0 back when rumble is off);
+- 54: main+0x2b8d190, the camera shake request (4 callers: the effect
+  asset executor, two event nodes, one more; -1 back for no shake);
+- 55: main+0x4b4180, the HUD notice request (36 callers, 8 in the action
+  step; the HUD singleton of patch 0060's prompt; 0 back for nothing).
+host/coop_world.c sends ids 53-55 to patch 0089's filter
+hos_coop_copy_ctx_wrap (host/coop_native_guard.c), which calls the
+module's write only while a copy context note is open: solo, or with
+no other player's actor in its update, a call costs a load or two. The
+module counts each request by the note's kind and names each caller
+once (host/hos_coop_copy_feel.h). Every game function runs as shipped.
+A game rebuild.
+---
+ host/coop_world.c         |  3 +++
+ host/hos_coop_copy_feel.h | 38 ++++++++++++++++++++++++++++++++++++
+ nx2/coop_copy_feel.py     | 41 +++++++++++++++++++++++++++++++++++++++
+ nx2/coop_hooks.py         |  2 ++
+ 4 files changed, 84 insertions(+)
+ create mode 100644 host/hos_coop_copy_feel.h
+ create mode 100644 nx2/coop_copy_feel.py
+
+diff --git a/host/coop_world.c b/host/coop_world.c
+index fa2aa0d53..5d507c577 100644
+--- a/host/coop_world.c
++++ b/host/coop_world.c
+@@ -16,6 +16,7 @@
+ #include "hos.h"
+ #include "hos_coop_world.h"
+ #include "hos_coop_copy_ctx.h"   /* (patch 0089) */
++#include "hos_coop_copy_feel.h"   /* (patch 0092) */
+ #include <stddef.h>
+ #ifdef _WIN32
+ #define WIN32_LEAN_AND_MEAN
+@@ -65,6 +66,8 @@ int hos_coop_copy_ctx_wrap(uint32_t id, int phase, Ctx *c);   /* (patch 0089, ho
+ int hos_coop_wrap(uint32_t id, int phase, Ctx *A64_NOESC c) {
+     /* (patch 0089) the copy context's wraps: filtered in C first, the module only for another player's update */
+     if (id >= HOS_COOP_WRAP_COPY_UPDATE && id <= HOS_COOP_WRAP_SAVE_SET_W1) return hos_coop_copy_ctx_wrap(id, phase, c);
++    /* (patch 0092) the feel requests: the same filter (the module only while a note is open), count only */
++    if (id >= HOS_COOP_WRAP_FEEL_FIRST && id <= HOS_COOP_WRAP_FEEL_LAST) return hos_coop_copy_ctx_wrap(id, phase, c);
+     if (!find()) return 0;
+     hos_coop_wrap_fn p = __atomic_load_n(&wrap, __ATOMIC_RELAXED);
+     return p ? p(id, phase, c->x, c) : 0;
+diff --git a/host/hos_coop_copy_feel.h b/host/hos_coop_copy_feel.h
+new file mode 100644
+index 000000000..25daeeeb6
+--- /dev/null
++++ b/host/hos_coop_copy_feel.h
+@@ -0,0 +1,38 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later
++   The copy context's feel requests on Hookshot (oot-remake-multiplayer, reports/design-copy-feel-guards-0142.md phase 1:
++   count only; its patch 0092, after 0089's copy context).
++
++   The Player's code asks the ONE pad, camera and HUD of this game for rumble, a camera shake and a HUD notice with no
++   "is this the viewer's Player" test. Three more game functions go into the one wrap table (patch 0005's
++   nx2/coop_world_wraps.py install; rows in nx2/coop_copy_feel.py, ids in the one wrap space of hos_coop_world.h).
++   host/coop_world.c sends them to 0089's filter hos_coop_copy_ctx_wrap (host/coop_native_guard.c), which calls the
++   module's write (hos_coop_copy_ctx.h) at phase 0 only while a copy context note is open somewhere (the "open" word):
++   solo, or with no other player's actor in its update, a call costs a load or two. The module counts a request made
++   inside another player's update (by note kind) and logs each caller once. Phase 1: the answer is always 0, every
++   function runs as shipped.
++
++   Read on main e0f3ccfa (coord-multiplayer reports/build-copy-feel-guards-0142-p0.md; the "nothing" answer is the one
++   each function gives on its own early-out path, for phase 2):
++   - 53 rumble request main+0xa44760: x0 -> a request on the caller's stack {u8 0; +8 the preset's name ("Small",
++     "Middle", "PlayerLandWater", "PlayerGuard", "PlayerHitFallen", ...); +0x10 the caller's object; +0x18 f32 0, 1;
++     +0x20 0, -1}; returns a handle in x0:x1, 0:0 when rumble is off (main+0xa448f8). 85 callers, 8 in the Player's
++     action step main+0x4aaa80.
++   - 54 camera shake request main+0x2b8d190: x0 the camera manager, x1 -> the shake (amplitude f32 +0x10..+0x18, time
++     +0x2c, ...); returns w0, -1 for no shake (main+0x2b8d354). Callers: the effect asset executor main+0x1087d0, two
++     event nodes (main+0x28df640, main+0x294fc30) and main+0x3017e00; its neighbour main+0x2b8ea40 ("Camera_",
++     "OneTimeShake") rumbles the pad too.
++   - 55 HUD notice request main+0x4b4180: x0 -> a queue of 8 (refcount +4; byte +1 = on), w1 the notice (1..34), x2 a
++     text (64 bytes at most); the HUD singleton main+0x4c7e098 (patch 0060's prompt's); returns w0, 0 for nothing
++     (main+0x4b427c: the head's off test, before the pacibsp). 36 callers, 8 in the action step main+0x4adb08..b7c
++     (one per bit of a button mask, ids from the Player's +0x6a0.., text "").
++   Plain C; Hookshot's host/hos_coop_copy_feel.h is the same file (tests/hookshot/module_test.cpp checks it). */
++#ifndef HOS_COOP_COPY_FEEL_H
++#define HOS_COOP_COPY_FEEL_H
++
++#define HOS_COOP_WRAP_FEEL_RUMBLE 53u   /* main+0xa44760: a rumble preset for the pad */
++#define HOS_COOP_WRAP_FEEL_SHAKE 54u    /* main+0x2b8d190: a camera shake */
++#define HOS_COOP_WRAP_FEEL_NOTICE 55u   /* main+0x4b4180: a HUD notice */
++#define HOS_COOP_WRAP_FEEL_FIRST HOS_COOP_WRAP_FEEL_RUMBLE
++#define HOS_COOP_WRAP_FEEL_LAST HOS_COOP_WRAP_FEEL_NOTICE
++
++#endif
+diff --git a/nx2/coop_copy_feel.py b/nx2/coop_copy_feel.py
+new file mode 100644
+index 000000000..984e49f2e
+--- /dev/null
++++ b/nx2/coop_copy_feel.py
+@@ -0,0 +1,41 @@
++"""Co-op: the copy context's feel requests, counted (oot-remake-multiplayer's patch 0092,
++reports/design-copy-feel-guards-0142.md phase 1; host/hos_coop_copy_feel.h).
++
++Every real Player in our game runs the game's whole Player code; its rumble, camera shake and HUD notice requests go to
++the ONE pad, camera and HUD of this game with no "is this the viewer's Player" test. Patch 0089 marks another player's
++actor update (the copy context); these three functions are wrapped (Lifter.wraps, patch 0005: every direct, tail and
++indirect call reaches the wrapper) and host/coop_world.c sends them to 0089's filter (host/coop_native_guard.c
++hos_coop_copy_ctx_wrap), which calls the module only while a note is open. Phase 1 only counts; every function runs as
++shipped.
++
++ROWS: (wrap id as in host/hos_coop_copy_feel.h, main offset, its first words), as coop_world_wraps.WRAPS.
++- FEEL_RUMBLE (53): main+0xa44760, the rumble preset request (x0 -> {flag, name, object, f32 0, 1, 0, -1}; 85 callers,
++  8 in the action step main+0x4aaa80: "PlayerGuard", "PlayerLandWater", "PlayerHitFallen", "Middle", "Small").
++- FEEL_SHAKE (54): main+0x2b8d190, the camera shake request (x0 the camera manager, x1 -> the shake; 4 callers).
++- FEEL_NOTICE (55): main+0x4b4180, the HUD notice request (x0 -> the queue, w1 the notice, x2 a text; its head tests
++  [x0+1] before the pacibsp at main+0x4b418c; 36 callers, 8 in the action step).
++Addresses: build e0f3ccfa (main+), read with coord-multiplayer's reports/native-player-re-tools (dis.py, fn.py,
++calls.py) on main; coord-multiplayer's reports/build-copy-feel-guards-0142-p0.md lists the callers.
++"""
++import coop_world_wraps
++
++MAIN = coop_world_wraps.MAIN
++BUILD_ID = coop_world_wraps.BUILD_ID
++FEEL_RUMBLE = 53   # HOS_COOP_WRAP_FEEL_RUMBLE
++FEEL_SHAKE = 54    # HOS_COOP_WRAP_FEEL_SHAKE
++FEEL_NOTICE = 55   # HOS_COOP_WRAP_FEEL_NOTICE
++ROWS = (
++    # pacibsp; sub sp, sp, #0x40; stp x29, x30, [sp, #0x10]; str x21, [sp, #0x20]; stp x20, x19, [sp, #0x30]; add x29
++    (FEEL_RUMBLE, 0xa44760, (0xd503237f, 0xd10103ff, 0xa9017bfd, 0xf90013f5, 0xa9034ff4, 0x910043fd)),
++    # pacibsp; sub sp, sp, #0x40; stp x29, x30, [sp, #0x10]; stp x22, x21, [sp, #0x20]; stp x20, x19, [sp, #0x30]; add
++    (FEEL_SHAKE, 0x2b8d190, (0xd503237f, 0xd10103ff, 0xa9017bfd, 0xa90257f6, 0xa9034ff4, 0x910043fd)),
++    # ldrb w8, [x0, #1]; cmp w8, #1; b.ne main+0x4b427c; pacibsp; sub sp, sp, #0xa0; stp x29, x30, [sp, #0x60]
++    (FEEL_NOTICE, 0x4b4180, (0x39400408, 0x7100051f, 0x540007a1, 0xd503237f, 0xd10283ff, 0xa9067bfd)),
++)
++
++
++def install(lifter, img, build_id):
++    """The rows into lifter.wraps (coop_world_wraps.install: build id and words checked; a function Hookshot hooks or
++    edits by name is left out). Returns how many went in."""
++    print("co-op copy feel: rumble, camera shake and HUD notice requests (count only)")
++    return coop_world_wraps.install(lifter, img, build_id, wraps=ROWS)
+diff --git a/nx2/coop_hooks.py b/nx2/coop_hooks.py
+index a75b1c260..e651bf2c8 100644
+--- a/nx2/coop_hooks.py
++++ b/nx2/coop_hooks.py
+@@ -103,6 +103,8 @@ def install(lifter, img, build_id):
+     coop_player_status.install(lifter, img, build_id)
+     import coop_copy_ctx   # (patch 0089: the copy context: actor update pair + save setter wraps)
+     coop_copy_ctx.install(lifter, img, build_id)
++    import coop_copy_feel   # (patch 0092: the copy context counts rumble, camera shake and HUD notice requests)
++    coop_copy_feel.install(lifter, img, build_id)
+     import coop_gauge_lift   # (patch 0074: the heart gauge takes an enemy form's life in instead of Link's)
+     coop_gauge_lift.install(lifter, img, build_id)
+     return len(FRAME_SITES) + 1
+-- 
+2.56.0.windows.4

@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <optional>
 #include <set>
@@ -77,6 +78,42 @@ constexpr bool FormRuns(bool switch_on, bool possession, bool built = kBuilt) {
 // False until the module sets it (the emulator's own runs, a test: off unless the variable says "1").
 void SetTabSwitch(bool on) noexcept;
 bool TabSwitch() noexcept;
+// design-form-kill-gate-on-0143: Mods > Enemy forms > "Unlock forms" as the module last read it (true: All open, every
+// form; false: By kills, the kill count gate), any thread. False (By kills, the default from phase 3) until the module
+// sets it.
+// CoopEnemyFormsUnlock::AllOpen puts LICHII_COOP_FORMS_ALL over it.
+void SetAllOpen(bool all) noexcept;
+bool AllOpenTab() noexcept;
+
+// design-form-buttons-0143 (owner 12-13 "we need to especially refine the form swapping"; 0.14.0 goal "no OOTRR button
+// conflicts"): the forms button is ONE value, the player's own Mods > Enemy forms > "Forms button" (the control mod's
+// setting `button`, never shared, hookshot/src/coop_forms_switch.h): every place that means "the forms button" (the
+// strip, P1's hold toggle, the possession's leave, the help) asks it, none reads a stick press bit of its own. The
+// default is the left stick held in (owner 12-04); "Right stick (hold)" is for a pad player whose Longshot Sprint row
+// takes the left stick press (ls32 host/nn_hid.c:886, :890-892: the module never sees it in free play).
+enum class Opener : std::uint8_t { stick_l, stick_r };
+// The setting's value ("stick_l" / "stick_r"); anything else (an old or hand-edited file, empty) is the left stick.
+constexpr Opener OpenerOf(std::string_view value) {
+    return value == "stick_r" ? Opener::stick_r : Opener::stick_l;
+}
+// The pad word's bit of the opener and of the other stick's press (Longshot's B_LS = 4 / B_RS = 5,
+// ls32-src/host/nn_hid.c:51; coop_enemy_forms_ui.h pad::stick_l / stick_r).
+constexpr std::uint64_t OpenerBit(Opener o) {
+    return o == Opener::stick_r ? (1ull << 5) : (1ull << 4);
+}
+constexpr std::uint64_t OtherStickBit(Opener o) {
+    return o == Opener::stick_r ? (1ull << 4) : (1ull << 5);
+}
+// For the log and the swap menu's line: "left stick (hold)" / "right stick (hold)"; the press itself: "left stick".
+constexpr std::string_view OpenerName(Opener o) {
+    return o == Opener::stick_r ? "right stick (hold)" : "left stick (hold)";
+}
+constexpr std::string_view OpenerStick(Opener o) {
+    return o == Opener::stick_r ? "right stick" : "left stick";
+}
+// The setting as the module last read it (start, each change): any thread. The left stick until set.
+void SetOpener(Opener o) noexcept;
+Opener OpenerNow() noexcept;
 
 // The game's action verbs a form asks (see the top).
 namespace verb {
@@ -87,6 +124,7 @@ inline constexpr std::int32_t kWait = 40;
 inline constexpr std::int32_t kAppear = 95;
 inline constexpr std::int32_t kDisappear = 96;
 inline constexpr std::int32_t kBasicAttack = 112;
+inline constexpr std::int32_t kRushAttack = 116;
 inline constexpr std::int32_t kInterruptSmallHit = 134;
 inline constexpr std::int32_t kInterruptDie = 141;
 inline constexpr std::int32_t kInterruptDrown = 157;  // (asked of a body in deep water: Kind::drowns)
@@ -166,27 +204,77 @@ private:
     bool fired_ = false;
 };
 
-// The forms button (the left stick pressed in, design-ootrr-buttons 2.5: the D-pad is the game's and OOTRR's) while
+// Heroes vs Villains (docs/heroes-villains.md "Leave"): in a possession one press of the forms button leaves at once,
+// no hold (hv-night row 6: a 6- or 15-frame tap did nothing under the strip's and the toggle's half-second hold). A
+// press begun before the possession is not one. The whole press is ours (never the strip's, the toggle's or the
+// game's) until let go. One Step per pad read.
+class PossessLeave {
+public:
+    struct Out {
+        bool leave = false;  // this read: the press that leaves
+        bool eat = false;    // this read's stick press is ours
+    };
+    Out Step(bool held, bool possessing) {
+        if (!held) {
+            down_ = ours_ = false;
+            return {};
+        }
+        if (!down_) {
+            down_ = true;
+            ours_ = possessing;
+            return {possessing, possessing};
+        }
+        return {false, ours_};
+    }
+
+private:
+    bool down_ = false;  // held at the last read
+    bool ours_ = false;  // this press began in a possession
+};
+
+// The forms button (OpenerNow: the left stick pressed in by default, design-ootrr-buttons 2.5: the D-pad is the game's
+// and OOTRR's; or the right stick, design-form-buttons-0143) while
 // the game's banner cannot show the strip. Only while `armed` (StickArmed: a form could start now, or one is on) a
 // hold is counted, and the toggle fires once it has lasted HoldToggle::kHoldMs; an armed hold is kept from the game
 // from its first read until let go, also when arming ends under it (no game action reads the press in free play; an
 // event reads a held press as "hide the text box", design-ootrr-buttons B0). Not armed (a menu, an event, adult Link,
-// a pack without the form, forms off): as it comes, held too, never a toggle. R3 (design-ootrr-buttons 4.3): the right
-// stick pressed in (`stick_r`) before the toggle makes the whole hold the game's (OOTRR's Spawn enemies chord), never
-// a toggle. One Step per pad read.
+// a pack without the form, forms off): as it comes, held too, never a toggle. R3 (design-ootrr-buttons 4.3) / R1 (design-form-buttons-0143): the
+// OTHER stick pressed in (`other`: the right one for the left stick opener, and the reverse) before the toggle makes
+// the whole hold the game's (OOTRR's Spawn enemies chord), never a toggle. One Step per pad read.
 class StickButton {
 public:
     struct Out {
         bool toggle = false;   // the hold reached HoldToggle::kHoldMs this read
         bool to_game = false;  // the game gets the stick press this read
     };
-    Out Step(bool held, std::uint64_t now_ms, bool armed = true, bool stick_r = false);
+    Out Step(bool held, std::uint64_t now_ms, bool armed = true, bool other = false);
 
 private:
     HoldToggle hold_;
     bool fired_ = false;  // this hold toggled (or began unarmed): not counted again until let go
     bool ours_ = false;   // this hold is kept from the game (began or went on armed), until let go
     bool game_ = false;   // this hold began unarmed (or R3): the game's until let go
+};
+
+// design-form-buttons-0143 R2: with the right stick as the forms button, a TAP of it is still the game's Reset Camera
+// (its legend's one right stick press, design-ootrr-buttons.md:28-29). An armed press is kept from the game from its
+// first read (B0), so a tap the forms never used (let go before the strip opened or the hold toggled, kept from the
+// game on every read of it) gives the game the press for kPulseMs after the let go: a press edge it reads once. Only
+// while `enabled` (the opener is the right stick, armed, plain Link: LinkInForm drops R3 in a form anyway); never for
+// the left stick (row 483: an L3 the pad did not have hid every text box). The pulse ends at once when `enabled` ends
+// or the button comes back. One Step per pad read; true: the game gets the opener's bit this read.
+class TapPass {
+public:
+    static constexpr std::uint64_t kPulseMs = 100;
+    // `held`: the opener this read; `kept`: the hook keeps it from the game this read; `spent`: this read the hold
+    // opened / closed the strip, toggled, or was a possession's leave (the forms used it).
+    bool Step(bool held, bool kept, bool spent, bool enabled, std::uint64_t now_ms);
+
+private:
+    bool down_ = false;    // held at the last read
+    bool given_ = false;   // this hold reached the game on some read (it saw the press itself)
+    bool spent_ = false;   // the forms used this hold
+    std::optional<std::uint64_t> until_;  // the pulse runs until then
 };
 
 // Whether the forms button is ours to watch now (StickButton's `armed`), the module frame's view: a form is on, or one could
@@ -200,6 +288,13 @@ struct ArmWorld {
     // forms-gate-342: the player killed enough of this kind on this save (CoopEnemyFormsUnlock::Unlocked: its number,
     // design-form-unlock-counts).
     bool killed = true;
+    // design-form-buttons-0143 R6: our chat box is open WITH text (CoopHook::Typing(), both front ends): the forms
+    // button is not armed, so a keyboard key of the stick press (Ctrl / C) types instead of opening the strip. An open
+    // EMPTY box is not typing.
+    bool typing = false;
+    // design-form-buttons-0143 R3 (coop_pad_claims.h): our revive hold counts (B on a downed teammate in reach): not
+    // armed, the press as it comes.
+    bool reviving = false;
     bool in_play = false;
     bool event = false;
     bool menu = false;
@@ -270,6 +365,106 @@ constexpr std::optional<std::size_t> VariantIndex(std::string_view name) {
     return std::nullopt;
 }
 
+// Row 4: the nearest of the other players' bodies (their puppets on our game) within `max_m` of `from` on the ground
+// (x, z), none when none is that near. A body more than kFoeMaxDyM above or below is skipped: a player's parked twin
+// (a native player's donor or copy, a hidden puppet) stands 500 m off on y at the same x, z. With no lock-on the form's moves aim at it, so the charge runs at the player in
+// reach, not at a spot ahead of the hidden Link (NEXT2-28: a RushAttack 45 degrees off ran into a wall for 360 frames).
+// NearestFoeIndex gives which body (the form's charge also targets that body's actor, NEXT2-32).
+inline std::optional<std::size_t> NearestFoeIndex(const std::array<float, 3>& from,
+                                                  const std::vector<std::array<float, 3>>& bodies, float max_m) {
+    constexpr float kFoeMaxDyM = 5.0f;
+    std::optional<std::size_t> best;
+    float best_d2 = max_m * max_m;
+    for (std::size_t i = 0; i < bodies.size(); ++i) {
+        const auto& b = bodies[i];
+        const float dy = b[1] - from[1];
+        if (dy * dy > kFoeMaxDyM * kFoeMaxDyM) continue;
+        const float dx = b[0] - from[0];
+        const float dz = b[2] - from[2];
+        const float d2 = dx * dx + dz * dz;
+        if (d2 <= best_d2) {
+            best_d2 = d2;
+            best = i;
+        }
+    }
+    return best;
+}
+inline std::optional<std::array<float, 3>> NearestFoe(const std::array<float, 3>& from,
+                                                      const std::vector<std::array<float, 3>>& bodies, float max_m) {
+    const auto i = NearestFoeIndex(from, bodies, max_m);
+    return i ? std::optional<std::array<float, 3>>(bodies[*i]) : std::nullopt;
+}
+
+// fix-form-moblin-rush-0143: the nearest of `bodies` within `max_m` of `from` on the ground (x, z), not more than
+// NearestFoeIndex's 5 m above or below, whose bearing (atan2(dx, dz), radians) is within `half_rad` of `yaw`; none: no
+// such body (or `yaw` not finite). The charge's enemy target (ChargeTargetFor): the one the player aims the charge at.
+inline std::optional<std::size_t> NearestAlong(const std::array<float, 3>& from, float yaw,
+                                               const std::vector<std::array<float, 3>>& bodies, float max_m,
+                                               float half_rad) {
+    constexpr float kMaxDyM = 5.0f, kPi = 3.14159265f;
+    if (!std::isfinite(yaw)) return std::nullopt;
+    std::optional<std::size_t> best;
+    float best_d2 = max_m * max_m;
+    for (std::size_t i = 0; i < bodies.size(); ++i) {
+        const auto& b = bodies[i];
+        const float dx = b[0] - from[0], dy = b[1] - from[1], dz = b[2] - from[2];
+        if (!std::isfinite(dx + dy + dz) || dy * dy > kMaxDyM * kMaxDyM) continue;
+        const float d2 = dx * dx + dz * dz;
+        if (d2 < 1e-6f || d2 > best_d2) continue;
+        float off = std::atan2(dx, dz) - yaw;
+        off = std::remainder(off, 2.0f * kPi);
+        if (std::fabs(off) > half_rad) continue;
+        best_d2 = d2;
+        best = i;
+    }
+    return best;
+}
+
+// fix-form-moblin-rush-0143 (issue 400 item 1): the actor the charge's (verb::kRushAttack) Target slots 0 and 1 get
+// (CoopEnemyFormsGame AimNext, PR 389's mechanism). design-form-moblin-rush-wall-0143: its RushAttack runs to slot 1's
+// PLACE (QueryTargetGetTargetInfoPosition, TargetSlot 1); slot 0's actor only aims the spear. With slot 1 holding no
+// place it played Discover -> Run_St -> Run on the spot (issue 400: 360 frames, 0.2 m): ChargePlaceFor below. PR 389 gave it an actor only when the aim went at the nearest player (PvP or
+// Heroes vs Villains on); a plain co-op form, a ZL lock-on or an enemy ahead got none. The order: the live lock-on
+// target (ZL, `lock_actor` 0: none), the player the aim went at (AimBy::foe), the nearest enemy along the aim
+// (NearestAlong). None of them: no actor (a place only).
+enum class ChargeBy : std::uint8_t { none, lock, player, enemy };
+struct ChargeTarget {
+    std::uint64_t actor = 0;
+    ChargeBy by = ChargeBy::none;
+};
+inline ChargeTarget ChargeTargetFor(std::int32_t asked_verb, std::uint64_t lock_actor, bool aimed_at_player,
+                                    std::uint64_t player_actor, std::uint64_t enemy_actor) {
+    if (asked_verb != verb::kRushAttack) return {};
+    if (lock_actor != 0) return {lock_actor, ChargeBy::lock};
+    if (aimed_at_player && player_actor != 0) return {player_actor, ChargeBy::player};
+    if (enemy_actor != 0) return {enemy_actor, ChargeBy::enemy};
+    return {};
+}
+// design-form-moblin-rush-wall-0143: the charge's PLACE target: with no actor (ChargeBy::none) the Moblin's RushAttack
+// runs to Target slot 1's place (its AINB [13] -> MoveTargetPos), so the Driver's rush place goes there. Only verb 116,
+// only a finite place; a lock-on / player / enemy target keeps the actor path (none here).
+inline std::optional<std::array<float, 3>> ChargePlaceFor(std::int32_t asked_verb, const ChargeTarget& t,
+                                                         const std::optional<std::array<float, 3>>& place) {
+    if (asked_verb != verb::kRushAttack || t.actor != 0 || t.by != ChargeBy::none || !place) return std::nullopt;
+    const auto& p = *place;
+    if (!std::isfinite(p[0]) || !std::isfinite(p[1]) || !std::isfinite(p[2])) return std::nullopt;
+    return place;
+}
+inline std::string_view ChargeByName(ChargeBy by) {
+    switch (by) {
+    case ChargeBy::lock: return "the lock-on target";
+    case ChargeBy::player: return "the nearest player's body";
+    case ChargeBy::enemy: return "the nearest enemy along the aim";
+    case ChargeBy::none: break;
+    }
+    return "none";
+}
+// The ground (x, z) distance between two places (the "form anim" end line's "moved" figure); not finite: -1.
+inline float FlatMoved(const std::array<float, 3>& from, const std::array<float, 3>& to) {
+    const float d = std::hypot(to[0] - from[0], to[2] - from[2]);
+    return std::isfinite(d) ? d : -1.0f;
+}
+
 struct Pad {
     bool attack = false;   // B or Y, this frame's press
     bool attack2 = false;  // X, this frame's press (design-form-actions-all P1)
@@ -319,6 +514,8 @@ struct Pad {
     std::optional<float> facing_yaw;
     // Link's lock-on target's place (design-forms-control-452 P3): an attack, A or R move goes at it.
     std::optional<std::array<float, 3>> lock_at;
+    // Row 4: with no lock_at, the nearest other player's body in reach (NearestFoe): moves aim at it as at a lock.
+    std::optional<std::array<float, 3>> foe_at;
     // design-forms-pvp-hit P2: a PvP strike on our form was applied since the last frame (CoopEnemyFormsGame::
     // AskReaction): the body's small-hit reaction (verb::kInterruptSmallHit) is asked, as the game asks it of a hit
     // enemy, ahead of any press or locomotion.
@@ -392,6 +589,9 @@ public:
     static_assert(kStickDeadZone < kWalkStick && kWalkStick < kRunStick);
     static constexpr std::uint64_t kHoldFrames = 4;
     static constexpr float kAbilityAheadM = 2.0f;
+    // NEXT2-15 row 4: RushAttack runs to its place and stops there; 2 m ahead (or a foe 2 m off) is reached at its
+    // Run_St, so the charge ended in Wait with no hit. Its place is at least this far, through the foe.
+    static constexpr float kRushAheadM = 8.0f;
     // design-forms-0433 F1: an ability's end from the form's own animation: back to a rest clip (Pad::anim_rest) after
     // a non-rest one, or the result word 2 / 3 (Pad::result_done); never before kAnimMinFrames; the kind's count is
     // the upper bound. (The old "frame held 3 calls" / "frame went back" / "command changed" ends are gone: the slot-0
@@ -507,11 +707,12 @@ public:
     // none: no aimed ability asked (locomotion, a hit, Appear, R's evade, L's pose) or nothing read to aim by. The
     // caller sets the hidden Link (the enemy's own attack target) along it, so the move goes where the player aimed.
     std::optional<float> AimYaw() const { return aim_yaw_; }
-    enum class AimBy : std::uint8_t { none, lock, stick, facing };
+    enum class AimBy : std::uint8_t { none, lock, stick, facing, foe };
     AimBy AimSource() const { return aim_by_; }
     static std::string_view AimName(AimBy by);
     // The aim of an attack pressed now: at the lock-on target (its bearing from the body); else the stick's world yaw
-    // when it is held past kStickDeadZone (and ours to read); else the body's own facing (Link's when the body's is
+    // when it is held past kStickDeadZone (and ours to read); else the nearest other player in reach (Pad::foe_at,
+    // row 4); else the body's own facing (Link's when the body's is
     // unread). Yaw atan2(x, z), radians.
     static std::pair<std::optional<float>, AimBy> AimFor(const Pad& pad);
     // P3: the last asked ability is a needs_target Ask (the caller writes the lock-on place into Target slot 0 first,
@@ -561,6 +762,7 @@ private:
         bool read = false;                   // the animation was read at least once (else "UNREAD")
         // design-forms-487 P1: the game's finished flag while it plays.
         std::optional<bool> done_last;               // its last read (log only)
+        std::optional<std::uint32_t> result_last;   // slot 0's result word, last read (4: its action still runs)
         std::optional<std::uint64_t> first_not_done;  // the frame it first read false (the clip end is armed)
         std::optional<std::uint64_t> done_from;       // armed and true since this frame, no command change since
         std::optional<std::string> clip_now;          // P1 step 8: slot 0's command last read
@@ -576,7 +778,12 @@ private:
     // The end of the ability that plays, this frame (none: it plays on). Pure in `now` and the pad's animation read.
     static std::optional<EndBy> AnimEnd(Play& now, const Pad& pad, std::uint64_t frames);
     // design-owner5c-u8 (2): the game's flag read false last (its clip still plays): bound kHoldBoundTimes x.
-    static bool HeldBound(const Play& p) { return p.done_last && !*p.done_last; }
+    // Row 4 2026-12-09 (NEXT2-19/21): also while the move's own clip is on and the result word reads 4 (the action
+    // still runs): the Moblin's RushAttack (Wait, Find, Run_St) was cut by the plain count at its Run_St, result 4,
+    // before its charge reached anyone.
+    static bool HeldBound(const Play& p) {
+        return (p.done_last && !*p.done_last) || (p.left_rest && p.result_last && *p.result_last == 4);
+    }
     // design-owner5c-u8 (3): the slot holds `verb` from a taken ask of another variation (a new root node).
     bool VariantSwitch(std::int32_t verb, std::string_view variant) const;
     std::optional<Play> playing_;
@@ -1002,9 +1209,17 @@ public:
         bool a_pressed = false;         // A pressed since the last Step (World::a_pressed)
         bool form_died = false;         // design-form-damage D1 (World::form_died / form_die_done, FormLife)
         bool form_die_done = false;
+        // design-form-swap-effect-0143 phase 3: a button / strip leave first has the kind sink into the ground (its
+        // own Disappear / Dive, Kind::sink, as A asks it): the form is a Hides() kind that is not sunk now (not a
+        // possession); the Driver reports the sink ended (sunk and no move plays); the longest the leave waits.
+        bool sink_first = false;
+        bool sink_done = false;
+        std::uint64_t sink_max_ms = 0;
     };
     struct Out {
         bool want = false;              // the form copy is wanted (keep it / make it)
+        bool sinking = false;           // phase 3: the leave waits for the kind's sink (the Driver asks it, the pad
+                                        // is ignored); the form stays wanted until it ended
         std::uint64_t epoch = 0;        // a new one for each form made (the copy's key)
         std::array<float, 3> at{};      // where it is made
         Leave left = Leave::none;       // this Step ended the form
@@ -1014,12 +1229,96 @@ public:
     bool On() const { return state_ != State::off; }
 
 private:
-    enum class State : std::uint8_t { off, making, live };
+    enum class State : std::uint8_t { off, making, live, leaving };
     State state_ = State::off;
     std::uint64_t since_ms_ = 0;
+    std::uint64_t leave_ms_ = 0;        // phase 3: the sinking leave began
+    Leave leave_ = Leave::none;         // ... and its reason (given when the sink ended)
     std::uint64_t epoch_ = 0;
     std::array<float, 3> at_{};
     std::optional<std::string> scene_;
+};
+
+// design-form-keep-over-load-0143 (Phase 1, loading zones): a form that a loading zone ended is taken again on arrival,
+// by the start path a button press takes (a new epoch at Link's place), not kept through the load (its actor is the
+// old scene's). Pure rules: no game reads.
+// The form-to-form switch's hide cap (design-form-unlock-counts phase 4), shared with the arrival's hide.
+inline constexpr std::uint64_t kSwitchHoldMs = 3000;
+// What follows a form's end: never; taken on arrival (a load); taken on arrival only when a load follows within
+// Keep::kGoneLoadMs (if_load: the form's actor went, a void, or an event that may be a loading zone's walk, NP1);
+// after the event (Phase 2); after Link's own act (Phase 3).
+enum class Again : std::uint8_t { never, on_arrival, if_load, after_event, after_act };
+// The rule table (design 3.1). A possession (Heroes vs Villains, Shared::skip_gate at the end) is never owed.
+// `acts_again`: Phase 3's do_action rule (false until the owner's yes, Q1).
+Again AgainFor(Leave l, bool possession, bool acts_again);
+std::string_view AgainName(Again a);
+
+// One frame while a kind is owed: what is seen beside the kept kind's StartWorld.
+struct KeepSeen {
+    bool in_game = true;        // a game runs, not the title (main_base != 0 and not CoopSave::TitleUp)
+    bool reading = false;       // the player reading is there (its scene known; none: a load)
+    bool link_known = false;    // our Link found on the actor list
+    bool player_input = false;  // the forms button's toggle, a strip pick, the strip open: the player chooses
+    bool form_on = false;       // the Session is on (a possession, any start)
+    bool form_live = false;     // the made form is on the actor list
+};
+enum class KeepWait : std::uint8_t { start, wait, drop };
+struct KeepVerdictOut {
+    KeepWait verdict = KeepWait::wait;
+    std::string_view why;      // (start: "")
+    bool load = false;         // a wait for the load itself (no reading, Link not found): never ends the arrival hide
+    NoStart no_start = NoStart::none;  // CanStart's reason, when it decided
+};
+// Design 3.1's second table, in its order: the drops, then the waits, then CanStart of the kept kind's StartWorld.
+KeepVerdictOut KeepVerdict(const StartWorld& w, const KeepSeen& seen);
+
+class Keep {
+public:
+    static constexpr int kArriveSettle = 10;              // module frames of CanStart none before the take
+    static constexpr std::uint64_t kGoneLoadMs = 2000;    // an if_load end counts as a load when no reading follows
+    static constexpr std::uint64_t kLoadMostMs = 60000;   // no reading this long while owed: dropped
+    static constexpr std::uint64_t kHideMostMs = kSwitchHoldMs;  // Link hidden at most this long after he is found
+    struct Out {
+        bool start = false;     // raise the Session's toggle for kind() this frame
+        bool owed = false;      // a kind became owed this call (the "owed again" line)
+        bool taken = false;     // the re-taken form is live (the "taken again" line)
+        bool dropped = false;   // an owed (or taken, not yet live) kind was given up (the "not taken again" line)
+        std::string_view why;   // (dropped: the reason)
+        NoStart no_start = NoStart::none;  // (dropped by CanStart: its reason; pack_held says the hold's chat line)
+        // (taken) the "taken again" line's numbers: module frames from the end to the new Link found, frames he was
+        // kept hidden after that, ms from the start to the live form.
+        int found_after = 0;
+        int hidden_frames = 0;
+        std::uint64_t live_after_ms = 0;
+    };
+    // The end of our form this frame (Session::Out::left), `kind` the kKinds row of the form that ended, `reading`
+    // whether the player reading is there in that frame.
+    Out Ended(Leave left, bool possession, std::size_t kind, bool reading, std::uint64_t now_ms);
+    // Each module frame before the Session's Step (after the strip's pick and the forms button were read).
+    Out Step(const StartWorld& w, const KeepSeen& seen, std::uint64_t now_ms);
+    void Clear() { *this = Keep(); }
+    bool Idle() const { return state_ == State::idle; }
+    // Link kept hidden: the scene case, from the end until the re-taken form is live, at most kHideMostMs after the
+    // new Link was found, and only while every wait is the load's own.
+    bool Hide() const { return state_ != State::idle && state_ != State::pending && hide_; }
+    std::size_t Kind() const { return kind_; }
+    Leave Reason() const { return reason_; }
+
+private:
+    enum class State : std::uint8_t { idle, pending, owed, started };
+    State state_ = State::idle;
+    std::size_t kind_ = 0;
+    Leave reason_ = Leave::none;
+    bool hide_ = false;
+    bool found_ = false;
+    int settle_ = 0;
+    int frames_ = 0;          // module frames since the end
+    int found_after_ = 0;
+    int hidden_frames_ = 0;
+    std::uint64_t since_ms_ = 0;         // the end (pending), the start (started)
+    std::uint64_t found_ms_ = 0;
+    std::uint64_t last_reading_ms_ = 0;
+    Out Drop(std::string_view why, NoStart no_start = NoStart::none);
 };
 
 // The game's brain verb as the BSA keeps it (s32 at BSA+0x28, set by main+0x6733b0): an index of the game's BrainVerb
@@ -1065,6 +1364,41 @@ void ClearFormShared(S& s) {
     s.form_actor.store(0, std::memory_order_release);
     s.form_life.store(0, std::memory_order_release);
     s.form_life_now.store(-1, std::memory_order_release);
+}
+
+// fix-form-place-move-0143: a place move asked for our Link (CoopBoss::MoveLink, the one funnel of every co-op move:
+// the teleport to a player and its arrival, the downed respawn at the entrance, the boss pulls and entries, the Heroes vs
+// Villains spirit's doors) while a form is on. The caller puts our hidden Link on the form's transform every frame
+// (CoopFormAnchor::Anchor), so a move of Link alone was undone the next frame. The answer has no move kind in it: every
+// path that asks gets the same one.
+// - a live form (its death playing included): the FORM is put there with the game's own physics-aware setter (as the
+//   others' form copies are put every frame, coop_form_copies_game.cpp) and the Anchor puts Link on it the next frame:
+//   the player arrives as the form (a dying form's death ends there, Link shown there, Leave::form_dead as always);
+// - asked or switching but no live form yet (the make, or a form-to-form switch's gap): Link is moved as with no form
+//   (nothing carries him back), and the next form's first live frame is put there too when it was made elsewhere
+//   (asked at the old place before the move: kPlaceHoldMs, kPlaceJumpM);
+// - no form (none asked, none switching): Link is moved as always (solo, forms off, downed: unchanged).
+struct PlaceMoveWorld {
+    bool on = false;         // a form is asked or on (the frame's Shared::on)
+    bool switching = false;  // a form-to-form switch runs (Shared::switching)
+    bool form_live = false;  // the form's actor is live (Shared::form_live)
+    bool form_died = false;  // its life ran out, its death plays (Shared::form_died)
+};
+struct PlaceMoveOut {
+    bool formed = false;     // false: no form, Link is moved as always
+    bool move_form = false;  // the live form is put there (Link follows on the Anchor); false: Link is put there
+    bool hold_next = false;  // the next form's first live frame is put there too (when farther than kPlaceJumpM)
+};
+PlaceMoveOut PlaceMoveFor(const PlaceMoveWorld& w);
+// The `<what was done>` of the move's one log line ("coop: enemy form: place move while formed: ...").
+std::string PlaceMoveText(const PlaceMoveWorld& w, const PlaceMoveOut& o);
+// The held place waits for the next form this long from the caller's first sight of it (the switch's hold, 3000 ms as
+// coop_enemy_forms_game.cpp kSwitchHoldMs, plus the make's Session::kMakeMs), and moves it only when it is farther than
+// this (a placement, as the caller's kDriftJumpM: a form made at the moved Link's place stays where it is).
+inline constexpr std::uint64_t kPlaceHoldMs = 3000 + Session::kMakeMs;
+inline constexpr float kPlaceJumpM = 1.0f;
+constexpr bool HeldPlaceTaken(float off_m, std::uint64_t age_ms) {
+    return age_ms <= kPlaceHoldMs && off_m > kPlaceJumpM;
 }
 
 }  // namespace CoopEnemyForms

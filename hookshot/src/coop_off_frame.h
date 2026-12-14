@@ -9,9 +9,16 @@
 //
 // A Slot runs one job at a time. Start never waits for a job: while one still runs it says false and the caller
 // keeps what it had (so jobs never pile up behind a slow read). The Slot's end waits for a job still running.
+//
+// Row 694: a Slot may be called from more than one thread at once. hos_coop_frame runs on both sead::MainThread and
+// the Presentation Thread, so CoopWindowBrand's once-a-second Start ran on both at the same edge: both joined the same
+// std::thread (MSVC: system_error "no such process", 'hos_coop_frame threw') or one assigned onto a still-joinable
+// thread (std::terminate). So Start, Join and the end take a mutex; Start only try_locks it (another caller in Start
+// -> false at once: the frame never waits). The job's thread never takes it, so the end's wait cannot deadlock.
 
 #include <atomic>
 #include <functional>
+#include <mutex>
 #include <thread>
 #include <utility>
 
@@ -22,10 +29,15 @@ public:
     Slot() = default;
     Slot(const Slot&) = delete;
     Slot& operator=(const Slot&) = delete;
-    ~Slot() { Join(); }
+    ~Slot() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        Join();
+    }
 
     // Starts `job` on its own thread; false (and `job` not run) while the last one still runs or no thread starts.
     bool Start(std::function<void()> job) {
+        std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+        if (!lock.owns_lock()) return false;   // (another thread is starting one now)
         if (busy_.load(std::memory_order_acquire)) return false;
         Join();   // (the last one is done: its thread ends at once)
         busy_.store(true, std::memory_order_release);
@@ -46,9 +58,10 @@ public:
     bool Busy() const { return busy_.load(std::memory_order_acquire); }
 
 private:
-    void Join() {
+    void Join() {   // (mutex_ held)
         if (thread_.joinable()) thread_.join();
     }
+    std::mutex mutex_;
     std::atomic<bool> busy_{false};
     std::thread thread_;
 };

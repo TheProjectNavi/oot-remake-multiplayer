@@ -4,6 +4,7 @@
 #include "coop_heroes_villains_game.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -15,6 +16,7 @@
 
 #include "coop/host/session.hpp"
 #include "coop/net/client.hpp"
+#include "coop/protocol/heroes_villains.hpp"
 #include "common/logging.h"
 #include "coop_boss_native.h"
 #include "coop_caller_orders.h"
@@ -81,6 +83,18 @@ Shared& TheShared() {
     return s;
 }
 
+std::atomic<std::uint64_t>& HeldStore() {
+    static std::atomic<std::uint64_t> a{0};
+    return a;
+}
+
+// A line for our chat (the Villain's own; read by TakeLines).
+void Chat(std::string line) {
+    Shared& s = TheShared();
+    std::lock_guard lock(s.mutex);
+    if (s.lines.size() < 8) s.lines.push_back(std::move(line));
+}
+
 void Send(std::variant<proto::PossessAsk, proto::PossessState> m) {
     Shared& s = TheShared();
     std::lock_guard lock(s.mutex);
@@ -89,6 +103,13 @@ void Send(std::variant<proto::PossessAsk, proto::PossessState> m) {
 
 class Possession {
 public:
+    // The enemy we hold hidden under our form (0: none, or its form died and it is to be killed).
+    std::uint64_t HeldActor() const {
+        const bool holding = state_ == State::hiding || state_ == State::possessing || state_ == State::carrying ||
+                             state_ == State::placing;
+        return taken_ && holding && !taken_->died && !release_sent_ ? taken_->actor : 0;
+    }
+
     std::optional<CoopPuppet::Call> Next(CoopPuppet::Guest& guest, bool after_call, std::uint64_t result,
                                          std::uint64_t main) {
         if (after_call) {
@@ -309,15 +330,31 @@ private:
         }
         if (asked_ && now - asked_->since_ms > kAskWaitMs) asked_.reset();
         if (asked_) return std::nullopt;
+        // fix-hv-kinds-0143 (design-hv-villain-world-0143 V3): only a kind the server takes (proto::kHvKinds) is asked;
+        // a touched live enemy that is not one says so in our chat (hp::UntakeableNote: once per actor per 5 s), as the
+        // server's refusal would (PossessReason::kind), instead of nothing.
+        const auto kind_of = [](const Seen& e) -> const ef::Kind* {
+            for (const ef::Kind& k : ef::kKinds) {
+                if (k.enemy == e.name) return &k;
+            }
+            return nullptr;
+        };
+        for (const Seen& e : enemies) {
+            if (e.life <= 0 || proto::hv_kind(e.name)) continue;
+            const ef::Kind* kind = kind_of(e);
+            if (hv::Touching(*link, e.at, kind ? kind->camera_radius_m : hp::kUntakeableReachM) &&
+                untakeable_.Due(e.actor, now)) {
+                Say("touched " + e.name + " at " + At(e.at) + ": not a kind a Villain takes (" +
+                    (kind ? "a forms kind left out" : "no forms row") + "), not asked");
+                Chat(hp::RefusedLine(e.name, proto::PossessReason::kind, 0));
+            }
+        }
         // (fix-pr-433-on-top: another touched enemy goes before the one a form just gave back, hv::PickTouched)
         bool spared_touched = false;
         const Seen* touching = hv::PickTouched(
             enemies, touch_.Spared(),
             [&](const Seen& e) {
-                const ef::Kind* kind = nullptr;
-                for (const ef::Kind& k : ef::kKinds) {
-                    if (k.enemy == e.name) kind = &k;
-                }
+                const ef::Kind* kind = proto::hv_kind(e.name) ? kind_of(e) : nullptr;
                 return kind != nullptr && e.id && e.life > 0 && hv::Touching(*link, e.at, kind->camera_radius_m);
             },
             [](const Seen& e) { return e.actor; }, &spared_touched);
@@ -378,6 +415,24 @@ private:
         const bool started = CoopEnemyFormsGame::OurFormStarted();
         if (started) t.form_seen = true;
         t.form_at = hp::FormPlace(t.form_at, link, t.form_seen);
+        // fix-hv-kinds-0143 L1 (design-hv-villain-world-0143 V3, settles V5): the form held where the stick asks it on
+        // (stairs, a ledge), with the way asked, the way made and the slope under it. Log only.
+        if (started && CoopEnemyFormsGame::OurFormOn()) {
+            if (const auto h = form_held_.Step(now, t.form_at, CoopEnemyFormsGame::OurFormAsk())) {
+                const auto ask = CoopEnemyFormsGame::OurFormAsk();
+                const auto slope = CoopEnemyFormsGame::OurFormSlope();
+                char sl[24] = "n/a";
+                if (slope) std::snprintf(sl, sizeof sl, "%.2f", static_cast<double>(*slope));
+                char b[200];
+                std::snprintf(b, sizeof b, "hv form: held at %s %llu ms: asks (%.2f %.2f), made %.2f m, slope %s (%s)",
+                              At(t.form_at).c_str(), static_cast<unsigned long long>(h->ms),
+                              static_cast<double>(ask ? (*ask)[0] : 0.0f), static_cast<double>(ask ? (*ask)[1] : 0.0f),
+                              static_cast<double>(h->made_m), sl, t.name.c_str());
+                Say(b);
+            }
+        } else {
+            form_held_.Reset();
+        }
         if (started && CoopEnemyFormsGame::OurFormDied() && !t.died) {
             t.died = true;
             Say("form died: " + t.name + " is killed where the form stood");
@@ -400,8 +455,9 @@ private:
                 return c;
             }
         }
-        if (started && seen && hv::NeedsCarry(seen->at, t.form_at)) {
-            if (auto c = Place(guest, t.actor, seen->at, t.form_at, main)) {
+        // (held above the form, out of its attacks' reach: hv::HeldPlace)
+        if (started && seen && hv::NeedsCarry(seen->at, hv::HeldPlace(t.form_at))) {
+            if (auto c = Place(guest, t.actor, seen->at, hv::HeldPlace(t.form_at), main)) {
                 state_ = State::carrying;
                 return c;
             }
@@ -557,6 +613,8 @@ private:
     std::uint64_t release_at_ms_ = 0;
     std::map<proto::ObjectId, Copy> copies_;
     hv::TouchHold touch_;
+    hp::UntakeableNote untakeable_;  // fix-hv-kinds-0143: the "not a kind a Villain takes" chat line's rate
+    hp::FormHeld form_held_;         // fix-hv-kinds-0143 L1: "hv form: held at"
     std::uint64_t quiet_until_ms_ = 0;
 };
 
@@ -582,7 +640,9 @@ void NoteEnemies(std::uint64_t main, std::vector<Seen> enemies, const std::array
                 main = s.main;
             }
             if (main == 0) return std::optional<CoopPuppet::Call>{};
-            return ThePossession().Next(guest, after_call, result, main);
+            auto call = ThePossession().Next(guest, after_call, result, main);
+            HeldStore().store(ThePossession().HeldActor(), std::memory_order_relaxed);
+            return call;
         });
         return true;
     }();
@@ -628,6 +688,10 @@ std::vector<std::string> TakeLines() {
     std::lock_guard lock(s.mutex);
     out.swap(s.lines);
     return out;
+}
+
+std::uint64_t HeldActor() noexcept {
+    return HeldStore().load(std::memory_order_relaxed);
 }
 
 void NoteFormHit(std::uint8_t player) noexcept {

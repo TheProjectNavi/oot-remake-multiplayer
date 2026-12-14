@@ -785,6 +785,12 @@ std::string_view ocarina_held(std::int32_t fairy, std::int32_t time, std::string
   return !best.empty() && current == best ? best : std::string_view{};
 }
 
+std::optional<std::string_view> sword_equip_mend(std::optional<bool> child, std::int32_t kokiri,
+                                                 std::string_view current) {
+  if (!child || !*child || kokiri < 1 || !current.empty()) return std::nullopt;
+  return sword::kKokiriName;
+}
+
 void OcarinaEquip::want(std::string_view name) {
   std::lock_guard lock(mutex_);
   want_locked(name);
@@ -824,8 +830,11 @@ std::optional<std::uint32_t> OcarinaEquip::step(bool after_call) {
   } else if (next_ == 0) {
     return std::nullopt;  // (a call that was not ours)
   }
-  if (next_ < ocarina::kEquipSlots.size()) return ocarina::kEquipSlots[next_++];
-  notes_.push_back("ocarina '" + *wanted_ + "' equipped by the game from its flags (slots 13, 16)");
+  if (next_ < slots_.size()) return slots_[next_++];
+  std::string slots;
+  for (std::size_t i = 0; i < slots_.size(); ++i) slots += (i == 0 ? "" : ", ") + std::to_string(slots_[i]);
+  notes_.push_back(what_ + " '" + *wanted_ + "' equipped by the game from its flags (slot" +
+                   (slots_.size() == 1 ? " " : "s ") + slots + ")");
   wanted_.reset();
   armed_ = false;
   seen_ = 0;

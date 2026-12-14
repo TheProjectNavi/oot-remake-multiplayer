@@ -4,7 +4,9 @@
 # Exits 1 when a check fails.
 $ErrorActionPreference = 'Stop'
 $scripts = Join-Path (Split-Path -Parent $PSScriptRoot) 'kit\scripts'
+$env:KIT_FREE_MEMORY_GB = '999'   # (a CI runner short of memory must not fill the problem line)
 . (Join-Path $scripts 'local-coop.ps1')   # (dot-sources kit-paths.ps1)
+$script:KitGpuMemoryOf = { @() }   # (no card read: this PC's own card never refuses the starts below, fix-local-games-memory-share-0143)
 
 $failed = 0
 function Check([bool]$Ok, [string]$What) {

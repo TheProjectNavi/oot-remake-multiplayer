@@ -152,6 +152,19 @@ inline bool PackNativePvpCopies(std::string_view manifest) {
     return PackNativeCopies(manifest) && PackListsNative(manifest, kNativeChildPvp, kNativeAdultPvp);
 }
 
+// Row 707 phase 2 (design-fix-coop-sfx-dropout, design-fix-510 F1): the pack's copies have their own footstep param
+// (build.py "native_footsteps": "puppet"; tools/puppet_pack/native_copy.py add_native_copies own_steps), so a shown
+// copy steps by itself. "player" (--player-footsteps, --no-sound) or no key (an older pack): the player's file.
+inline bool PackNativeOwnSteps(std::string_view manifest) {
+    constexpr std::string_view kKey = "\"native_footsteps\"";
+    const auto at = manifest.find(kKey);
+    if (at == std::string_view::npos) {
+        return false;
+    }
+    const auto v = manifest.find_first_not_of(" \t\r\n:", at + kKey.size());
+    return v != std::string_view::npos && manifest.substr(v, 8) == "\"puppet\"";
+}
+
 namespace addr {
 inline constexpr std::uint64_t kActorState = 0x2c;      // 4: present
 inline constexpr std::uint64_t kActorPosition = 0x31c;
@@ -234,7 +247,7 @@ public:
     void Reset() { *this = Probe(); }
     // Row 11: why this real Player must not stay (empty: none). A missing component at the first look; the
     // game taking it for its player. (One reading our pad strays from its player's place: the Director's
-    // kNativeFarFrames.)
+    // kNativeFarPuts.)
     const std::string& Failed() const { return failed_; }
 
     // `local`: the local Link's actor now (0: not found). The first call

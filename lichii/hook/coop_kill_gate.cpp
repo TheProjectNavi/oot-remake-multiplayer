@@ -26,6 +26,8 @@ const char* NameOf(Why why) {
         return "copy";
     case Why::credited:
         return "credited";
+    case Why::never_hit:
+        return "never_hit";
     case Why::no_player_hit:
         return "no_player_hit";
     case Why::count:
@@ -84,8 +86,10 @@ Verdict Decide(const Facts& f) {
     if (f.credited) {
         return {Why::credited, false};
     }
-    if (f.attacker == Attacker::enemy || f.attacker == Attacker::enemy_shot ||
-        (kRefuseNoAttacker && f.attacker == Attacker::none)) {
+    if (f.never_hit) {
+        return {Why::never_hit, false};
+    }
+    if (f.attacker == Attacker::enemy || f.attacker == Attacker::enemy_shot) {
         return {Why::no_player_hit, false};
     }
     return {Why::count, true};
@@ -98,7 +102,7 @@ bool IsHall(std::string_view scene) {
 }
 
 std::string Line(std::string_view name, std::uint64_t actor, std::string_view scene, const Verdict& verdict,
-                 std::string_view attacker_name, Attacker attacker, std::uint32_t taken) {
+                 std::string_view attacker_name, Attacker attacker, std::uint32_t taken, bool life_read) {
     std::string out = "kill-gate ";
     if (name.empty()) {
         char hex[24];
@@ -123,6 +127,9 @@ std::string Line(std::string_view name, std::uint64_t actor, std::string_view sc
     char rest[48];
     std::snprintf(rest, sizeof rest, " taken=%u counted=%d", static_cast<unsigned>(taken), verdict.counted ? 1 : 0);
     out += rest;
+    if (!life_read) {
+        out += " life=unread";
+    }
     return out;
 }
 

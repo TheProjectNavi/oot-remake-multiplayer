@@ -674,6 +674,7 @@ if ($Hookshot) {
     if ((Test-Path $optionsFile) -and @(Get-Content $optionsFile -ErrorAction SilentlyContinue |
             Where-Object { $_ -match '^\s*original_game\s*=\s*(on|1|yes|true)\s*$' }).Count -gt 0) {
         foreach ($l in @(Get-KitSteamInputHint)) { Write-Host $l -ForegroundColor Yellow }   # (player report 202: a Steam Controller outside Steam)
+        if ($RestartOf -le 0) { try { . (Join-Path $PSScriptRoot 'start-checks.ps1'); Show-KitMemoryProblem 1 } catch { } }
         Start-Process -FilePath $exe -WorkingDirectory (Split-Path -Parent $exe) | Out-Null
         Write-Host 'Original game is on (Co-op settings): the game started as it came, with no co-op and no mods.'
         Write-Host '  To have them back: the F1 menu''s "Original game" tab, then start the game again.'
@@ -697,6 +698,12 @@ if ($Hookshot) {
     if ($Mode -eq 'title' -and -not $env:OOT_COOP_TEST_KIT -and $RestartOf -le 0) {
         . (Join-Path $PSScriptRoot 'local-coop.ps1')
         $localPlayers = Read-KitLocalPlayers $kit
+    }
+    if ($RestartOf -le 0) {   # (too little free memory for the games about to start: one line; split screen is one game)
+        try {
+            . (Join-Path $PSScriptRoot 'start-checks.ps1')
+            Show-KitMemoryProblem $(if ($localPlayers -gt 1 -and (Get-KitLocalSplitWanted $kit)) { 1 } else { $localPlayers })
+        } catch { }
     }
     if ($localPlayers -gt 1) {
         $games = @(Start-KitLocalCoop $kit $exe $localPlayers)

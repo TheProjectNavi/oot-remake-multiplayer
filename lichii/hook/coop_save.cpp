@@ -30,6 +30,7 @@
 #include "coop_boundary.h"
 #include "coop_every.h"
 #include "coop_gold_mode.h"
+#include "coop_own_record.h"
 
 namespace CoopSave {
 
@@ -60,6 +61,10 @@ struct SlotOpens {
 };
 unsigned g_slot_opens_seen = 0;
 bool g_title_seen = false;   // the title's menu was up in this run (PlayedSlot::new_game)
+// Trial of Courage (SetTrial): a run holds the trial folder; HomeFrame leaves it then. g_trial_slot_in: the folder
+// SetTrial mounted had a slot (read once at the mount, not at every pad poll).
+bool g_trial = false;
+bool g_trial_slot_in = false;
 bool g_resync = false;        // RequestResync: taken by the next OnFrame
 bool g_guest_live = false;    // a connected guest of this session (CanResync), set each OnFrame
 // The title's own ask (save::title_resync_due): a guest of this session played a file (NoteInGame), and the title has
@@ -235,7 +240,7 @@ void DecideInGame(coop::net::Client& client) {
 void HomeFrame() {
     if (g_dir.empty() || g_dir == g_home_failed) return;
     if (!save::home_due(save::is_coop_dir(g_dir), g_title_up && !g_suspended, g_in_game,
-                        g_decided && (g_use || g_group_save))) {
+                        g_decided && (g_use || g_group_save), save::is_trial_dir(g_dir), g_trial)) {
         return;
     }
     const fs::path own = save::own_dir_of(g_dir);
@@ -342,7 +347,7 @@ void SwitchFrame(coop::net::Client& client) {
         g_group_save = g_decided_host && save::keeps_group_save(save::is_coop_dir(g_dir), OthersIn(client));
         // Both sides start on the game's own folder: a guest moves to the co-op one only once the host's save is
         // whole in it (PendingFrame), never onto an empty one. A new host with others staying keeps the group's save.
-        const fs::path own = save::is_coop_dir(g_dir) ? save::own_dir_of(g_dir) : g_dir;
+        const fs::path own = save::own_dir_of(g_dir);   // (the co-op or the trial folder's own; else g_dir)
         if (own != g_dir && !g_group_save) {
             if (!RemountLocked(own)) {
                 LOG_WARNING(Core, "coop: save: could not switch the save folder back to {}: this game keeps {}",
@@ -435,7 +440,7 @@ void PendingFrame() {
 // come, and the slot waits for the title's menu (PendingFrame), where it is written into the co-op folder and
 // switched to. Its own saves are never touched.
 void AskAtTitle() {
-    const fs::path own = save::is_coop_dir(g_dir) ? save::own_dir_of(g_dir) : g_dir;
+    const fs::path own = save::own_dir_of(g_dir);   // (the co-op or the trial folder's own; else g_dir)
     g_guest = save::GuestSession{};
     g_lines = save::GuestNotices{g_in_game};   // (the file played now was loaded before this ask: never "too early")
     g_lines.quiet_wait();   // (each caller says the save is coming: kJoinedPlaying, kTitleAsked, Resync's line)
@@ -559,8 +564,13 @@ save::WriteResult WriteSlotTo(const fs::path& dir, const save::SaveSlot& slot_in
     // Rows 239-241: the save put right (FixSavePick) AFTER our own values are in (row 519 3.5(3): a kept pick with
     // no model here is still Link), inside write_coop_save.
     const save::SaveSlot slot = OwnGoldLocked(slot_in, race_kept);
-    int own_kept = -1;
-    const auto result = save::write_coop_save(dir, slot, save::own_dir_of(dir), &own_kept, [](std::vector<std::uint8_t>& bytes) {
+    // design-join-host-items-0143: our own values for the game this save is (its id: the host's, sent before the
+    // save), kept on our PC by the live game (CoopOwnRecord); none: a first join, the host's values.
+    const std::string game_id = CoopGoldMode::RaceId();
+    const fs::path race_dir = CoopGoldMode::RaceDir();
+    const save::OwnSource source{race_dir.empty() ? fs::path() : race_dir / "own-values", game_id};
+    save::OwnApplied applied;
+    const auto result = save::write_coop_save(dir, slot, save::own_dir_of(dir), source, &applied, [](std::vector<std::uint8_t>& bytes) {
         static bool said_inline = false;   // (row 519 3.5: once a run, how many of the list a real save holds inline)
         if (const auto extras = save::extra_own_values(); !extras.empty() && !std::exchange(said_inline, true)) {
             std::size_t inline_n = 0;
@@ -582,13 +592,18 @@ save::WriteResult WriteSlotTo(const fs::path& dir, const save::SaveSlot& slot_in
         }
         g_guest.ready = true;
         LOG_INFO(Core, "coop: save: the host's save written to {}", dir.string());
-        // (row 249: rupees, ammo, bottles, life and magic are each player's own)
-        if (own_kept < 0) {
-            LOG_INFO(Core, "coop: save: no values of our own kept yet (a first join here): ours start as a new "
-                           "player's (no rupees, no ammo, empty bottles, full life and magic), never the host's");
+        CoopOwnRecord::OnWritten(dir.string(), game_id, source.records_dir);
+        // (design-join-host-items-0143: never the id in a log line)
+        if (applied.adopted) {
+            LOG_INFO(Core, "coop: save: values kept by an older version taken as ours for this game");
+        }
+        if (applied.kept < 0) {
+            LOG_INFO(Core, "coop: save: first join of this game: the host's values kept, {} values", applied.values);
+        } else if (applied.filled > 0) {
+            LOG_INFO(Core, "coop: save: our own {} values of this game put back, {} filled for a bigger bag",
+                     applied.kept, applied.filled);
         } else {
-            LOG_INFO(Core, "coop: save: our own {} rupees/ammo/bottles/life/magic{} values kept in it", own_kept,
-                     save::extra_own_values().empty() ? "" : "/Character Select");
+            LOG_INFO(Core, "coop: save: our own {} values of this game put back", applied.kept);
         }
         if (played_from) Say(g_lines.on_ready(g_in_game));
         break;
@@ -725,6 +740,56 @@ void SoloFrame() {
     HomeFrame();    // (on the title's menu: back on this game's own saves)
 }
 
+bool SetTrial(bool want) {
+    std::lock_guard lock(g_mutex);
+    if (!g_root || !g_remount) return false;
+    if (g_dir.empty()) {
+        if (const auto root = g_root(); !root.empty()) NoteSaveDirLocked(fs::path(root));
+    }
+    if (g_dir.empty() || !g_title_up || g_in_game) {
+        LOG_INFO(Core, "coop: save: trial folder {}: not now (the title's menu with no file loaded only)",
+                 want ? "on" : "off");
+        return false;
+    }
+    const fs::path own = save::own_dir_of(g_dir);
+    const fs::path to = want ? save::trial_dir_of(own) : (g_use ? save::coop_dir_of(own) : own);
+    if (to != g_dir && !RemountLocked(to)) {
+        LOG_WARNING(Core, "coop: save: could not switch the save folder to {}: it stays {}", to.string(), g_dir.string());
+        return false;
+    }
+    g_trial = want;
+    g_trial_slot_in = want && save::newest_slot(to).has_value();
+    LOG_INFO(Core, "coop: save: trial folder {}: the game plays from {}{}", want ? "on" : "off", to.string(),
+             want && !g_trial_slot_in ? " (no slot in it)" : "");
+    return true;
+}
+
+bool TrialOn() {
+    std::lock_guard lock(g_mutex);
+    return g_trial;
+}
+
+bool TrialFolderReady() {
+    std::lock_guard lock(g_mutex);
+    if (!g_title_up || g_in_game || g_dir.empty()) return false;
+    return g_trial ? save::is_trial_dir(g_dir) && g_trial_slot_in : !save::is_trial_dir(g_dir);
+}
+
+std::string FolderNow() {
+    std::lock_guard lock(g_mutex);
+    if (g_dir.empty() && g_root) {
+        if (const auto root = g_root(); !root.empty()) NoteSaveDirLocked(fs::path(root));
+    }
+    return g_dir.string();
+}
+
+std::string PlayedSlotDir() {
+    std::lock_guard lock(g_mutex);
+    if (g_dir.empty()) return {};
+    const auto slot = save::slot_to_send(g_dir, g_played.slot());
+    return slot ? slot->string() : std::string();
+}
+
 bool PlaysRaceSave() {
     std::lock_guard lock(g_mutex);
     return !g_race_dir.empty() && g_dir == g_race_dir && g_race_dir_id == CoopGoldMode::RaceId();
@@ -859,6 +924,7 @@ void NoteTitle(bool title_up) {
         g_played.on_title();   // (a new pick follows: a file, or New Game)
         coop::host::map_drop_log().game_reset("the title");   // row 269: its flags are cleared there, not dropped in play
         if (g_playthroughs) g_playthroughs->OnTitle();
+        CoopOwnRecord::OnTitle();   // (design-join-host-items-0143: the record binding ends at the title)
         g_playthrough_slot.reset();   // (the next load or save is a new pick, even of the same slot)
         g_title_seen = true;
         if (std::exchange(g_guest_played, false)) g_title_ask = true;   // (decided by the next OnFrame: TitleResync)
@@ -1026,6 +1092,7 @@ void NoteGameSaveLoad(bool start) {
     coop::host::map_drop_log().game_reset(start ? "the game starts loading a save" : "the game loaded a save");
     const long long now = NowMs();
     if (start) {
+        CoopOwnRecord::OnLoadStart();   // (design-join-host-items-0143: no record write inside a load)
         g_load_starts.fetch_add(1, std::memory_order_relaxed);
         g_load_starts_ever.fetch_add(1, std::memory_order_relaxed);
         g_load_start_ms.store(now, std::memory_order_relaxed);
@@ -1035,6 +1102,7 @@ void NoteGameSaveLoad(bool start) {
     g_load_retry.store(over != 0 && now - over <= kGameOverFreshMs, std::memory_order_relaxed);
     g_loads.fetch_add(1, std::memory_order_relaxed);
     g_keeper_load.store(true, std::memory_order_relaxed);
+    CoopOwnRecord::OnLoadEnd(FolderNow());   // (the co-op slot written with the game id is played from here on)
 }
 
 void NoteGameOverSave() {
@@ -1200,10 +1268,12 @@ void OnEvent(const coop::net::Event& event, coop::net::Client& client) {
     case save::Assembler::Result::refused:
         LOG_WARNING(Core, "coop: save: a save part refused (from player {}, transfer {}, part {} of {})",
                     part->player_number, part->transfer_id, part->index + 1, part->count);
+        save::note_dropped(g_guest);   // (nothing kept: asked again as if nothing came, save::reask_due)
         return;
     case save::Assembler::Result::bad_crc:
-        LOG_WARNING(Core, "coop: save: the host's save (transfer {}) came damaged (CRC); waiting for "
-                          "the next one", part->transfer_id);
+        LOG_WARNING(Core, "coop: save: the host's save (transfer {}) came damaged (CRC); asking again in {} s",
+                    part->transfer_id, save::kGuestReaskUs / 1'000'000);
+        save::note_dropped(g_guest);   // (asked again, save::reask_due; the host's round sends after its next save)
         g_lines.on_failed();
         Say("The host's save came damaged; it is sent again after the host's next save.");
         return;
@@ -1379,16 +1449,23 @@ void OnFrame(coop::net::Client& client, bool host_reset, bool host_kept) {
         if (want && (!g_guest.asked || save::reask_due(g_guest, now))) {
             const bool again = g_guest.asked;
             const bool stalled = g_guest.assembler.received() != 0;
+            const bool dropped = again && g_guest.dropped;
             if (client.send(proto::Message{proto::SaveAsk{}})) {
                 g_guest.asked = true;
                 g_guest.asked_us = now;
+                g_guest.dropped = false;   // (said below; a later drop is noted again)
                 g_lines.on_asked(now);   // (the first ask starts kWaiting's clock)
                 ++g_guest.asks;
-                LOG_INFO(Core, "coop: save: asked the host (player {}) for its save{}", client.host_number(),
-                         again ? fmt::format(" again ({} in {} s; ask {} of {})",
-                                             stalled ? "the transfer stopped: no part" : "nothing came",
-                                             save::kGuestReaskUs / 1'000'000, g_guest.asks, save::kGuestMaxAsks)
-                               : std::string());
+                if (dropped) {
+                    LOG_INFO(Core, "coop: save: asked again after a damaged transfer (transfer {}; ask {} of {})",
+                             g_guest.transfer, g_guest.asks, save::kGuestMaxAsks);
+                } else {
+                    LOG_INFO(Core, "coop: save: asked the host (player {}) for its save{}", client.host_number(),
+                             again ? fmt::format(" again ({} in {} s; ask {} of {})",
+                                                 stalled ? "the transfer stopped: no part" : "nothing came",
+                                                 save::kGuestReaskUs / 1'000'000, g_guest.asks, save::kGuestMaxAsks)
+                                   : std::string());
+                }
             }
         } else if (want && save::give_up_due(g_guest, now)) {
             // The last ask got nothing whole either: stop waiting, so a later own load is not "too early".
@@ -1517,8 +1594,9 @@ void OnFrame(coop::net::Client& client, bool host_reset, bool host_kept) {
             }
         }
     }
-    // Not shared: the save waits until the guests have the race id of the playthrough it is (CoopGoldMode).
-    if (!g_outbox.empty() && !CoopGoldMode::RaceSendDue()) {
+    // The save waits until the guests have the game id of the playthrough it is (CoopGoldMode::GameIdSendDue, every
+    // mode: design-join-host-items-0143; Not shared, the same id is the race's).
+    if (!g_outbox.empty() && !CoopGoldMode::GameIdSendDue()) {
         if (client.send(proto::Message{g_outbox.front()})) {
             g_outbox.pop_front();
         }

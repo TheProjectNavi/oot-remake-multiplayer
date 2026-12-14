@@ -1,10 +1,10 @@
 # Enemy forms: play as the enemies you beat
 
-Status: ON again for 0.13.2 (owner 2026-12-03: "throw in everything you have built for 0.14.0 including playable
-enemies"). Out of 0.13.0 and 0.13.1 (forms-off-0131, owner 2026-12-01). The redo (full control, no enemy AI, the native swap screen,
-icons) is in: the CMake option `COOP_ENEMY_FORMS_BUILT` (lichii/hook/core.cmake, hookshot/CMakeLists.txt) now defaults
-to ON, so `CoopEnemyForms::kBuilt` is `true` and the kit's pack is made with `--enemy-forms`. Forms are off until the player turns
-them on: Mods > Enemy forms (**experimental**, off by default; in co-op the host's switch is everyone's, no restart; after leaving, your own again) turns them on; `LICHII_COOP_ENEMY_FORMS` `0` / `1` overrides it for test runs.
+Status: built into Squadala!, **off by default** and **experimental**. Mods > Enemy forms turns it on (in co-op the
+host's switch is everyone's, no restart; after leaving, your own again); `LICHII_COOP_ENEMY_FORMS` `0` / `1` overrides
+it for test runs. The CMake option `COOP_ENEMY_FORMS_BUILT` (lichii/hook/core.cmake, hookshot/CMakeLists.txt) is ON by
+default, and the kit's pack is made with `--enemy-forms`. Forms first shipped on in 0.13.2 (0.13.0 and 0.13.1 were
+made without them). This page describes 0.14.2; what is newer says so.
 
 ## The goal
 
@@ -14,8 +14,10 @@ picture of each enemy. In co-op the others see the real enemy, moving and attack
 
 Owner's decisions (2026-11-29): normal enemies first, then mini-bosses, bosses last; while in a form you have Link's
 hearts; doors, ladders and crawlspaces turn you back into Link. The forms button is the left stick held in (owner
-12-04; it was D-pad Down, which the Randomizer now uses to switch boots: design-ootrr-buttons); on the keyboard it is
-the left stick press key (Longshot's default: Ctrl).
+12-04; it was D-pad Down, which the Randomizer now uses to switch boots: design-ootrr-buttons), or the right stick held
+in: **Mods > Enemy forms > Forms button**, each player's own (design-form-buttons-0143; pick Right stick when Longshot's
+Sprint row has the pad's left stick press). On the keyboard it is the key of that stick press (Longshot's defaults:
+Ctrl for the left, C for the right).
 
 ## What the game gives us (read from the romfs and our merged code)
 
@@ -38,30 +40,29 @@ the left stick press key (Longshot's default: Ctrl).
 
 ## The plan: the real enemy body, Link kept as the anchor
 
-1. **The form actor** (`tools/puppet_pack/enemy_forms.py`, `build.py --enemy-forms`, on by default: the kit's pack passes it):
-   `CoopForm_<Enemy>` is the enemy's own pack with its ActorParam merged and: its scheduler is the enemy's whole
-   one (row 342 rc17f: every brain verb keeps its own container, so the form's own first verb never runs without the
-   container the game gives it; it must hold the fight, `Enemy_Stalchild_LandBattle`, brain verb LandBattle: the game's BrainVerb enum number 12 at run time, 860217336 only in the bgyml files); the fight's AI names the node our moves are asked with, and none of its own moves ever runs;
-   the player's affiliation (enemies take it for a foe, its attacks hit enemies); no `ActorGameDataSetting` (never
-   in the save) and no `DropRef`. No AI file of ours (issue 198: actors with an AI root we made were refused).
-2. **The driver** (module): each frame, the pad to one action request through main+0xc08f0, the request the
-   game's own action sequences build (`CoopBossNative::RequestFromAction`): stick to `Walk` toward a place ahead,
-   B to `BasicAttack`, A to `Disappear` / `Appear`.
-3. **The anchor**: the real Link stays in the world, hidden and without a body, put on the form's place each frame
-   by the physics-aware setter (main+0x4c6580). He keeps the hearts, items, save, camera ("the player") and the
-   scene's loading. A hit on the form goes to Link's hearts through the game's own hit path (the hit replay).
-4. **Back to Link**: the form button, Link's death, the form's own death, a door, a ladder or ivy, a crawlspace, a
-   loading zone, a talk, an event, deep water, a void out. The form is deleted through the game's delete request
-   and Link shown at its place.
+1. **The form actor** (`tools/puppet_pack/enemy_forms.py` `build_form`, `build.py --enemy-forms`, which the kit's pack
+   passes): `CoopForm_<Enemy>` is the enemy's own pack **with no enemy AI**. Its scheduler has no brain verb, so no
+   action-sequence container and none of the enemy's fight, wander or event AI runs, and its brain root is the player's
+   own, copied as it is. It keeps the enemy's model, action root and hit reactions, takes the player's affiliation
+   (enemies take it for a foe), and has no `ActorGameDataSetting` (never in the save) and no `DropRef`. No AI file of
+   ours (issue 198: actors with an AI root we made were refused).
+2. **The driver** (module): each frame, the pad to one action request through main+0xc08f0 with no AI node, as the
+   game asks one itself (`CoopEnemyFormsGame::kNoNode`). The stick asks the kind's walk or run, the buttons its
+   attacks and other moves ([The kinds](#the-kinds-p2-lichiihookcoop_enemy_forms_kindsh-toolspuppet_packenemy_formspy-kinds)).
+3. **The anchor**: the real Link stays in the world, hidden, taking no hit, and is put on the form's place each frame
+   by the physics-aware setter (main+0x4c6580). He keeps the save, the camera ("the player") and the scene's loading.
+   The form carries his hearts while it is on ([Hearts](#hearts)).
+4. **Back to Link**: the list is under [Leaving a form](#leaving-a-form). The form is deleted through the game's delete
+   request and Link shown at its place. After a loading zone the same enemy is taken again on arrival (below).
 
 ## Phases (each ends with an rc check by the owner)
 
-| Phase | What | Owner sees |
-|---|---|---|
-| 1 | The Stalchild playable alone, behind a switch | as child in Hyrule Field at night: become a Stalchild, walk, swing, sink and rise, kill a Stalchild, lose Link's hearts when hit, a loading zone makes you Link again |
-| 2 | The strip (game's item-choice look, pictures from the enemies' models), unlocks = kinds you killed (per save, the game's own kill record), 2-3 more ground enemies | the strip with Link and the enemies you killed, each with its picture and name |
-| 3 | Co-op: the others see the real enemy (the owner's moves asked again on their copy, as boss copies), its shots and effects, kill credit to the killer; older games see Link | two games: one player is a Moblin, the other sees the Moblin swing with the same animation |
-| 4 | More families: flying, water, turrets, wall walkers; then mini-bosses | each new one in the strip |
+| Phase | What | Owner sees | Shipped |
+|---|---|---|---|
+| 1 | The Stalchild playable alone, behind a switch | as child in Hyrule Field at night: become a Stalchild, walk, swing, sink and rise, kill a Stalchild, lose hearts when hit, a loading zone makes you Link again | 0.13.2 |
+| 2 | The strip (game's item-choice look, pictures from the enemies' models), unlocks = kinds you killed (per save, the game's own kill record), 2-3 more ground enemies | the strip with Link and the enemies you killed, each with its picture and name | 0.13.2; every form open by default since 0.14.0 |
+| 3 | Co-op: the others see the real enemy (the owner's moves asked again on their copy, as boss copies), its shots and effects, kill credit to the killer; older games see Link | two games: one player is a Moblin, the other sees the Moblin swing with the same animation | 0.13.2 |
+| 4 | More families: flying, water, turrets, wall walkers; then mini-bosses | each new one in the strip | in part: 0.13.2 has 20 kinds, two of them mini-bosses (Lizalfos, Big Octo); no flying, water, turret or wall kind |
 
 ## The game's numbers the form uses (read from the game's main and romfs, P1 step 2)
 
@@ -74,18 +75,22 @@ the left stick press key (Longshot's default: Ctrl).
 - **What A would do** (the player work's do action, `kWorkDoAction`) is the attention ActionType enum, whose names
   follow in the same main: Talk 1, OpenDoor 4, OpenShutter 5, Crawl 14 (issue 337's proven value), OpenForEvent 20,
   TalkOnRide 29, Climb 30, Open 33. While Link is carried under the form, A pressed at any of these sends the player back to Link (the prompt alone does not: design-forms-control-452 P2).
-- **Hold the left stick in** (0.5 s) to open the forms menu (design-ootrr-buttons, owner 12-04: "holding the left
-  stick down"). The D-pad stays the game's and the Randomizer's (D-pad Up held: next mask or Lens; D-pad Down held:
+- **Hold the forms button in** (0.5 s) to open the forms menu (design-ootrr-buttons, owner 12-04: "holding the left
+  stick down"). The forms button is the left stick press, or the right stick press when **Forms button** says so
+  (design-form-buttons-0143); below, "the stick" is the chosen one and "the other stick" the one not chosen. The D-pad stays the game's and the Randomizer's (D-pad Up held: next mask or Lens; D-pad Down held:
   other boots): no D-pad button is ours unless the forms menu is open. The game itself reads the left stick press only
   in events (hold it to hide the text box); there it is the game's as it comes. Armed (free play, a form to take or one
-  on), the press is kept from the game from its first read until let go. A tap does nothing. Holding the right stick in
-  too (the Randomizer's Spawn enemies chord) never opens the menu. On the keyboard: the key bound to the left stick
-  press (Longshot's default Ctrl; with Longshot's Sprint row on, the pad's stick press is Sprint and only that key
-  opens it). Without the swap strip (P1, no native banner) the same hold turns into the form and back.
+  on), the press is kept from the game from its first read until let go. A tap does nothing, except with the right stick
+  chosen: a tap is still the game's Reset Camera (given for 100 ms after the let go; the log says
+  `forms button: tap passed` once a start). Holding the other stick in too (the Randomizer's Spawn enemies chord)
+  never opens the menu. On the keyboard: the key bound to that stick press (Longshot's defaults Ctrl / C; with
+  Longshot's Sprint row on, the pad's left stick press is Sprint: only the key opens it, or pick Right stick). While
+  the chat box has text in it the forms button is not watched (its key types); an open empty box changes nothing. Without the swap strip (P1, no native banner) the same hold turns into the form and back.
   The strip shows while the stick stays held in, as the game's own R item choice (row 467, owner 12-04: "like how it
   works with equipment swap"): the right stick (the free thumb), the left stick or D-pad Left/Right move the cursor
-  (held: repeats after 400 ms, then every 150 ms); letting go takes the slot under the cursor (no move = no change as
-  plain Link). In a form the menu opens on Link: hold, then let go or A = back to Link. A also takes, B closes. While it
+  (held: repeats after 400 ms, then every 150 ms); letting go takes the slot under the cursor. As plain Link the menu
+  opens on the last form used (else the first one), so hold and let go takes that form. In a form it opens on Link:
+  hold, then let go or A = back to Link. A also takes, B closes. While it
   is open A, B, the D-pad and both sticks reach neither Link, the form nor the camera.
 - The pure part (switch, numbers, hold, pad-to-move, back-to-Link rules) is `lichii/hook/coop_enemy_forms.h`, tested
   in `tests/lichii/enemy_forms_test.cpp`. Forms are OFF by default (Mods > Enemy forms
@@ -96,56 +101,117 @@ the left stick press key (Longshot's default: Ctrl).
 
 ## How it runs (P1 step 2b, `lichii/hook/coop_enemy_forms_game.h`)
 
-Off by default: Mods > Enemy forms (off by default; in co-op the host's switch is everyone's, no restart; after leaving, your own again) turns them on; `LICHII_COOP_ENEMY_FORMS` `0` / `1` overrides it for test runs. The kit's pack is always made with `--enemy-forms` (kit-paths.ps1 `Get-KitPackArgs`, the Linux
-kit's build.sh, the emulator's puppet-pack.ps1), so turning them on needs no new pack. Solo and in a session
-alike (nothing needs Host or Join).
+Off by default: Mods > Enemy forms turns it on (see the status above). The kit's pack is always made with
+`--enemy-forms` (kit-paths.ps1 `Get-KitPackArgs`, the Linux kit's build.sh, the emulator's puppet-pack.ps1), so turning
+them on needs no new pack. Solo and in a session alike (nothing needs Host or Join).
 
-- **The left stick held in** (the pad hook, after down but not out; without the strip): held 0.5 s turns into the
-  chosen kind and back. An armed press is kept from the game until let go. A menu, an event, adult Link: the press is
-  only the game's. The D-pad is never ours here.
+- **The forms button held in**: the forms menu (above). An armed press is kept from the game until let go. In a menu
+  or an event the press is only the game's. The D-pad is never ours while the menu is closed, and in a form all four
+  D-pad buttons do nothing (Navi, the ocarina, masks and boots would change or end what the hidden Link does).
+- **Beside a downed teammate** (down but not out): the revive button is **B**. Held in a form, the ring fills and the
+  form stands still (no move, no attack; the camera, ZL and the pause buttons stay), as a nut's stun holds it; the log
+  says `held still: reviving` once a hold. While the revive hold counts the forms button is not watched. With the
+  forms menu open there, B closes the menu and does not start the ring.
 - **The form** is made by the copy director (`SetForms`, key bit 59) as the game's own actor of the pack's
-  `CoopForm_Stalchild`, at Link's place; the director deletes it when the player is back to Link.
-- **Its moves**: its fight brain verb (`Enemy_Stalchild_LandBattle`) is set (again each second until a node is known)
-  and the brain verb wrap refuses the form's own brain changing it (its brain would go to Wait or ReturnToHome, which
-  have no container); the action verb wrap learns the node from the fight AI's first ask (as a boss copy's own last
-  ask) and answers every one of its own asks as taken, never run (falls, landings, hit reactions and death still
-  run). Before 0.13.0 rc3 the event container was the one set: its only AI
-  (`EnemyCommon.Brain.EventAIAndHidden.module.ainb`) asks no move, so no node came and every form went back to Link
-  after 4 s + 3 s. The pad's moves (stick: Walk/Run toward 2 m ahead on the
-  camera's ground, the stick's sides from the drawn frame's camera as the bridge's `move`; B or Y: BasicAttack;
-  A: Disappear/Appear) go through the game's request action verb with that node.
-- **Link**: hidden (his body by the bit the game's own AI setter ExecuteModelSetVisible changes, actor+0x4ac 0x800000
-  (main+0x2737e50), with his shown bit; his gear pieces as Equipment Hidden does; on leave only the bits we cleared
-  are set again; the word changed with an atomic set/clear as the game's ldset/ldclr), his own actor takes no hit (the
-  game's own no-hit state on his sensor bodies, as its invincibility after a hit sets it: our own requester bit in the
-  actor's no-hit map and main+0x158d40; only our bit cleared on leave), so a hit reaches his hearts only through the
-  form's loss; his layers and contacts are kept (loading zones, doors and water still see him; he can still push), his
-  pad kept from him (only the pause
-  buttons and the camera stick), and put on the form's place each frame by the physics-aware setter, so the camera,
-  loading zones and his do action follow the form.
-- **Back to Link** (Link shown again where the form was): the hold again, a loading zone, an event, Link's death, a
-  A at a door/ladder/crawlspace/talk prompt under Link, the form gone, and every missing part: no form actor in the pack, the
-  create not done in 4 s, no node from its AI within 3 s more. Each is one `coop: enemy form:` log line.
-- **Link's hearts** (owner): the form's own Life takes the game's hits (its reactions play); each frame what it lost is
-  taken off Link (in a session as the game's own hit on Link, `HurtOurLink`, so down but not out and PvP see it; solo
-  his life word is written and the HUD refreshed) and the form's life is put back (first raised to 1000, the kept
-  value its base). The form never dies of its own life: Link at 0 ends it and the game's death (or a down) runs.
-- Not built: taking Link's body off (no setter of the game's is cited yet; the two may push each other: the owner's
-  rc check).
+  `CoopForm_<Enemy>`, at Link's place; the director deletes it when the player is back to Link. From one form straight
+  to another, Link stays hidden between the two.
+- **When a form does not start**: an event or a menu, Link dead or downed, carried by another player or carrying
+  something, held by an enemy's grab, stunned by PvP, a Stalchild as adult Link, a pack without that form, a form the
+  Randomizer holds back for this run (the chat says why), or, with the kill gate on, too few kills of the kind.
+- **Its moves**: the form has no AI, so the pad's moves are asked with no AI node on the main action slot. The form's
+  own other asks are answered as taken and never run; falls, landings, hit reactions and death still run. The left
+  stick walks the enemy (Walk; Run from a stick length of 0.75 on the kinds that have both, left again under 0.60;
+  nothing under 0.25), asked every frame toward a place 4 m ahead on the camera's ground, so the enemy turns, moves and
+  animates itself. A kind with only a run runs at any stick length, and a Tektite makes one hop per ask. The buttons
+  are in the table below.
+- **A move plays to its end**: an attack or other move is over when the form's animation says so (back on a rest clip,
+  or the game's own "finished"), never before 12 game frames. If the animation does not say, the kind's own frame count
+  ends it (48 to 108), four times that while its clip is still playing. A press made in the last 20 frames plays right
+  after it. A hit reaction from a player's hit takes 30 frames. Nothing else is asked meanwhile.
+- **Aim**: an attack or a jump goes at the lock-on target, else where the stick points, else where the form faces.
+
+### Link
+
+- His body is hidden (the bit the game's own AI setter ExecuteModelSetVisible changes, actor+0x4ac 0x800000
+  (main+0x2737e50), with his shown bit; his gear pieces as Equipment Hidden does), and on leave only the bits we
+  cleared are set again. His bodies take no hit (the game's own no-hit state, as its invincibility after a hit sets
+  it, main+0x158d40), so hits land on the form. His bodies are off the form's collision layers and he is in the Free
+  move state, so he and the form do not push each other. The form presses floor switches as Link does.
+- He is put on the form's whole transform each frame, so the camera, loading zones and his do action follow the form.
+  He stands 0.35 m ahead of the form (along the aim while an attack plays: the enemy's attacks turn to him).
+- While a form is on, Link gets only the pause buttons (+, -), the camera stick and ZL.
+- **ZL** (lock-on): while it is held and nothing is locked, Link stands outside the form's body (the kind's radius
+  + 0.25 m, at most 2.5 m), because the lock-on looks from him (since 0.14.1). The press reaches the game only once
+  he has stood out there 2 frames (at most 150 ms after it), so the game's own lock-on sees a filled target list on the
+  press; letting go of ZL reaches it at once (newer than 0.14.2). The hold's `anchor lock: zl` line says when the game
+  got ZL, Link's target list then, what the game locked (cursor, Navi, whose body) and the nearest enemy.
+
+### Hearts
+
+- The form carries **the player's own hearts**: on its first frames it takes Link's life and max into its own Life
+  (since 0.14.0). The game's hits, flinches and death run on the form. If Link's life cannot be read, the form keeps the
+  enemy's own life.
+- The heart row shows the form's hearts where Hookshot can hand them to the game's gauge; elsewhere it keeps Link's.
+- A form that ends alive gives Link his life moved by what the form lost or gained (at least 1 quarter).
+- A form whose life runs out plays its death, then Link loses his whole life, as from any killing hit (down but not
+  out, or the game's own death).
+- In co-op the others' HUD shows the form's life and max (`PLAYER_LIFE`, `lichii/hook/coop_hud.cpp`).
+
+### Leaving a form
+
+Link is shown again where the form was. Each end is one `coop: enemy form: back to Link: ...` log line.
+
+- The forms menu (Link), or the hold itself where there is no menu to show.
+- **A** at a door, a ladder or ivy, a crawlspace, a talk or an opening (a prompt alone never ends the form).
+- An event or a cutscene; a loading zone or any other scene change.
+- Link's life at 0, or Link downed; the form's own life running out.
+- Forms turned off.
+- The form actor gone, or not made within 4 s.
+
+- **Kept over a loading zone** (design-form-keep-over-load-0143, Phase 1): a form ended by a scene change (or by its
+  actor going, a void out or an event, when a load follows within 2 s) is owed again: the old Link stays hidden, the
+  arriving Link is hidden from the frame he is found, and 10 frames after the start rules allow it the same kind is
+  started as a press would start it (a new form, at Link's place). Link is shown again if nothing is live 3 s after he
+  was found, or at once when an event, a menu or another wait comes first (the kind stays owed). One try: a refused or
+  failed start leaves plain Link. Never owed after the button, a pick, death, downed, the form's death, the switch off or
+  a Heroes vs Villains possession; dropped at the title, after 60 s with no reading, on any forms input (the button,
+  the strip, a pick), and when the new place refuses the kind (age, kills, the randomizer's held pack, with its chat
+  line). Doors, ladders, crawlspaces, talks and events alone still give Link back until the player picks again. Log
+  lines: `form end facts`, `owed again`, `taken again`, `not taken again`, `after act`.
 
 ## The kinds (P2, `lichii/hook/coop_enemy_forms_kinds.h`, `tools/puppet_pack/enemy_forms.py` KINDS)
 
-One row per kind, the same in both files (a test checks them against each other). Every move is one the enemy's own
-AI asks (verb numbers from the game's action verb enum, see above), sent with a place ahead of the form, where the
-enemy's AI puts its foe (each ask node's `TargetPos`): along the stick, else the last walk's way, else the camera's
-forward.
+20 kinds, one row each, the same in both files (a test checks them against each other). Each button asks one command of
+the enemy's own action root (most are ones its own AI asks; a few are only in the action root). Moves are asked with a
+place ahead of the form, or at the lock-on target, where the enemy's AI puts its foe (each ask node's `TargetPos`); the
+Stalchild's take none.
 
-| Kind (form actor) | Who | Stick | B / Y | A | R | Verbs its own AI asks (romfs) |
-|---|---|---|---|---|---|---|
-| Stalchild (`CoopForm_Stalchild`) | child | Walk, Run | BasicAttack | Disappear / Appear (sink, rise) | - | 1, 40, 95, 96, 112 |
-| Moblin (`CoopForm_Moblin`) | both | Walk | RushAttack | DodgeAttack | - | 1, 22, 40, 72, 116, 118 |
-| Stalfos (`CoopForm_Stalfos`) | both | Run | BasicAttack | Jump | BackStep | 3, 4, 8, 9, 13, 22, 40, 78, 80, 95, 112 |
-| Wolfos (`CoopForm_Wolfos`) | both | Walk, Run | BasicAttack | Jump | BackFlip | 1, 4, 9, 10, 13, 22, 31, 40, 80, 95, 112, ... |
+Stick: the left stick. B/Y: the main attack. X: a second attack. A: jump, or sink and rise. R: a hop, by where the stick
+points. ZR: special. L: a pose, one per tap in order. "-": the button does nothing. "Status": what its attacks do to a
+player in PvP besides taking hearts.
+
+| Kind (form actor `CoopForm_...`) | Who | Stick | B / Y | X | A | R | ZR | L | Status |
+|---|---|---|---|---|---|---|---|---|---|
+| Stalchild (`Stalchild`) | child | Walk | BasicAttack | - | Disappear / Appear (sink, rise) | - | - | - | - |
+| Moblin (`Moblin`) | both | Walk | RushAttack | - | - | - | DodgeAttack | LookAround | - |
+| Stalfos (`Stalfos`) | both | Run | BasicAttack | ConsecutiveAttack | JumpAttack:Chance; on a ZL target Jump | at rest or back BackStep; left, right SideStep | JumpAttack:Chance | Provoke, Uproar:Appear | - |
+| Wolfos (`Wolfos`) | both | Walk, Run | BasicAttack | - | StepJump; on a ZL target Jump | at rest BackStep; back BackFlip; forward StepJump | Jump:ToBehind (ZL target) | Provoke, Search | - |
+| Dinolfos (`Dinolfos`) | both | Walk, Run | BasicAttack | BasicAttack:Fast | StepJump; on a ZL target Jump | at rest or back BackStep; left, right SideStep; forward StepJump | RushAttack | Uproar, LookAround, Cower | - |
+| Iron Knuckle, black (`IronKnuckle_Black`) | both | Walk, Run | BasicAttack | LargeAttack | - | - | DodgeAttack | Sit (next L stands up) | - |
+| Like Like (`LikeLike`) | both | Walk | BasicAttack | - | - | - | - | - | - |
+| Torch Slug (`TorchSlug`) | both | Run | BasicAttack (its leap) | - | BasicAttack | - | Summon | Discover | burns |
+| ReDead (`ReDead`) | both | Walk | BasicAttack | - | - | - | Walk:Paralysis (scream) | Crouch, Sit (next L stands), Tired | scream paralyses |
+| Gibdo (`Gibdo`) | both | Walk | BasicAttack | - | - | - | Walk:Paralysis (scream) | Crouch, Sit (next L stands), Tired | scream paralyses |
+| Iron Knuckle, silver (`IronKnuckle_Silver`) | both | Walk, Run | BasicAttack | LargeAttack | - | - | DodgeAttack | Sit (next L stands up) | - |
+| Iron Knuckle, white (`IronKnuckle_White`) | both | Walk, Run | BasicAttack | LargeAttack | - | - | DodgeAttack | Sit (next L stands up) | - |
+| White Wolfos (`Wolfos_White`) | both | Walk, Run | BasicAttack | - | StepJump; on a ZL target Jump | at rest BackStep; back BackFlip; forward StepJump | Jump:ToBehind (ZL target) | Provoke, Search | freezes |
+| Dodongo (`Dodongo`) | both | Walk | BasicAttack (breath) | SpinAttack | - | - | - | Discover, Eat | breath burns |
+| Baby Dodongo (`BabyDodongo`) | both | Walk | BasicAttack | - | Dive / Appear (sink, rise) | - | - | Eat | - |
+| Freezard (`Freezard`) | both | Run | BasicAttack (breath) | - | Disappear / Appear (sink, rise) | - | - | PreLaunch | breath freezes |
+| Lizalfos (`MiddleBoss_Lizalfos`) | both | Walk, Run | BasicAttack | BasicAttack:Fast | StepJump; on a ZL target Jump | forward StepJump | Jump:Bend (ZL target) | Provoke, Uproar, Stretch, Cower, LookAround | - |
+| Blue Tektite (`Tektite_Blue`) | both | one hop at a time | Walk (the hop that hits) | - | Jump | - | - | Discover | - |
+| Red Tektite (`Tektite_Red`) | both | one hop at a time | Walk (the hop that hits) | - | Jump | - | - | Discover | - |
+| Big Octo (`MiddleBoss_BigOcto`) | both | Walk | SpinAttack | - | Jump | - | Warp (ZL target) | TurnAround | - |
 
 ### The jump button and the status effects (owner 12-09, fix-owner8-form-attacks)
 
@@ -170,35 +236,47 @@ enemy's AttackParam element says: the White Wolfos' claws and the Freezard's bre
 `Frozen`, 65 frames, out of it by `BreakFrozen`), the Torch Slug's attacks and the Dodongo's breath BURN (`Combust`,
 65 frames), the ReDead / Gibdo scream PARALYSES (`SleepParalysis`, 210 frames, no heart lost; within 5.5 m, 45
 degrees of its facing, one floor). Each is held as the Deku Nut's stun is (`coop_pvp_stun.h` Reaction): a hit ends
-it early, as in the game. Dodongo and Baby Dodongo bites (Bomb) and every other attack only take hearts.
+it early, as in the game. Every other attack, the Dodongo's spin and the Baby
+Dodongo's bite among them, only takes hearts.
 
-The Stalchild stays exactly as P1 shipped it: its Run is kept although none of its AI asks Run
-(`enemy_forms.P1_KEPT`, checked against its action root only). The Moblin with club is not a kind: its AI asks only Wait, Search and BasicAttack, so nothing it asks moves it.
+The Stalchild has no Run (its animations have no run clip), and no X, R, ZR or L. The Moblin with club is not a kind:
+its AI asks only Wait, Search and BasicAttack, so nothing it asks moves it.
 
-Every kind is held in the same fight brain verb (LandBattle: the game's BrainVerb enum number 12, which the hook sets;
-860217336 is its murmur3, as the SchedulerParam bgyml files name it, and never a brain verb at run time: forcing it
-crashed every form, rc17f/rc17j). The pack makes a kind only when the player's own romfs shows it can be driven
-(`enemy_forms.check_form`):
-- its own brain root (BSAParam BrainAinPath) handles LandBattle: every SelectorBSABrainVerbUpdater of it has a case 12
-  (`ainb.brain_verb_cases`; any other verb takes the selector's OTHER child, an Alert node a release game never builds);
-- every move (and Wait) is asked by the enemy's own AI (`asked_verbs`: the ActionVerb parameters of its AI files, in
-  its pack or in the newest `Pack/AI.Global.Product.<n>.pack.zs`, and its containers' own verbs);
-- its action root (BSAParam `ActionSlotMainAin`) has a plain command for each;
-- its LandBattle container has an AI with an `ExecuteBSAInvokeActionVerbWithArgs` node.
+The pack makes a kind only when the player's own romfs shows it can be driven
+(`enemy_forms.check_form`, checked on the enemy's own
+files, before the form drops its AI):
+- its SchedulerParam uses no custom scheduler (an AI root);
+- its action root (BSAParam `ActionSlotMainAin`) has a command for each of the kind's moves, by its full name
+  (`Verb` or `Verb:Variation`);
+- each move (and Wait) is asked by the enemy's own AI, but for those taken from the action root only (`asked_verbs`:
+  the ActionVerb parameters of its AI files, in its pack or in the newest `Pack/AI.Global.Product.<n>.pack.zs`, and its
+  containers' own verbs);
+- its hit reactions are ones the module knows, its attack is a body sensor, and nothing the form keeps starts an event
+  or writes the save's GameData.
 
 A kind that fails is left out of the pack, so the hook never makes it. Row 0 (the Stalchild) is the kind made until a
 kind is chosen (`CoopEnemyFormsGame::ChooseKind`, for the swap strip). A chosen kind for both ages arms the forms button
-for adult Link too. The museum's framing radius per kind (`camera_radius_m`) sizes the form camera (row 458,
+for adult Link too.
+
+### The form camera (row 458, `lichii/hook/coop_form_camera.h`)
+
+The museum's framing radius per kind (`camera_radius_m`) sizes the form camera (row 458,
 `lichii/hook/coop_form_camera.h`): in the gameplay view hook (`hos_coop_view`, patch 0019) the game's own eye and target
 are stretched, target raised by h and eye pushed back by k along the game's own line (k = radius / 2 m, 1 to 2.6;
 h = 0.35 per metre over 2 m, up to 1.2 m), gliding over 0.4 s on swap in and out. Link-sized kinds (2 m and under) and
 Link keep the game's camera exactly; near a wall (the game's own eye under 3.5 m from the target) less is added, none
 at 1.5 m; an event or cutscene gives the game's camera back at once. Each form logs one `form camera:` line (its
-factors and the game's own distance). Leave rules are the same for every kind.
+factors and the game's own distance). The view is also moved onto the form's body. Leave rules are the
+same for every kind.
 
 ## The kill gate (P2, `lichii/hook/coop_enemy_forms_unlock.h`)
 
-- A form is offered only for a kind killed enough times on this save: its own number (design-form-unlock-counts,
+**Every form is open by default** (since 0.14.0): with the forms on, every kind is offered from the start, no kill
+needed, and nothing is written to the save for it (the log says `unlocked kinds (all forms open, no kill needed; ...)`).
+`LICHII_COOP_FORMS_ALL=0` (or `off`) turns the kill gate below on. The kill counting and the co-op kill credit below
+run with the forms on, whether the gate is on or not.
+
+- With the gate on, a form is offered only for a kind killed enough times on this save: its own number (design-form-unlock-counts,
   `lichii/hook/coop_form_thresholds.inc`, written from the romfs by `tools/puppet_pack/form_thresholds.py`): how
   common the kind is in the game's placement files sets it, from Stalchild 50 (made all night in Hyrule Field) and
   Blue Tektite 30 down to Iron Knuckle and Big Octo 3 (rule: endless maker 50 | supply >= 60: 30 | 30-59: 20 |
@@ -215,22 +293,23 @@ factors and the game's own distance). Leave rules are the same for every kind.
   0x800 when the death's param bool +0x99 is 1; 0x94ba80 then reads the param's +0x157 (IsIncrementDefeatedNumOnDeath)
   and +0xf0 (the hash) and adds 1 through main+0x1100a00. No step checks who killed the enemy, so a kill made while
   in a form counts as the player's with no help of ours.
-- Until a kind's counter reaches its number it cannot be taken: the menu (hold the left stick in) still lists it after
+- Until a kind's counter reaches its number it cannot be taken: the menu (hold the forms button) still lists it after
   the unlocked kinds with its count ("Stalchild  0/50"; kinds not killed yet last), so a save with nothing killed
   opens the menu on Link and shows what to beat; a pick of such a slot does nothing, and a start is refused
   (`not now: not enough kills of this kind on this save yet`). With no form in the menu at all (no count read, or
-  the pack has none) the left stick press stays the game's.
+  the pack has none) the forms button's press stays the game's.
   Counters are read every 500 ms; the log says `unlocked kinds (kills/needed on this save): Enemy_Wolfos 8/8, ...`
   on each change. With every form open (the default) the load's `form unlock notice: baseline` line also lists where
   each kind not yet earned stands (`would unlock at: Enemy_Wolfos 2/8, ...`).
 - A kill that lands in another game (an enemy that game owns, killed by our hit) raises that game's counter, not
-  ours: that game sends KILL_CREDIT (forms-sync-342) and `CoopEnemyFormsUnlock::Credit` sets it 0 -> 1 here through
-  the Int's queued set, only while it is 0 (a copy's own death here already counts; a credit twice writes once). That
-  is the only save change of ours. Credits still waiting when the save leaves (title, load) are dropped.
+  ours: that game sends KILL_CREDIT (forms-sync-342) and `CoopEnemyFormsUnlock::Credit` writes it here through the
+  Int's queued set. With the count gate (Hookshot patch 0070, `coop_kill_gate.h`) each credit adds 1, and neither a
+  copy's death here nor the owner game's own count of a kill credited away counts, so a credit is the only count of
+  that death; a boss or mini-boss the game keeps dead is credited to every player in the scene, and no kill counts in the
+  Boss Rush hall. Without the gate (the
+  Lichii emulator, an older Hookshot) a credit writes 1 only while the counter is 0. That is the only save change of
+  ours. Credits still waiting when the save leaves (title, load) are dropped.
 - With the forms off (Mods > Enemy forms, or `LICHII_COOP_ENEMY_FORMS=0`) nothing is read or written.
-- Every form open (first forms build, owner 2026-12-04): with the forms on, every kind is offered from the start, no
-  kill needed, and nothing is written to the save (the log says `unlocked kinds (all forms open, no kill needed; ...)`).
-  `LICHII_COOP_FORMS_ALL=0` (or `off`) keeps the kill gate above (its tests). With the forms off nothing changes.
 - Owner kits, every form unlocked in the save itself: `tools/autotest/forms_unlock_saves.py ROOT [ROOT ...]` (games
   closed) raises each kind's counter in every `slot_NN/progress.sav` under ROOT to its kind's number (never lowers
   one; a second run changes nothing) after a copy to `ROOT/forms-unlock-backup/<time>/`. ROOT is a Longshot 4 kit
@@ -242,20 +321,35 @@ factors and the game's own distance). Leave rules are the same for every kind.
   enemy kind, the scene) on each change, every 5 s and after a player joins, and `FORM_MOVES`: every move our form's
   game took (the request action verb answered taken), the newest 8 of the epoch, at each new one and 5 times a
   second (docs/protocol.md "Enemy forms"). Back to Link: `PLAYER_FORM` off, once. Solo or forms off: nothing sent.
+  Our place in `PLAYER_SAMPLE` is the form's own place while it is live, never our hidden Link's (he stands 0.35 m
+  ahead of the form, and while ZL is held up to 2.5 m ahead for the lock-on): the others put our form's copy on that
+  place every frame, so a ZL press no longer throws the copy forward (fix-form-target-player-0142, newer than 0.14.2).
+- **Z-target a player in a form.** While ZL is held and nothing is locked yet, our hidden Link stands outside the
+  form's body (its radius + 0.25 m, at most 2.5 m) along its facing, because the lock-on looks from him. A player
+  closer than that in front of the form would be behind him, so when a player our lock-on can take (PvP on, their
+  copy up, in our scene) stands ahead of the form inside that distance, he stands half-way to the nearest one
+  instead, as he does on a live lock (newer than 0.14.2). The hold's `anchor lock: zl` line says which player was offered.
 - **Their form, shown.** Every other game makes the pack's `CoopFormCopy_<X>` (made beside each form by
   `build.py --enemy-forms`: the form's own files without `SensorHitRef`, so it neither gives nor takes a hit: the
   form's game already landed each hit, and hits on the form are its own game's) at that player's sampled place,
   through the copy director (`SetFormCopies`, key bit 58), while their latest `PLAYER_FORM` is on, heard in the last
-  12 s, in our own scene, and our pack has that copy. The copy is held in its fight brain verb (as our own form)
-  until its own AI asks a move, which names the node; then each of their moves after its newest is asked once, in
-  order, through the game's request action verb with that node (as boss copies). A copy that starts or missed more
-  than 8 starts from the newest move. Its own AI's other asks are answered as taken; the world's (fall, land, its hit
-  reactions, death) stay the game's. It pushes nobody: every rigid body of it gets layer mask 0 through the
+  12 s, in our own scene, and our pack has that copy. The copy has no AI: each of their moves after its newest is asked
+  once, in order, through the game's request action verb with no AI node (as our own form). A copy that starts or
+  missed more than 8 starts from the newest move. Its own other asks are answered as taken; the world's (fall, land,
+  its hit reactions, death) stay the game's. It pushes nobody: every rigid body of it gets layer mask 0 through the
   game's own layer-mask setter (main+0x15b3a0, as the game's ExecutePhysicsChangeRigidBodyEnableLayerMask... node),
   so with no world contact of its own it is put on their sampled place every frame by the game's setter.
+- **With PvP on**, the victim's game shows the **Foe copy** `CoopFormFoe_<X>` instead: the form's files with the
+  enemy's own attack sensors, aimed at the player only, so a formed player's swing is the game's own hit on the
+  victim's Link, with its guard and flinch. A formed ReDead or Gibdo can **grab** through the game's own grab (the
+  bites, the mash prompt and the release are the game's; `lichii/hook/coop_form_grab.h`), and the scream is judged by
+  the victim's game. The Like Like's Foe swings no attack. A PvP hit on a formed player goes to the form's Life.
+- **Heroes vs Villains** ([heroes-villains.md](heroes-villains.md)) uses forms: a possessed enemy is a
+  form of the enemy's kind (the `CoopFormVillain_<X>` variant), whatever the forms switch says, with no kill gate.
 - **Kills.** An enemy one game owns, killed by another player's hit (their `DAMAGE` takes it from above 0 to 0), dies
   in the owner's game, so only that game's kill record goes up: it sends `KILL_CREDIT` (the enemy's name) and the
-  killer's game raises its own record for that kind (CoopEnemyFormsUnlock::Credit, 0 -> 1 only), once per enemy.
+  killer's game raises its own record for that kind (CoopEnemyFormsUnlock::Credit, see the kill
+  gate), once per enemy.
 - **Their Link copy** is hidden (parked, as a downed player's) only while their copy is live, so nobody is ever shown
   as nothing. A copy not made within 4 s is given up for that form (said in the log): their Link copy stays.
 - **Older games** know neither type and keep showing that player's Link copy, at the form's place (the form's game
@@ -267,26 +361,49 @@ factors and the game's own distance). Leave rules are the same for every kind.
 - While our Link is inside, his own sounds and effects are answered by the emit wrap (not played, not sent); the low-health beep, heart and Lens sounds stay. Back to Link: his sounds return at once.
 - A move that is cut short or frozen loses the sounds after that point: that is a move / attack fix, never a started sound.
 
-## UNKNOWNs (phase 1 settles each and cites it)
+## The swap effect (design-form-swap-effect-0143, `lichii/hook/coop_form_swap_effect.h`)
 
-- That a form with no fight container stands still until asked, and walks and attacks when asked.
-- The game's own way to hide Link and take his body away while kept alive (candidates: the AI node
-  `ExecutePhysicsSetCharacterMoveStateFree`, our spectate code's model switch).
-- Whether a form far from its home is deleted (`SweepOutRef`, `GameLifeCondition`).
+Turning into a form and back plays the game's own Farore's Wind warp: the key `FaroreWind_Warp` of Link's own effect
+user and the sounds `Magic_Farore_WarpStart` (in) / `Magic_Farore_WarpEnd` (out) of his sound user, started with the
+game's own search (main+0x43db00) and emit (main+0x440630) from one block of the game's malloc, stopped with the game's
+handle kill after `kEffectMaxMs` (3 s) at most. Nothing is added to the pack or the romfs and nothing is sent.
+
+- In: the frame the body is asked (Link still shown); the swirl once more at the body's first live frame when that came
+  more than `kCoverMs` (0.5 s) later (no second sound).
+- Out: the frame Link is shown again, only for the player's own ends (the forms button, a strip pick of Link, A at a
+  door / ladder / talk: `EffectLeave`). A death, event, scene change, void-out, the switch off, a form not made or gone
+  end quietly.
+- Form to form (a strip pick of another kind): one out at the old body's end; the next body starts without an in.
+- A Heroes vs Villains possession's start and end are quiet; a restore after a load calls `QuietNextStart` first.
+- The emit wrap lets our own swap emits through the form mute and never catches them for LINK_EFFECT / LINK_SOUND
+  (`CoopLinkSound::InSwapBlock`); the game's own Farore's Wind on our Link is caught and sent as before.
+- Every other screen (phase 2, `Copies::SwapStep`, `coop_form_copies_game.cpp`): the same swirl + sound on that
+  player's Link copy, decided from what the game already knows (PLAYER_FORM and its copy; nothing new is sent): in at
+  the first want of an epoch heard at most `kSwapFreshMs` (1 s) before, while their Link copy is shown; the swirl
+  again at a copy live more than 0.5 s later; out the frame their Link copy is shown again; their switch (a new epoch
+  while the Link copy is hidden by the last body or its bridge) is one out and no in. Quiet: our session's first 5 s
+  (a late join), a form heard long before its want (our scene change in), a Heroes vs Villains Villain, a copy lost
+  here, stale, their form in another scene, a copy given up, their last move InterruptDie. Lines `form copy: player N
+  swap effect <in|out>`, and the started line names whether the Link copy was shown or parked (design N4).
+- The kinds' own moves (phase 3): ten kinds rise with their own Appear (95) as the form is made (Torch Slug, Gibdo and
+  Lizalfos joined the seven before; their pack rows list Appear, so the pack check proves the command and its ask).
+  The three sinking kinds (Stalchild, Baby Dodongo, Freezard) sink into the ground first on a forms-button or strip
+  leave (the Session's leaving state: the Driver asks Kind::sink as A does, the pad is ignored, the leave follows when
+  the sink ended, at most the kind's a_frames after its attack_frames, a move that still plays first; a form-to-form
+  switch's 3 s hold counts from the old form's end); already sunk, a possession, A at a door and every other
+  end (death, event, scene, void, switch) leave at once. The others see the sink through FORM_MOVES as any move.
+- Log lines (`coop: enemy form: ...`): `swap effect in (<kind>)`, `swap effect out (<leave>)`, `swap effect: <kind>
+  live N ms after its ask`, `swap effect <in|out>: 'FaroreWind_Warp' started on our Link (handle H)`, how long the key
+  played by itself (`ended by itself after F frame(s)` / `stopped after 3000 ms`), and `'<key>' not in <user>` once
+  per user when a key is missing.
+
+## Open questions
+
+- Whether a form far from its home is deleted (`SweepOutRef`, `GameLifeCondition`; the form keeps the enemy's).
+- A void out has no rule of its own for a form, and neither has deep water (only the Stalchild has the game's drown
+  move). A form's start does not check that Link is on the ground.
 - Whether the form camera's wall rule (1.5 m / 2 m) keeps the eye out of walls in tight rooms (row 458 phase 1: from
-  the owner's play and the logged distances); whether a kill by a form counts as the Player's for rewards checked by killer
-  (Gold Skulltula tokens, Big Poes: their own AI checks the attacker; the kill counter does not, above).
-- Which item or action the game gives the d-pad's bottom slot (`N_Down_00`); every press reaches it at once, so a hold
-  that turns the player also does that once at its start.
-- That the fight AI asks a move with no foe in sight (its node is learnt at its first ask; none within 7 s: back to Link
-  with `the form's AI named no node`).
-- P3: that the enemy's own attack moves run on an actor without `SensorHitRef` (the copy) with no fault (the puppets
-  have none, but run no enemy attack); and that the copy's fight AI asks a move, as our own form's (it names the node).
-
-## Moves end when the game says (design-forms-control-452 P2)
-- A move the pad asks (attack, A, R) plays until the game moves the form's main action slot on: its verb is seen in
-  the slot, then another (Wait, a hit reaction, Fall). Nothing is asked meanwhile, so a slow frame rate never cuts a
-  move. A move never seen ending is over after 120 game frames. A press made in the last 20 frames of a move plays
-  right after it; a hit reaction plays whole. Each end is one `form move: verb V played F frames, ended by ...` line.
-- A held walk is asked again every 6 frames (or at once on a turn), its place 2 m plus a second at the form's own
-  speed ahead, so it never stops and goes.
+  the owner's play and the logged distances).
+- Whether a kill by a form counts as the Player's for rewards checked by killer (Gold Skulltula tokens, Big Poes: their
+  own AI checks the attacker; the kill counter does not, above).
+- Whether every enemy's attack move runs with no fault on the plain copy, which has no `SensorHitRef`.

@@ -182,6 +182,10 @@ inline constexpr std::size_t kMaxVariantPools = 16;
 inline constexpr std::uint32_t kKind = 4;
 inline constexpr std::uint32_t kKind2 = 0x11a;
 inline constexpr std::uint32_t kKind3 = 0x10;
+// design-copy-no-node-ask-0142: the asking node of the game's own node-less ask (main+0xc3290 loops the action slots
+// and calls main+0xc08f0 with node 0 and flags 0; c08f0 only stores the node in the slot, slot+0x58). A copy whose
+// own AI names no node asks the owner's move with it. Same value as CoopEnemyFormsGame::kNoNode (static_assert there).
+inline constexpr std::uint64_t kNoNode = 0;
 } // namespace addr
 
 using Request = std::array<std::uint8_t, addr::kRequestSize>;
@@ -191,7 +195,8 @@ using Request = std::array<std::uint8_t, addr::kRequestSize>;
 // through a plug (those are not sent: the copy then has its own places).
 std::optional<BossAction> ActionFromRequest(const Request& r, bool* plug = nullptr);
 // A request for the game from the owner's action, asked by `node` (the copy's
-// own AI node that asks this move: callers always name one).
+// own AI node that asks this move, or addr::kNoNode when its AI named none: the
+// game's own node-less ask, main+0xc3290, asks with node 0 too).
 Request RequestFromAction(const BossAction& a, std::uint64_t node);
 
 // Row 177 (Phantom Ganon never seen out of his painting on a copy, so never hit there): what the copy's own AI
@@ -321,8 +326,19 @@ bool PlainDeath(std::optional<std::int32_t> life, bool owner_dead);
 // Interrupt attributes of its current action verbs (addr::InAttackSequence: a reaction's tail stays on): false is a
 // move that is neither an attack nor a reaction's tail, a wait the game leaves on a player's act (Dead Hand's
 // 'Wait_UnderGround' until a hand has caught someone), however long the players keep away. Not read: judged.
+// fix-boss-stall-waits-0143: `own_attack` is Boss::own_attack, the Attack or Interrupt attribute of its current action
+// verbs in this frame (addr::IsAttack: a reaction running now stays judged as before), not the carried sequence (Boss::attacking stays on after a reaction until its next attack: a Bongo Bongo
+// hand stunned in 'DamageLp', verb 13, or his body in 'Attack', verb 40, read as attacking for the whole wait).
 bool StallJudged(std::string_view animation, std::optional<std::int32_t> life,
-                 std::optional<bool> attacking = std::nullopt);
+                 std::optional<bool> own_attack = std::nullopt);
+
+// fix-boss-stall-waits-0143: the group a boss member belongs to whose members order each other by the game's own
+// actor messages (docs/dungeons-boss.md "Bongo Bongo's messages", read-bpt-5: the body orders a hand 0x34260000 and
+// waits for its action end 0x34260001; a clapping hand waits for both hands' ready flags in the body). Such a member
+// holds its move (an attack verb, 112, with a wait in it) until another member acts: the stall check judges the
+// group, not the member (Table::Publish). Empty: no such group (King Dodongo and his spawner, Gohma and her eggs:
+// each AI chooses alone).
+std::string_view OrderGroupOf(std::string_view name);
 
 // Row 138 (2)(7), #238: whether our game's own hit on a copy took life (its life read before the hit, in the walk
 // before, and after it). Such a hit is the owner's to judge: its DAMAGE goes to the owner, the server keeps the boss
@@ -378,6 +394,9 @@ struct Boss {
     std::optional<coop::protocol::Vec3> position = std::nullopt;
     // Boss turns: its current action verb's Attack attribute in our game (addr::IsAttack; nothing: not read).
     std::optional<bool> attacking = std::nullopt;
+    // fix-boss-stall-waits-0143: its current action verbs' own Attack or Interrupt attribute this frame (addr::IsAttack;
+    // no memory of a reaction; nothing: not read). The stall check's reading (StallJudged).
+    std::optional<bool> own_attack = std::nullopt;
 };
 
 // Boss turns (Session::next_turn): LICHII_COOP_BOSS_TURNS's text; on unless "0".
@@ -466,7 +485,8 @@ struct Counts {
                                       // one queued and then replaced by a resync is not counted
     std::uint64_t brain_already = 0;  // of those, a resync's brain verb the copy was in already (no call made)
     std::uint64_t action_applied = 0; // owner's actions put into a copy
-    std::uint64_t action_waiting = 0; // owner's actions waiting for the copy's own node
+    std::uint64_t action_waiting = 0; // owner's actions waiting for the copy's own node (within kNoNodeGraceSteps)
+    std::uint64_t action_no_node = 0; // owner's actions asked with node 0 (its own AI named none; the game's node-less ask)
     std::uint64_t resyncs = 0;        // a copy started again from the owner's state now
     std::uint64_t drift_fixes = 0;    // a copy's brain verb put back after it differed for long
     std::uint64_t minions_stopped = 0; // a copy boss's own minion not made (the owner's comes)
@@ -519,6 +539,12 @@ struct Counts {
     // newer one (the late one stale: dropped, not said).
     std::uint64_t late_busy_own_runs = 0;
     std::uint64_t late_busy_stale = 0;
+    // fix-enemy-late-move-busy-residual-0142: a late move answered busy because a request of OURS took its slot this
+    // frame (several calls go out a frame and the round may serve the same enemy again: Entry::ours_took): an earlier
+    // late move of the same verb runs it (late_busy_own_runs), the owner's move put in / started over / its rechosen
+    // brain verb's ask is newer (late_busy_stale); another late move, or a holder we never saw, asks it again next
+    // frame (late_busy_again), at most kBusyAsks times, then it is said and dropped as before.
+    std::uint64_t late_busy_again = 0;
     std::uint64_t action_refused = 0;
     // Row 222 part 2: the owner's action requests whose variation we keep to send (plain or a plug name); a copy's
     // put-ins named by the owner's variation (plain: no plug; a name: our pooled string), by its own AI's as before
@@ -554,6 +580,13 @@ struct Counts {
     std::uint64_t heal_given_up = 0;
     std::uint64_t heal_own_runs = 0;  // fix-enemy-move-not-taken-0141: no heal: its own AI asks the move on (it runs)
     std::uint64_t heal_slot_runs = 0;  // fix-enemy-move-heal-giveup-0141: no heal: its slot runs the verb (ActionVerbAt)
+    // fix-enemy-move-heal-residual-0142: heals that waited for the move holding the slot (HealHeld), and holds that
+    // ended with the slot's verb changing (the owner's move asked at once).
+    std::uint64_t heal_held = 0;
+    std::uint64_t heal_hold_ended = 0;
+    // fix-enemy-move-same-verb-0143: holds where its slot runs the owner's very verb under a named variation (SlotRuns
+    // cannot tell the variation: the run is its own or an earlier one, not the owner's put, which was answered busy).
+    std::uint64_t heal_held_same_verb = 0;
     std::uint64_t early_asks_learnt = 0;
     // enemy-sync phase 2 (held from the first frame): our bosses and enemies whose state now (the brain verb its
     // BSA is in) went out before any change of theirs was kept; copies first held from such a state.
@@ -576,14 +609,20 @@ public:
     // the owner's, is asked again every kHealSteps frames, at most kHealTries times per owner's state (wanted seq).
     static constexpr std::uint64_t kHealSteps = 30;
     static constexpr int kHealTries = 3;
+    // fix-enemy-move-heal-residual-0142 (row 822): a heal answered busy while its slot runs another move and its AI
+    // asks nothing there (the move holds the slot: its AI waits for it to end) is not a try spent: the heal waits for
+    // that move to end (the slot's verb changes) and asks then; at most this many frames from the hold's first try.
+    static constexpr std::uint64_t kHealHoldSteps = 20 * kHealSteps;
     // B3 (3.4): asks of a BSA with no entry yet (a copy's AI asks before "native boss sync on"), kept this many frames
     // for at most kMaxEarly BSAs (the oldest evicted), learnt when the entry is added as a copy. Every actor's AI asks
     // (Link, NPCs, all enemies), each its move again every frame: an ask equal to its BSA's newest only refreshes the
     // step, and kMaxEarly is room for a busy scene's askers (review-design-342 01:11).
     static constexpr std::uint64_t kEarlySteps = 30;
     static constexpr std::size_t kMaxEarly = 256;
-    // B3 (3.5): a copy's "the owner's move waits" note, at most once per this many frames.
-    static constexpr std::uint64_t kWaitNoteSteps = 300;
+    // design-copy-no-node-ask-0142: a copy whose own AI has named no node waits this many frames from its entry's
+    // first wait (its AI may be about to ask: every boss start, B3's early asks), then asks the owner's move with
+    // node 0 (addr::kNoNode), as the game's own node-less ask does. Paid once per entry.
+    static constexpr std::uint64_t kNoNodeGraceSteps = 30;
     // Twinrova hand-over: the frames a copy's own start of a move other than the owner's is answered busy, at most.
     static constexpr std::uint64_t kOwnStartHoldSteps = 60;
     // Frames without another ask after which a hold is over (its AI left that start; a later one is a new hold).
@@ -1103,6 +1142,18 @@ private:
         // fix-enemy-late-move-busy-0141: per slot, the newest ask of its own AI the game ran (verb, step): a copy's
         // with no owner's state, in its own time or the row-222 repeat, or every one of ours (not our caller's).
         std::map<std::int32_t, std::pair<std::int32_t, std::uint64_t>> game_asks;
+        // fix-enemy-late-move-busy-residual-0142: per slot, the newest request of ours the game took here (verb, step,
+        // and whether it was one of its own late moves): our late moves, the owner's moves put in, its move started
+        // over as ours, and the ask its brain verb set by our call makes inside that call (none reach game_asks). With
+        // the step a late move was answered busy (not asked again in that step) and how often in a row.
+        struct OursTook {
+            std::int32_t verb = 0;
+            std::uint64_t step = 0;
+            bool late = false;
+        };
+        std::map<std::int32_t, OursTook> ours_took;
+        std::uint64_t late_busy_step = ~std::uint64_t{0};
+        int late_busy_asks = 0;
         // Per slot, the move its own AI last asked as a copy and was not held (PlanMadeOurs's own_ask_same, every
         // boss, row 361; Twinrova hand-over: own_ask_other), and the own start held now (OnActionVerb's answer): its slot, verb, first step, asks again.
         std::map<std::int32_t, std::int32_t> own_last_verb;
@@ -1130,12 +1181,18 @@ private:
         int heal_tries = 0;
         std::uint32_t heal_seq = 0;
         std::uint64_t heal_step = 0;
-        // B3 (3.5): copy: the step its owner's move first waited for a node, and the step of its last wait note.
-        std::uint64_t wait_since = 0;
-        std::uint64_t wait_noted = 0;
+        // fix-enemy-move-heal-residual-0142: the other verb its slot ran at a heal's try, the step it was first seen
+        // there, and whether the heal waits for it to end (HealHeld).
+        std::int32_t heal_held_verb = -1;
+        std::uint64_t heal_held_since = 0;
+        bool heal_waiting = false;
+        // design-copy-no-node-ask-0142: copy: the step its owner's move first waited for a node (never reset: the
+        // grace is once per entry), and whether its first node-0 ask was noted.
+        std::optional<std::uint64_t> wait_since;
+        bool no_node_noted = false;
     };
     void EndStartHold(Entry& e, const char* why);  // (says the hold's asks again; clears it)
-    void Hold(Entry& e, const Boss& b);   // the owner's stall check (Publish)
+    void Hold(Entry& e, const Boss& b, bool member_waits);   // the owner's stall check (Publish)
     void Fall(Entry& e, const Boss& b);   // row 178's fall guard (Publish; a boss, owner or copy: its start)
     bool OwnTime(const Entry& e) const;   // the copy's own changes run now
     // fix-enemy-move-not-taken-0141: the front change is an owner's move for the slot answered busy (row 211): it goes
@@ -1261,6 +1318,8 @@ private:
     // (taken, or its AI's same ask of that frame), the only kind that sets own_action_ran.
     void Made(bool made, bool late_ran = true);
     void NoteGameAsk(Entry& e, const Request& request);  // its AI's ask the game runs: game_asks
+    // fix-enemy-move-heal-residual-0142: a heal's try is due: true while the move holding its slot runs on (wait).
+    bool HealHeld(CoopPuppet::Guest& guest, std::uint64_t bsa, Entry& e);
 };
 
 Table& TheTable();

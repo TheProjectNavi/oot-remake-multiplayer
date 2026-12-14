@@ -416,46 +416,19 @@ std::vector<Tab::Line> Tab::Lines() const {
             bool rando_locked = false;   // (the randomizer's row bound to a host-locked "on": a guest's)
             // (the others' title, version and text are the mod author's own; the kit's own two have table lines)
             const bool kit = m.id == CoopRando::kId || m.id == CoopFormsSwitch::kId;
-            if (m.id == CoopFormsSwitch::kId) {
-                // owner6 (2026-12-09: "the enemy form toggle doesn't do anything ... a button that says on and then you
-                // have to scroll down to another enemy form button"): its one control is its row here, the switch
-                // itself (its setting "on"; in co-op the host's, locked on a guest's), not a Settings button to a
-                // page with the mod's pinned On row above the real toggle. No page: A, Left / Right or a click set it.
-                bool found = false;
-                for (const CoopMods::SettingRow& s : src_.loader->Settings(m.name)) {
-                    if (s.setting.key != CoopFormsSwitch::kKey) continue;
-                    found = true;
-                    l.row = Make(m.title, "", RowKind::kToggle);
-                    l.row.own_name = false;   // (the kit's: its name has table lines)
-                    l.row.on = CoopFormsSwitch::On(s.value);
-                    l.row.fixed = s.locked;
-                    l.act = Act::kSetting;
-                    l.name = s.setting.key;
-                    l.mod = m.name;
-                    if (s.locked) {
-                        l.help = kHostSetsThis;
-                    } else {
-                        // (D1: its whole About, not its first page: it has no page of its own with an About row; the
-                        // - page's help shows a long help a page at a time, HelpPager)
-                        l.help = AboutText(m, kit);
-                        l.own_help = true;   // (already in the player's language)
-                    }
-                }
-                if (found) {
-                    out.push_back(std::move(l));
-                    continue;
-                }
-            }
             if (m.id == CoopRando::kId || m.id == CoopFormsSwitch::kId) {
                 // The randomizer's row is its name and a Settings button: its own switch ("Randomizer") is on its
                 // page, so an Off / On here (the mod's) would read as the randomizer's. The same for Enemy forms
-                // (forms-default-off-0140: its own "Enemy forms" toggle is the switch, the row is always on).
+                // (forms-default-off-0140: its own "Enemy forms" toggle is the switch, the row is always on;
+                // design-form-kill-gate-on-0143, owner 12-13 Q3: the same row rule as the randomizer's, below, A opens
+                // its page with "Enemy forms" and "Unlock forms").
                 l.row = Make(m.title, "Settings", RowKind::kAction);
                 l.row.own_name = false;  // (the kit's: its name has table lines)
                 // native-tabs P4 (B9: every mod row is an On/Off box): the randomizer's row is its own switch, its
-                // setting "on" (Left / Right flip it; in co-op the host's: a press says so), A opens its page.
+                // setting "on" (Left / Right flip it; in co-op the host's: a press says so), A opens its page. Enemy
+                // forms' row the same (its setting "on", CoopFormsSwitch::kKey).
                 for (const CoopMods::SettingRow& s : src_.loader->Settings(m.name)) {
-                    if (m.id != CoopRando::kId || s.setting.key != "on" ||
+                    if (s.setting.key != "on" ||
                         s.setting.type != CoopMods::SettingType::Toggle) {
                         continue;
                     }
@@ -604,6 +577,28 @@ std::vector<Tab::Line> Tab::Lines() const {
         l.own_help = !kit && !s.locked;
         if (s.setting.restart) {
             l.help += (l.help.empty() ? "" : " ") + CoopI18n::Tr("Counts after a restart.");
+        }
+        if (m.id == CoopFormsSwitch::kId && s.setting.key == CoopFormsSwitch::kButtonKey && !s.locked) {
+            // design-form-buttons-0143 phase 4: the controls as the game has them now (patch 0093 / v4 0054); an older
+            // game has none and keeps the fixed help above (in the player's language)
+            if (std::string live = CoopFormsSwitch::ButtonHelpNow(); !live.empty()) {
+                l.help = std::move(live);
+                l.own_help = true;
+            }
+        }
+        if (m.id == CoopRando::kId && s.setting.key == "settings" && src_.rando_settings && pending == nullptr) {
+            // design-rando-settings-menu-0143 phase 1: a pasted string's help says what it changes, in OOTRR's own
+            // English words (Q2: shown as OOTRR words them in every language), then the row's own help as far as fits.
+            if (const std::string valid = CoopRando::SettingsString(s.value); !valid.empty()) {
+                if (const std::string words = src_.rando_settings(valid); !words.empty()) {
+                    // (one sentence after the other, not a new line: the box shows the first page alone, and a page
+                    // ends at a line end, which would leave the row's own words out)
+                    const std::vector<std::string> pages =
+                        HelpPages(words + (words.back() == '.' ? " " : ". ") + (l.own_help ? l.help : CoopI18n::Tr(l.help)));
+                    l.help = pages.empty() ? words : pages.front();
+                    l.own_help = true;
+                }
+            }
         }
         if (pending != nullptr) {
             // (row 359: A sets it; the line is already in the player's language, shown as it is)

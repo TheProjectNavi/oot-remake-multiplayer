@@ -21,6 +21,7 @@ else
     rm -f "$DATA/character-select-answer.txt"
     [[ -f $ini ]] && sed -i 's/^[[:space:]]*character_select[[:space:]]*=.*/character_select = ask/' "$ini"
     echo 'Character Select (Snail'"'"'s mod) is downloaded and made again at this start (a few minutes): it asks whether to'
-    echo '  include the NPC characters (press y to download them, n to skip). Your saves and settings stay.'
+    echo '  include the NPC characters (press y to download them, n to skip them: the Characters page is made either way).'
+    echo '  Your saves and settings stay.'
 fi
 echo

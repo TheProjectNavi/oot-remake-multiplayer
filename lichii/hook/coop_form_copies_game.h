@@ -29,6 +29,7 @@
 
 #include "coop/protocol/messages.hpp"
 #include "coop_boss_native.h"
+#include "coop_form_copies.h"
 #include "coop_pose.h"
 
 namespace coop::host {
@@ -53,6 +54,10 @@ void Frame(std::uint64_t main_base, const std::optional<std::string>& scene, coo
            std::uint64_t server_now_us);
 // Present thread (coop_fairy.cpp Publish): the players whose Link copy is hidden (their form's copy is live).
 std::set<std::uint8_t> HideLinkOf();
+// fix-form-copy-tag-marker-0143, any thread: each player whose form copy is live here (HideLinkOf's players) with that
+// copy's place (its snap target this frame) and their enemy kind, for CoopFormCopies::ShownAt. Forms off: none.
+std::map<std::uint8_t, CoopFormCopies::ShownCopy> ShownCopies();
+std::optional<CoopFormCopies::ShownCopy> ShownCopyOf(std::uint8_t player);
 // design-form-attack A3m (NC1), any thread: the player whose live Foe copy (CoopFormFoe_<X>) `actor` is; nothing
 // for any other actor. A hit on our Link by it is the game's own hit (the enemy's swing).
 std::optional<std::uint8_t> FoeCopyOf(std::uint64_t actor) noexcept;

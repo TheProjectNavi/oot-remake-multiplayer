@@ -257,6 +257,24 @@ std::string MoreText(std::size_t hidden);
 // picture, and when some are left out the "+N" line under them too (0.11.12's rule, CoopHudLayout::BlocksThatFit).
 std::size_t BlocksThatFit(float top, const std::vector<int>& hearts, std::size_t slots, const ParentFrame& frame = {});
 
+// design-enemy-health-display phase 1 (reports/design-enemy-health-display.md): our Z-target's hearts (the probe's read,
+// coop_enemy_hp.h) as one more block of the SAME heart parts, at the top middle of the picture. It takes the LAST pack
+// slot when the players' blocks leave it free (none free: not shown; phase 3 gives it its own panes). Its hearts sit in
+// two rows of 10 at kScale, their first row level with the game's own (kFoeRowY), centred on the picture through
+// N_ScaleL_00's frame (row 326: 16:9, wider, 8:9 halves) and never left of kFoeClearX (the game's own row of 10 on a
+// narrow picture). Its only line is "x<per>" when a quarter counts per > 1 points, centred over the hearts.
+struct Foe {
+    std::vector<int> hearts;   // quarters filled in each (CoopEnemyHp::HeartQuarters)
+    int per = 1;               // life points a quarter: > 1 -> the line says "x<per>"
+    std::uint32_t id = 0;      // the target's actor id (another target: no glow or ease carried over)
+};
+inline constexpr float kFoeRowY = -154.0f;                              // the game's own first row of hearts
+inline constexpr float kFoeClearX = 206.0f + 78.0f * 9.5f + kStepX / 2.0f;   // right of the game's own row of 10
+std::string FoeText(int per);
+// The block top HeartAt takes for the foe (its first row at kFoeRowY), and its first heart's left edge.
+float FoeTop();
+float FoeLeft(int hearts, const ParentFrame& frame = {});
+
 class Hud {
 public:
     // Each frame on the game's thread: the blocks shown on the game's HUD. False when the HUD has no copies of ours
@@ -265,8 +283,11 @@ public:
     // `now_ms` (any steady clock) plays the glow on a change of life and the pinch at low life.
     // `own`: our own line over the blocks ("You", our voice state as words), "" none; shown only with blocks.
     bool Step(Game& game, const std::vector<Block>& blocks, std::optional<double> game_hud_bottom,
-              std::vector<std::string>* log = nullptr, std::uint64_t now_ms = 0, const std::string& own = {});
+              std::vector<std::string>* log = nullptr, std::uint64_t now_ms = 0, const std::string& own = {},
+              const Foe* foe = nullptr);
     bool native() const { return native_; }
+    // design-enemy-health-display phase 1: the last Step showed `foe` (false: none given, no HUD, or no free pack slot).
+    bool foe_shown() const { return foe_shown_; }
     // tag-hud-0130: what the shown lines and hearts cover after the last Step, on the canvas (centre 0, y up, 3840 x
     // 2160; N_ScaleL_00's frame applied): from the picture's left edge to the widest line or heart row, from our own
     // line's top to the last line's bottom. Nothing when none is shown. The name tags keep out of it.
@@ -346,8 +367,13 @@ private:
                  bool defence, bool hit = false);
     static void StopAt(Game& game, std::uint64_t anim, float& had, float frame);
     // A line at height `y` (its middle), left-aligned at kLabelLeft and fitted to kLabelRoom.
+    // `centre`: the line's middle at that x instead (the foe's), and not counted in covered().
     void SetLabel(Game& game, std::size_t index, const std::string& text, float y, float alpha,
-                  std::vector<std::string>* log);
+                  std::vector<std::string>* log, std::optional<float> centre = std::nullopt);
+    int ShowHearts(Game& game, int s, const std::vector<int>& quarters, const std::string& who, float top, float dx,
+                   float alpha, bool defence, std::uint64_t now_ms, std::vector<std::string>* log);
+    void StepFoe(Game& game, int s, const Foe& foe, std::uint64_t now_ms);
+    bool foe_shown_ = false;
     std::uint64_t TextPane(Game& game, std::uint64_t layout, const std::string& path, std::string& why);
     std::uint64_t PathPane(Game& game, std::uint64_t layout, const std::string& path, std::string& why);
     // Row 434 watch: the game's own heart parts under Pa_HeartGauge_00 on this layout (Pa_NoGauge_00..19, Pa_Gauge_00/01,

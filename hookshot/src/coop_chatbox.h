@@ -13,6 +13,8 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 namespace CoopChatBox {
 
@@ -24,6 +26,11 @@ inline constexpr std::uint32_t kKeyOpen = 'T';
 inline constexpr std::uint32_t kKeyReturn = 0x0D;
 inline constexpr std::uint32_t kKeyEscape = 0x1B;
 inline constexpr std::uint32_t kKeyBack = 0x08;
+// design-chat-global-private-0143 P3 (only with the chat log on: SetChannels): Tab picks who the line goes to, Up /
+// Down move the open box's reading place (phase 4 shows it). All lanes hand these keys over (design 2, N3).
+inline constexpr std::uint32_t kKeyTab = 0x09;
+inline constexpr std::uint32_t kKeyUp = 0x26;
+inline constexpr std::uint32_t kKeyDown = 0x28;
 
 // The key that opens the box, from LICHII_COOP_CHAT_KEY (for a player who
 // bound T to a game button in Hookshot's controls): a letter or a digit,
@@ -74,6 +81,23 @@ public:
     bool SetHidden(bool hidden);
     bool hidden() const { return hidden_; }
 
+    // design-chat-global-private-0143 P3. The FLAG RULE: off (the default), Tab / Up / Down do nothing (taken while
+    // the box is open, as every key, but nothing changes: 0.14.2's box). On (the chat log shows): Tab steps the
+    // recipient through All, then each of SetTargets' players by number, round; Up / Down move scroll() (rows back
+    // from the newest, never below 0; again on each key repeat). The box opens on All at the newest; a send jumps to
+    // the newest.
+    void SetChannels(bool on) { channels_ = on; }
+    // Who may get a private line now (CoopHook::WhisperTargets: by number, our own game's seats left out).
+    void SetTargets(std::vector<std::uint8_t> targets) { targets_ = std::move(targets); }
+    // 0: everyone (All); else the player the line goes to as a private line.
+    std::uint8_t peer() const { return peer_; }
+    bool whisper() const { return peer_ != 0; }
+    int scroll() const { return scroll_; }
+    // The recipient left: back to All. True when there was one.
+    bool DropPeer() { return std::exchange(peer_, std::uint8_t{0}) != 0; }
+    // Whether the others may show our typing mark: the box open with text, to everyone (never for a private line).
+    bool TypingToAll() const { return open_ && !text_.empty() && peer_ == 0; }
+
 private:
     void Close();
 
@@ -85,6 +109,10 @@ private:
     bool wait_release_ = false;
     std::optional<std::string> pending_;
     std::string text_;
+    bool channels_ = false;
+    std::vector<std::uint8_t> targets_;
+    std::uint8_t peer_ = 0;
+    int scroll_ = 0;
 };
 
 }  // namespace CoopChatBox

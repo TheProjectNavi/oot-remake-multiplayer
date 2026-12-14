@@ -1,0 +1,171 @@
+coop: v4 null page armed with the draw job guard at the game's start (row 1113; row 502 without a puppet)
+
+Base: Longshot v4.1.0 (73526462e) + patches-v4 0001-0056. Apply with: git apply hookshot/patches-v4/0057-coop-v4-drawjob-null-page.patch
+
+Row 1113 (v0.14.2: the game closes with the other player in another area, after our + pages; crash record: read guest
+0x168, guest lr 0x8007ba88, on a worker and the main thread at once): row 502 again, at its own read. The pass draw job
+f_8007b520 ends on a slot whose [slot+0x38] is 0 and reads [0+0x168] at main+0x5bc14, then [0+0xd8] at main+0x5bc40,
+BEFORE the EndRecording(0) call that 0035's guard answers (main+0x5bc54). Those reads give 0 only when the null page
+(0004, host/coop_null_page.c) is armed, and it was armed only by the first co-op puppet (site coop.puppetHair) or the
+module's first puppet or form (CoopNullPage::Arm). Solo, or the other player in another area (no puppet): the read
+faulted and 0035 was never reached (reports/rca-crash-drawjob-0x168-0143.md).
+Now nvn_native_proc starts the null page the first time it hands out an nvnCommandBuffer* proc (all of them go through
+0035's cmdbuf_null_guard), at the game's start, so the guard and the page cannot be apart. Windows only: Linux maps the
+guest window readable whole. hos_coop_null_page takes why it started, and the arm line names it:
+  coop: the guest's first MB reads as zeros from now on, started for the draw job guard (row 502) (...)
+  (or "started for a puppet" in a game whose page a puppet starts first: none on this series, kept for the order).
+The module's own Arm then finds the MB committed ("mapped already": null reads give 0) and makes every puppet and form,
+as before.
+What it costs Solo, plainly: a null READ anywhere in the game now gives 0 and a "coop: null read" log line (the first
+32, then a count a minute) instead of a close, as the game had it on the emulator; a null WRITE still faults and is
+reported as a crash. HOS_COOP_NULL_READS=0 leaves null reads faulting, as before.
+Also 0035's counter line puts its verdict first, so a problem report's 300-character cut keeps it:
+  ; coop: draw slots: H1: the table ran out|H2: the frame set moved (taken <b8> of <ea> a frame set, total <d0>, ...)
+No game site: sites inside f_8007b520 lost the GPU device on v4 (0035's text). Host only: no game rebuild beyond the exe.
+
+diff --git a/host/coop_bridge.c b/host/coop_bridge.c
+index b848526e5..8c1a2e076 100644
+--- a/host/coop_bridge.c
++++ b/host/coop_bridge.c
+@@ -656,12 +656,13 @@ void hos_coop_present(void) {
+ 
+ /* (patch 0002) coop.puppetHair / coop.puppetHairPart (game/sites/sites.toml): a co-op puppet's missing slot-10 component
+    (or its +0x20) ends f_804d8240's hair marks at its own way out, as the emulator's null reads of 0 did; the first one met
+-   starts the null page (host/coop_null_page.c: further null reads give 0). Link (who has it) runs as shipped. */
+-void hos_coop_null_page(void);
++   starts the null page (host/coop_null_page.c: further null reads give 0; since patches-v4 0057 the draw job guard has
++   started it at the game's start already, and this call does nothing more). Link (who has it) runs as shipped. */
++void hos_coop_null_page(const char *why);
+ int hos_coop_site_puppet_hair(Ctx *c) {
+     if (c->x[8]) return 0;
+     static volatile long said;
+-    hos_coop_null_page();
++    hos_coop_null_page("for a puppet");
+     if (__atomic_fetch_add(&said, 1, __ATOMIC_RELAXED) < 8)
+         hos_log("coop: puppet guard: actor %#llx has no component in slot 10: its hair's marks skipped, as on the emulator",
+                 (unsigned long long)c->x[21]);
+diff --git a/host/coop_null_page.c b/host/coop_null_page.c
+index 1af3d2315..43e31ace5 100644
+--- a/host/coop_null_page.c
++++ b/host/coop_null_page.c
+@@ -1,4 +1,5 @@
+-/* (oot-remake-multiplayer's patch 0002, the site coop.puppetHair (host/coop_bridge.c)) Null-pointer reads give 0 once a co-op puppet exists.
++/* (oot-remake-multiplayer's patch 0002, the site coop.puppetHair (host/coop_bridge.c); patches-v4 0057: armed with the
++   draw job guard) Null-pointer reads give 0.
+ 
+    On the emulator a guest read of an unmapped page gives 0, and the game's code for a co-op puppet (a stripped copy of
+    Link, CoopPuppet_*) relies on that without knowing it: it follows pointers of components the puppet does not have,
+@@ -6,13 +7,18 @@
+    (mkw_glue.c commit_on_touch: a null pointer is the game's own fault), so each such read crashed the game ("guest 0x20",
+    "guest 0x7d8").
+ 
+-   hos_coop_null_page() is called the first time the site coop.puppetHair (host/coop_bridge.c) meets a puppet (so never in a game without
+-   co-op puppets). It commits the guest's first MB read-only with PAGE_GUARD: a read there gives 0, as on the emulator,
+-   and a write still faults and is reported as a crash. Only guest memory, only that MB. The guard bit makes each page's
+-   first read since the last minute raise STATUS_GUARD_PAGE_VIOLATION once: the handler counts it, logs the first 32 (host
+-   code as the game executable+offset, guest address), and lets the read go on. Once a minute a thread logs the minute's count and
+-   puts the guard bits back, so null reads the game makes stay visible in the log.
+-   HOS_COOP_NULL_READS=0: left as shipped (the puppet's update then crashes).
++   hos_coop_null_page(why) runs once, from whichever comes first: the first nvnCommandBuffer* proc host/nvn_native.c hands
++   out through 0035's cmdbuf_null_guard (patches-v4 0057, at the game's start: every game, Solo too), or the site
++   coop.puppetHair meeting a puppet. The guard needs it: the game's pass draw job reads [slot+0x38]+0x168 and +0xd8
++   before the EndRecording(0) call the guard answers (row 502, main+0x5bc14), so with no page that read faulted first, and
++   a game with no puppet near (Solo, the other player in another area) closed (row 1113). What that costs Solo: a null
++   READ gives 0 and a log line instead of a close, as on the emulator; a write still faults and is reported as a crash.
++   It commits the guest's first MB read-only with PAGE_GUARD: a read there gives 0, as on the emulator. Only guest
++   memory, only that MB. The guard bit makes each page's first read since the last minute raise
++   STATUS_GUARD_PAGE_VIOLATION once: the handler counts it, logs the first 32 (host code as the game executable+offset,
++   guest address), and lets the read go on. Once a minute a thread logs the minute's count and puts the guard bits back,
++   so null reads the game makes stay visible in the log. The arm line names why it started.
++   HOS_COOP_NULL_READS=0: left as shipped (null reads fault: the puppet's update and row 502's read then crash).
+    Linux: the whole guest window is mapped readable already (hos_main.c), so nothing changes there. */
+ #include "hos.h"
+ #include <stdlib.h>
+@@ -43,7 +49,7 @@ static DWORD WINAPI coop_null_rearm(LPVOID unused) {
+     for (;;) {
+         Sleep(60000);
+         const LONG n = InterlockedExchange(&coop_null_minute, 0);
+-        if (n) hos_log("coop: null reads in the last minute: %ld page(s) first touched (%ld since the first puppet)", n,
++        if (n) hos_log("coop: null reads in the last minute: %ld page(s) first touched (%ld since it was armed)", n,
+                        coop_null_hits);
+         DWORD was;
+         VirtualProtect(GP(0), COOP_NULL_SIZE, PAGE_READONLY | PAGE_GUARD, &was);
+@@ -51,31 +57,33 @@ static DWORD WINAPI coop_null_rearm(LPVOID unused) {
+     return 0;
+ }
+ 
+-void hos_coop_null_page(void) {
++void hos_coop_null_page(const char *why) {
+     static volatile LONG done;
+     if (done || InterlockedExchange(&done, 1)) return;
+     const char *v = getenv("HOS_COOP_NULL_READS");
+     if (v && v[0] == '0' && !v[1]) {
+-        hos_log("coop: null-pointer reads fault (HOS_COOP_NULL_READS=0)");
++        hos_log("coop: null-pointer reads fault (HOS_COOP_NULL_READS=0; asked %s)", why);
+         return;
+     }
+     MEMORY_BASIC_INFORMATION mbi;
+     if (VirtualQuery(GP(0), &mbi, sizeof mbi) && mbi.State == MEM_COMMIT) {
+-        hos_log("coop: the guest's first MB is mapped already (HOS_LARGE_PAGES?): null-pointer reads give 0, not counted");
++        hos_log("coop: the guest's first MB is mapped already (HOS_LARGE_PAGES?): null-pointer reads give 0, not counted (asked %s)",
++                why);
+         return;
+     }
+     AddVectoredExceptionHandler(1, coop_null_read);
+     if (!VirtualAlloc(GP(0), COOP_NULL_SIZE, MEM_COMMIT, PAGE_READONLY | PAGE_GUARD)) {
+-        hos_log("coop: the guest's first MB could not be mapped (error %lu): null-pointer reads still fault",
+-                (unsigned long)GetLastError());
++        hos_log("coop: the guest's first MB could not be mapped (error %lu, asked %s): null-pointer reads still fault",
++                (unsigned long)GetLastError(), why);
+         return;
+     }
+     CloseHandle(CreateThread(NULL, 0, coop_null_rearm, NULL, 0, NULL));
+-    hos_log("coop: the guest's first MB reads as zeros from now on (null-pointer reads give 0, as on the emulator; "
+-            "counted in this log; HOS_COOP_NULL_READS=0: off)");
++    hos_log("coop: the guest's first MB reads as zeros from now on, started %s (null-pointer reads give 0, as on the "
++            "emulator; a write still faults; counted in this log; HOS_COOP_NULL_READS=0: off)", why);
+ }
+ #else
+-void hos_coop_null_page(void) {
++void hos_coop_null_page(const char *why) {
++    (void)why;
+     static int done;
+     if (done) return;
+     done = 1;
+diff --git a/host/nvn_native.c b/host/nvn_native.c
+index 6c16a8a36..59bbce371 100644
+--- a/host/nvn_native.c
++++ b/host/nvn_native.c
+@@ -3964,9 +3964,10 @@ static void cmdbuf_null_log(Ctx *c, const char *name, uint64_t answer) {
+             memcpy(&taken, t, 4), memcpy(&total, t + 0x18, 4), memcpy(&arr, t + 0x20, 8);
+             memcpy(&per, t + 0x32, 2), memcpy(&most, t + 0x34, 2);
+             const long long slot = c->x[22] >= arr ? (long long)((c->x[22] - arr) / 0x98) : -1;
+-            snprintf(slots, sizeof slots, "; coop: draw slots: taken %u of %u a frame set, total %u, most %u, frame set %u of %u, "
+-                     "slot index %lld (%s)", taken, per, total, most, t[0x29], t[0x28], slot,
+-                     taken > per ? "H1: the table ran out" : "H2: the frame set moved");
++            /* (0057: the verdict first, so a problem report's 300-character cut never takes it off) */
++            snprintf(slots, sizeof slots, "; coop: draw slots: %s (taken %u of %u a frame set, total %u, most %u, frame set %u "
++                     "of %u, slot index %lld)", taken > per ? "H1: the table ran out" : "H2: the frame set moved", taken, per,
++                     total, most, t[0x29], t[0x28], slot);
+         }
+     }
+     hos_log("nvn: %s with no command buffer (lr %#llx, %lld more since the last line): answered %#llx, row 502 guard%s", name,
+@@ -4017,6 +4018,18 @@ uint64_t nvn_native_proc(const char *name) {
+         a = un[k].a;
+     }
+     ReleaseSRWLockExclusive(&lock);
++#ifdef _WIN32
++    /* (oot-remake-multiplayer row 1113, patches-v4 0057) The guard above answers the draw job's EndRecording(0), but the job
++       reads [slot+0x38]+0x168 and +0xd8 before that call (main+0x5bc14, 0x5bc40): those reads give 0 only on the null page
++       (host/coop_null_page.c). It was started only by the first co-op puppet, so a game with none (Solo, the other player
++       in another area) closed on that read and the guard was never reached. The first command buffer proc handed out
++       starts it, so the guard and the page cannot be apart. Once; HOS_COOP_NULL_READS=0 still leaves null reads faulting.
++       Linux: the guest window is readable whole already. */
++    if (f && !strncmp(f->name, "nvnCommandBuffer", 16)) {
++        void hos_coop_null_page(const char *why);   /* host/coop_null_page.c */
++        hos_coop_null_page("for the draw job guard (row 502)");
++    }
++#endif
+     return a;
+ }
+ /* The native NVN layer is the default on PC since 2026-10-20 (faster than the emulated GPU: castle 70.6 vs 60.4 fps;

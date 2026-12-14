@@ -105,6 +105,11 @@ inline constexpr std::uint32_t kGoldTokenGet = 0x6ba394fe;
 // game's key list), sorted. The hook shares them all from the start and
 // guards the token count with them (FlagWatcher::guard_count).
 std::span<const std::uint64_t> gold_skulltula_keys();
+// A Gold Skulltula is two 64-bit keys, both set by the game's own token pickup: its placement key and the
+// same key with bit 1 flipped (fix-token-key-refused-0143). The Kakariko tree one, placement ...fcb, set ...fc9
+// and ...fcb (docs/items.md); "key + 2" held only for the 50 placements whose bit 1 is 0: for the other 50 the
+// game has no key + 2 and every write of it was refused. Never a placement itself (no two of the 100 are twins).
+constexpr std::uint64_t gold_skulltula_twin(std::uint64_t placement) { return placement ^ 2u; }
 // Gold Skulltulas Not shared (row 63, review-01112-h): everything of the Gold Skulltulas is each racer's own, so
 // beside the Skulltulas' keys, the token count and its IsGet each racer keeps these named flags (Bool or Int): the
 // Skulltula House's five rewards (KakarikoVillage_GatheringTokenGold_GetReward10..50, each racer claims its own)
@@ -220,6 +225,25 @@ constexpr std::uint64_t kHolderEquipment = 0x200;        // holder -> the equipm
 constexpr std::array<std::uint32_t, 2> kEquipSlots{13, 16};
 }  // namespace ocarina
 
+// fix-chest-item-not-shared-0143 (player report 12-13: "I grab a sword but other user doesn't get it"): the Kokiri
+// Sword's chest gets it into the pouch and its get scene Dm_Kokiri_0063 equips it from there
+// (EventTriggerPlayerEquipDynamicEquipmentFromPouch). That scene changes the player's own things, so co-op neither
+// sends nor joins it (coop_story_requests.inc kOwnStory); its played flag and the sword's StockNum and IsGet are
+// shared. Another player's sword therefore reached the pouch with PlayerStatus.EquipWeapon still "": a child Link
+// with nothing on the attack button. Slot kind 0 of the game's GameData equip call (main+0x2df6c80) is the sword
+// (the puppet director's kGearKinds; the ocarina's 13 and 16 there are the slots proven in rows 93/103).
+namespace sword {
+constexpr std::uint32_t kEquip = 0xa95a3521;   // PlayerStatus.EquipWeapon (String64)
+constexpr std::uint32_t kKokiri = 0xeeb495b9;  // PouchData.Weapon_Sword_Kokiri.StockNum
+constexpr std::string_view kKokiriName = "Weapon_Sword_Kokiri";
+constexpr std::uint32_t kEquipSlot = 0;
+}  // namespace sword
+
+// The sword to equip: the Kokiri Sword when our Link is a child (`child` known and true), holds it and has no weapon
+// equipped (`current` ""). Nothing otherwise: an equipped weapon is never changed, an adult is left alone (the
+// Kokiri Sword is the child's), and an unknown age writes nothing.
+std::optional<std::string_view> sword_equip_mend(std::optional<bool> child, std::int32_t kokiri, std::string_view current);
+
 // The best ocarina the flags hold when EquipOcarina already names it (else empty: none held, or the mend still has
 // to write the name, and wants it then).
 std::string_view ocarina_held(std::int32_t fairy, std::int32_t time, std::string_view current);
@@ -229,6 +253,9 @@ std::string_view ocarina_held(std::int32_t fairy, std::int32_t time, std::string
 // CoopCallers caller).
 class OcarinaEquip {
  public:
+  // fix-chest-item-not-shared-0143: the same ask for another slot kind (the sword, slot 0); `what` names it in the note.
+  OcarinaEquip() = default;
+  OcarinaEquip(std::vector<std::uint32_t> slots, std::string what) : slots_(std::move(slots)), what_(std::move(what)) {}
   // Co-op wrote the ocarina's flags for `name` (the equipped name, or the Bools of an ocarina already named): the
   // game is asked once the live name reads `name`.
   void want(std::string_view name);
@@ -254,6 +281,8 @@ class OcarinaEquip {
  private:
   void want_locked(std::string_view name);
 
+  std::vector<std::uint32_t> slots_{ocarina::kEquipSlots.begin(), ocarina::kEquipSlots.end()};
+  std::string what_ = "ocarina";
   mutable std::mutex mutex_;
   std::optional<std::string> wanted_;
   bool armed_ = false;

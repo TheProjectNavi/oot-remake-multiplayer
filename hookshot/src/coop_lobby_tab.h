@@ -64,6 +64,9 @@ struct Lobby {
     // (CoopChatHistory::SeenMs: the Chat button's "(2 new)"; the Chat page keeps the mark it opened with).
     std::vector<CoopChatHistory::Msg> chat;
     std::uint64_t chat_seen_ms = 0;
+    // design-chat-global-private-0143 P3: who may get a private line (CoopHook::WhisperTargets: by number, our own
+    // game's seats left out). The Chat page's "To" row shows while there is one.
+    std::vector<std::uint8_t> whisper_targets;
 };
 
 struct Request {
@@ -71,7 +74,8 @@ struct Request {
         kServer,      // `action` to the server (the host's)
         kOwnMute,     // our own mute of `player`: `what` (proto::lobby_mute bits) on or off
         kTeleport,    // /teleport to `name`
-        kSay,         // `name` said in the chat (typed, or a quick message already in the player's language)
+        kSay,         // `name` said in the chat (typed, or a quick message already in the player's language); `player`
+                      // not 0: a private line to that player (the "To" row, P3)
         kAllow,       // the oldest asking (`name`) let in, as the chat's /allow
         kDeny,        // ... turned away, as /deny
         kSeen,        // the Chat page was left: its lines up to `ms` (steady clock) were seen (CoopChatHistory::Saw)
@@ -124,6 +128,7 @@ public:
     View Preview(std::size_t row) const;
     Page page() const { return page_; }
     bool typing() const { return typing_; }
+    std::uint8_t to() const { return to_; }   // the Chat page's To row: 0 everyone, else that player (P3)
     std::uint8_t shown_player() const { return player_; }   // the player page's (or question's) player; 0 none
     bool BackTaken() const { return typing_ || page_ != Page::kTop; }   // Press(kBack) would be taken
     // native-tabs P3 (L1, L2): what Say something is typed with now: the pad (the - menu's letter rows: their help, the
@@ -135,7 +140,7 @@ public:
 private:
     enum class Act : std::uint8_t {
         kNone, kOpenPlayers, kOpenChat, kOpenLetIn, kPlayer, kPlayersPage, kTeleport, kOwnVoice, kOwnChat, kHostVoice,
-        kHostChat, kKick, kBan, kNo, kYes, kSay, kQuick, kAllow, kDeny, kToMultiplayer
+        kHostChat, kKick, kBan, kNo, kYes, kSay, kQuick, kAllow, kDeny, kToMultiplayer, kTo
     };
     struct Line;
     std::vector<Line> Lines() const;
@@ -152,6 +157,11 @@ private:
     int PlayersPages() const;
     int PlayersPage() const;
     int ChatTotal() const;
+    // The native list's history rows now: SetChatRows' count with the entry rows shown (Say something, Quick message;
+    // + To while there is somebody to write to; keyboard typing: Say something only). 0: the window scrolls.
+    int ChatView() const;
+    // The "To" row a step on (dir +1 / -1): Everyone, then each of whisper_targets, round.
+    void StepTo(int dir);
     int NewCount() const;
 
     Lobby lobby_;
@@ -161,6 +171,7 @@ private:
     std::size_t selected_ = 0;
     int players_page_ = 0;          // Players: the page shown (kPlayersPerPage a page)
     int quick_ = 0;                 // Quick message: the one picked (kQuickMessages)
+    std::uint8_t to_ = 0;           // To: 0 everyone, else the player a private line goes to (P3)
     bool typing_ = false;           // Say something is typed into
     bool pad_typing_ = true;        // SetPadTyping
     std::vector<std::uint32_t> typed_;

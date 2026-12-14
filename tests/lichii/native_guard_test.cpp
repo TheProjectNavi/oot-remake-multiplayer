@@ -473,10 +473,16 @@ TEST_CASE("native guard: row 521 seat case (patch-v4 0030): seat body words per 
     for (std::size_t i = 0; i < CoopNativeGuard::kSeatSlots * CoopNativeGuard::kSeatBodySlots; ++i) CHECK(w[i] == 0);
 }
 
-TEST_CASE("row 548: a listed copy's PreAbyss (its own void-out judge) is answered as taken, nothing else") {
+TEST_CASE("rows 548/828: a listed copy's PreAbyss and PreDie (its own end judges) are answered as taken, nothing else") {
     CHECK(CoopNativeGuard::kPreAbyssVerb == 156);  // coop_dbno_body.h:199 verb::kPreAbyss
+    CHECK(CoopNativeGuard::kPreDieVerb == 141);    // coop_dbno_body.h:198 verb::kPreDie (the game's InterruptDie)
+    CHECK(CoopNativeGuard::kCopyJudgedVerbs.size() == 2);
     CHECK(CoopNativeGuard::CopySkipsVerb(156));
-    for (const std::int32_t v : {33, 32, 84, 159, 141, 114, 46, 40}) CHECK_FALSE(CoopNativeGuard::CopySkipsVerb(v));
+    CHECK(CoopNativeGuard::CopySkipsVerb(141));
+    // Fall, Land, Swim, PreEvent, WaterDive, the hits, Wait: run as before.
+    for (const std::int32_t v : {33, 32, 84, 159, 18, 134, 135, 136, 148, 114, 46, 40, 0}) {
+        CHECK_FALSE(CoopNativeGuard::CopySkipsVerb(v));
+    }
     CoopNativeGuard::ClearAll();
     // No listed table: no BSA.
     CHECK_FALSE(CoopNativeGuard::SetBsa(2, 0xb5a000, 0xb5a111));
@@ -504,13 +510,31 @@ TEST_CASE("row 548: a listed copy's PreAbyss (its own void-out judge) is answere
     CHECK(CoopNativeGuard::CopyOfBsa(0xb5a000) == 0);
     // The skip's lines: first, then every 600th (with the refusals).
     CoopNativeGuard::TakeRefusedLines();
-    for (int i = 0; i < 600; ++i) CoopNativeGuard::NoteCopyVerbSkipped(3);
-    CoopNativeGuard::NoteCopyVerbSkipped(0);
-    const std::vector<std::string> lines = CoopNativeGuard::TakeRefusedLines();
+    for (int i = 0; i < 600; ++i) CoopNativeGuard::NoteCopyVerbSkipped(3, 156);
+    CoopNativeGuard::NoteCopyVerbSkipped(0, 156);
+    CoopNativeGuard::NoteCopyVerbSkipped(17, 141);
+    CoopNativeGuard::NoteCopyVerbSkipped(3, 33);  // not a judged verb: nothing
+    std::vector<std::string> lines = CoopNativeGuard::TakeRefusedLines();
     REQUIRE(lines.size() == 2);
     CHECK(lines[0] == "P3's copy's own PreAbyss (the game's void-out reaction) not taken: its player's game judges its "
                       "fall (1 time)");
     CHECK(lines[1].find("(600 times)") != std::string::npos);
+    // Row 828: PreDie counted on its own (its first line though P3's PreAbyss already has 600).
+    CoopNativeGuard::NoteCopyVerbSkipped(3, 141);
+    CoopNativeGuard::NoteCopyVerbSkipped(3, 141);
+    lines = CoopNativeGuard::TakeRefusedLines();
+    REQUIRE(lines.size() == 1);
+    CHECK(lines[0] == "P3's copy's own PreDie (the game's death reaction, it would ask Delayed_GameOver) not taken: its "
+                      "player's game judges its death (1 time)");
+    // ClearAll starts both counts again.
+    CoopNativeGuard::ClearAll();
+    CoopNativeGuard::NoteCopyVerbSkipped(3, 156);
+    CoopNativeGuard::NoteCopyVerbSkipped(3, 141);
+    lines = CoopNativeGuard::TakeRefusedLines();
+    REQUIRE(lines.size() == 2);
+    CHECK(lines[0].find("PreAbyss") != std::string::npos);
+    CHECK(lines[0].find("(1 time)") != std::string::npos);
+    CHECK(lines[1].find("PreDie") != std::string::npos);
 }
 
 TEST_CASE("native guard: design-fix-coop-sfx-dropout: the refused event asks per window, the most asked named") {

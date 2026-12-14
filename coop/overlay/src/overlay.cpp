@@ -201,6 +201,29 @@ Result Overlay::build(const Camera& camera, std::string_view local_scene,
   return result;
 }
 
+std::optional<Placed> place(const Camera& camera, const Vec3& point) {
+  // (build's camera check, and its clip math for a marker: the two are held equal by overlay_test.cpp)
+  if (!finite(camera.view) || !finite(camera.projection) || !finite(camera.viewport_width) ||
+      !finite(camera.viewport_height) || camera.viewport_width <= 0.0f || camera.viewport_height <= 0.0f ||
+      !finite(point)) {
+    return std::nullopt;
+  }
+  const Mat4 view_projection = multiply(camera.projection, camera.view);
+  const Vec4d clip = transform(view_projection, {point[0], point[1], point[2], 1.0});
+  const double w = clip[3];
+  if (!std::isfinite(w) || !std::isfinite(clip[0]) || !std::isfinite(clip[1]) || w <= 0.0) {
+    return std::nullopt;
+  }
+  const double nx = clip[0] / w;
+  const double ny = clip[1] / w;
+  Placed out;
+  out.x = static_cast<float>((nx * 0.5 + 0.5) * camera.viewport_width);
+  out.y = static_cast<float>((0.5 - ny * 0.5) * camera.viewport_height);  // y down
+  out.depth = static_cast<float>(w);
+  if (!std::isfinite(out.x) || !std::isfinite(out.y)) return std::nullopt;
+  return out;
+}
+
 Mat4 identity() {
   Mat4 m{};
   m[0] = m[5] = m[10] = m[15] = 1.0f;

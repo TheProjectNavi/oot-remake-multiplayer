@@ -31,7 +31,10 @@ void SetWanted(bool wanted);
 // The play-test bridge's own want (coop_playtest.cpp), on while the bridge runs: `move` steers by the camera
 // when solo or before a session too. The hook's SetWanted cannot turn it off. Any thread.
 void SetToolWanted(bool wanted);
-bool Wanted();  // either of the two
+// The mods' labels' own want (hookshot coop_mod_labels.h, mod API v5), on while a mod has a label: they are placed
+// by the camera with no session too. Neither other want turns it off. Any thread.
+void SetLabelWanted(bool wanted);
+bool Wanted();  // any of the three
 
 // GPU thread. True when a camera from a target of this size would replace
 // what `frame` already has (the largest scene target of a frame wins, as in

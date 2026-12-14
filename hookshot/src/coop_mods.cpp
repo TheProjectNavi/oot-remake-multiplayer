@@ -837,6 +837,30 @@ std::string Loader::Value(std::string_view id, std::string_view key) const {
     return {};
 }
 
+std::optional<std::string> Loader::Saved(std::string_view id, std::string_view key) const {
+    const std::lock_guard lock(mutex_);
+    for (const Mod& m : mods_) {
+        if (m.manifest.id != id) {
+            continue;
+        }
+        for (const Setting& s : m.manifest.settings) {
+            if (s.key != key) {
+                continue;
+            }
+            const auto values = state_.settings.find(m.manifest.id);
+            if (values == state_.settings.end()) {
+                return std::nullopt;
+            }
+            const auto value = values->second.find(s.key);
+            if (value == values->second.end() || !ValidValue(s, value->second)) {
+                return std::nullopt;
+            }
+            return value->second;
+        }
+    }
+    return std::nullopt;
+}
+
 bool Loader::HostSets(const Mod& m, const Setting& s) const {
     if (!s.shared || !host_values_) {
         return false;

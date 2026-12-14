@@ -1,0 +1,150 @@
+coop: v4 load scene guard (v3 0090, rows 860 890): coop.scene.loadNoMap, the game's RequestLoadCurrentScene with no map takes its own exit
+
+Base: Longshot v4.1.0 (73526462e) + patches-v4 0001-0049. Apply with: git apply hookshot/patches-v4/0051-coop-v4-load-scene-no-map.patch
+
+patches/0090-coop-load-scene-no-map on v4: one `jump` site before `ldr x8, [x19, #0x38]` at f_8114b3b0 +0x30
+(main+0x112b3e0, SeqExecuteBancBasedResourceMgrRequestLoadCurrentScene's step). host/coop_bridge.c
+hos_coop_site_load_scene_no_map answers 1 when the Banc module's map [x19+0x38] is 0 (cleared by DeleteMap, main+0x955510,
+no new map yet): a jump to +0x480, the exit the game's own cbz (+0x2c, no Banc module) takes; else 0 and the step runs as
+shipped. Without it the step reads [0+0x150] (rows 860 890, ModuleSystemWorker2). Each skip is counted for the module
+(host_sym row hos_coop_scene_guard_hits) and logged (at most 8). Build e0f3ccfa only; words checked against the game's
+main (e0f3ccfa): the same words as v3.
+
+diff --git a/builder/crates/sites/tests/site_owners.txt b/builder/crates/sites/tests/site_owners.txt
+index 2aa59327d..5db5119f4 100644
+--- a/builder/crates/sites/tests/site_owners.txt
++++ b/builder/crates/sites/tests/site_owners.txt
+@@ -439,3 +439,4 @@ coop.status.partFlag	core
+ coop.screens.charselFree	core
+ coop.screens.savePicture	core
+ coop.boss.jellyfishUnstick	core
++coop.scene.loadNoMap	core
+diff --git a/game/crates/game-core/src/engine.rs b/game/crates/game-core/src/engine.rs
+index 416202106..daa3231e5 100644
+--- a/game/crates/game-core/src/engine.rs
++++ b/game/crates/game-core/src/engine.rs
+@@ -161,6 +161,7 @@ pub fn callbacks() -> Vec<EngineCallback> {
+         EngineCallback { site: "coop.screens.charselFree", handler: Handler::C(host_sys::sites::coop_charsel_free()) },
+         EngineCallback { site: "coop.screens.savePicture", handler: Handler::C(host_sys::sites::coop_save_picture()) },
+         EngineCallback { site: "coop.boss.jellyfishUnstick", handler: Handler::C(host_sys::sites::coop_jellyfish_unstick()) },
++        EngineCallback { site: "coop.scene.loadNoMap", handler: Handler::C(host_sys::sites::coop_load_scene_no_map()) },
+         EngineCallback { site: "coop.padOffButtons", handler: Handler::C(host_sys::sites::coop_pad_off_buttons()) },
+         EngineCallback { site: "coop.padButtons", handler: Handler::C(host_sys::sites::coop_pad_buttons()) },
+         EngineCallback { site: "coop.padOffSticks", handler: Handler::C(host_sys::sites::coop_pad_off_sticks()) },
+diff --git a/game/crates/host-sys/src/ffi.rs b/game/crates/host-sys/src/ffi.rs
+index 8f4dba42a..d670dfed5 100644
+--- a/game/crates/host-sys/src/ffi.rs
++++ b/game/crates/host-sys/src/ffi.rs
+@@ -189,6 +189,9 @@ unsafe extern "C" {
+     /// host/coop_bridge.c: `coop.boss.jellyfishUnstick`, 1 (past the unstick, to its return) when the actor a jellyfish's
+     /// Unstick reaches has no ModelBind.
+     pub fn hos_coop_site_jellyfish_unstick(c: *mut Ctx) -> c_int;
++    /// host/coop_bridge.c: `coop.scene.loadNoMap`, 1 (to the step's own exit) when the game's RequestLoadCurrentScene
++    /// runs with no map (Banc+0x38 0).
++    pub fn hos_coop_site_load_scene_no_map(c: *mut Ctx) -> c_int;
+     /// host/coop_bridge.c: `coop.padOffButtons`, the Player's pad read handed to the co-op module (pad site 22); 0.
+     pub fn hos_coop_site_pad_off_buttons(c: *mut Ctx) -> c_int;
+     /// host/coop_bridge.c: `coop.padButtons`, the Player's pad read handed to the co-op module (pad site 20); 0.
+diff --git a/game/crates/host-sys/src/sites.rs b/game/crates/host-sys/src/sites.rs
+index b90b5dcbd..b862ba17b 100644
+--- a/game/crates/host-sys/src/sites.rs
++++ b/game/crates/host-sys/src/sites.rs
+@@ -85,6 +85,8 @@ site_fns! {
+     coop_save_picture => hos_coop_site_save_picture;
+     /// `coop.boss.jellyfishUnstick`: an Unstick that reaches an actor with no ModelBind is not run on it (host/coop_bridge.c).
+     coop_jellyfish_unstick => hos_coop_site_jellyfish_unstick;
++    /// `coop.scene.loadNoMap`: the game's "load the current scene" step with no map takes its own exit (host/coop_bridge.c).
++    coop_load_scene_no_map => hos_coop_site_load_scene_no_map;
+     /// `coop.padOffButtons`: the Player's pad read, to the co-op module (host/coop_bridge.c).
+     coop_pad_off_buttons => hos_coop_site_pad_off_buttons;
+     /// `coop.padButtons`: the Player's pad read, to the co-op module (host/coop_bridge.c).
+diff --git a/game/sites/sites.toml b/game/sites/sites.toml
+index 13f012a33..55f839035 100644
+--- a/game/sites/sites.toml
++++ b/game/sites/sites.toml
+@@ -5665,3 +5665,25 @@ offset = 0x38
+ to = 0xe0
+ at = "jump"
+ builds.e0f3ccfa = { fn = "f_82657340" }
++
++# Co-op: the game's "load the current scene" step with no map takes its own exit (oot-remake-multiplayer's v3 patch 0090,
++# rows 860 890: a read of guest 0x150 in ModuleSystemWorker2). SeqExecuteBancBasedResourceMgrRequestLoadCurrentScene
++# (vtable main+0x4bc4b70 slot 29, the thunk f_8114b3a0) runs f_8114b3b0: x19 = the Banc module (cbz x19 at +0x2c to the
++# exit +0x480), then ldr x8, [x19, #0x38] (+0x30) and ldr x0, [x8, #0x150] (+0x44) with no check. Banc+0x38, the current
++# map, is cleared by DeleteMap (main+0x955510); the step run after it and before a new map read guest 0x150. The site is
++# before +0x30; host/coop_bridge.c answers 1 when [x19+0x38] is 0: a jump to +0x480, the exit the game's cbz takes.
++
++[[site]]
++name = "coop.scene.loadNoMap"
++engine = "hos_coop_site_load_scene_no_map"
++doc = "The game's RequestLoadCurrentScene (x19 the Banc module) is about to read its map [x19+0x38]; with none it takes the step's own exit"
++shape = "data"
++thread = "worker"
++args = ["x19:ptr:banc"]
++signature = "b40022b3 f9401e68 f001da95 aa0003f4"   # (cbz x19, +0x480; ldr x8, [x19, #0x38]; adrp x21; mov x20, x0)
++signature_offset = 0x2c
++guards = [{ offset = 0x0, signature = "d503237f" }, { offset = 0x44, signature = "f940a900" }, { offset = 0x480, signature = "a9454ff4" }]   # (pacibsp / ldr x0, [x8, #0x150]: the unchecked read / ldp x20, x19, [sp, #0x50]: the exit)
++offset = 0x30
++to = 0x480
++at = "jump"
++builds.e0f3ccfa = { fn = "f_8114b3b0" }
+diff --git a/host/coop_bridge.c b/host/coop_bridge.c
+index 624530fe0..dce555f52 100644
+--- a/host/coop_bridge.c
++++ b/host/coop_bridge.c
+@@ -194,6 +194,7 @@ static int bridge_setting_set(const char *key, int value, HosCoopSetting *out) {
+ int hos_coop_textures(uint64_t size_min, uint64_t size_max, HosCoopTexture *out, int max, uint64_t *generation);
+ int hos_coop_texture_override(uint64_t address, uint64_t serial, const void *bytes, uint64_t n);
+ int hos_coop_texture_paint(const void *from, const void *to, uint64_t n);   /* (patch-v4 0048) */
++int hos_coop_scene_guard_hits(void);   /* (patch-v4 0051: below, the load scene guard's count) */
+ /* (patch-v4 0029, design-longshot4-p4 2.3) pads, local co-op: host/pad_sdl.c (0015) and host/nn_hid.c (0016), the
+    module's hookshot/src/hos_coop_pads.h types */
+ void hos_coop_input_select(int pad, int keyboard);
+@@ -251,6 +252,9 @@ static const struct { const char *name; void *fn; } host_syms[] = {
+     /* (patch-v4 0048) host/coop_texture.c's paintings (hos_coop_texture.h): a pack texture drawn in a player's colour
+        from the moment the game makes it (fix-donor-tunic-flash-0142) */
+     {"hos_coop_texture_paint", (void *)hos_coop_texture_paint},
++    /* (patch-v4 0051) how often coop.scene.loadNoMap skipped the game's "load the current scene" step with no map: the
++       module logs the scene flow's state the first time (hookshot/src/coop_scene_flow.h) */
++    {"hos_coop_scene_guard_hits", (void *)hos_coop_scene_guard_hits},
+ };
+ /* (patch-v4 0024, design-longshot4-p4 2.5) The renderer (longshot_vk, a library of its own) reads a texture's storage
+    through host/coop_texture.c's overlay, found by name in the executable (gpu/vk/vk_texture.cpp coop_texture::fns). On
+@@ -1424,3 +1428,25 @@ int hos_coop_site_jellyfish_unstick(Ctx *c) {
+                 " callback returns (patches-v4 0050; rows 257/258)", (unsigned long long)actor);
+     return 1;
+ }
++
++/* coop.scene.loadNoMap (v3 patch 0090, oot-remake-multiplayer's rows 860 890: a read of guest 0x150 in ModuleSystemWorker2).
++   SeqExecuteBancBasedResourceMgrRequestLoadCurrentScene (vtable main+0x4bc4b70 slot 29, the thunk f_8114b3a0) runs
++   f_8114b3b0: x19 = the Banc module, its own cbz (+0x2c) to the exit +0x480 when there is none, then [x19+0x38] (the
++   current map's resource) and [[x19+0x38]+0x150] with no check. main+0x955510 clears Banc+0x38 (DeleteMap); a step run
++   after it and before a new map read guest 0x150. The site is before +0x30 (ldr x8, [x19, #0x38]); 1 jumps to +0x480,
++   the exit the game's own cbz takes: nothing is requested for a map that is not there. With a map it runs as shipped.
++   Each skip is counted for the module (host_sym hos_coop_scene_guard_hits) and logged, at most 8 a run. */
++static volatile long scene_guard_hits;
++
++int hos_coop_scene_guard_hits(void) {
++    return (int)__atomic_load_n(&scene_guard_hits, __ATOMIC_RELAXED);
++}
++
++int hos_coop_site_load_scene_no_map(Ctx *c) {
++    const uint64_t banc = c->x[19];
++    if (banc < 0x100000ull || COOP_U64(banc + 0x38)) return 0;
++    if (__atomic_fetch_add(&scene_guard_hits, 1, __ATOMIC_RELAXED) < 8)
++        hos_log("coop: scene flow: the game's RequestLoadCurrentScene ran with no map (Banc %#llx +0x38 is 0: deleted, no"
++                " new one yet): skipped, the step's own exit taken (patches-v4 0051, v3 0090)", (unsigned long long)banc);
++    return 1;
++}
+diff --git a/host/game_host.h b/host/game_host.h
+index 21455ef0c..4d39e3ae7 100644
+--- a/host/game_host.h
++++ b/host/game_host.h
+@@ -234,6 +234,7 @@ int hos_coop_site_status_part_flag(Ctx *c);
+ int hos_coop_site_charsel_free(Ctx *c);       /* (coop.screens.charselFree: Character Select's closed screens let go) */
+ int hos_coop_site_save_picture(Ctx *c);       /* (coop.screens.savePicture: 1 when a save slot's picture has no decode heap) */
+ int hos_coop_site_jellyfish_unstick(Ctx *c);  /* (coop.boss.jellyfishUnstick: 1 when the unstuck actor has no ModelBind) */
++int hos_coop_site_load_scene_no_map(Ctx *c);  /* (coop.scene.loadNoMap: 1 when RequestLoadCurrentScene runs with no map) */
+ int hos_coop_site_pad_buttons(Ctx *c);       /* (coop.pad*: the Player's pad read to the module, ids 20-23; 0) */
+ int hos_coop_site_pad_sticks(Ctx *c);
+ int hos_coop_site_pad_off_buttons(Ctx *c);

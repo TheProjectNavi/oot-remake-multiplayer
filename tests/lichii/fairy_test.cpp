@@ -961,7 +961,7 @@ BudgetRun RunBudget(WingGuest& g, std::uint64_t link, std::uint64_t navi, std::u
             m.player_number = static_cast<std::uint8_t>(n);
             m.skeleton = CoopPose::SkeletonId(kLink, "Player_Child");
             m.bones.resize(1);
-            m.bones[0].rotation = std::array<std::int16_t, 4>{0, 0, 0, 32767};
+            m.bones[0].rotation = std::uint32_t{0xDFF7FDFFu};  // identity
             CoopPose::Receive(m, now);
         }
         CoopPose::OnCalcFrame(g, kMain, {}, now);

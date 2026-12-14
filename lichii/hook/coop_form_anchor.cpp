@@ -225,6 +225,12 @@ void Anchor::Begin(CoopPuppet::Guest& guest, std::uint64_t main, std::uint64_t l
     const std::optional<std::uint32_t> live_lock = std::exchange(live_lock_, std::nullopt);  // (this Begin's only)
     const bool zl = std::exchange(zl_set_, false);           // (design-forms-known-issues-0141: this Begin's only)
     target_at_ = std::exchange(target_set_, std::nullopt);
+    const std::vector<NearPlayer> near_players = std::exchange(near_set_, {});  // (fix-form-target-player-0142)
+    // design-form-lockon-enemies-0143 phase 1 (this Begin's only)
+    const bool lead_pass = std::exchange(lead_pass_set_, false), lead_by_ms = std::exchange(lead_by_ms_set_, false);
+    const std::optional<GameLock> game_lock = std::exchange(game_lock_set_, std::nullopt);
+    nearest_due_ = false;
+    near_.reset();
     const bool placed_last = std::exchange(placed_, false);
     malloc_tried_ = state_done_ = false;
     if (main != main_) {
@@ -236,6 +242,7 @@ void Anchor::Begin(CoopPuppet::Guest& guest, std::uint64_t main, std::uint64_t l
     if (main == 0 || link != link_) {
         // No game, or another Link (or none): nothing of ours is on him, never a call on his old bodies.
         hidden_ = false;
+        reshown_ = 0;
         body_.Reset();
         gear_.clear();
         Drop();
@@ -292,11 +299,29 @@ void Anchor::Begin(CoopPuppet::Guest& guest, std::uint64_t main, std::uint64_t l
             hold_ = {};
             hold_.on = true;
             hold_.from = formed_;
+            if (++hold_serial_ == 0) ++hold_serial_;  // (design-form-lockon-enemies-0143: 0 is 'no hold')
+            hold_.id = hold_serial_;
         } else if (!zl && hold_.on) {
             HoldEnd("zl up");
         }
         if (hold_.on) {
             ++hold_.frames;
+            // design-form-lockon-enemies-0143 phase 1: the line's fields. The list as the game left it last frame:
+            // at the hold's first frame that is the press (Link still inside the body), at the pass, and the last.
+            const std::optional<LockList> list = LockListOf(guest, link_);
+            if (hold_.frames == 1) hold_.at_press = list;
+            if (lead_pass && !hold_.lead) {
+                hold_.lead = true;
+                hold_.lead_by_ms = lead_by_ms;
+                hold_.lead_frames = hold_.out_frames;
+                hold_.at_pass = list;
+                nearest_due_ = true;
+            } else if (hold_.lead && hold_.frames % kNearestEvery == 0) {
+                nearest_due_ = true;
+            }
+            hold_.at_end = list;
+            if (game_lock) hold_.game = game_lock;
+            if (std::uint32_t id = 0; guest.Read(link_ + addr::kActorId, &id, sizeof id)) hold_.link_id = id;
         }
         // The slope under the form: its height change per metre over its last 0.5 m walked (log only).
         if (!slope_from_) {
@@ -326,8 +351,18 @@ void Anchor::Begin(CoopPuppet::Guest& guest, std::uint64_t main, std::uint64_t l
                 }
             }
         }
+        // fix-form-target-player-0142: ZL held with no live lock: the nearest player up close ahead of the form.
+        if (hold_.on && !lock_) {
+            near_ = NearPlayerAhead(form_at_, form_rows_, reach_.r, near_players);
+            if (near_ && (!hold_.near || near_->flat_m < hold_.near->flat_m)) hold_.near = near_;
+        }
         place_at_ = PlaceNow(aim);
         out_ = hold_.on;
+        if (hold_.on) {
+            // (design-form-lockon-enemies-0143: OutFrames, the frames Link is set past kLeadM, out of the body)
+            const float ox = place_at_[0] - form_at_[0], oz = place_at_[2] - form_at_[2];
+            if (std::sqrt(ox * ox + oz * oz) > addr::kLeadM + 0.01f) ++hold_.out_frames;
+        }
         last_form_at_ = form_at_;
         if (hold_.on) {
             hold_.dy = place_at_[1] - form_at_[1];
@@ -523,9 +558,30 @@ std::optional<CoopPuppet::Call> Anchor::FreeCall(CoopPuppet::Guest& guest, std::
     return c;
 }
 
+std::optional<NearPick> NearPlayerAhead(const std::array<float, 3>& at, const std::optional<std::array<float, 9>>& rows,
+                                        float r, const std::vector<NearPlayer>& players) {
+    if (!rows || !std::isfinite(r) || r <= 0) return std::nullopt;
+    const float fx = (*rows)[2], fz = (*rows)[8];
+    const float l = std::sqrt(fx * fx + fz * fz);
+    if (!std::isfinite(l) || l < 1e-3f) return std::nullopt;
+    std::optional<NearPick> best;
+    for (const NearPlayer& p : players) {
+        const float dx = p.at[0] - at[0], dz = p.at[2] - at[2];
+        if (!std::isfinite(dx) || !std::isfinite(dz) || !std::isfinite(p.at[1])) continue;
+        const float ahead = (dx * fx + dz * fz) / l;
+        const float flat = std::sqrt(dx * dx + dz * dz);
+        // (ahead of the form, but short of where Link stands r out; within reach)
+        if (!(ahead > 0.0f) || !(ahead < r) || !(flat <= kNearReachFactor * r)) continue;
+        if (!best || flat < best->flat_m) best = NearPick{p.number, p.at, ahead, flat};
+    }
+    return best;
+}
+
 std::array<float, 3> Anchor::PlaceNow(std::optional<float> aim) const {
     if (hold_.on) {
-        return LockPlace(form_at_, form_rows_, reach_.r, lock_ ? target_at_ : std::nullopt);
+        // fix-form-target-player-0142: no live lock yet: the nearest player up close ahead (NearPlayerAhead), if any.
+        return LockPlace(form_at_, form_rows_, reach_.r,
+                         lock_ ? target_at_ : near_ ? std::optional<std::array<float, 3>>(near_->at) : std::nullopt);
     }
     return aim && std::isfinite(*aim) ? AimPlace(form_at_, *aim) : LeadPlace(form_at_, form_rows_);
 }
@@ -540,8 +596,116 @@ std::string Anchor::HoldLine(const std::string& head) const {
     std::snprintf(tail, sizeof tail, ", Link %.2f m out (kind %.2f m, capped %s), dy %.2f m, read off %s, slope %s: ",
                   static_cast<double>(reach_.r), static_cast<double>(reach_.kind_m), reach_.capped ? "yes" : "no",
                   static_cast<double>(hold_.dy), read, slope);
+    // fix-form-target-player-0142: whether a player up close ahead was offered (Link half-way to them) this hold.
+    std::string near = "; no player ahead within R";
+    if (hold_.near) {
+        char text[96];
+        std::snprintf(text, sizeof text, "; player P%u %.2f m ahead (%.2f m away): Link half-way to them",
+                      static_cast<unsigned>(hold_.near->number), static_cast<double>(hold_.near->ahead_m),
+                      static_cast<double>(hold_.near->flat_m));
+        near = text;
+    }
+    // design-form-lockon-enemies-0143 phase 1: when the game got our ZL, Link's list then, what the game did, and
+    // the nearest enemy (section 6, 'Reading the line').
+    const auto list = [](const std::optional<LockList>& l) {
+        return l ? std::to_string(l->lock) + "/" + std::to_string(l->valid) : std::string("-");
+    };
+    std::string lead = "; lead not passed";
+    if (hold_.lead) {
+        lead = "; lead " + std::to_string(hold_.lead_frames) + " frames (" + (hold_.lead_by_ms ? "150 ms" : "frames") + ")";
+    }
+    lead += ", list at press " + list(hold_.at_press) + ", at pass " + list(hold_.at_pass) + ", at end " +
+            list(hold_.at_end) + "; " + GameLockText(hold_.game, hold_.link_id);
+    const auto nearest = [](const std::optional<NearestPick>& p) {
+        if (!p) return std::string("none within 8 m");
+        char text[48];
+        std::snprintf(text, sizeof text, " %.2f m, %.2f m ahead", static_cast<double>(p->flat_m),
+                      static_cast<double>(p->ahead_m));
+        return p->name + text;
+    };
+    lead += hold_.nearest_read ? "; nearest " + nearest(hold_.nearest_pass) + ", at end " + nearest(hold_.nearest_end)
+                               : std::string("; nearest n/a");
     return "anchor lock: zl f" + std::to_string(hold_.from) + ": " + head + tail +
-           HoldVerdict(reach_.capped, hold_.dy, hold_.read_off, slope_);
+           HoldVerdict(reach_.capped, hold_.dy, hold_.read_off, slope_) + near + lead;
+}
+
+void Anchor::SetNearest(std::optional<NearestPick> pick) {
+    if (!hold_.on) return;
+    if (!hold_.nearest_read) {
+        hold_.nearest_read = true;
+        hold_.nearest_pass = pick;
+    }
+    hold_.nearest_end = std::move(pick);
+}
+
+std::optional<LockList> LockListOf(CoopPuppet::Guest& guest, std::uint64_t link) {
+    std::uint64_t parts = 0, recv = 0, nodes = 0;
+    LockList l;
+    if (link == 0 || !guest.Read(link + kActorComponents, &parts, sizeof parts) || parts == 0 ||
+        !guest.Read(parts + attn::kReceiver, &recv, sizeof recv) || recv == 0 ||
+        !guest.Read(recv + attn::kLockCount, &l.lock, sizeof l.lock)) {
+        return std::nullopt;
+    }
+    guest.Read(recv + attn::kLockList, &nodes, sizeof nodes);
+    for (std::uint32_t i = 0; i < std::min(l.lock, attn::kMaxValid); ++i) {
+        std::uint64_t node = 0, rec = 0;
+        std::uint16_t f = 0;
+        if (nodes != 0 && guest.Read(nodes + 8 * i, &node, sizeof node) && node != 0 &&
+            guest.Read(node, &rec, sizeof rec) && rec != 0 && guest.Read(rec + attn::kRecordFlags, &f, sizeof f) &&
+            (f & 1) != 0) {
+            ++l.valid;
+        }
+    }
+    return l;
+}
+
+std::string GameLockText(const std::optional<GameLock>& g, std::optional<std::uint32_t> link_id) {
+    if (!g) return "game lock: unread";
+    std::string out = "game lock: cursor ";
+    if (!g->cursor) {
+        out += "unread";
+    } else if (link_id && *g->cursor == *link_id) {
+        out += "own";
+    } else {
+        out += Hex(*g->cursor);
+    }
+    out += " navi ";
+    if (g->navi == addr::kNoLock) {
+        out += "none";
+    } else {
+        out += Hex(g->navi) + (g->navi_player != 0 ? " (P" + std::to_string(g->navi_player) + " body)" : " (actor)");
+    }
+    return out + " LockingOn " + (g->locking_on ? std::to_string(*g->locking_on) : std::string("unread"));
+}
+
+std::optional<NearestPick> NearestEnemy(const std::array<float, 3>& at, const std::optional<std::array<float, 9>>& rows,
+                                        const std::vector<EnemyNear>& enemies) {
+    float fx = 0, fz = 0;
+    if (rows) {
+        const float l = std::sqrt((*rows)[2] * (*rows)[2] + (*rows)[8] * (*rows)[8]);
+        if (std::isfinite(l) && l > 1e-4f) {
+            fx = (*rows)[2] / l;
+            fz = (*rows)[8] / l;
+        }
+    }
+    std::optional<NearestPick> best;
+    for (const EnemyNear& e : enemies) {
+        if (e.name.rfind("Enemy_", 0) != 0) continue;
+        const float dx = e.at[0] - at[0], dz = e.at[2] - at[2];
+        const float flat = std::sqrt(dx * dx + dz * dz);
+        if (!std::isfinite(flat) || flat > kNearestM) continue;
+        if (!best || flat < best->flat_m) best = NearestPick{e.name, flat, dx * fx + dz * fz};
+    }
+    return best;
+}
+
+std::string SensorsLine(const std::vector<std::optional<std::uint32_t>>& layers) {
+    std::string out = "anchor sensors: " + std::to_string(layers.size());
+    for (std::size_t i = 0; i < layers.size(); ++i) {
+        out += (i == 0 ? ": " : ", ") + (layers[i] ? std::to_string(*layers[i]) : std::string("?")) + " nohit " +
+               (SensorNoHit(layers[i]) ? "1" : "0");
+    }
+    return out;
 }
 
 void Anchor::HoldEnd(const char* why) {
@@ -569,6 +733,11 @@ void Anchor::Hide(CoopPuppet::Guest& guest) {
         return;
     }
     body_.Hidden(before);
+    if (hidden_ && (before & ef::BodyHide::kBits) != 0 && ++reshown_ <= 4) {
+        // (fix-hv-link-never-shown-0143 L3: the game drew Link's model again on its own: an arrival, a warp, an event)
+        say_("anchor: Link's model bits were on again while hidden (" + Hex(before & ef::BodyHide::kBits) + ", " +
+             std::to_string(reshown_) + " this spell): hidden again this frame");
+    }
     EntityNoHitReadBack(guest);  // (design-fix-492 F1: last frame's flags, before this frame's calls)
     const auto entities = Entities(guest, link_);
     if (entities.empty()) {
@@ -588,6 +757,7 @@ void Anchor::Hide(CoopPuppet::Guest& guest) {
         Failed(kFailSensors, "his sensor bodies or no-hit map (no sensor made no-hit)");
     }
     std::string layer_text;
+    std::vector<std::optional<std::uint32_t>> layers;  // (design-form-lockon-enemies-0143: SensorsLine)
     std::size_t kept = 0, held = 0;
     for (const Slot& slot : slots) {
         if (slot.entity) {
@@ -597,6 +767,7 @@ void Anchor::Hide(CoopPuppet::Guest& guest) {
         std::optional<std::uint32_t> layer;
         if (const auto l = SensorLayers(guest, {slot.body}); l && l->size() == 1) layer = l->front();
         layer_text += " " + (layer ? std::to_string(*layer) : std::string("?"));
+        layers.push_back(layer);
         if (!SensorNoHit(layer)) {
             ++kept;
             continue;
@@ -616,6 +787,7 @@ void Anchor::Hide(CoopPuppet::Guest& guest) {
         say_("anchor: Link's sensor layers:" + layer_text + " (no-hit on " + std::to_string(held) +
              " on Player or unread, " + std::to_string(kept) +
              " kept hitting: the attention receiver's, owner8 P3; its `all` field on the attn gate lines)");
+        say_(SensorsLine(layers));  // (design-form-lockon-enemies-0143 phase 1, not proven 4)
     }
     // design-fix-492 F1: his entity bodies no-hit too (their no-hit calls before the layer-mask calls below; the
     // Character-bit step and F4 stay: they cost nothing and cover the frames before the flag lands).
@@ -809,7 +981,8 @@ void Anchor::Show(CoopPuppet::Guest& guest) {
     say_("anchor: off (" + std::to_string(back.size()) + " of " + std::to_string(kept) + " masks given back, move state " +
          (state_.Ours() ? "back to the ground next" : "not ours, left") + ", our no-hit bit off " +
          std::to_string(cleared) + " of " + std::to_string(ours) + " sensors, " + std::to_string(shown) +
-         " gear pieces shown)");
+         " gear pieces shown, model bits set again by the game on " + std::to_string(std::exchange(reshown_, 0)) +
+         " frames)");
 }
 
 // design-fix-492 F1: Link's entity bodies no-hit while hidden. A body that is a key of his no-hit map goes through the
@@ -840,6 +1013,13 @@ void Anchor::EntityNoHit(CoopPuppet::Guest& guest, const std::vector<std::uint64
                                      [&](const Slot& s) { return s.entity && s.body == body; });
         if (key || entity_no_hit_.Ours(body) ||
             std::find(entity_direct_.begin(), entity_direct_.end(), body) != entity_direct_.end()) {
+            continue;
+        }
+        // review-fix-hv-link-never-shown-0143: a body whose no-hit flag is already on (the game's, or the other anchor's:
+        // a Villain's spirit keeps Link hidden through a whole possession) is never ours, as a gear piece the game hid
+        // (HideGear): else this anchor's leave (EntityHitAgain) cleared it under the spirit, which never asks again.
+        if (std::uint64_t flags = 0;
+            guest.Read(body + addr::kBodyFlags, &flags, sizeof flags) && (flags & addr::kBodyNoHitBit) != 0) {
             continue;
         }
         entity_direct_.push_back(body);

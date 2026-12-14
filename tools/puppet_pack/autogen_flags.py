@@ -2,7 +2,12 @@
 
 Run by a developer against their own romfs dump; nothing from the game is in this tool:
 
-    python -m puppet_pack.autogen_flags --romfs <romfs> [--all]
+    python -m puppet_pack.autogen_flags --romfs <romfs> --saves <progress.sav>... [--all]
+
+Every scene of Banc is read (the dungeons' and, since flag-census phase 2, the overworld's). A name is
+only right if the game saves it: with --saves, a scene with any hash missing from the Bool table of any
+save given is left out whole and named in the output (a "// left out" line), so a wrong guess of the
+naming in one scene cannot reach the table.
 
 A room's logic graph can keep a saved bool that has no name in GameDataList: the node
 `OperateGameDataAllocAutogenGameData` (inputs IsWrite and, for some, Bool) makes one for its
@@ -21,13 +26,17 @@ immediate. Read from the files and checked against a game three ways (fire-templ
     (Event/EventFlow/FireTemple_Gimmick, FireTemple_LargePillarFallCamera,
     EventWaitUntilGameDataTrueWithTimeOut "AutogenGameDataLogicNode.15744991116824525035-1232849570");
   - every name this tool makes for the 13 dungeons, nested modules too, is in the Bool table of
-    every save on the developer's PC (1196 saves), and no other spelling tried was.
+    every save on the developer's PC (1196 saves), and no other spelling tried was; the overworld's
+    92 (Gerudo Fortress's 12 switch shutters, 80 gossip stones' fairies) are in every save of
+    coord test-saves (flag-census phase 2, 2026-12-13).
 
 Each bool is printed with what writes it (the node feeding IsWrite) and a kind:
   room    a room's gimmick state, written true once: a pillar or floor hammered down
           (ActorLogicHammerDrop.Buried), a hammer block stack's piece or the whole stack gone
           (Gimmick_Hammer_Destruction_*), an event asker's EventBool (a trap chest sprung, the
-          Deku torch plate, a silver rupee group's reveal), a step switch's first press
+          Deku torch plate, a silver rupee group's reveal), a step switch's first press, a Gerudo
+          Fortress switch shutter opened (GerudoFortress_SwitchShutterSet: IsWrite from its OR,
+          Bool held at 1)
   player  one player's own: the refill respawns (a pot, grass or a gossip stone's fairy that
           comes back when THAT player is out of bombs, arrows or sticks: Bool and IsWrite from an
           OperateANDPulse on the actor's Dead), and a record that the player walked into an area
@@ -47,10 +56,13 @@ from . import byml, zs  # noqa: E402
 from .eye_switches import _int, read_graph  # noqa: E402
 
 NODE = "OperateGameDataAllocAutogenGameData"
-# The scenes whose flags coop_dungeon.cpp shares (its kDungeonScenes).
+# The dungeon scenes (coop_dungeon.cpp's kDungeonScenes); the tool reads every scene, these are only named.
 DUNGEONS = ("BottomOfTheWell", "DodongoCavern", "FireTemple", "ForestTemple", "GanonCastle",
             "GerudoTrainingGround", "IceCavern", "InsideGanonCastle", "InsideJabuJabuBelly",
             "InsideTheDekuTree", "ShadowTemple", "SpiritTemple", "WaterTemple")
+SAVE_MAGIC = 0x01020304
+SAVE_TABLE = 0x20
+SAVE_END = 0x20  # the type opener after the last type
 PREFIX = "AutogenGameDataLogicNode."
 
 
@@ -142,7 +154,40 @@ def kind_of(nodes, node, graph_name=""):
     return "room", write
 
 
-def autogen_flags(romfs, dicts=None, scenes=DUNGEONS):
+def save_bools(data):
+    """The Bool hashes of a saved game's flag table (progress.sav: openers (0, type) 0..0x1f, then the end)."""
+    if len(data) < SAVE_TABLE or struct.unpack_from("<I", data, 0)[0] != SAVE_MAGIC:
+        raise ValueError("not a saved game (magic)")
+    pool = struct.unpack_from("<I", data, 8)[0]
+    out, kind, at = set(), None, SAVE_TABLE
+    while at + 8 <= min(pool, len(data)):
+        first, second = struct.unpack_from("<II", data, at)
+        if first == 0:
+            if second == SAVE_END:
+                return out
+            kind = second
+        elif kind == 0:
+            out.add(first)
+        at += 8
+    raise ValueError("no end record before the pool")
+
+
+def checked(rows, bool_sets):
+    """(rows kept, {scene: (missing, total)} left out): a scene stays only when every hash of it is in every set."""
+    by_scene = {}
+    for r in rows:
+        by_scene.setdefault(r[1], []).append(r)
+    kept, left = [], {}
+    for scene, rs in by_scene.items():
+        missing = sum(1 for r in rs if not all(r[0] in s for s in bool_sets))
+        if missing:
+            left[scene] = (missing, len(rs))
+        else:
+            kept += rs
+    return sorted(kept, key=lambda r: (r[1], r[0])), left
+
+
+def autogen_flags(romfs, dicts=None, scenes=None):
     """[(hash, scene, graph, writer, kind, name)] sorted by scene and hash, one per bool."""
     if dicts is None:
         dicts = zs.Dicts.from_romfs(romfs)
@@ -152,7 +197,8 @@ def autogen_flags(romfs, dicts=None, scenes=DUNGEONS):
         path = os.path.join(romfs, "Logic", os.path.basename(str(logic)) + "b")
         if path not in graphs:
             if os.path.exists(path):
-                data = open(path, "rb").read()
+                with open(path, "rb") as f:
+                    data = f.read()
                 graphs[path] = (read_graph(data)[0], int_immediates(data))
             else:
                 graphs[path] = None
@@ -190,9 +236,18 @@ def autogen_flags(romfs, dicts=None, scenes=DUNGEONS):
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     p.add_argument("--romfs", required=True)
+    p.add_argument("--saves", nargs="+", required=True,
+                   help="progress.sav files: a scene with a hash missing from any of their Bool tables is left out")
     p.add_argument("--all", action="store_true", help="also the player-own ones (as comments)")
     a = p.parse_args(argv)
-    for h, scene, graph_name, why, kind, name in autogen_flags(a.romfs):
+    bool_sets = []
+    for path in a.saves:
+        with open(path, "rb") as f:
+            bool_sets.append(save_bools(f.read()))
+    rows, left = checked(autogen_flags(a.romfs), bool_sets)
+    for scene, (missing, total) in sorted(left.items()):
+        print(f"    // left out: {scene}: {missing} of {total} names not in every save's Bool table")
+    for h, scene, graph_name, why, kind, name in rows:
         if kind != "room" and not a.all:
             continue
         lead = "    " if kind == "room" else "    // not shared: "

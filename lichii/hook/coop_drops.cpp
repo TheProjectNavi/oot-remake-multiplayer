@@ -137,6 +137,7 @@ void Sync::Reset() {
     tell_at_ = 0;
     outbox_.clear();
     held_.clear();
+    picked_.clear();
     placed_.clear();
     placed_taken_.clear();
     placed_deleting_.clear();
@@ -278,6 +279,7 @@ void Sync::Sort(Drop& x, std::uint64_t now_us, std::vector<Remove>& removes) {
 void Sync::Bind(Drop& d, std::uint64_t address) {
     d.address = address;
     d.missed = 0;
+    d.seen_us = last_now_;  // (bound in the walk that saw it: Tick's now)
     bound_[address] = d.id;
 }
 
@@ -387,6 +389,7 @@ void Sync::TickPlaced(const std::vector<Seen>& seen, const std::optional<Vec3>& 
             p.position = s.position;
         }
         p.missed = 0;
+        p.seen_us = now_us;
     }
     std::erase_if(placed_deleting_, [&](const auto& e) { return addresses.count(e.first) == 0; });
     for (auto it = placed_.begin(); it != placed_.end();) {
@@ -401,7 +404,7 @@ void Sync::TickPlaced(const std::vector<Seen>& seen, const std::optional<Vec3>& 
             placed_taken_.insert(it->first);
             held_.push_back({proto::DropTake{0, {proto::ObjectKind::placed, 0, it->first},
                                              proto::DropTakeReason::picked_up},
-                             now_us});
+                             now_us, Picked{p.name, p.seen_us}});
             Note("placed " + Hex(it->first) + " " + p.name + " picked up here");
         }
         it = placed_.erase(it);
@@ -545,6 +548,7 @@ void Sync::Tick(const std::string& scene, std::uint8_t self, std::uint64_t now_u
                 d.position = it->second->position;
             }
             d.missed = 0;
+            d.seen_us = now_us;
         } else if (++d.missed >= kGoneWalks) {
             left.push_back(id);
         }
@@ -563,7 +567,8 @@ void Sync::Tick(const std::string& scene, std::uint8_t self, std::uint64_t now_u
             const auto reason =
                 away < kTakeM ? proto::DropTakeReason::picked_up : proto::DropTakeReason::gone;
             d.state = State::taken;
-            held_.push_back({proto::DropTake{0, id, reason}, now_us});
+            held_.push_back({proto::DropTake{0, id, reason}, now_us,
+                             reason == proto::DropTakeReason::picked_up ? Picked{d.name, d.seen_us} : Picked{}});
             Note(Tag(id) + " " + d.name +
                  (reason == proto::DropTakeReason::picked_up ? " picked up here" : " blinked out here"));
         } else {
@@ -603,6 +608,9 @@ void Sync::Tick(const std::string& scene, std::uint8_t self, std::uint64_t now_u
             return false;
         }
         Queue(h.take);
+        if (!h.picked.name.empty() && picked_.size() < kMaxDrops) {
+            picked_.push_back(h.picked);
+        }
         return true;
     });
     std::erase_if(old_, [&](std::uint64_t a) { return on_list.count(a) == 0; });
@@ -1020,6 +1028,7 @@ public:
         if (session == nullptr || !scene || scene->empty() || now_us == 0 || !Ready(system)) {
             if (active_) {
                 sync_.Reset();
+                picked_.clear();
                 CoopSpawn::TheDirector().SetDrops(0, {});
                 TheRemover().Want(0, {});
                 active_ = false;
@@ -1074,6 +1083,9 @@ public:
             sync_.Actors(std::move(actors));
         }
         sync_.Tick(*scene, self, now_us, seen, player, owned, made, send, creates, removes);
+        for (auto& p : sync_.TakePicked()) {  // design-shared-pickups-0143 P2 (CoopDrops::TakePicked)
+            if (picked_.size() < Sync::kMaxDrops) picked_.push_back(std::move(p));
+        }
 
         std::vector<CoopSpawn::Copy> copies;
         for (const Create& c : creates) {
@@ -1140,6 +1152,8 @@ public:
         }
         sync_.Receive(m);
     }
+
+    std::vector<Sync::Picked> TakePicked() { return std::exchange(picked_, {}); }
 
 private:
     bool Ready(Core::System& system) {
@@ -1312,6 +1326,7 @@ private:
     }
 
     Sync sync_;
+    std::vector<Sync::Picked> picked_;  // TakePicked
     bool active_ = false;
     bool placed_ = false;
     bool first_ = true;
@@ -1349,6 +1364,10 @@ void Frame(Core::System& system, coop::host::Session* session,
     }();
     (void)registered;
     TheGlue().Frame(system, session, scene, server_now_us);
+}
+
+std::vector<Sync::Picked> TakePicked() {
+    return On() ? TheGlue().TakePicked() : std::vector<Sync::Picked>{};
 }
 
 void OnEvent(const coop::net::Event& event) {

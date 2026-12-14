@@ -1482,3 +1482,439 @@ TEST_CASE("form anchor: a Heroes vs Villains spirit's Link is hidden and in the 
     CHECK(frees == 0);
     CHECK(b.Hidden());
 }
+
+// fix-form-target-player-0142 (owner 12-12: a formed player's copy "teleports forward" on the others' screens).
+TEST_CASE("form target player: the sent place is the form's while it is live, Link's otherwise") {
+    const std::array<float, 3> link{9.25f, 1.0f, -2.0f};
+    const std::array<float, 3> form{7.0f, 1.0f, -2.0f};
+    CHECK(SentPlace(link, form) == form);
+    CHECK(SentPlace(link, std::nullopt) == link);  // (no form: our Link's own place)
+    CHECK(SentPlace(link, std::array<float, 3>{std::nanf(""), 1.0f, -2.0f}) == link);
+}
+
+// fix-form-target-player-0142 (owner 12-12: "targeting works but its very clunky"): a player up close ahead.
+TEST_CASE("form target player: NearPlayerAhead takes the nearest player ahead of the form, short of R") {
+    const std::array<float, 3> at{7.0f, 1.0f, -2.0f};
+    const auto rows = Facing(1.5707964f);  // (+x)
+    CHECK_FALSE(NearPlayerAhead(at, rows, 2.0f, {}));
+    CHECK_FALSE(NearPlayerAhead(at, std::nullopt, 2.0f, {{2, {8.0f, 1.0f, -2.0f}}}));  // (no rows: no ahead)
+    auto p = NearPlayerAhead(at, rows, 2.0f, {{2, {8.0f, 1.0f, -2.0f}}});
+    REQUIRE(p);
+    CHECK(p->number == 2);
+    CHECK(p->ahead_m == doctest::Approx(1.0f));
+    CHECK(p->flat_m == doctest::Approx(1.0f));
+    // Behind the form, at R or past it (in front of Link already), or out of reach to the side: none.
+    CHECK_FALSE(NearPlayerAhead(at, rows, 2.0f, {{2, {6.0f, 1.0f, -2.0f}}}));
+    CHECK_FALSE(NearPlayerAhead(at, rows, 2.0f, {{2, {9.5f, 1.0f, -2.0f}}}));
+    CHECK_FALSE(NearPlayerAhead(at, rows, 2.0f, {{2, {8.0f, 1.0f, 3.0f}}}));
+    CHECK_FALSE(NearPlayerAhead(at, rows, 2.0f, {{2, {std::nanf(""), 1.0f, -2.0f}}}));
+    // The nearest of two (flat distance), one to the side.
+    p = NearPlayerAhead(at, rows, 2.0f, {{2, {8.5f, 1.0f, -2.0f}}, {3, {7.5f, 1.0f, -1.0f}}});
+    REQUIRE(p);
+    CHECK(p->number == 3);
+    CHECK(p->ahead_m == doctest::Approx(0.5f));
+}
+
+TEST_CASE("form target player: a ZL hold with no lock stands Link half-way to a player up close, a live lock wins") {
+    Hold w;  // form at (7, 1, -2) facing +x, R 2.0
+    const std::vector<NearPlayer> near{{2, {8.4f, 1.0f, -2.0f}}};  // 1.4 m ahead: behind Link at R
+    w.a.SetNearPlayers(near);
+    w.Step(false);  // ZL up: kLeadM, the players change nothing
+    CHECK(w.X() == doctest::Approx(7.0f + addr::kLeadM));
+    CHECK_FALSE(w.a.NearNow());
+    w.a.SetNearPlayers(near);
+    w.Step(true);  // ZL held, no lock: half-way to the player (0.7 m), not R out (9.0)
+    REQUIRE(w.a.NearNow());
+    CHECK(w.X() == doctest::Approx(7.7f));
+    CHECK(w.Z() == doctest::Approx(-2.0f));
+    CHECK(w.a.PlaceAt()[0] == doctest::Approx(7.7f));
+    w.a.SetNearPlayers(near);
+    REQUIRE(w.a.PlaceAim(w.g, 0.0f));  // the press-frame set: the same place
+    CHECK(w.X() == doctest::Approx(7.7f));
+    w.a.SetNearPlayers(near);
+    w.Step(true, true);  // the lock goes live (target 4 m ahead): its line, R out
+    CHECK_FALSE(w.a.NearNow());
+    CHECK(w.X() == doctest::Approx(9.0f));
+    CHECK(w.Said("anchor lock: zl f2: target 0x77 after 2 frames") == 1);
+    CHECK(w.Said("; player P2 1.40 m ahead (1.40 m away): Link half-way to them") == 1);
+    w.Step(true);  // (players not given this Begin: none, R out along the facing)
+    CHECK(w.X() == doctest::Approx(9.0f));
+}
+
+TEST_CASE("form target player: the winner line says when no player was ahead within R") {
+    Hold w;
+    w.a.SetNearPlayers({{2, {12.0f, 1.0f, -2.0f}}});  // 5 m ahead: in front of Link at R already
+    w.Step(true);
+    CHECK(w.X() == doctest::Approx(9.0f));
+    w.Step(false);
+    CHECK(w.Said("no target in 1 frames (zl up)") == 1);
+    CHECK(w.Said("; no player ahead within R") == 1);
+}
+
+TEST_CASE("form target player: the lockable players' list goes stale") {
+    NearPlayers n;
+    CHECK(n.Get().empty());
+    n.Publish({{2, {1.0f, 2.0f, 3.0f}}});
+    REQUIRE(n.Get().size() == 1);
+    CHECK(n.Get()[0].number == 2);
+    n.Publish({});
+    CHECK(n.Get().empty());
+}
+
+
+// design-form-lockon-enemies-0143 phase 1: the ZL lead-in.
+namespace {
+struct Lead {
+    ZlLead z;
+    int out = 0;
+    std::uint32_t id = 0;
+    std::uint64_t ms = 1000;
+    ZlLead::Out Step(bool zl, bool through = false) {
+        ms += 16;
+        ZlLead::In in;
+        in.zl = zl;
+        in.through = through;
+        in.out_frames = out;
+        in.hold_id = id;
+        in.now_ms = ms;
+        return z.Step(in);
+    }
+};
+}  // namespace
+
+TEST_CASE("form lock-on 0143 P1: ZlLead, a press reaches the game once Link stood out kZlLeadFrames frames") {
+    Lead l;
+    auto o = l.Step(true);  // the press: the hold on, the game gets no ZL yet
+    CHECK(o.hold);
+    CHECK_FALSE(o.game_zl);
+    l.id = 1;
+    l.out = 0;
+    CHECK_FALSE(l.Step(true).game_zl);
+    l.out = 1;
+    CHECK_FALSE(l.Step(true).game_zl);
+    l.out = 2;
+    o = l.Step(true);
+    CHECK(o.hold);
+    CHECK(o.game_zl);
+    CHECK(l.z.Passed());
+    CHECK_FALSE(l.z.ByMs());
+    CHECK(l.z.LeadFrames() == 2);
+    l.out = 30;
+    CHECK(l.Step(true).game_zl);  // held: the game keeps ZL
+    o = l.Step(false);            // ZL up: off on the same read
+    CHECK_FALSE(o.hold);
+    CHECK_FALSE(o.game_zl);
+    CHECK_FALSE(l.z.Passed());
+}
+
+TEST_CASE("form lock-on 0143 P1: ZlLead, frames stuck for 150 ms pass it anyway (the press is never lost)") {
+    Lead l;
+    l.Step(true);
+    l.id = 1;
+    for (int i = 0; i < 9; ++i) CHECK_FALSE(l.Step(true).game_zl);  // up to 144 ms after the press
+    CHECK(l.Step(true).game_zl);                                     // 160 ms
+    CHECK(l.z.ByMs());
+}
+
+TEST_CASE("form lock-on 0143 P1: ZlLead, an older hold's frames never pass a new press") {
+    Lead l;
+    l.id = 7;  // the last hold still published (the frame has not seen ZL up yet)
+    l.out = 40;
+    CHECK_FALSE(l.Step(true).game_zl);
+    CHECK_FALSE(l.Step(true).game_zl);
+    l.id = 8;  // the new hold
+    l.out = 2;
+    CHECK(l.Step(true).game_zl);
+}
+
+TEST_CASE("form lock-on 0143 P1: ZlLead, a tap gives one late kZlLeadFrames press, the hold covers it") {
+    Lead l;
+    CHECK(l.Step(true).hold);
+    auto o = l.Step(false);  // let go before the pass: the hold stays, no ZL yet
+    CHECK(o.hold);
+    CHECK_FALSE(o.game_zl);
+    l.id = 1;
+    l.out = 2;
+    o = l.Step(false);  // the pass: the game gets ZL the pad no longer has
+    CHECK(o.hold);
+    CHECK(o.game_zl);
+    l.out = 3;
+    CHECK(l.Step(false).game_zl);
+    l.out = 4;
+    o = l.Step(false);  // two frames of press: up
+    CHECK_FALSE(o.hold);
+    CHECK_FALSE(o.game_zl);
+    CHECK_FALSE(l.Step(false).hold);  // idle
+}
+
+TEST_CASE("form lock-on 0143 P1: ZlLead, a form swap with ZL held is a new press for the new form") {
+    Lead l;
+    l.Step(true);
+    l.id = 1;
+    l.out = 2;
+    REQUIRE(l.Step(true).game_zl);
+    l.id = 2;  // the swap ended hold 1, hold 2 began
+    l.out = 1;
+    auto o = l.Step(true);
+    CHECK(o.hold);
+    CHECK_FALSE(o.game_zl);  // ZL up for the game
+    l.out = 2;
+    CHECK(l.Step(true).game_zl);  // the lead-in again
+}
+
+TEST_CASE("form lock-on 0143 P1: ZlLead, under a menu or an event ZL goes straight through, no hold") {
+    Lead l;
+    auto o = l.Step(true, true);
+    CHECK(o.game_zl);
+    CHECK(o.hold);  // (the frame keeps the Anchor's hold off under a menu / event: SetZl)
+    CHECK_FALSE(l.Step(false, true).game_zl);
+    // ZL kept down as the menu goes: still the game's, no new press; the next hold is adopted
+    l.Step(true, true);
+    CHECK(l.Step(true).game_zl);
+    l.id = 3;
+    l.out = 1;
+    CHECK(l.Step(true).game_zl);
+    l.id = 4;  // and a later swap is a new press again
+    CHECK_FALSE(l.Step(true).game_zl);
+}
+
+TEST_CASE("form lock-on 0143 P1: pad::LeadZl clears ZL until the pass, sets it while it passes, nothing else") {
+    namespace pad = CoopEnemyFormsGame::pad;
+    const std::uint64_t link = pad::LinkInForm(pad::zl | pad::stick_r_dirs | pad::plus);
+    CHECK(pad::LeadZl(link, false) == (pad::stick_r_dirs | pad::plus));
+    CHECK(pad::LeadZl(link, true) == link);
+    CHECK(pad::LeadZl(pad::plus, true) == (pad::plus | pad::zl));  // (a tap's late press)
+    CHECK(pad::LeadZl(pad::StunnedInForm(pad::zl | pad::b), false) == 0);
+}
+
+TEST_CASE("form lock-on 0143 P1: OutFrames counts frames Link is set out in this hold, HoldId new per hold") {
+    Hold w;
+    w.Step(false);
+    CHECK(w.a.OutFrames() == 0);
+    CHECK(w.a.HoldId() == 0);
+    w.Step(true);
+    CHECK(w.a.OutFrames() == 1);
+    const std::uint32_t first = w.a.HoldId();
+    CHECK(first != 0);
+    w.Step(true);
+    CHECK(w.a.OutFrames() == 2);
+    w.Step(true, false, std::nullopt, 0xe000);  // form swap: a new hold
+    CHECK(w.a.OutFrames() == 1);
+    CHECK(w.a.HoldId() != first);
+    CHECK(w.a.HoldId() != 0);
+    w.Step(false, false, std::nullopt, 0xe000);
+    CHECK(w.a.OutFrames() == 0);
+    CHECK(w.a.HoldId() == 0);
+    w.Step(true);
+    w.a.Begin(w.g, kMain, 0, 0, {});  // Drop
+    CHECK(w.a.OutFrames() == 0);
+    CHECK(w.a.HoldId() == 0);
+}
+
+TEST_CASE("form lock-on 0143 P1: the hold's line names the lead, the list, the game's lock and the nearest enemy") {
+    {
+        Hold w;  // no pass, nothing read: each field says so
+        w.Step(true);
+        w.Step(false);
+        CHECK(w.Said("; lead not passed, list at press -, at pass -, at end -; game lock: unread; nearest n/a") == 1);
+    }
+    {
+        Hold w;
+        LayRecv(w.g);  // lock 2 valid 1
+        w.Step(true);
+        w.Step(true);  // (OutFrames 2: the pad hook passes, the next Begin hears it)
+        w.a.SetLeadPass(true, false);
+        GameLock gl;
+        gl.cursor = 0xbe;  // our Link's own id: no real lock
+        gl.navi = 0x99;
+        gl.navi_player = 2;
+        gl.locking_on = 0;
+        w.a.SetGameLock(gl);
+        w.Step(true);
+        REQUIRE(w.a.NearestDue());
+        w.a.SetNearest(NearestPick{"Enemy_Stalchild", 3.2f, 2.9f});
+        w.Step(true);
+        CHECK_FALSE(w.a.NearestDue());
+        w.Step(false);
+        CHECK(w.Said("; lead 2 frames (frames), list at press 2/1, at pass 2/1, at end 2/1; game lock: cursor own navi "
+                     "0x99 (P2 body) LockingOn 0; nearest Enemy_Stalchild 3.20 m, 2.90 m ahead, at end "
+                     "Enemy_Stalchild 3.20 m, 2.90 m ahead") == 1);
+    }
+    {
+        Hold w;  // passed by time; the cursor on another actor, Navi on an actor, LockingOn unread; no enemy near
+        w.Step(true);
+        w.a.SetLeadPass(true, true);
+        GameLock gl;
+        gl.cursor = 0x77;
+        gl.navi = 0x77;
+        w.a.SetGameLock(gl);
+        w.Step(true);
+        w.a.SetNearest(std::nullopt);
+        w.Step(true, true);  // the target line
+        CHECK(w.Said("target 0x77 after 3 frames") == 1);
+        CHECK(w.Said("; lead 1 frames (150 ms)") == 1);
+        CHECK(w.Said("game lock: cursor 0x77 navi 0x77 (actor) LockingOn unread; nearest none within 8 m, at end none") == 1);
+    }
+    {
+        Hold w;  // cursor unread, navi none
+        w.Step(true);
+        GameLock gl;
+        w.a.SetGameLock(gl);
+        w.Step(true);
+        w.Step(false);
+        CHECK(w.Said("game lock: cursor unread navi none LockingOn unread") == 1);
+    }
+}
+
+TEST_CASE("form lock-on 0143 P1: LockListOf reads Link's lock-on list as the gate line does") {
+    Mem g;
+    Lay(g);
+    CHECK_FALSE(LockListOf(g, kLink));
+    LayRecv(g);
+    const auto l = LockListOf(g, kLink);
+    REQUIRE(l);
+    CHECK(l->lock == 2);
+    CHECK(l->valid == 1);
+    CHECK_FALSE(LockListOf(g, 0));
+}
+
+TEST_CASE("form lock-on 0143 P1: NearestEnemy, the closest Enemy_* within 8 m, how far ahead") {
+    const std::array<float, 3> at{7.0f, 1.0f, -2.0f};
+    const auto rows = std::optional<std::array<float, 9>>(Facing(1.5707964f));  // +x
+    CHECK_FALSE(NearestEnemy(at, rows, {}));
+    const std::vector<EnemyNear> e{{"Enemy_Keese", {11.0f, 3.0f, -2.0f}},
+                                   {"Npc_Shop", {8.0f, 1.0f, -2.0f}},
+                                   {"Enemy_Stalchild", {7.0f, 1.0f, 1.0f}},
+                                   {"Enemy_Far", {16.0f, 1.0f, -2.0f}}};
+    const auto p = NearestEnemy(at, rows, e);
+    REQUIRE(p);
+    CHECK(p->name == "Enemy_Stalchild");
+    CHECK(p->flat_m == doctest::Approx(3.0f));
+    CHECK(p->ahead_m == doctest::Approx(0.0f).epsilon(0.001));
+    const auto q = NearestEnemy(at, rows, {e[0], e[3]});
+    REQUIRE(q);
+    CHECK(q->name == "Enemy_Keese");
+    CHECK(q->ahead_m == doctest::Approx(4.0f));
+    CHECK_FALSE(NearestEnemy(at, rows, {e[1], e[3]}));
+}
+
+TEST_CASE("form lock-on 0143 P1: the anchor sensors line, 0, 1 and 3 sensors, an unread layer is ?") {
+    CHECK(SensorsLine({}) == "anchor sensors: 0");
+    CHECK(SensorsLine({addr::kLayerPlayer}) == "anchor sensors: 1: " + std::to_string(addr::kLayerPlayer) + " nohit 1");
+    CHECK(SensorsLine({addr::kLayerPlayer, std::nullopt, 9u}) ==
+          "anchor sensors: 3: " + std::to_string(addr::kLayerPlayer) + " nohit 1, ? nohit 1, 9 nohit 0");
+}
+// fix-hv-link-never-shown-0143 (row 942): a Villain's possession, the forms anchor (caller order 72) then the spirit's
+// (order 84) each frame, as the game runs them. Link's model bits (actor +0x4ac, CoopEnemyForms::BodyHide::kBits)
+// must stay off from the spirit through "started" (the form not live yet) and the form, and back to the spirit.
+namespace {
+void Drain(Mem& g, Anchor& a) {
+    for (int i = 0; i < 32; ++i) {
+        const auto c = a.Next(g);
+        if (!c) break;
+        a.Answer(c->function == kMain + CoopBossNative::addr::kMalloc ? kBlock : 0);
+    }
+}
+std::uint32_t Shown(Mem& g) { return g.Get<std::uint32_t>(kLink + 0x4ac) & CoopEnemyForms::BodyHide::kBits; }
+// One frame: the forms caller first (form 0: started or none), then the spirit's with the rule's answer.
+void Possession(Mem& g, Anchor& forms, Anchor& spirit, std::uint64_t form, bool spirit_on, bool villain,
+                bool possessing) {
+    forms.Begin(g, kMain, kLink, form, {});
+    Drain(g, forms);
+    spirit.BeginHidden(g, kMain, kLink, SpiritHidesLink(spirit_on, villain, possessing), spirit_on);
+    Drain(g, spirit);
+}
+}  // namespace
+
+TEST_CASE("form anchor: SpiritHidesLink: flying, or a Villain possessing, never a Hero") {
+    CHECK(SpiritHidesLink(true, true, false));
+    CHECK(SpiritHidesLink(false, true, true));   // started or live: no Show between the spirit and the form
+    CHECK_FALSE(SpiritHidesLink(false, true, false));  // a Villain carried or lifted (the spirit is off): as before
+    CHECK_FALSE(SpiritHidesLink(false, false, true));  // a Hero's own form: the forms anchor alone, as before
+    CHECK_FALSE(SpiritHidesLink(false, false, false));
+}
+
+TEST_CASE("form anchor: hv-link-never-shown: a Villain's Link is never drawn from spirit to possession and back") {
+    Mem g;
+    Lay(g);
+    REQUIRE(Shown(g) == CoopEnemyForms::BodyHide::kBits);
+    std::vector<std::string> said;
+    Anchor forms([&](const std::string& s) { said.push_back(s); });
+    Anchor spirit([](const std::string&) {});
+    Possession(g, forms, spirit, 0, true, true, false);  // the spirit flies
+    CHECK(Shown(g) == 0);
+    for (int f = 0; f < 5; ++f) {  // started: the form is made over several frames (form 0 to the forms anchor)
+        Possession(g, forms, spirit, 0, false, true, true);
+        CHECK(Shown(g) == 0);
+    }
+    for (int f = 0; f < 3; ++f) {  // live
+        Possession(g, forms, spirit, kForm, false, true, true);
+        CHECK(Shown(g) == 0);
+    }
+    // The game draws his model again on its own (an arrival, an event): hidden again the same frame, and said (L3).
+    g.Put<std::uint32_t>(kLink + 0x4ac, 0x00810001);
+    Possession(g, forms, spirit, kForm, false, true, true);
+    CHECK(Shown(g) == 0);
+    CHECK(std::any_of(said.begin(), said.end(), [](const std::string& s) {
+        return s.find("model bits were on again while hidden") != std::string::npos;
+    }));
+    // The possession ends: the forms anchor gives back its own, the spirit hides him the same frame.
+    Possession(g, forms, spirit, 0, true, true, false);
+    CHECK(Shown(g) == 0);
+    CHECK_FALSE(forms.Hidden());
+    CHECK(spirit.Hidden());
+    // Villain to Hero: the spirit's anchor shows him with every bit it took.
+    Possession(g, forms, spirit, 0, false, false, false);
+    CHECK(Shown(g) == CoopEnemyForms::BodyHide::kBits);
+}
+
+TEST_CASE("form anchor: hv-link-never-shown: the old start (spirit shown at started) drew Link until live") {
+    Mem g;
+    Lay(g);
+    Anchor forms([](const std::string&) {});
+    Anchor spirit([](const std::string&) {});
+    Possession(g, forms, spirit, 0, true, true, false);
+    REQUIRE(Shown(g) == 0);
+    // What the spirit's caller did before (hide = SpiritOn only): its Show gave the bits back with no form live.
+    forms.Begin(g, kMain, kLink, 0, {});
+    Drain(g, forms);
+    spirit.BeginHidden(g, kMain, kLink, false, false);
+    Drain(g, spirit);
+    CHECK(Shown(g) == CoopEnemyForms::BodyHide::kBits);
+}
+
+TEST_CASE("form anchor: hv-link-never-shown review: the possession's end never clears the spirit's direct no-hit") {
+    Mem g;
+    Lay(g);  // (no key: both entity bodies set directly)
+    Anchor forms([](const std::string&) {});
+    Anchor spirit([](const std::string&) {});
+    const auto run = [&](Anchor& a) {
+        std::vector<CoopPuppet::Call> calls;
+        for (int i = 0; i < 64; ++i) {
+            const auto c = a.Next(g);
+            if (!c) break;
+            calls.push_back(*c);
+            a.Answer(c->function == kMain + CoopBossNative::addr::kMalloc ? kBlock : 0);
+        }
+        return calls;
+    };
+    const auto frame = [&](std::uint64_t form, bool spirit_on, bool possessing) {
+        forms.Begin(g, kMain, kLink, form, {});
+        auto f = run(forms);
+        spirit.BeginHidden(g, kMain, kLink, SpiritHidesLink(spirit_on, true, possessing), spirit_on);
+        run(spirit);
+        return f;
+    };
+    frame(0, true, false);  // the spirit flies: it sets both bodies' no-hit, the game lands the flags
+    REQUIRE(spirit.EntityNoHitCount() == 2);
+    g.Put<std::uint64_t>(kEntity + addr::kBodyFlags, addr::kBodyNoHitBit);
+    g.Put<std::uint64_t>(kEntityPending + addr::kBodyFlags, addr::kBodyNoHitBit);
+    frame(0, false, true);  // started
+    const auto live = frame(kForm, false, true);
+    CHECK(NoHits(live, 1).empty());  // already no-hit (the spirit's): not the forms anchor's
+    CHECK(forms.EntityNoHitCount() == 0);
+    const auto end = frame(0, true, false);
+    CHECK(NoHits(end, 0).empty());  // the forms anchor's leave clears none of them
+    CHECK(spirit.EntityNoHitCount() == 2);
+    CHECK(spirit.Hidden());
+}

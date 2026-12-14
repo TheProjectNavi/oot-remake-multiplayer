@@ -5,6 +5,7 @@
 #include <doctest/doctest.h>
 
 #include "coop_hv_side.h"
+#include "coop_pvp_native.h"
 
 namespace proto = coop::protocol;
 using CoopHvSide::Book;
@@ -163,3 +164,54 @@ TEST_CASE("heroes villains: the difficulty line counts the Heroes") {
     CHECK(book.Heroes(3) == 2);
     CHECK(book.Heroes(1) == 1);
 }
+
+TEST_CASE("hv side: Row 4 2026-12-09: the mode is PvP between the sides, without PVP_MODE") {
+    using proto::HvSide;
+    proto::HvSettings s;
+    CHECK_FALSE(CoopHvSide::PvpWith(s, HvSide::hero, HvSide::villain));  // mode off: PVP_MODE alone decides
+    s.on = true;
+    CHECK(CoopHvSide::PvpWith(s, HvSide::hero, HvSide::villain));  // a Villain's Foe copy on a Hero's game
+    CHECK(CoopHvSide::PvpWith(s, HvSide::villain, HvSide::hero));
+    CHECK_FALSE(CoopHvSide::PvpWith(s, HvSide::villain, HvSide::villain));
+    CHECK_FALSE(CoopHvSide::PvpWith(s, HvSide::hero, HvSide::hero));
+    s.friendly_fire = true;
+    CHECK(CoopHvSide::PvpWith(s, HvSide::hero, HvSide::hero));
+    CHECK_FALSE(CoopHvSide::PvpWith(s, HvSide::villain, HvSide::villain));
+}
+
+TEST_CASE("hv side: Row 4 R4 2026-12-09: with /pvp off a Hero's strike on a Villain's form copy still counts") {
+    using proto::HvSide;
+    proto::HvSettings s;
+    s.on = true;
+    // PvP off, H&V on: Hero and Villain fight both ways; the same side does not.
+    CHECK(CoopHvSide::PvpFor(false, s, HvSide::hero, HvSide::villain));
+    CHECK(CoopHvSide::PvpFor(false, s, HvSide::villain, HvSide::hero));
+    CHECK_FALSE(CoopHvSide::PvpFor(false, s, HvSide::villain, HvSide::villain));
+    // The sword gate and the strike take this value, not the session's PvP alone.
+    CoopPvpNative::GateInput in;
+    in.pvp_on = CoopHvSide::PvpFor(false, s, HvSide::hero, HvSide::villain);
+    in.wanted = true;
+    CHECK(CoopPvpNative::GateOpen(in));
+    // Mode off: the session's PvP alone.
+    s.on = false;
+    CHECK_FALSE(CoopHvSide::PvpFor(false, s, HvSide::hero, HvSide::villain));
+    CHECK(CoopHvSide::PvpFor(true, s, HvSide::hero, HvSide::villain));
+}
+
+TEST_CASE("Row 4: a form with no lock-on aims at the other side only, any player with the mode off") {
+    using proto::HvSide;
+    proto::HvSettings s{};
+    s.on = true;
+    s.friendly_fire = true;   // (friendly fire lets Heroes hurt Heroes; the aim still takes the other side only)
+    CHECK(CoopHvSide::AimAt(false, s, HvSide::villain, HvSide::hero));
+    CHECK(CoopHvSide::AimAt(false, s, HvSide::hero, HvSide::villain));
+    CHECK_FALSE(CoopHvSide::AimAt(false, s, HvSide::villain, HvSide::villain));
+    CHECK_FALSE(CoopHvSide::AimAt(false, s, HvSide::hero, HvSide::hero));
+    CHECK(CoopHvSide::AimAt(true, s, HvSide::villain, HvSide::hero));  // (PvP on changes nothing in the mode)
+    CHECK_FALSE(CoopHvSide::AimAt(true, s, HvSide::hero, HvSide::hero));
+    s.on = false;
+    // Mode off: a form aims at another player only with PvP on; plain co-op never at a teammate (PR 389 review).
+    CHECK(CoopHvSide::AimAt(true, s, HvSide::hero, HvSide::hero));
+    CHECK_FALSE(CoopHvSide::AimAt(false, s, HvSide::hero, HvSide::hero));
+}
+

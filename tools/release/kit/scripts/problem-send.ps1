@@ -286,30 +286,48 @@ function Test-ProblemCrashCurrent($File, [string]$Version, $Installed) {
     -not ($ver -and $Version)
 }
 
-# A stuck load's missing files (fix-stuck-load-0141): Longshot's 'fs: OpenFile(...): not found' lines between the last
-# 'scene load began' and the module's 'coop: stuck load: a scene load' line, in the newest log that has one. Raw (the
-# caller masks them); at most 40.
+# A stuck load's missing files (fix-stuck-load-0141): Longshot's 'fs: OpenFile(...): not found' lines of that load, up
+# to the module's 'coop: stuck load: a scene load' line, in the newest log that has one. Raw (the caller masks them);
+# at most 40. tooling-stuck-load-record-0143 (row 952): the load starts at the LATER of the last 'scene load began' and
+# the last "title's menu is gone" before the stuck line: the boot's load runs on through the boot title into the first
+# save load with no new 'began' line, so 'began' alone took the boot's own probes. No "menu is gone" before it: no load
+# start after the title is known, and Note says so (no boot lines). Coop: the last 30 'coop:' lines before the stuck
+# line (as a crash's lines go), raw too.
 $script:StuckFsMax = 40
-function Get-ProblemStuckFsLines([string[]]$Logs) {
+$script:StuckCoopMax = 30
+function Get-ProblemStuckLines([string[]]$Logs) {
     foreach ($log in @($Logs | Sort-Object { (Get-Item -LiteralPath $_ -ErrorAction SilentlyContinue).LastWriteTime } -Descending)) {
         $lines = @()
         try { $lines = @(Get-Content -LiteralPath $log -ErrorAction Stop) } catch { continue }
         $stuck = -1
         for ($i = $lines.Count - 1; $i -ge 0; $i--) { if ($lines[$i] -match 'coop: stuck load: a scene load') { $stuck = $i; break } }
         if ($stuck -lt 0) { continue }
-        $from = 0
-        for ($i = $stuck; $i -ge 0; $i--) { if ($lines[$i] -match 'scene load began') { $from = $i; break } }
-        return @($lines[$from..$stuck] | Where-Object { $_ -match 'fs: OpenFile\(.*\): not found' } | Select-Object -First $script:StuckFsMax)
+        $began = -1; $gone = -1
+        for ($i = $stuck; $i -ge 0 -and ($began -lt 0 -or $gone -lt 0); $i--) {
+            if ($began -lt 0 -and $lines[$i] -match 'scene load began') { $began = $i }
+            if ($gone -lt 0 -and $lines[$i] -match "title's menu is gone") { $gone = $i }
+        }
+        $coop = New-Object 'System.Collections.Generic.List[string]'
+        for ($i = $stuck - 1; $i -ge 0 -and $coop.Count -lt $script:StuckCoopMax; $i--) { if ($lines[$i] -match 'coop:') { $coop.Insert(0, $lines[$i]) } }
+        if ($gone -lt 0) { return @{ Fs = @(); Coop = $coop.ToArray(); Note = 'no load start found after the title' } }
+        $from = [Math]::Max($began, $gone)
+        return @{ Fs = @($lines[$from..$stuck] | Where-Object { $_ -match 'fs: OpenFile\(.*\): not found' } | Select-Object -First $script:StuckFsMax)
+                  Coop = $coop.ToArray(); Note = '' }
     }
-    @()
+    @{ Fs = @(); Coop = @(); Note = '' }
 }
 
-# A 'device lost' / 'Vulkan fatal' crash record (tooling-devlost-context-0141): the 40 lines of that run's log before its last
-# 'device lost' line (that line included) and the log's GPU / driver / VRAM lines (at most 6), raw (the caller masks them).
+# A 'device lost' / 'Vulkan fatal' crash record (tooling-devlost-context-0141): the 60 lines of that run's log before its last
+# 'device lost' line (that line included) and the log's GPU / driver / VRAM lines (at most 12), raw (the caller masks them).
+# The GPU lines first hold (fix-igpu-wmma-network-stub-0143) the first line of each start line that names the GPU's path
+# (DevLostGpuFirst) and the run's last video-memory allowance line and last memory line before the loss (DevLostGpuLast);
+# the log's other GPU / driver / VRAM lines fill the rest, in the log's order.
 # The run is the one with the record's run_id, else the log the record names. Only the record's reason:/run_id:/log: lines are
 # read (player text is data). Empty for another reason or no such log.
-$script:DevLostTail = 40
-$script:DevLostGpuMax = 6
+$script:DevLostTail = 60
+$script:DevLostGpuMax = 12
+$script:DevLostGpuFirst = @('vk: native matrix multiplies', 'vk: GPU hang watch', 'vk: RX_VK_CHECKPOINTS', 'vk: integrated GPU or AMD RDNA 3:')
+$script:DevLostGpuLast = @("vk: over the driver's video-memory allowance", 'mem: commit_free=')
 function Get-ProblemDevLostLines([string]$Record, [string[]]$Logs) {
     $reason = ''; $runId = ''; $logName = ''
     try {
@@ -333,8 +351,74 @@ function Get-ProblemDevLostLines([string]$Record, [string[]]$Logs) {
     $end = $lines.Count - 1
     for ($i = $lines.Count - 1; $i -ge 0; $i--) { if ($lines[$i] -match '(?i)device[ _]lost|vulkan fatal') { $end = $i; break } }
     $from = [Math]::Max(0, $end - $script:DevLostTail)
-    $gpu = @($lines | Where-Object { $_ -match '(?i)\bGPU\b|\bVRAM\b|\bdriver\b' } | Select-Object -First $script:DevLostGpuMax)
+    $at = New-Object System.Collections.Generic.List[int]
+    foreach ($p in $script:DevLostGpuFirst) {
+        for ($i = 0; $i -le $end; $i++) { if ($lines[$i].Contains($p)) { if (-not $at.Contains($i)) { $at.Add($i) }; break } }
+    }
+    foreach ($p in $script:DevLostGpuLast) {
+        for ($i = $end; $i -ge 0; $i--) { if ($lines[$i].Contains($p)) { if (-not $at.Contains($i)) { $at.Add($i) }; break } }
+    }
+    for ($i = 0; $i -lt $lines.Count -and $at.Count -lt $script:DevLostGpuMax; $i++) {
+        $l = $lines[$i]
+        if ($l -match '(?i)\bGPU\b|\bVRAM\b|\bdriver\b' -and -not $at.Contains($i) -and
+            -not @($script:DevLostGpuLast | Where-Object { $l.Contains($_) }).Count) { $at.Add($i) }   # (only the last of those)
+    }
+    $gpu = @($at | Sort-Object | Select-Object -First $script:DevLostGpuMax | ForEach-Object { $lines[$_] })
     @{ Tail = @($lines[$from..$end]); Gpu = $gpu }
+}
+
+# The next start's word on the last crash (kit-crash-next-start-hint-0143): the newest crash record of this kit's game
+# (Get-ProblemCrashRecords: crash-*.txt, a device-lost unclean-*.txt; a stuck load is no crash) gets one line, once per
+# record (its name kept in logs\crash-hint.txt), whatever the sending choice. The id comes only from text in the record:
+# 'overlay' when a line names one of the DLLs of docs/known-issues.md ("A crash in the graphics driver with OBS game
+# capture or Overwolf running"; Longshot's record names modules only on its module_offset:/host_backtrace: lines, no
+# module list), 'device-lost' by the test Get-ProblemDevLostLines uses, else 'other'. The wording is the Linux kit's
+# (problem_report.py CRASH_HINTS) and docs/setup.md's; tools/release/tests/fixtures/crash-hints.txt holds it for both tests.
+$script:CrashHintText = [ordered]@{
+    'overlay'     = 'Last time the game closed by itself in the graphics driver or an overlay (OBS game capture, Overwolf); not caused by co-op. Close OBS game capture (use Window or Display capture instead) and other overlays, update the GPU driver, then play.'
+    'device-lost' = 'Last time the game closed by itself: the graphics driver reset ("device lost"); not caused by co-op. Update the GPU driver and close overlays such as OBS game capture or Overwolf; on a small graphics card do not run two games at once.'
+    'other'       = 'The game closed by itself last time; a report was made.'
+}
+function Get-ProblemCrashHintId([string]$Path) {
+    $reason = ''; $overlay = $false
+    try {
+        foreach ($l in @(Get-Content -LiteralPath $Path -TotalCount 400 -ErrorAction Stop)) {
+            if (-not $reason -and $l -match '^\s*reason:\s*(.*?)\s*$') { $reason = $Matches[1] }
+            if ($l -match '(?i)(?<![\w.-])(?:nvoglv64|(?:ow-)?graphics-hook64)\.dll\b') { $overlay = $true }
+        }
+    } catch { return 'other' }
+    if ($overlay) { return 'overlay' }
+    if ($reason -match '(?i)device[ _]lost|vulkan fatal' -or ((Split-Path -Leaf $Path) -like 'unclean-*' -and (Test-ProblemUncleanDevLost $Path))) { return 'device-lost' }
+    'other'
+}
+function Get-ProblemCrashHintFile([string]$Kit) { Join-Path $Kit 'logs\crash-hint.txt' }
+# @{ Id; Name; Text } for the newest record not said yet, else $null (no record: nothing read but the folders).
+function Get-ProblemCrashHint([string[]]$GameDirs, [string]$Version, $Installed, [string]$StateFile) {
+    $recs = @(Get-ProblemCrashRecords $GameDirs @() $Version $Installed | Where-Object { $_.Name -notlike 'stuck-*' })
+    if ($recs.Count -eq 0) { return $null }
+    $rec = $recs[-1]
+    $said = ''
+    try { $said = "$(Get-Content -LiteralPath $StateFile -TotalCount 1 -ErrorAction Stop)".Trim() } catch { }
+    if ($said -eq $rec.Name) { return $null }
+    $id = Get-ProblemCrashHintId $rec.FullName
+    @{ Id = $id; Name = $rec.Name; Text = $script:CrashHintText[$id] }
+}
+# Says it (start.ps1 5b, before the question: never waits, never asks) and remembers the record.
+function Show-ProblemCrashHint([string]$Kit, [string]$Version, [string[]]$GameDirs = $null) {
+    if ($null -eq $GameDirs) { $GameDirs = @(Get-ProblemGameDirs $Kit) }
+    $f = Get-ProblemCrashHintFile $Kit
+    $h = Get-ProblemCrashHint $GameDirs $Version (Get-ProblemInstalled $Kit) $f
+    if (-not $h) { return }
+    Write-Host $h.Text -ForegroundColor Yellow
+    try { [System.IO.File]::WriteAllText($f, $h.Name + "`r`n") } catch { }
+}
+
+# The game folders whose crash records are this kit's (Add-ProblemSendReport, Show-ProblemCrashHint).
+function Get-ProblemGameDirs([string]$Kit) {
+    $dirs = @(Get-KitLogGameExes $Kit | ForEach-Object { Get-KitHookshotLogDirs $_ })
+    $v4 = Get-KitV4Install
+    if ($v4) { $dirs += @(Get-KitV4Layouts $v4 | ForEach-Object { $_.GameDir } | Where-Object { $_ }) }
+    @($dirs | Select-Object -Unique)
 }
 
 # A crash record, masked as a problem line is: Protect-LogText, players' names (those in $Names, from the sessions' logs,
@@ -365,7 +449,7 @@ function Get-ProblemCrashText([string]$Path, [hashtable]$Mask, [string]$UserName
 # one when only a crash is new) and the new crash records as crash-record-<n>.txt. $null when there is nothing new.
 function New-ProblemSendZip([string]$ReportZip, [System.IO.FileInfo[]]$Crashes, [string]$OutZip, [string]$Version = '',
                             [string]$UserName = $env:USERNAME, [string]$PcName = $env:COMPUTERNAME,
-                            [System.Collections.Generic.HashSet[string]]$Names = $null, [int]$OldCrashes = 0, [string[]]$StuckFs = @(), [string[]]$Logs = @()) {
+                            [System.Collections.Generic.HashSet[string]]$Names = $null, [int]$OldCrashes = 0, [hashtable]$Stuck = $null, [string[]]$Logs = @(), [string[]]$CrashTails = @()) {
     if (-not $ReportZip -and @($Crashes).Count -eq 0) { return $null }
     $stage = Join-Path ([System.IO.Path]::GetTempPath()) ("coop-send-" + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $stage -Force | Out-Null
@@ -382,6 +466,7 @@ function New-ProblemSendZip([string]$ReportZip, [System.IO.FileInfo[]]$Crashes, 
                 "Kit: $(Protect-LogText $Version $mask $UserName $PcName)",
                 'Addresses, names, codes and passwords are masked (as collect-logs masks them). Sent by the kit.', '')
             if ($OldCrashes -gt 0) { $lines += "$OldCrashes older crash record(s) of earlier game versions were not sent." }
+            if (@($CrashTails).Count) { $lines += ''; $lines += $CrashTails }   # (a crash seen before: no report, the run's lines still go)
             [System.IO.File]::WriteAllText($report, ($lines -join "`r`n") + "`r`n", (New-Object System.Text.UTF8Encoding $false))
         }
         $n = 0
@@ -389,10 +474,18 @@ function New-ProblemSendZip([string]$ReportZip, [System.IO.FileInfo[]]$Crashes, 
             $n++
             $text = "$($c.Name -replace '-\d+-\d+(?=\.txt$)', '')`r`n" + (Get-ProblemCrashText $c.FullName $mask $UserName $PcName $Names)
             if ($c.Name -like 'stuck-*') {   # (fix-stuck-load-0141: which files that load waited for, masked as the rest)
-                $text += "Longshot's 'fs: ... not found' lines of that load: $(@($StuckFs).Count)`r`n"
-                foreach ($l in @($StuckFs)) {
+                if (-not $Stuck) { $Stuck = @{ Fs = @(); Coop = @(); Note = '' } }
+                $text += "Longshot's 'fs: ... not found' lines of that load: $(if ($Stuck.Note) { $Stuck.Note } else { @($Stuck.Fs).Count })`r`n"
+                foreach ($l in @($Stuck.Fs)) {
                     $m = Protect-ProblemNames (Protect-LogText $l $mask $UserName $PcName) $Names
                     if (Test-ProblemHasAddress $m) { $m = '(a line with an address was left out)' }
+                    $text += $m + "`r`n"
+                }
+                # (tooling-stuck-load-record-0143: what the module did before it, as a crash's lines go)
+                $text += "The log's last $(@($Stuck.Coop).Count) 'coop:' line(s) before the stuck line:`r`n"
+                foreach ($l in @($Stuck.Coop)) {
+                    $m = Protect-ProblemNames (Protect-LogText $l $mask $UserName $PcName) $Names
+                    if (Test-ProblemHasAddress $m) { $m = '(a line with an address was left out)' } elseif ($m.Length -gt (Get-ProblemLineCut $m)) { $m = $m.Substring(0, (Get-ProblemLineCut $m)) }
                     $text += $m + "`r`n"
                 }
             }
@@ -584,26 +677,22 @@ function Add-ProblemSendReport([string]$Kit, [string]$Version = '', [string[]]$L
     if (-not $lock) { return $null }
     try {
         if ($null -eq $Logs) { $Logs = @(Get-ProblemLogs $Kit) }
-        if ($null -eq $GameDirs) {
-            $GameDirs = @(Get-KitLogGameExes $Kit | ForEach-Object { Get-KitHookshotLogDirs $_ })
-            $v4 = Get-KitV4Install
-            if ($v4) { $GameDirs += @(Get-KitV4Layouts $v4 | ForEach-Object { $_.GameDir } | Where-Object { $_ }) }
-            $GameDirs = @($GameDirs | Select-Object -Unique)
-        }
+        if ($null -eq $GameDirs) { $GameDirs = @(Get-ProblemGameDirs $Kit) }
         $rf = Get-ProblemStateFile $Kit
         $rs = Read-ProblemState $rf
         $sf = Get-ProblemSendStateFile $Kit
         $ss = Read-ProblemSendState $sf
         $names = New-Object 'System.Collections.Generic.HashSet[string]'
         $installed = Get-ProblemInstalled $Kit
-        $report = New-ProblemReport $Logs $rs (Join-Path $Kit 'logs') $Version $UserName $PcName $names $installed
+        $tails = New-Object 'System.Collections.Generic.List[string]'
         $old = New-Object System.Collections.ArrayList
         $crashes = @(Get-ProblemCrashRecords $GameDirs $ss.crashes $Version $installed $old)
+        $report = New-ProblemReport $Logs $rs (Join-Path $Kit 'logs') $Version $UserName $PcName $names $installed $tails -HasCrash:($crashes.Count -gt 0)
         # (a crash record is masked with every player's name in the logs, also those of sessions read before)
         if ($crashes) { Get-ProblemLogNames $Logs $names }
         $out = Join-Path (Get-ProblemSendDir $Kit) ((Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + (New-ProblemSendId) + '.zip')
-        $stuckFs = if (@($crashes | Where-Object { $_.Name -like 'stuck-*' }).Count) { @(Get-ProblemStuckFsLines $Logs) } else { @() }
-        $zip = New-ProblemSendZip $(if ($report) { $report.Zip } else { '' }) $crashes $out $Version $UserName $PcName $names $old.Count $stuckFs $Logs
+        $stuck = if (@($crashes | Where-Object { $_.Name -like 'stuck-*' }).Count) { Get-ProblemStuckLines $Logs } else { $null }
+        $zip = New-ProblemSendZip $(if ($report) { $report.Zip } else { '' }) $crashes $out $Version $UserName $PcName $names $old.Count $stuck $Logs $tails.ToArray()
         Write-ProblemState $rf $rs
         # (an older record is known from now on: counted in one zip's header at most, never read again)
         if ($old.Count) { $ss.crashes = @($ss.crashes) + @($old | ForEach-Object { $_.Name }); Write-ProblemSendState $sf $ss }
@@ -889,6 +978,7 @@ if ($SendPending) {
 }
 
 if ($AtStart) {
+    try { Show-ProblemCrashHint $kit $version } catch { }   # (the last crash in one line, kit-crash-next-start-hint-0143)
     # Asked once per question version: a kit that never answered, or answered the default-no question (up to 0.14.0's
     # first builds), is asked the default-yes one. Only when sending is on or to be asked (the question needs the
     # address); with 'off' answered to this question no request is made.

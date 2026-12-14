@@ -4,11 +4,14 @@
 // and who killed our form.
 #pragma once
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <deque>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "coop/protocol/messages.hpp"
@@ -209,6 +212,82 @@ private:
     CoopFormAnchor::EntityOff off_{kCarriedOffBits};
     std::deque<CoopFormAnchor::EntityOff::Set> chain_;
     bool back_ = false;
+};
+
+// fix-hv-kinds-0143 (design-hv-villain-world-0143 V3): a Villain touching a live enemy it cannot take (no forms row, or a
+// forms kind not in kHvKinds) gets the chat line "Not taken: <name> (not a kind a Villain takes)" (RefusedLine, the
+// server's words for PossessReason::kind), once per actor per kUntakeableEveryMs. Touched within kUntakeableReachM of
+// an enemy with no forms row (it has no museum radius).
+inline constexpr std::uint64_t kUntakeableEveryMs = 5000;
+inline constexpr float kUntakeableReachM = 1.0f;
+class UntakeableNote {
+public:
+    // The actor is touched now: true when its line is due (said, then quiet for kUntakeableEveryMs).
+    bool Due(std::uint64_t actor, std::uint64_t now_ms) {
+        std::erase_if(said_, [now_ms](const std::pair<std::uint64_t, std::uint64_t>& s) {
+            return now_ms - std::min(now_ms, s.second) >= kUntakeableEveryMs;
+        });
+        for (const auto& s : said_) {
+            if (s.first == actor) return false;
+        }
+        said_.emplace_back(actor, now_ms);
+        return true;
+    }
+    void Reset() { said_.clear(); }
+
+private:
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> said_;  // (actor, said at)
+};
+
+// fix-hv-kinds-0143 line L1 (design-hv-villain-world-0143 V3 / V5): a possessed enemy's form held (stairs, a ledge): the
+// stick asks a way on the ground and, over a window of kFormHeldMs, the form's place made less than kFormHeldMadeM of
+// it. Said once until a window makes its way again or the ask turns (more than kFormHeldTurn, cosine). Log only.
+inline constexpr std::uint64_t kFormHeldMs = 1500;
+inline constexpr float kFormHeldMadeM = 0.4f;
+inline constexpr float kFormHeldTurn = 0.9f;
+struct FormHeldLine {
+    std::uint64_t ms = 0;  // the window's length
+    float made_m = 0.0f;   // the way made along the ask in it
+};
+class FormHeld {
+public:
+    // Each frame while our possession's form is live: its place and the stick's way on the ground (x, z; none: no
+    // ask, or the stick is not ours this frame).
+    std::optional<FormHeldLine> Step(std::uint64_t now_ms, const std::array<float, 3>& at,
+                                     const std::optional<std::array<float, 2>>& ask) {
+        const float len = ask ? std::hypot((*ask)[0], (*ask)[1]) : 0.0f;
+        if (!ask || !(len > 0.01f) || !std::isfinite(at[0]) || !std::isfinite(at[2])) {
+            Reset();
+            return std::nullopt;
+        }
+        const std::array<float, 2> way{(*ask)[0] / len, (*ask)[1] / len};
+        if (!from_ || way[0] * way_[0] + way[1] * way_[1] < kFormHeldTurn) {
+            if (from_) said_ = false;  // (another way: a new question)
+            from_ = at;
+            way_ = way;
+            since_ms_ = now_ms;
+            return std::nullopt;
+        }
+        const std::uint64_t held = now_ms - std::min(now_ms, since_ms_);
+        if (held < kFormHeldMs) return std::nullopt;
+        const float made = (at[0] - (*from_)[0]) * way_[0] + (at[2] - (*from_)[2]) * way_[1];
+        from_ = at;
+        since_ms_ = now_ms;
+        if (made >= kFormHeldMadeM) {
+            said_ = false;
+            return std::nullopt;
+        }
+        if (said_) return std::nullopt;
+        said_ = true;
+        return FormHeldLine{held, made};
+    }
+    void Reset() { from_.reset(), said_ = false; }
+
+private:
+    std::optional<std::array<float, 3>> from_;
+    std::array<float, 2> way_{};
+    std::uint64_t since_ms_ = 0;
+    bool said_ = false;
 };
 
 }  // namespace CoopHvPossess

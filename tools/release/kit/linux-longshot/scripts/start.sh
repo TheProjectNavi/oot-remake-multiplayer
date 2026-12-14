@@ -309,6 +309,7 @@ if ((v4)); then
             --game) install_args+=(--game "${build_args[i + 1]}"); i=$((i + 1)) ;;
             --rebuild) install_args+=(--repair) ;;
             --choose-game) install_args+=(--choose-game) ;;
+            --dlss | --no-dlss) install_args+=("${build_args[i]}") ;;   # (NVIDIA DLSS: longshot-install.sh squadala_upscaler_args)
             --exefs | --jobs) i=$((i + 1)) ;;
             --check-only) exit 0 ;;
             *) warn "${build_args[i]} does nothing on Longshot 4." ;;
@@ -364,6 +365,8 @@ if ((v4)); then
                 warn 'Local co-op on one Steam Deck needs Desktop Mode (or a docked screen in Desktop Mode): Game Mode shows one game window at a time. This start opens one game.'
             else
                 code=0 LOCAL_COOP_SOLO=
+                kit_memory_warn "$local_n"
+                memory_said=1
                 local_coop_start "$local_n" || code=$?
                 if [[ -z $LOCAL_COOP_SOLO ]]; then   # (LOCAL_COOP_SOLO=1: it said why it could not start; the solo game below)
                     if [[ -n $py && -f $KIT/scripts/problem_report.py ]] && grep -qs '"send": "on"' "$LOGS/problem-send.json"; then
@@ -374,6 +377,7 @@ if ((v4)); then
             fi
         fi
     fi
+    [[ -n ${memory_said-} ]] || kit_memory_warn 1
     export OOT_COOP_RESTART_LOOP=1
     cd "${SQUADALA_PROGRAM%/*}"
     kit_run_game "$SQUADALA_PROGRAM" play --profile "$SQUADALA_PROFILE" --output user
@@ -459,4 +463,5 @@ kit_steam_input_hint   # (player report 202: a Steam Controller outside Steam; a
 export OOT_COOP_KIT_START=1   # the marker the co-op module looks for (a game started by hand says to use start-squadala.sh)
 export OOT_COOP_RESTART_LOOP=1   # (the game's menu Restart exits with restart_code: this script starts itself again)
 cd "$GAME"
+kit_memory_warn 1
 kit_run_game ./longshot

@@ -40,9 +40,9 @@ TEST_CASE("kill gate: forms off is always the game's own answer, whatever else h
     CHECK(v.counted);
 }
 
-TEST_CASE("kill gate: the rules in order: hall beats copy beats credited beats another enemy's hit") {
+TEST_CASE("kill gate: the rules in order: hall, copy, credited, never hit, another enemy's hit, count") {
     Facts f = On();
-    f.hall = f.copy = f.credited = true;
+    f.hall = f.copy = f.credited = f.never_hit = true;
     f.attacker = Attacker::enemy;
     CHECK(Decide(f).why == Why::hall);
     f.hall = false;
@@ -50,6 +50,9 @@ TEST_CASE("kill gate: the rules in order: hall beats copy beats credited beats a
     f.copy = false;
     CHECK(Decide(f).why == Why::credited);
     f.credited = false;
+    CHECK(Decide(f).why == Why::never_hit);
+    CHECK_FALSE(Decide(f).counted);
+    f.never_hit = false;
     CHECK(Decide(f).why == Why::no_player_hit);
     f.attacker = Attacker::player;
     CHECK(Decide(f).why == Why::count);
@@ -108,14 +111,50 @@ TEST_CASE("kill gate: our own Dodongo form's fire is our hit, the same shot whil
     CHECK(std::string(NameOf(Attacker::own_form_shot)) == "own_form_shot");
 }
 
-TEST_CASE("kill gate: no attacker the game still names (never hit, or the bomb is gone) is counted and logged") {
-    // DESIGN QUESTION form-unlock-counts 12-04: ResolveAttacker gives 0 for a gone bomb or arrow too, and the
-    // never-hit value is unread (Not proven 2): the design's fallback, rule 5's "none" half as a log word only.
+TEST_CASE("kill gate: no attacker the game still names is counted (765 of 765 logged deaths read none, kill-gate p2)") {
     CHECK(Classify(0, "Enemy_Dodongo", true) == Attacker::none);
     Facts f = On();
     f.attacker = Attacker::none;
-    CHECK(Decide(f).counted == !kRefuseNoAttacker);
-    CHECK_FALSE(kRefuseNoAttacker);
+    CHECK(Decide(f).counted);
+    CHECK(Decide(f).why == Why::count);
+}
+
+TEST_CASE("kill gate: never hit = the Life read through and +0x1b94 0xffffffff, a failed read counts (kill-gate p2)") {
+    CHECK(kNeverHitId == 0xffffffffu);
+    // Life read: taken 0 is a real id (Enemy_Peahat_Larva_Independent taken=0 in the logs): counts
+    CHECK_FALSE(NeverHit(true, 0));
+    CHECK_FALSE(NeverHit(true, 7));
+    CHECK(NeverHit(true, 0xffffffffu));
+    // Life not read (no actor / no components / no Life / the +0x1b94 read failed; taken still kNoId): NOT never hit
+    CHECK_FALSE(NeverHit(false, 0xffffffffu));
+    CHECK_FALSE(NeverHit(false, 0));
+    for (const Attacker a : {Attacker::none, Attacker::player}) {
+        Facts f = On();
+        f.attacker = a;
+        f.never_hit = NeverHit(true, 0);
+        CHECK(Decide(f).counted);
+        f.never_hit = NeverHit(true, kNeverHitId);
+        CHECK(Decide(f).why == Why::never_hit);
+        CHECK_FALSE(Decide(f).counted);
+        f.never_hit = NeverHit(false, kNeverHitId);
+        CHECK(Decide(f).why == Why::count);   // (today's answer)
+        CHECK(Decide(f).counted);
+    }
+    // forms off: the game's own answer whatever the Life says
+    Facts off;
+    off.never_hit = true;
+    CHECK(Decide(off).why == Why::off);
+    CHECK(Decide(off).counted);
+    // the lines
+    Facts f = On();
+    f.attacker = Attacker::none;
+    f.never_hit = true;
+    CHECK(Line("Enemy_Stalchild", 1, "HyruleField_Adult", Decide(f), "", Attacker::none, kNeverHitId) ==
+          "kill-gate Enemy_Stalchild scene=HyruleField_Adult why=never_hit attacker=none taken=4294967295 counted=0");
+    f.never_hit = false;
+    CHECK(Line("Enemy_Stalchild", 1, "HyruleField_Adult", Decide(f), "", Attacker::none, kNeverHitId, false) ==
+          "kill-gate Enemy_Stalchild scene=HyruleField_Adult why=count attacker=none taken=4294967295 counted=1 life=unread");
+    CHECK(std::string(NameOf(Why::never_hit)) == "never_hit");
 }
 
 TEST_CASE("kill gate: the hall is the 27 generated DreamWorld scenes, sorted, and nothing else") {

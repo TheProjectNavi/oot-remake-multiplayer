@@ -57,13 +57,18 @@ inline constexpr int kHookState = 80;     // fix-carry-hookshot-pull: our held L
 inline constexpr int kFormScream = 81;    // fix-redead-ability-effects-0141: our ReDead / Gibdo form's scream stuns real enemies (coop_form_scream_game.h)
 inline constexpr int kHvProbe = 82;       // Heroes vs Villains step 0: the probe's hide, place and resume (coop_hv_probe.h)
 inline constexpr int kHvGame = 83;        // Heroes vs Villains step 3: the possession's hide, carry, place and resume (coop_heroes_villains_game.h)
+inline constexpr int kSwordEquip = 85;    // fix-chest-item-not-shared-0143: another player's Kokiri Sword equipped (coop_hook.cpp)
 inline constexpr int kHvSpirit = 84;      // Heroes vs Villains step 3: a spirit's hide, flight and unseen (coop_hv_spirit_game.h)
+inline constexpr int kRogueEffects = 86;  // Trial of Courage P0a: the Effect Runner's fires, after the spawn copies (coop_rogue_effects_game.h)
+inline constexpr int kFormSwapEffect = 87;  // design-form-swap-effect-0143: the swap swirl + sound on our Link (coop_form_swap_effect.h)
+inline constexpr int kFormSwapCopies = 88;  // design-form-swap-effect-0143 phase 2: the same on the others' Link copies (coop_form_copies_game.cpp)
 
 inline constexpr std::array kAll{kSpawn,     kShotReflect, kFairy,       kMover,     kDrops,   kGrass,        kTime,
                                  kSwitchStand, kBrainState, kBossTable, kBossOrders, kLiftRide,    kDbnoBody,  kSwitchShare, kBossRooms, kBossShots, kBossShooter, kEventResult, kEyeSwitch,
                                  kLiveEvents, kTeleportEvent, kScrubs, kCounters, kStory,      kHorseCall, kOcarinaEquip, kPvpShield,
                                  kTestDress, kKeptShield, kLifeGauge, kEmote, kEnemyForms, kFormCopies, kPvpBlade,
-                                 kHeldGravity, kLiftHeldStill, kPvpStun, kHookState, kFormScream, kHvProbe, kHvGame, kHvSpirit};
+                                 kHeldGravity, kLiftHeldStill, kPvpStun, kHookState, kFormScream, kHvProbe, kHvGame, kHvSpirit, kSwordEquip,
+                                 kRogueEffects, kFormSwapEffect, kFormSwapCopies};
 
 constexpr bool Unique() {
     for (std::size_t i = 0; i < kAll.size(); ++i) {

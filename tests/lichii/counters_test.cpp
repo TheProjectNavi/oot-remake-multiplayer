@@ -599,6 +599,12 @@ struct WaitLift {
     std::size_t move_index = 0;
     int wait = 0;           // the wait it is at, or comes to next
     float remaining = 180.0f;
+    // design-looping-movers-phase-0143: the Fire Temple floor's one by-plug counter times its home wait (`pause`)
+    // and its far wait (`far_pause`, when over 0) with lengths of their own; its key is made with length 0.
+    float far_pause = 0.0f;
+    float length = 180.0f;  // the length of the pause now (the node's +0x2c)
+    bool by_plug = false;
+    std::string name = "Obj_DodongoCave_MoveFloor_A_01";
     double move_left = 0.0;
     bool driven = false;
     bool switched = false;
@@ -627,7 +633,8 @@ struct WaitLift {
         move_left -= dt;
         if (move_left <= 0.0) {
             wait = 1 - wait;
-            remaining = pause;  // the next wait's pause starts
+            length = wait == 1 && far_pause > 0.0f ? far_pause : pause;
+            remaining = length;  // the next wait's pause starts
         }
     }
     // Starts its loop `s` seconds in (its pauses and moves as they would have run).
@@ -642,10 +649,10 @@ struct WaitLift {
         Seen s;
         s.node = node;
         s.owner_hash = kHash;
-        s.owner_name = "Obj_DodongoCave_MoveFloor_A_01";
+        s.owner_name = name;
         s.remaining = remaining;
-        s.duration = pause;
-        s.key = KeyOf(kHash, pause, node, graph);
+        s.duration = far_pause > 0.0f ? length : pause;
+        s.key = KeyOf(kHash, by_plug ? 0.0f : s.duration, node, graph);
         s.wait = wait;
         s.driven = driven;
         s.switched = switched;
@@ -1049,4 +1056,89 @@ TEST_CASE("counters: row 164: a game that comes into the room follows at once an
     CHECK(WorstEndGap(b, a, 2) < 0.15);
     Run({&a, &b}, time, 150.0);           // a settles and leads: in step, so b is not pulled
     CHECK(WorstEndGap(a, b, 4) < 0.15);
+}
+
+
+TEST_CASE("counters: design-looping-movers-phase-0143: the eleven counter classes, seven lined up") {
+    CHECK(kCounterClasses.size() == 11);
+    std::size_t lined = 0;
+    std::set<std::uint64_t> vtables;
+    for (const CounterClass& c : kCounterClasses) {
+        lined += c.lined_up ? 1 : 0;
+        vtables.insert(c.vtable);
+        CHECK(ClassOf(c.vtable) == &c);
+        CHECK(IsCounterVtable(c.vtable) == c.lined_up);
+    }
+    CHECK(lined == 7);
+    CHECK(vtables.size() == 11);
+    CHECK(IsCounterVtable(kNodeVtable));      // the Dodongo lifts' class, as before
+    CHECK(IsCounterVtable(0x499f638));        // ExecuteGenericCounterByPlug: the Fire Temple floor
+    CHECK(IsCounterVtable(0x49a0018));        // WithConditionByPlug
+    CHECK_FALSE(IsCounterVtable(0x49a02e0));  // WithSetRate: its frames do not run at 60 a second
+    CHECK(ClassOf(0x49a02e0) != nullptr);     // ... but the probe names it
+    CHECK(ClassOf(0x49cf690) == nullptr);     // ExecuteRailMove is no counter
+    CHECK_FALSE(IsCounterVtable(0));
+    CHECK(std::string(ClassOf(0x499f638)->name) == "ExecuteGenericCounterByPlug");
+    // A by-plug node's key does not depend on the length it times now; any other class's does.
+    CHECK(KeyLength(ClassOf(0x499f638), 90.0f) == 0.0f);
+    CHECK(KeyLength(ClassOf(0x49a0018), 60.0f) == 0.0f);
+    CHECK(KeyLength(ClassOf(kNodeVtable), 240.0f) == 240.0f);
+    CHECK(KeyLength(nullptr, 30.0f) == 30.0f);
+    CHECK(KeyOf(kHash, KeyLength(ClassOf(0x499f638), 90.0f), 0x2140001000, 0x2140000f00) ==
+          KeyOf(kHash, KeyLength(ClassOf(0x499f638), 60.0f), 0x2140001000, 0x2140000f00));
+}
+
+TEST_CASE("counters: design-looping-movers-phase-0143 P0: the probe line") {
+    const std::string line = ProbeLine("ExecuteGenericCounterByPlug", "Obj_FireTemple_MoveFloor_A_01",
+                                       0x51802f1732232227ull, 90.0f, 88.5f, {19.3f, 104.5f, 27.8f}, 0.12f);
+    CHECK(line ==
+          "ExecuteGenericCounterByPlug node of Obj_FireTemple_MoveFloor_A_01 51802f1732232227: length 90.0, "
+          "left 88.5, at 19.30 104.50 27.80, home 0.12");
+    const std::string none = ProbeLine("ExecuteGenericCounter", "Obj_WaterTemple_FloatFloor_HookShot_A_02", 1, 240.0f,
+                                       240.0f, {-38.69f, 110.89f, -4.5f}, -1.0f);
+    CHECK(none.ends_with("home -1.00 no placement"));
+    CHECK(kProbeLines == 8);
+}
+
+namespace {
+// The Fire Temple floor (design-looping-movers-phase-0143 section 2): MoveSpeed 1.5 on a 13.9 m rail, one by-plug
+// counter: 90 frames at home, 60 at the far end.
+void FireFloor(WaitLift& f, std::uint8_t self) {
+    f.self = self;
+    f.name = "Obj_FireTemple_MoveFloor_A_01";
+    f.by_plug = true;
+    f.pause = 90.0f;
+    f.far_pause = 60.0f;
+    f.length = 90.0f;
+    f.remaining = 90.0f;
+    f.moves = {13.9 / 1.5};
+}
+}  // namespace
+
+TEST_CASE("counters: design-looping-movers-phase-0143 phase 1: a Fire Temple floor 9 s behind ends its waits with the leader's") {
+    WaitLift a;
+    WaitLift b;
+    FireFloor(a, 1);
+    FireFloor(b, 2);
+    b.Advance(9.0);  // b's room was loaded 9 s apart from a's
+    std::uint64_t time = 0;
+    Run({&a, &b}, time, 240.0);
+    REQUIRE(b.pause_ends.size() > 12);
+    CHECK(a.sync.Writes() == 0);           // the leader never writes
+    CHECK(b.sync.Writes() > 0);            // the follower lined up its waits
+    CHECK(WorstEndGap(a, b, 6) < 0.15);    // both waits (90 and 60) end with the leader's of the same wait
+    // In step: three more loops (about 21 s each) without one write.
+    const std::size_t writes = b.sync.Writes();
+    Run({&a, &b}, time, 3 * 21.5);
+    CHECK(b.sync.Writes() == writes);
+    CHECK(WorstEndGap(a, b, 6) < 0.15);
+}
+
+TEST_CASE("counters: design-looping-movers-phase-0143 phase 1: a Fire Temple floor alone (solo, co-op idle) is never written") {
+    WaitLift a;
+    FireFloor(a, 1);
+    std::uint64_t time = 0;
+    Run({&a}, time, 240.0);
+    CHECK(a.pause_ends.size() > 12);
+    CHECK(a.sync.Writes() == 0);
 }

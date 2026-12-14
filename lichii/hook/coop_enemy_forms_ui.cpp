@@ -275,13 +275,13 @@ Strip::Out Strip::Step(const StripPad& p, std::uint64_t now_ms, bool armed, std:
                        std::size_t current, std::size_t open_on, const std::vector<bool>& locked) {
     Out o = Decide(p, now_ms, armed, count, in_form, current, open_on, locked);
     if (o.eat) {
-        o.eat_mask |= pad::kEatenWhileOpen;
+        o.eat_mask |= pad::EatenWhileOpen(p.opener_bit);
     }
-    // design-ootrr-buttons 4.3 (B0): the left stick press is kept from the game from the first armed read of a hold
+    // design-ootrr-buttons 4.3 (B0): the forms button's press (design-form-buttons-0143: its bit) is kept from the game from the first armed read of a hold
     // until it is let go, also when arming ends under the hold (the game's events read a held press as "hide the text
     // box": Sequence/Event.module.ainb HoldLSPush).
     if (stick_ours_) {
-        o.eat_mask |= pad::stick_l;
+        o.eat_mask |= p.opener_bit;
     }
     // What was kept from the game stays kept while it is held (never a new press for the game at the let go).
     const std::uint64_t held = (p.select ? pad::a : 0) | (p.cancel ? pad::b : 0) | (p.left ? pad::left : 0) |
@@ -385,8 +385,9 @@ Strip::Out Strip::Decide(const StripPad& p, std::uint64_t now_ms, bool armed, st
         ours_ = false;
         return o;
     }
-    if (!game_hold_ && !open_ && !ours_ && p.stick_r) {
-        // R3 (design-ootrr-buttons 4.3): both sticks in is OOTRR's Spawn enemies chord; the hold is the game's.
+    if (!game_hold_ && !open_ && !ours_ && p.other) {
+        // R3 (design-ootrr-buttons 4.3) / R1 (design-form-buttons-0143): both sticks in is OOTRR's Spawn enemies
+        // chord; the hold is the game's.
         game_hold_ = true;
         spent_ = true;
         stick_ours_ = false;

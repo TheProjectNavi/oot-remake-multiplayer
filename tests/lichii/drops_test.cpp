@@ -1554,3 +1554,86 @@ TEST_CASE("drops: another drop at an unloaded drop's address but elsewhere is a 
     a.Tick();
     CHECK(Of<proto::DropSpawn>(a.send).size() == 1);
 }
+
+// design-shared-pickups-0143 P2: the drops our own Link picked up, for the item pickup share.
+TEST_CASE("drops: TakePicked names our own fresh pickups only, when their take is told") {
+    Game a(1);
+    a.Tick();
+    a.seen = {Lying(0x1000, 5.0f), Lying(0x2000, 30.0f)};
+    a.Tick();
+    const std::uint64_t seen_at = a.now;  // the last walk the first lay on the list
+    REQUIRE(Of<proto::DropSpawn>(a.send).size() == 2);
+
+    // Made drop, Link on it: named once its DROP_TAKE is told (after the hold), with when it was last seen.
+    a.player = Vec3{5.5f, 0.0f, 0.0f};
+    a.Gone(0x1000);
+    a.Tick();
+    a.Tick();
+    CHECK(a.sync.TakePicked().empty());  // held: an unload could still call it off
+    a.Tick(CoopDrops::Sync::kTakeHoldUs / kMs);
+    REQUIRE(Of<proto::DropTake>(a.send).size() == 1);
+    auto picked = a.sync.TakePicked();
+    REQUIRE(picked.size() == 1);
+    CHECK(picked[0] == Sync::Picked{kGreen, seen_at});
+    CHECK(a.sync.TakePicked().empty());  // taken once
+
+    // A blink-out (reason gone) is no pickup of ours.
+    a.player = Vec3{20.0f, 0.0f, 0.0f};
+    a.Gone(0x2000);
+    a.Tick();
+    a.Tick();
+    a.Tick(CoopDrops::Sync::kTakeHoldUs / kMs);
+    REQUIRE(Of<proto::DropTake>(a.send).size() == 1);
+    CHECK(Of<proto::DropTake>(a.send)[0].reason == proto::DropTakeReason::gone);
+    CHECK(a.sync.TakePicked().empty());
+
+    // Placed loot our Link stood on: named too.
+    a.player = Vec3{100.0f, 0.0f, 0.0f};
+    a.seen = {Placed(0x3000, 100.5f, kBushHash)};
+    a.Tick();
+    const std::uint64_t placed_at = a.now;
+    a.Gone(0x3000);
+    a.Tick();
+    a.Tick();
+    a.Tick(CoopDrops::Sync::kTakeHoldUs / kMs);
+    REQUIRE(Of<proto::DropTake>(a.send).size() == 1);
+    picked = a.sync.TakePicked();
+    REQUIRE(picked.size() == 1);
+    CHECK(picked[0] == Sync::Picked{kHeart, placed_at});
+
+    // A player comes in: the placed take is told again (an old pickup), never named again.
+    a.sync.Receive(proto::DropAsk{3, kScene});
+    a.Tick();
+    a.Tick(CoopDrops::Sync::kTellAfterUs / kMs);
+    CHECK_FALSE(Of<proto::DropTake>(a.send).empty());
+    CHECK(a.sync.TakePicked().empty());
+
+    // Another game's take is not ours.
+    a.sync.Receive(proto::DropTake{2, PlacedId(0x7777), proto::DropTakeReason::picked_up});
+    a.Tick();
+    CHECK(a.sync.TakePicked().empty());
+}
+
+TEST_CASE("drops: TakePicked names nothing for a take called off (an unload, Link gone, a new scene)") {
+    Game a(1);
+    a.Tick();
+    a.seen = {Lying(0x1000, 100.5f), Lying(0x2000, 101.0f), Lying(0x3000, 101.5f), Placed(0x4000, 100.2f, kBushHash)};
+    a.Tick();
+    // Three of ours gone in one walk beside Link: an unload, not pickups.
+    a.Gone(0x1000);
+    a.Gone(0x2000);
+    a.Gone(0x3000);
+    a.Tick();
+    a.Tick();
+    a.Tick(CoopDrops::Sync::kTakeHoldUs / kMs);
+    CHECK(Of<proto::DropTake>(a.send).empty());
+    CHECK(a.sync.TakePicked().empty());
+    // The placed one gone, then Link gone within the hold: called off.
+    a.Gone(0x4000);
+    a.Tick();
+    a.Tick();
+    a.player.reset();
+    a.Tick(CoopDrops::Sync::kTakeHoldUs / kMs);
+    CHECK(Of<proto::DropTake>(a.send).empty());
+    CHECK(a.sync.TakePicked().empty());
+}

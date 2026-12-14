@@ -3,9 +3,9 @@
 # held line "You are down  0:4x" on B's banner (native-hud-01112's DBNO banner, the same Banner path).
 # Checks (log, B): "test chat 'hi': sent", the 200-character line "sent" (not "NOT sent"), "dbno: no fairy in our
 # bottles: a lethal hit downs us", B downed.
-# Shots: b-hi: B's own "you: hi" on B's banner; b-a-line: "A: hello from A" in A's colour; b-down, b-down-2: the
-# banner, framed, "You are down  0:4x" (the clock going down between the two), in the game's own colour, no chat
-# over it.
+# Shots: b-hi: B's own "you:" (B's colour) "hi" (white) bottom left; b-a-line: "A:" in A's colour, "hello from A" in
+# the game's own, bottom left (0.14.3 chat log); b-down, b-down-2: the banner, framed, "You are down  0:4x" (the clock
+# going down between the two), in the game's own colour, no chat over it.
 #! timeout 420
 mark start
 nofairy                         # every bottle emptied: a bottled fairy revives instead of downing (VOID 2026-11-23)

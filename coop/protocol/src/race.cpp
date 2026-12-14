@@ -23,7 +23,7 @@ constexpr bool kWorld =
     // Flags and saves (the host's table, its save for a joiner, who made a change).
     std::is_same_v<T, FlagSet> || std::is_same_v<T, FlagState> || std::is_same_v<T, FlagSnapshot> ||
     std::is_same_v<T, FlagReset> || std::is_same_v<T, FlagOrigin> || std::is_same_v<T, SaveAsk> ||
-    std::is_same_v<T, SavePart> ||
+    std::is_same_v<T, SavePart> || std::is_same_v<T, FlagDigest> || std::is_same_v<T, FlagDigestAsk> ||
     // Enemies, bosses and what players make: owners, copies, hits, hand-overs.
     std::is_same_v<T, ObjectPresent> || std::is_same_v<T, ObjectOwner> || std::is_same_v<T, HandoverAsk> ||
     std::is_same_v<T, HandoverState> || std::is_same_v<T, ObjectSpawn> || std::is_same_v<T, ObjectSample> ||
@@ -34,7 +34,9 @@ constexpr bool kWorld =
     std::is_same_v<T, WorldBreak> || std::is_same_v<T, WorldMove> || std::is_same_v<T, WorldPlace> ||
     std::is_same_v<T, WorldHit> || std::is_same_v<T, SignCut> || std::is_same_v<T, GrassCut> ||
     std::is_same_v<T, DropSpawn> || std::is_same_v<T, DropTake> || std::is_same_v<T, DropAsk> ||
-    std::is_same_v<T, DungeonEvent> || std::is_same_v<T, SwitchState> || std::is_same_v<T, PlatformClock> ||
+    std::is_same_v<T, DungeonEvent> || std::is_same_v<T, StoryEnd> || std::is_same_v<T, DoorPlay> ||
+    std::is_same_v<T, SwitchState> || std::is_same_v<T, PickupShare> ||
+    std::is_same_v<T, PlatformClock> ||
     std::is_same_v<T, PlatformCounter> || std::is_same_v<T, TimeOfDay> ||
     // Things carried between games (bombs, lifted objects) and the warp to a partner.
     std::is_same_v<T, BombTake> || std::is_same_v<T, BombAnswer> || std::is_same_v<T, BombShare> ||

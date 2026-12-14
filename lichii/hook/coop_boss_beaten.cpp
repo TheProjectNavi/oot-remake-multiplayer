@@ -127,6 +127,9 @@ bool Record::Add(std::uint8_t room) {
     if (room < 16) {
         seen_ |= static_cast<std::uint16_t>(1u << room);
     }
+    if (marked_ && !Has(after_, room)) {
+        after_.push_back(room);
+    }
     if (Has(rooms_, room)) {
         return false;
     }
@@ -139,14 +142,24 @@ void Record::Remove(std::uint16_t mask) {
     std::erase_if(rooms_, [&](std::uint8_t room) { return room < 16 && ((mask >> room) & 1u) != 0; });
 }
 
-void Record::Clear() {
+void Record::Clear(bool keep_after_reset) {
     std::lock_guard lock(mutex_);
-    rooms_.clear();
+    rooms_ = marked_ && keep_after_reset ? std::move(after_) : std::vector<std::uint8_t>{};
+    after_.clear();
+    marked_ = false;
+}
+
+void Record::MarkReset() {
+    std::lock_guard lock(mutex_);
+    marked_ = true;
+    after_.clear();
 }
 
 void Record::ForgetSession() {
     std::lock_guard lock(mutex_);
     rooms_.clear();
+    after_.clear();
+    marked_ = false;
     seen_ = 0;
 }
 

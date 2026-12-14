@@ -12,6 +12,7 @@
 // reads, and is off unless LICHII_COOP_OCARINA_PROBE=1.
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -202,8 +203,41 @@ struct LookFacts {
     bool named = false;  // the skeleton's bone names were read (else no groups)
     std::size_t bones = 0, hand_chain = 0, finger = 0, face = 0;  // pose bones heard in the last second
     std::size_t hand_total = 0, finger_total = 0, face_total = 0;  // the skeleton's own
+    // fix-ocarina-puppet-upside-down-0143: the bone the Ocarina hangs from on the shown body, its rotation there
+    // against the newest one heard from the player, and the bind's own offset (HandBoneText); "" not read.
+    std::string hand_bone;
 };
 std::string LookText(std::uint8_t number, const LookFacts& f);
+
+// fix-ocarina-puppet-upside-down-0143 (issue 152, "the Ocarina upside down"): the facts that tell which of the
+// two places the in-hand turn comes from, as text. The Ocarina's world place is its bind bone's world place times the
+// bind's offset, so a turned Ocarina is either (a) the bone turned on the shown body against the player's own (the
+// pose copy) or (b) a bind unlike the player's own (bone or offset, HandBind). BindText: "bind bone 0x44, offset
+// identity" or the 12 offset floats; "" with no block or an unreadable one.
+std::string BindText(const HoldProbe::ReadWord& read, std::uint64_t block);
+// The bind bone's number (bits 16..31 of the bind word), or nullopt.
+std::optional<std::uint16_t> BindBone(const HoldProbe::ReadWord& read, std::uint64_t block);
+// The angle between two rotations (quaternions x, y, z, w; either sign), 0 to 180 degrees.
+float TurnDegrees(const std::array<float, 4>& a, const std::array<float, 4>& b);
+// "'Weapon_R' shown (x, y, z, w), heard (x, y, z, w), apart N deg": either side "not read".
+std::string HandBoneText(const std::string& name, const std::optional<std::array<float, 4>>& shown,
+                         const std::optional<std::array<float, 4>>& heard);
+
+// The player's own side of the same facts (fix-ocarina-puppet-upside-down-0143): once per hand session, kAfterMs after
+// our own Link's Ocarina left the belt, true once (the line "our ocarina in hand: ..."). In hand: the bind's name is
+// no belt one (the game writes "Weapon_R" there while it plays, the hold probe of run 20261111-192211; any skeleton).
+class OwnHand {
+public:
+    static constexpr std::uint64_t kAfterMs = 1500;
+    // Our Ocarina's bind block (HandBind::Find on our Link): in hand now? nullopt: no Ocarina or unreadable.
+    static std::optional<bool> InHand(const HoldProbe::ReadWord& read, std::uint64_t block);
+    bool Due(bool in_hand, std::uint64_t now_ms);
+
+private:
+    bool in_hand_ = false;
+    bool said_ = false;
+    std::uint64_t since_ms_ = 0;
+};
 
 // The name of the actor in an EquipmentUser armor link of `actor` ("" none or unreadable).
 std::string ArmorLinkName(const HoldProbe::ReadWord& read, std::uint64_t actor, std::uint32_t link);

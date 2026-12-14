@@ -397,6 +397,40 @@ TEST_CASE("mods tab: row 447 - a long OOTRR settings string is pasted whole and 
     }
 }
 
+// design-rando-settings-menu-0143 phase 1: a pasted string's help says what it changes (the words OOTRR's decode gives,
+// CoopModsRuntime::RandoSettingsSummary), the row's own help after it; nothing asked for an empty or invalid value.
+TEST_CASE("mods tab: the Settings string row's help names what a valid settings string changes") {
+    Mods m;
+    Put(m.root / CoopRando::kFolder / "mod.json", CoopRando::ManifestText());
+    m.loader->Refresh();
+    std::vector<std::string> asked;
+    std::string words;
+    Tab tab({m.loader.get(), nullptr, nullptr, [&](const std::string& s) {
+                 asked.push_back(s);
+                 return words;
+             }});
+    tab.Show();
+    tab.Click(static_cast<std::size_t>(RowNamed(tab.view(), "OoT Remake Randomizer")), 0);
+    REQUIRE(tab.on_mod_page());
+    const int row = RowNamed(tab.view(), "Settings string");
+    REQUIRE(row > 0);
+    tab.Select(static_cast<std::size_t>(row));
+    const std::string own = tab.view().help;
+    CHECK(asked.empty());  // (no string: nothing to word)
+    tab.Press(Input::kRight);
+    REQUIRE(tab.TakePasteRequest());
+    tab.Paste("  OOTRR1-AMAQAJQBAETQCAJTAEAU4AICNEAQA3QC7IAYOAIBABQKQ \r\n", false);
+    REQUIRE(m.loader->Value(CoopRando::kId, "settings") == "OOTRR1-AMAQAJQBAETQCAJTAEAU4AICNEAQA3QC7IAYOAIBABQKQ");
+    tab.Select(static_cast<std::size_t>(row));
+    CHECK(tab.view().help == own);  // not known yet: the row's own help
+    REQUIRE_FALSE(asked.empty());
+    CHECK(asked.back() == "OOTRR1-AMAQAJQBAETQCAJTAEAU4AICNEAQA3QC7IAYOAIBABQKQ");
+    words = "Custom: 2 changed: Kokiri Forest: Open; Enemy health: 1.25x";
+    const std::string help = tab.view().help;
+    CHECK_MESSAGE(help.rfind(words, 0) == 0, help);  // first; the row's own words after it as far as the box's page rule lets them
+    CHECK(CoopModsTab::HelpPages(help).size() == 1);  // (one page of the help box)
+}
+
 // Row 359 (rc11 hand shots): the host cycled the randomizer's Settings preset and put it back to Default; every step
 // was a Set, so a seed was built for Keysanity (and sent to the guest, who built it too). A "restart" choice is now
 // browsed with Left / Right and set by A only.
@@ -786,12 +820,14 @@ TEST_CASE("mods tab: Reset game, the list's last row, asks first on a question p
     CHECK(tab.view().gold == "Reset the game to use the changes.");
 }
 
-TEST_CASE("mods tab (owner6): Enemy forms is one switch, its row on the list, no page, no dead On row") {
+TEST_CASE("mods tab (kill-gate p1): Enemy forms' row is its switch, A opens its page: Enemy forms + Unlock forms") {
     Mods m;
     Put(m.root / CoopFormsSwitch::kId / "mod.json", CoopFormsSwitch::ManifestText());
     m.loader->Refresh();
-    m.loader->KeepOwn(CoopFormsSwitch::kId, CoopFormsSwitch::kKey);   // (CoopFormsSwitch::Start does this in the game)
+    m.loader->KeepOwn(CoopFormsSwitch::kId, CoopFormsSwitch::kKey);         // (CoopFormsSwitch::Start does these in the game)
+    m.loader->KeepOwn(CoopFormsSwitch::kId, CoopFormsSwitch::kUnlockKey);
     const auto forms_on = [&] { return CoopFormsSwitch::On(m.loader->Value(CoopFormsSwitch::kId, CoopFormsSwitch::kKey)); };
+    const auto unlock = [&] { return m.loader->Value(CoopFormsSwitch::kId, CoopFormsSwitch::kUnlockKey); };
     Tab tab({m.loader.get(), nullptr, nullptr});
     tab.Show();
     auto v = tab.view();
@@ -801,38 +837,60 @@ TEST_CASE("mods tab (owner6): Enemy forms is one switch, its row on the list, no
     CHECK_FALSE(v.rows[row].on);                   // off by default
     CHECK_FALSE(v.rows[row].fixed);
     CHECK_FALSE(forms_on());
-    // native-tabs P4 (D1): its help is its whole About (it has no page with an About row), not only the first page
+    // Left / Right flip it on the list (the randomizer's row rule); a click on its box too
     tab.Select(static_cast<std::size_t>(row));
-    for (const auto& r : m.loader->Rows()) {
-        if (r.id == CoopFormsSwitch::kId && !r.description.empty()) {
-            CHECK(tab.view().help.find(r.description) != std::string::npos);
-        }
-    }
-    // A on it: on, and the tab stays on the list (no page with a second control)
-    tab.Select(static_cast<std::size_t>(row));
-    tab.Press(Input::kDecide);
-    CHECK_FALSE(tab.on_mod_page());
-    v = tab.view();
-    CHECK(v.rows[RowNamed(v, "Enemy forms")].on);
-    CHECK(forms_on());
-    CHECK(v.rows[v.selected].name == "Enemy forms");   // (still picked)
-    // Left: off; Right: on; a click on its name flips it
     tab.Press(Input::kLeft);
-    CHECK_FALSE(forms_on());
-    tab.Press(Input::kRight);
     CHECK(forms_on());
-    tab.Click(static_cast<std::size_t>(RowNamed(tab.view(), "Enemy forms")), 0);
+    tab.Press(Input::kRight);
     CHECK_FALSE(forms_on());
-    // in a co-op game the host's value: locked, A says so and changes nothing
-    m.loader->SetHostValues(std::vector<CoopMods::SharedValue>{{CoopFormsSwitch::kId, CoopFormsSwitch::kKey, "1"}});
+    tab.Click(static_cast<std::size_t>(RowNamed(tab.view(), "Enemy forms")), 1);
+    CHECK(forms_on());
+    CHECK_FALSE(tab.on_mod_page());
+    // A opens its page: its settings rows are exactly Enemy forms + Forms button + Unlock forms (an About row, when the kit's About
+    // runs past one page, is not counted; no On row: the kit's own mod)
+    tab.Select(static_cast<std::size_t>(RowNamed(tab.view(), "Enemy forms")));
+    tab.Press(Input::kDecide);
+    REQUIRE(tab.on_mod_page());
+    v = tab.view();
+    std::vector<std::string> names;
+    for (const auto& r : v.rows) {
+        if (r.name != "About") names.push_back(r.name);
+    }
+    CHECK(names == std::vector<std::string>{"Enemy forms", "Forms button", "Unlock forms"});
+    const int u = RowNamed(v, "Unlock forms");
+    REQUIRE(u >= 0);
+    CHECK(v.rows[u].kind == RowKind::kChoice);
+    CHECK(v.rows[u].value == "By kills");   // phase 3: the default
+    CHECK(unlock() == "kills");
+    CHECK(v.rows[RowNamed(v, "Enemy forms")].on);
+    tab.Select(static_cast<std::size_t>(u));
+    tab.Press(Input::kRight);
+    CHECK(unlock() == "all");
+    CHECK(tab.view().rows[RowNamed(tab.view(), "Unlock forms")].value == "All open");
+    tab.Press(Input::kLeft);
+    CHECK(unlock() == "kills");
+    // in a co-op game the host's values: both rows locked, a press says so and changes nothing
+    m.loader->SetHostValues(std::vector<CoopMods::SharedValue>{{CoopFormsSwitch::kId, CoopFormsSwitch::kKey, "1"},
+                                                               {CoopFormsSwitch::kId, CoopFormsSwitch::kUnlockKey, "all"}});
+    v = tab.view();
+    CHECK(v.rows[RowNamed(v, "Unlock forms")].fixed);
+    CHECK(v.rows[RowNamed(v, "Enemy forms")].fixed);
+    CHECK(unlock() == "all");
+    tab.Select(static_cast<std::size_t>(RowNamed(v, "Unlock forms")));
+    tab.Press(Input::kLeft);
+    CHECK(tab.view().gold == "The host sets this");
+    CHECK(unlock() == "all");
+    m.loader->SetHostValues(std::nullopt);
+    CHECK(unlock() == "kills");   // (the player's own again: KeepOwn)
+    CHECK(forms_on());
+    // back on the list, the row shows the host's lock the same way
+    tab.Press(Input::kBack);
+    CHECK_FALSE(tab.on_mod_page());
+    m.loader->SetHostValues(std::vector<CoopMods::SharedValue>{{CoopFormsSwitch::kId, CoopFormsSwitch::kKey, "0"}});
     v = tab.view();
     CHECK(v.rows[RowNamed(v, "Enemy forms")].fixed);
-    CHECK(v.rows[RowNamed(v, "Enemy forms")].on);
-    tab.Select(static_cast<std::size_t>(RowNamed(v, "Enemy forms")));
-    tab.Press(Input::kDecide);
-    CHECK(tab.view().gold == "The host sets this");
+    CHECK_FALSE(v.rows[RowNamed(v, "Enemy forms")].on);
     m.loader->SetHostValues(std::nullopt);
-    CHECK_FALSE(forms_on());   // (the player's own again)
 }
 
 TEST_CASE("mods tab (owner6): the kit's own mods have no On row on their page, other mods keep theirs") {

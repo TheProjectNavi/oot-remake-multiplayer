@@ -4,10 +4,14 @@
 The coverage test reads build.yml's python-tools job line by line (no YAML module in CI's install) and proves every
 python / powershell command it runs is a step of the list, with the same OS and file conditions: the list and the
 workflow name the same tests, so green locally is green in CI. Standard library only."""
+import contextlib
+import io
 import os
 import re
 import sys
+import tempfile
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
@@ -103,6 +107,23 @@ class Coverage(unittest.TestCase):
             self.assertNotIn("load_tests", text, s["run"][1])
             self.assertEqual(pytools.argv_of(s)[1:4], ["-m", "pytest", s["run"][1]])
 
+    def test_xdist_cap_from_gate(self):
+        # tools/dev/gate.ps1 sets COOP_XDIST_MAX (machine slots, 0143): a step never runs more xdist workers than that
+        s = {"run": ["python", "tools/x.py", "-v"], "xdist": 8}
+        old = os.environ.pop("COOP_XDIST_MAX", None)
+        try:
+            self.assertEqual(pytools.argv_of(s)[-3], "8")
+            os.environ["COOP_XDIST_MAX"] = "3"
+            self.assertEqual(pytools.argv_of(s)[-3], "3")
+            os.environ["COOP_XDIST_MAX"] = "16"
+            self.assertEqual(pytools.argv_of(s)[-3], "8")
+            os.environ["COOP_XDIST_MAX"] = "junk"
+            self.assertEqual(pytools.argv_of(s)[-3], "8")
+        finally:
+            os.environ.pop("COOP_XDIST_MAX", None)
+            if old is not None:
+                os.environ["COOP_XDIST_MAX"] = old
+
     def test_slow_step_has_its_own_timeout(self):
         # the in-game selftests need more than the default 1200 s when run beside the other steps (gate TIMEOUT 12-10)
         t = [s.get("timeout", 0) for s in self.data["steps"] if "test_ingame_*.py" in " ".join(s["run"])]
@@ -168,6 +189,56 @@ class Selection(unittest.TestCase):
         st = pytools.load()["steps"]
         got = sorted(" ".join(s["run"]) for i in (1, 2, 3, 4) for s in pytools.shard(st, i, 4))
         self.assertEqual(got, sorted(" ".join(s["run"]) for s in st))
+
+
+class AutoJobs(unittest.TestCase):
+    def jobs(self, gb, cpus=32, cap=None):
+        return pytools.auto_jobs(None if gb is None else (gb, "free commit"), cpus, cap)[0]
+
+    def test_one_job_per_3_gb(self):
+        self.assertEqual([self.jobs(g) for g in (0.4, 2.9, 3.0, 8.9, 9.0, 30.0)], [1, 1, 1, 2, 3, 10])
+
+    def test_max_is_half_the_threads_and_the_cap(self):
+        self.assertEqual(self.jobs(500.0), 16)
+        self.assertEqual(self.jobs(500.0, cpus=1), 1)
+        self.assertEqual(self.jobs(500.0, cap="8"), 8)
+        self.assertEqual(self.jobs(6.0, cap="8"), 2)
+        self.assertEqual(self.jobs(500.0, cap="junk"), 16)
+
+    def test_unknown_memory(self):
+        self.assertEqual(self.jobs(None), 16)
+
+    def test_workers_shrink_with_the_jobs(self):
+        def limited(jobs, **env):
+            pytools.limit_workers(jobs, env, 32)
+            return int(env["COOP_XDIST_MAX"]), int(env["PYTEST_XDIST_AUTO_NUM_WORKERS"])
+        self.assertEqual(limited(1), (2, 2))
+        self.assertEqual(limited(5), (5, 5))
+        self.assertEqual(limited(16), (16, 16))
+        self.assertEqual(limited(16, COOP_XDIST_MAX="8", PYTEST_XDIST_AUTO_NUM_WORKERS="8"), (8, 8))
+        self.assertEqual(limited(3, COOP_XDIST_MAX="8", PYTEST_XDIST_AUTO_NUM_WORKERS="junk"), (3, 3))
+
+    def test_explicit_jobs_limits_the_workers_too(self):
+        seen = []
+
+        def fake(step, timeout):
+            seen.append((os.environ.get("COOP_XDIST_MAX"), os.environ.get("PYTEST_XDIST_AUTO_NUM_WORKERS")))
+            return step, "PASS", 0.0, ""
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ), mock.patch.object(
+                pytools, "run_step", fake), contextlib.redirect_stdout(io.StringIO()):
+            os.environ.pop("COOP_XDIST_MAX", None)
+            os.environ.pop("PYTEST_XDIST_AUTO_NUM_WORKERS", None)
+            pytools.main(["--jobs", "2", "--only", "pytools_selftest", "--times", os.path.join(tmp, "t.json")])
+        self.assertEqual(set(seen), {("2", "2")})
+
+    def test_why_names_the_numbers(self):
+        self.assertEqual(pytools.auto_jobs((12.34, "free commit"), 32)[1],
+                         "auto: 12.3 GB free commit, 1 job per 3 GB, max 16")
+
+    def test_reads_this_machine(self):
+        memory = pytools.free_memory_gb()
+        if sys.platform in ("win32", "linux"):
+            self.assertGreater(memory[0], 0)
 
 
 if __name__ == "__main__":

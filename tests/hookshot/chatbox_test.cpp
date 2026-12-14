@@ -3,6 +3,7 @@
 // characters as Hookshot's window hands them over.
 #include <doctest/doctest.h>
 
+#include <optional>
 #include <string>
 
 #include "coop_chatbox.h"
@@ -175,4 +176,93 @@ TEST_CASE("chat box: hidden (a game menu in front, ui-known-0130): T is the game
     CHECK_FALSE(b.SetHidden(true));        // again while hidden: nothing more
     b.SetHidden(false);
     CHECK(b.Key(kKeyOpen, false));
+}
+
+// design-chat-global-private-0143 P3 -------------------------------------------------------------------------------
+
+TEST_CASE("chat box P3: FLAG OFF (no channels) Tab / Up / Down change nothing: 0.14.2's box") {
+    Box b;
+    b.SetTargets({2, 3});
+    REQUIRE(b.Key(kKeyOpen, false));
+    CHECK(b.Key(CoopChatBox::kKeyTab, false));   // (taken while open, as every key)
+    CHECK(b.Key(CoopChatBox::kKeyUp, false));
+    CHECK(b.peer() == 0);
+    CHECK_FALSE(b.whisper());
+    CHECK(b.scroll() == 0);
+    b.Key(kKeyEscape, false);
+    CHECK_FALSE(b.Key(CoopChatBox::kKeyTab, false));   // (closed: the game's Plus)
+}
+
+TEST_CASE("chat box P3: Tab walks All, then each player by number, round, joins and leaves follow") {
+    Box b;
+    b.SetChannels(true);
+    b.SetTargets({4, 2});   // (any order: by number)
+    REQUIRE(b.Key(kKeyOpen, false));
+    CHECK(b.peer() == 0);
+    b.Key(CoopChatBox::kKeyTab, false);
+    CHECK(b.peer() == 2);
+    CHECK(b.whisper());
+    b.Key(CoopChatBox::kKeyTab, true);   // (a held Tab's repeat: no step)
+    CHECK(b.peer() == 2);
+    b.Key(CoopChatBox::kKeyTab, false);
+    CHECK(b.peer() == 4);
+    b.Key(CoopChatBox::kKeyTab, false);
+    CHECK(b.peer() == 0);   // (round: All again)
+    b.SetTargets({3});      // (2 and 4 left, 3 joined)
+    b.Key(CoopChatBox::kKeyTab, false);
+    CHECK(b.peer() == 3);
+    b.SetTargets({});       // (3 left while chosen: the caller drops it)
+    CHECK(b.DropPeer());
+    CHECK(b.peer() == 0);
+    CHECK_FALSE(b.DropPeer());
+    b.Key(CoopChatBox::kKeyTab, false);   // (nobody to write to: All stays)
+    CHECK(b.peer() == 0);
+}
+
+TEST_CASE("chat box P3: Tab types nothing, the typing mark only to All, T opens on All at the newest") {
+    Box b;
+    b.SetChannels(true);
+    b.SetTargets({2});
+    REQUIRE(b.Key(kKeyOpen, false));
+    CHECK(b.Char('t'));   // (the opening T's own character)
+    Type(b, "hi");
+    CHECK(b.TypingToAll());
+    b.Key(CoopChatBox::kKeyTab, false);
+    CHECK(b.Char('\t'));   // (a Tab character, if the window sends one: a control character, dropped)
+    CHECK(b.text() == "hi");
+    CHECK_FALSE(b.TypingToAll());   // (a private line: no typing mark for the room)
+    b.Key(CoopChatBox::kKeyUp, false);
+    b.Key(CoopChatBox::kKeyUp, true);   // (again on each repeat while held)
+    CHECK(b.scroll() == 2);
+    b.Key(CoopChatBox::kKeyDown, false);
+    b.Key(CoopChatBox::kKeyDown, false);
+    b.Key(CoopChatBox::kKeyDown, false);
+    CHECK(b.scroll() == 0);   // (never below the newest)
+    b.Key(CoopChatBox::kKeyUp, false);
+    b.Key(kKeyReturn, false);
+    REQUIRE(b.TakeSend() == std::optional<std::string>("hi"));
+    b.Sent(true);
+    CHECK(b.scroll() == 0);   // (a send jumps to the newest)
+    CHECK_FALSE(b.open());
+    b.KeysTaken(false);
+    REQUIRE(b.Key(kKeyOpen, false));
+    CHECK(b.peer() == 0);   // (opens on All)
+    CHECK(b.scroll() == 0);
+}
+
+TEST_CASE("chat box P3: a refused private line keeps the box, its recipient and its text") {
+    Box b;
+    b.SetChannels(true);
+    b.SetTargets({5});
+    REQUIRE(b.Key(kKeyOpen, false));
+    b.Char('t');
+    b.Key(CoopChatBox::kKeyTab, false);
+    Type(b, "yo");
+    b.Key(kKeyReturn, false);
+    REQUIRE(b.TakeSend());
+    b.Sent(false);
+    CHECK(b.open());
+    CHECK(b.failed());
+    CHECK(b.peer() == 5);
+    CHECK(b.text() == "yo");
 }

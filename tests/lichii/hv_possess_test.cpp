@@ -221,3 +221,47 @@ TEST_CASE("heroes villains possess: an enemy that unloads mid give-back chain le
     CHECK_FALSE(bodies.Kept());
     CHECK(bodies.Begin(false, {}) == 0);  // (nothing left to resume, nothing rebuilt)
 }
+
+TEST_CASE("heroes villains possess: an untakeable touched enemy is said once per actor per 5 s") {
+    hp::UntakeableNote note;
+    CHECK(note.Due(0x100, 1000));
+    CHECK_FALSE(note.Due(0x100, 1100));  // still touched: quiet
+    CHECK(note.Due(0x200, 1100));        // another actor: its own line
+    CHECK_FALSE(note.Due(0x100, 1000 + hp::kUntakeableEveryMs - 1));
+    CHECK(note.Due(0x100, 1000 + hp::kUntakeableEveryMs));  // 5 s on: said again
+    note.Reset();
+    CHECK(note.Due(0x200, 1200));
+    CHECK(hp::RefusedLine("Enemy_Skulltula", proto::PossessReason::kind, 0) ==
+          "Not taken: Enemy_Skulltula (not a kind a Villain takes)");
+}
+
+TEST_CASE("heroes villains possess: a form held against stairs is said once, a walking form never") {
+    hp::FormHeld held;
+    const std::optional<std::array<float, 2>> north = std::array<float, 2>{0.0f, 1.0f};
+    // Walking: 1 m/s along the ask, nothing said.
+    for (std::uint64_t t = 0; t <= 4000; t += 100) {
+        CHECK_FALSE(held.Step(t, {0.0f, 0.0f, static_cast<float>(t) / 1000.0f}, north));
+    }
+    held.Reset();
+    // Held at z 5 (a step it cannot climb), sliding sideways: said once after kFormHeldMs, then quiet.
+    int said = 0;
+    std::optional<hp::FormHeldLine> first;
+    for (std::uint64_t t = 0; t <= 6000; t += 100) {
+        if (auto l = held.Step(t, {static_cast<float>(t) / 2000.0f, 1.0f, 5.0f}, north)) {
+            ++said;
+            if (!first) first = l;
+        }
+    }
+    CHECK(said == 1);
+    REQUIRE(first);
+    CHECK(first->ms >= hp::kFormHeldMs);
+    CHECK(first->made_m < hp::kFormHeldMadeM);
+    // The stick let go: a new window; held again: said again.
+    CHECK_FALSE(held.Step(7000, {0.0f, 1.0f, 5.0f}, std::nullopt));
+    CHECK_FALSE(held.Step(7100, {0.0f, 1.0f, 5.0f}, north));
+    CHECK(held.Step(8700, {0.0f, 1.0f, 5.0f}, north));
+    // The ask turns: a new question.
+    const std::optional<std::array<float, 2>> east = std::array<float, 2>{1.0f, 0.0f};
+    CHECK_FALSE(held.Step(8800, {0.0f, 1.0f, 5.0f}, east));
+    CHECK(held.Step(10400, {0.0f, 1.0f, 5.0f}, east));
+}

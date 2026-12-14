@@ -1988,6 +1988,36 @@ TEST_CASE("objects: a killing hit given after the wait that its game takes is sa
     CHECK(All<proto::ObjectRemove>(Tick(sync, 3800 * kMs, {})).empty());
 }
 
+TEST_CASE("objects: LifeChangeLost: a life already the owner's is no loss (fix-false-lost-lines-0143)") {
+    using CoopObjects::LifeAsk;
+    using CoopObjects::LifeChangeLost;
+    using CoopObjects::LifeRoute;
+    using CoopObjects::RouteLife;
+    // Row 990: an enemy (a name we cannot read: '?') already dead here, the owner's life 0 too, no Life step.
+    LifeAsk a;
+    a.native = true;
+    a.life = 0;
+    a.old = 0;
+    CHECK(RouteLife(a).route == LifeRoute::lost);  // still never written ...
+    CHECK_FALSE(LifeChangeLost(a));                // ... but nothing was lost
+    a.hurt = 2;                                    // a hurt to a life it already has
+    CHECK_FALSE(LifeChangeLost(a));
+    a.old = 3;                                     // a real difference stays a loss
+    CHECK(LifeChangeLost(a));
+    a.old = -1;                                    // unread: a loss, as before
+    a.life = -1;
+    CHECK(LifeChangeLost(a));
+    LifeAsk heal;                                  // a raise to the life it has: nothing to take
+    heal.native = true;
+    heal.heal = true;
+    heal.life = 4;
+    heal.old = 4;
+    CHECK(RouteLife(heal).route == LifeRoute::lost);
+    CHECK_FALSE(LifeChangeLost(heal));
+    heal.old = 2;
+    CHECK(LifeChangeLost(heal));
+}
+
 TEST_CASE("objects: RouteLife: an enemy goes only through its game's own steps, else it is lost") {
     using CoopObjects::LifeAsk;
     using CoopObjects::LifeRoute;
@@ -7732,7 +7762,7 @@ TEST_CASE("objects: a web whose burn never takes is broken as before") {
     CHECK(plays.empty());
 }
 
-TEST_CASE("objects: a copy dead here whose owner still lives after the resends is counted once") {
+TEST_CASE("objects: a copy dead here whose owner still lives after the resends and a refused claim is counted once") {
     Sync sync;
     Tick(sync, 0, {Enemy(0x100, 0x11, 2)});
     const proto::ObjectId id = *sync.IdOf(0x100);
@@ -7740,9 +7770,12 @@ TEST_CASE("objects: a copy dead here whose owner still lives after the resends i
     Tick(sync, 10 * kMs, {Enemy(0x100, 0x11, 2)});
     Tick(sync, 20 * kMs, {Enemy(0x100, 0x11, 0)});
     Tick(sync, 130 * kMs, {Enemy(0x100, 0x11, 0)});
-    for (const std::uint64_t t : {1200, 2300, 3400, 4500}) {
+    // fix-lost-kill-split-0143: after the resends the death is claimed (3400); counted only when the owner still
+    // shows life kClaimWaitUs after it (the server refused), and once.
+    for (const std::uint64_t t : {1200, 2300, 3400, 4500, 5600, 6700}) {
         sync.Receive(OwnerSample(id, 2, t * kMs, 0.0f, 2, "Wait"));
         CHECK(Tick(sync, t * kMs, {Enemy(0x100, 0x11, 0)}).writes.empty());
+        if (t == 4500) CHECK(sync.SplitKills() == 0);
     }
     CHECK(sync.SplitKills() == 1);
 }
@@ -8206,7 +8239,11 @@ TEST_CASE("enemies-dying-01111: a mini-boss copy whose owner's is dead dies once
         const proto::ObjectId id = *copy.IdOf(0x100);
         Own(copy, id, 2, 1);  // player 2's; we are player 1
         Tick(copy, 10 * kMs, {body(16)});
-        copy.Receive(LifeSample(id, 0, 16));  // the owner's kill
+        for (const std::uint64_t stamp : {std::uint64_t{0}, Sync::kZeroLastUs}) {  // the owner's kill, a lasting 0 (boss-zero-life-lasting)
+            auto zero = LifeSample(id, 0, 16);
+            zero.state.time.server_time_us = stamp;
+            copy.Receive(zero);
+        }
         auto step = Tick(copy, 20 * kMs, {body(16)});
         REQUIRE(step.writes.size() == 1);  // the replay
         CHECK_FALSE(step.writes[0].direct);
@@ -8234,7 +8271,11 @@ TEST_CASE("enemies-dying-01111: a boss room's copy waits for the director's dyin
     const proto::ObjectId id = *copy.IdOf(0x100);
     Own(copy, id, 2, 1);
     Tick(copy, 10 * kMs, {body(24)});
-    copy.Receive(LifeSample(id, 0, 24));
+    for (const std::uint64_t stamp : {std::uint64_t{0}, Sync::kZeroLastUs}) {  // a lasting 0 (boss-zero-life-lasting)
+        auto zero = LifeSample(id, 0, 24);
+        zero.state.time.server_time_us = stamp;
+        copy.Receive(zero);
+    }
     REQUIRE(Tick(copy, 20 * kMs, {body(24)}).writes.size() == 1);  // the replay
     CHECK(Tick(copy, 500 * kMs, {body(24)}).writes.empty());  // refused, not dying yet: never written (review-boss-0114)
     copy.SetDying({boss});  // the director's outro here (DeathBegunHere in the boss rush's stage)
@@ -10281,7 +10322,11 @@ TEST_CASE("objects: a boss part another game killed that our copy refused dies b
     const proto::ObjectId jelly = *copy.IdOf(0x200);
     Own(copy, boss, 2, 1);
     Own(copy, jelly, 2, 1);
-    copy.Receive(LifeSample(jelly, 0, 1));
+    for (const std::uint64_t stamp : {std::uint64_t{0}, Sync::kZeroLastUs}) {  // a lasting 0 (boss-zero-life-lasting)
+        auto zero = LifeSample(jelly, 0, 1);
+        zero.state.time.server_time_us = stamp;
+        copy.Receive(zero);
+    }
     auto step = Tick(copy, 100 * kMs, walk(20, 1));
     REQUIRE(step.writes.size() == 1);
     CHECK(step.writes[0].address == 0x200);
@@ -10309,6 +10354,90 @@ TEST_CASE("objects: a boss part another game killed that our copy refused dies b
     // Its boss dead here: the grace delete is the fallback again.
     Tick(copy, 700 * kMs + 5 * Sync::kDeadGraceUs, walk(0, 0));
     CHECK(copy.Removes() == std::vector<std::uint64_t>{0x200});
+}
+
+TEST_CASE("objects: a boss is named from the step its part's death is decided here, before a walk reads it at 0 (rows 257/258, 865)") {
+    // fix-jabu-jellyfish-unstick-crash-0143: the owner's next phase comes right behind its part's death. Named only once
+    // a walk read the part at 0 (after the game's Life step ran), the boss took that phase on the step between, and
+    // her Unstick reached the dying jellyfish (a null ModelBind: rows 257/258, 739, 761, 764, 776, 794, 865).
+    const std::string kBoss = "Enemy_DungeonBoss_Barinade";
+    const std::string kJelly = "Enemy_DungeonBoss_Barinade_Jellyfish";
+    {
+        // Its life given to its own Life step (the replayed killing hit refused).
+        Sync copy;
+        copy.SetHurt(true);
+        const auto walk = [&](std::int32_t jelly_life) {
+            return std::vector<Seen>{Enemy(0x100, 0x11, 20, 0.0f, kBoss), Enemy(0x200, 0x12, jelly_life, 1.0f, kJelly)};
+        };
+        Tick(copy, 0, walk(1));
+        const proto::ObjectId boss = *copy.IdOf(0x100);
+        const proto::ObjectId jelly = *copy.IdOf(0x200);
+        Own(copy, boss, 2, 1);
+        Own(copy, jelly, 2, 1);
+        for (const std::uint64_t stamp : {std::uint64_t{0}, Sync::kZeroLastUs}) {
+            auto zero = LifeSample(jelly, 0, 1);
+            zero.state.time.server_time_us = stamp;
+            copy.Receive(zero);
+        }
+        auto step = Tick(copy, 100 * kMs, walk(1));
+        REQUIRE(step.writes.size() == 1);
+        CHECK_FALSE(step.writes[0].direct);
+        // The replayed killing hit (its owner's death): named from this step too (review), while it reads 1.
+        CHECK(copy.BossesWithPartsDying() == std::vector<std::uint64_t>{0x100});
+        step = Tick(copy, 600 * kMs, walk(1));
+        REQUIRE(step.writes.size() == 1);
+        CHECK(step.writes[0].direct);
+        // Given: named on this very step, while the part still reads 1.
+        CHECK(copy.BossesWithPartsDying() == std::vector<std::uint64_t>{0x100});
+        Tick(copy, 700 * kMs, walk(1));
+        CHECK(copy.BossesWithPartsDying() == std::vector<std::uint64_t>{0x100});
+        // Then read at 0: still named (its death here).
+        Tick(copy, 800 * kMs, walk(0));
+        CHECK(copy.BossesWithPartsDying() == std::vector<std::uint64_t>{0x100});
+        // Gone (off the walk): no longer.
+        Tick(copy, 900 * kMs, {Enemy(0x100, 0x11, 20, 0.0f, kBoss)});
+        CHECK(copy.BossesWithPartsDying().empty());
+    }
+    {
+        // A given death its game never ran (it stays at 1): named kPartDyingUs at most.
+        Sync copy;
+        copy.SetHurt(true);
+        const auto walk = std::vector<Seen>{Enemy(0x100, 0x11, 20, 0.0f, kBoss), Enemy(0x200, 0x12, 1, 1.0f, kJelly)};
+        Tick(copy, 0, walk);
+        const proto::ObjectId jelly = *copy.IdOf(0x200);
+        Own(copy, *copy.IdOf(0x100), 2, 1);
+        Own(copy, jelly, 2, 1);
+        for (const std::uint64_t stamp : {std::uint64_t{0}, Sync::kZeroLastUs}) {
+            auto zero = LifeSample(jelly, 0, 1);
+            zero.state.time.server_time_us = stamp;
+            copy.Receive(zero);
+        }
+        Tick(copy, 100 * kMs, walk);
+        Tick(copy, 600 * kMs, walk);
+        CHECK(copy.BossesWithPartsDying() == std::vector<std::uint64_t>{0x100});
+        Tick(copy, 600 * kMs + kPartDyingUs - kMs, walk);
+        CHECK(copy.BossesWithPartsDying() == std::vector<std::uint64_t>{0x100});
+        Tick(copy, 600 * kMs + kPartDyingUs, walk);
+        CHECK(copy.BossesWithPartsDying().empty());
+    }
+    {
+        // Its owner's dead remove, its life written to 0 here (no refused replay first): named from that step.
+        Sync copy;
+        copy.SetHurt(true);
+        const auto walk = std::vector<Seen>{Enemy(0x100, 0x11, 20, 0.0f, kBoss), Enemy(0x200, 0x12, 1, 1.0f, kJelly)};
+        Tick(copy, 0, walk);
+        const proto::ObjectId jelly = *copy.IdOf(0x200);
+        Own(copy, *copy.IdOf(0x100), 2, 1);
+        Own(copy, jelly, 2, 1);
+        Tick(copy, 100 * kMs, walk);
+        CHECK(copy.BossesWithPartsDying().empty());
+        copy.Receive(proto::ObjectRemove{2, jelly, 1, proto::RemoveReason::dead, {}});
+        const auto step = Tick(copy, 200 * kMs, walk);
+        REQUIRE(step.writes.size() == 1);
+        CHECK(step.writes[0].address == 0x200);
+        CHECK(step.writes[0].life == 0);
+        CHECK(copy.BossesWithPartsDying() == std::vector<std::uint64_t>{0x100});
+    }
 }
 
 TEST_CASE("objects: a boss whose part is dying here is named until the part is gone (fix-discord-u16-b1)") {
@@ -10406,7 +10535,12 @@ TEST_CASE("objects: a boss part's killing hit while its owner's lives is held, t
             if (by_remove) {
                 copy.Receive(proto::ObjectRemove{2, id, 1, proto::RemoveReason::dead, {}});
             } else {
-                copy.Receive(LifeSample(id, 0, 12));
+                // (design-boss-zero-life-lasting-0142: a part's 0 is its owner's death once it lasted kZeroLastUs)
+                auto zero = LifeSample(id, 0, 12);
+                zero.state.time.server_time_us = at;
+                copy.Receive(zero);
+                zero.state.time.server_time_us = at + Sync::kZeroLastUs;
+                copy.Receive(zero);
             }
             CHECK_FALSE(copy.OwnerSaysDead(0x200));  // (received: taken in the next Tick)
             step = Tick(copy, at, {Enemy(0x200, 0x12, 1, 0.0f, part)});
@@ -10441,7 +10575,11 @@ TEST_CASE("objects: a boss part killed after its owner's death is heard is given
     Tick(copy, 0, {Enemy(0x200, 0x12, 12, 0.0f, kPart)});
     const proto::ObjectId id = *copy.IdOf(0x200);
     Own(copy, id, 2, 1);
-    copy.Receive(LifeSample(id, 0, 12));
+    for (const std::uint64_t stamp : {std::uint64_t{0}, Sync::kZeroLastUs}) {  // a lasting 0 (boss-zero-life-lasting)
+        auto zero = LifeSample(id, 0, 12);
+        zero.state.time.server_time_us = stamp;
+        copy.Receive(zero);
+    }
     auto step = Tick(copy, 100 * kMs, {Enemy(0x200, 0x12, 12, 0.0f, kPart)});
     REQUIRE(step.writes.size() == 1);
     CHECK_FALSE(step.writes[0].direct);
@@ -11756,5 +11894,282 @@ TEST_CASE("objects: design-150: a mirror boss copy stunned here sends no DAMAGE 
                 return n.starts_with("dark link mirror: a stun of ours stays in our game (no DAMAGE 0)");
             }));
         }
+    }
+}
+
+// design-copy-most-life-0142 P0 (count only): a boss copy whose most differs from its owner's sample most for 2 s is
+// said once ("copy most N, its owner's M"), its end ("level again") too, and the 30 s count line sums the window.
+namespace {
+struct MostCopy {
+    Sync sync;
+    proto::ObjectId id;
+    proto::ObjectSample s;
+    std::string name;
+    explicit MostCopy(std::string n = "Enemy_DungeonBoss_Ganondorf") : name(std::move(n)) {
+        sync.SetHurt(true);
+        sync.SetLifeEvents(true);
+        RTick(sync, 0, {Enemy(0x100, 0x11, 2, 0.0f, name)});  // its own most: 2 (Enemy)
+        id = *sync.IdOf(0x100);
+        Own(sync, id, 2, 1);
+        s.player_number = 2;
+        s.id = id;
+        s.epoch = 1;
+    }
+    void Sample(std::uint64_t ms, std::int32_t max) {
+        s.state.life = proto::ObjectLife{2, max};
+        sync.Receive(s);
+        RTick(sync, ms * kMs, {Enemy(0x100, 0x11, 2, 0.0f, name)});
+    }
+    std::size_t Notes(std::string_view part) {
+        std::size_t n = 0;
+        for (const std::string& note : sync.TakeNotes()) n += note.find(part) != std::string::npos ? 1 : 0;
+        return n;
+    }
+};
+} // namespace
+
+TEST_CASE("objects: copy most: a boss copy's most differing from its owner's for 2 s is said once, then level again") {
+    MostCopy c;
+    c.Sample(10, 40);
+    c.Sample(1000, 40);
+    CHECK(c.Notes("copy most 2, its owner's 40") == 0);  // (held 2 s first: one late sample is harmless)
+    CHECK(c.sync.MostDiffers() == 0);
+    c.Sample(2100, 40);
+    CHECK(c.Notes("copy most 2, its owner's 40: Enemy_DungeonBoss_Ganondorf") == 1);
+    c.Sample(2500, 40);
+    c.Sample(4000, 40);
+    CHECK(c.Notes("copy most 2, its owner's 40") == 0);  // once per difference
+    CHECK(c.sync.MostDiffers() == 1);
+    c.Sample(4200, 2);
+    CHECK(c.Notes("copy most level again (2)") == 1);
+    CHECK(c.sync.MostLevelAgain() == 1);
+    // A second difference is a new one.
+    c.Sample(5000, 30);
+    c.Sample(7100, 30);
+    CHECK(c.Notes("copy most 2, its owner's 30") == 1);
+    CHECK(c.sync.MostDiffers() == 2);
+}
+
+TEST_CASE("objects: copy most: a difference shorter than 2 s is not counted") {
+    MostCopy c;
+    c.Sample(10, 40);
+    c.Sample(1500, 2);
+    c.Sample(3000, 40);
+    c.Sample(4000, 2);
+    CHECK(c.sync.MostDiffers() == 0);
+    CHECK(c.sync.MostLevelAgain() == 0);
+    CHECK(c.Notes("copy most") == 0);
+}
+
+TEST_CASE("objects: copy most: a plain enemy copy and an owner sample without a most are not counted") {
+    MostCopy plain("Enemy_Stalchild");
+    plain.Sample(10, 40);
+    plain.Sample(2500, 40);
+    CHECK(plain.sync.MostDiffers() == 0);
+    MostCopy old;
+    old.Sample(10, 0);  // (an older owner, or a lifeless sample)
+    old.Sample(2500, 0);
+    CHECK(old.sync.MostDiffers() == 0);
+}
+
+TEST_CASE("objects: copy most: the 30 s count line sums the window, said only when something changed") {
+    MostCopy c;
+    c.Sample(10, 40);
+    c.Sample(2100, 40);
+    c.sync.TakeNotes();
+    // RTick starts at kRefillT0: the count window opened at the first walk.
+    c.Sample(30'100, 40);
+    CHECK(c.Notes("copy most count (30 s): differs 1, level again 0, never level 1") == 1);
+    c.Sample(61'000, 40);
+    CHECK(c.Notes("copy most count") == 0);  // nothing new in that window
+    c.Sample(62'000, 2);
+    c.Sample(92'000, 2);
+    CHECK(c.Notes("copy most count (30 s): differs 0, level again 1, never level 0") == 1);
+}
+
+TEST_CASE("objects: copy most: a hand-over ends a noted difference without counting it never level") {
+    MostCopy c;
+    c.Sample(10, 40);
+    c.Sample(2100, 40);
+    CHECK(c.sync.MostDiffers() == 1);
+    Own(c.sync, c.id, 1, 2);  // ours now: no owner's most to differ from
+    RTick(c.sync, 3000 * kMs, {Enemy(0x100, 0x11, 2, 0.0f, c.name)});  // (the hand-over is taken in this walk)
+    RTick(c.sync, 31000 * kMs, {Enemy(0x100, 0x11, 2, 0.0f, c.name)});
+    CHECK(c.Notes("copy most count (30 s): differs 1, level again 0, never level 0") == 1);
+}
+
+TEST_CASE("objects: a boss copy takes its owner's life 0 as a death only once it lasted 500 ms (boss-zero-life-lasting)") {
+    // design-boss-zero-life-lasting-0142: one owner sample at life 0 (a phase change, a refill) released the copy's
+    // held life, so its next loss killed it while the owner's boss lived on. Now a boss's 0 must last kZeroLastUs by
+    // the samples' own stamps; dead_at (the death message) is still at once; a plain enemy keeps the one-sample rule.
+    const std::string kBoss = "Enemy_DungeonBoss_Twinrova";
+    REQUIRE(CoopObjects::IsBossOrPart(kBoss));
+    struct Copy {
+        Sync sync;
+        proto::ObjectId id;
+        std::string name;
+        void Send(std::int32_t life, std::uint64_t stamp) {
+            auto s = LifeSample(id, life, 21);
+            s.state.time.server_time_us = stamp;
+            sync.Receive(s);
+            Tick(sync, stamp + 10 * kMs, {Enemy(0x100, 0x11, 21, 0.0f, name)});
+        }
+        bool Dead() const { return sync.OwnerSaysDead(0x100); }
+    };
+    const auto make = [](const std::string& name) {
+        auto c = std::make_unique<Copy>();
+        c->name = name;
+        c->sync.SetHurt(true);
+        Tick(c->sync, 0, {Enemy(0x100, 0x11, 21, 0.0f, name)});
+        c->id = *c->sync.IdOf(0x100);
+        Own(c->sync, c->id, 2, 1);
+        return c;
+    };
+    {  // A passing 0 (0 at t, 0 at t + 200 ms, then 7): never dead.
+        auto c = make(kBoss);
+        c->Send(9, 1000 * kMs);
+        c->Send(0, 2000 * kMs);
+        CHECK_FALSE(c->Dead());
+        c->Send(0, 2200 * kMs);
+        CHECK_FALSE(c->Dead());
+        c->Send(7, 2300 * kMs);
+        CHECK_FALSE(c->Dead());
+        // A new 0 after the rise waits afresh from its own first sample (2400, not 2000).
+        c->Send(0, 2400 * kMs);
+        c->Send(0, 2800 * kMs);
+        CHECK_FALSE(c->Dead());
+        c->Send(0, 2900 * kMs);
+        CHECK(c->Dead());
+        c->Send(0, 3000 * kMs);  // and stays dead while the owner's reads 0
+        CHECK(c->Dead());
+    }
+    {  // A lasting 0 (0 at t, 0 at t + 500 ms): dead, also for a boss part.
+        for (const std::string& name : {kBoss, std::string("Enemy_DungeonBoss_Koume")}) {
+            CAPTURE(name);
+            auto c = make(name);
+            c->Send(0, 1000 * kMs);
+            CHECK_FALSE(c->Dead());
+            c->Send(0, 1000 * kMs + Sync::kZeroLastUs);
+            CHECK(c->Dead());
+        }
+    }
+    {  // A gap (a pause): 0 at t, 0 at t + 2 s restarts the wait there; dead 500 ms after it.
+        auto c = make(kBoss);
+        c->Send(0, 1000 * kMs);
+        c->Send(0, 3000 * kMs);
+        CHECK_FALSE(c->Dead());
+        c->Send(0, 3400 * kMs);
+        CHECK_FALSE(c->Dead());
+        c->Send(0, 3500 * kMs);
+        CHECK(c->Dead());
+    }
+    {  // A boss lying still at 0 sends once a second: dead on its 2nd such sample.
+        auto c = make(kBoss);
+        c->Send(0, 1000 * kMs);
+        CHECK_FALSE(c->Dead());
+        c->Send(0, 1000 * kMs + Sync::kStillEveryUs);
+        CHECK(c->Dead());
+    }
+    {  // The owner's death message: dead at once, no wait.
+        auto c = make(kBoss);
+        c->Send(0, 1000 * kMs);
+        CHECK_FALSE(c->Dead());
+        c->sync.Receive(proto::ObjectRemove{2, c->id, 1, proto::RemoveReason::dead, {}});
+        Tick(c->sync, 1050 * kMs, {Enemy(0x100, 0x11, 21, 0.0f, kBoss)});
+        CHECK(c->Dead());
+    }
+    {  // A plain enemy: one sample at 0 is its death, as before.
+        auto c = make("Enemy_Stalchild");
+        c->Send(0, 1000 * kMs);
+        CHECK(c->Dead());
+    }
+}
+
+TEST_CASE("objects: fix-lost-kill-split-0143, after the resends our copy's death goes to the server for everyone") {
+    Sync copy;
+    copy.SetHurt(true);
+    Tick(copy, 0, {Enemy(0x100, 0x11, 2)});
+    const proto::ObjectId id = *copy.IdOf(0x100);
+    Own(copy, id, 2, 1);
+    copy.Receive(LifeSample(id, 2, 2));
+    Tick(copy, 100 * kMs, {Enemy(0x100, 0x11, 2)});
+    // Our own hit kills our copy.
+    Seen hit = Enemy(0x100, 0x11, 0);
+    hit.own_hit = true;
+    Tick(copy, 200 * kMs, {hit});
+    // The owner's samples keep showing life 2: the hit goes again, then the kill claim.
+    std::vector<proto::ObjectRemove> claims;
+    std::size_t damages = 0;
+    std::uint64_t claim_at = 0;
+    for (std::uint64_t t = 300; t <= 4000; t += 100) {
+        copy.Receive(LifeSample(id, 2, 2));
+        const auto step = Tick(copy, t * kMs, {Enemy(0x100, 0x11, 0)});
+        damages += All<proto::Damage>(step).size();
+        for (const auto& r : All<proto::ObjectRemove>(step)) {
+            claims.push_back(r);
+            if (claim_at == 0) claim_at = t;
+        }
+        CHECK(step.writes.empty());  // never a revive on the killer's screen
+    }
+    CHECK(damages >= 2);  // the first DAMAGE and the resends
+    REQUIRE(claims.size() == 1);
+    CHECK(claims[0].id == id);
+    CHECK(claims[0].reason == proto::RemoveReason::dead);
+    CHECK(claims[0].epoch == 1);
+    CHECK(copy.SplitKills() == 0);
+    const auto notes = copy.TakeNotes();
+    CHECK(std::any_of(notes.begin(), notes.end(), [](const std::string& n) {
+        return n.find("(lost kill): its death sent for everyone") != std::string::npos;
+    }));
+    // The server refused it: the owner still shows life 2 s after the claim. Counted once, a problem line.
+    for (std::uint64_t t = 4100; t <= claim_at + 2600; t += 100) {
+        copy.Receive(LifeSample(id, 2, 2));
+        CHECK(All<proto::ObjectRemove>(Tick(copy, t * kMs, {Enemy(0x100, 0x11, 0)})).empty());
+    }
+    CHECK(copy.SplitKills() == 1);
+}
+
+TEST_CASE("objects: fix-lost-kill-split-0143, a DAMAGE for our enemy not on our walk is kept 2 s and given if it comes back") {
+    Sync owner;
+    owner.SetHurt(true);
+    Tick(owner, 0, {Enemy(0x100, 0x11, 4)});
+    const proto::ObjectId id = *owner.IdOf(0x100);
+    Own(owner, id, 1, 3);
+    Tick(owner, 100 * kMs, {Enemy(0x100, 0x11, 4)});
+    // It unloads (our Link left the room); the server still counts us its owner and passes a hit on.
+    Tick(owner, 200 * kMs, {});
+    Tick(owner, 300 * kMs, {});
+    proto::Damage d;
+    d.player_number = 2;
+    d.id = id;
+    d.epoch = 3;
+    d.amount = 2;
+    owner.Receive(d);
+    CHECK(Tick(owner, 400 * kMs, {}).writes.empty());
+    (void)owner.TakeNotes();
+    SUBCASE("back within 2 s and still ours: the hit is given") {
+        Tick(owner, 900 * kMs, {Enemy(0x100, 0x11, 4)});
+        Own(owner, id, 1, 3);
+        bool lowered = false;
+        for (std::uint64_t t = 1000; t <= 1600; t += 100) {
+            for (const auto& w : Tick(owner, t * kMs, {Enemy(0x100, 0x11, 4)}).writes) {
+                lowered = lowered || (w.address == 0x100 && w.hurt == 2);
+            }
+        }
+        CHECK(lowered);
+        const auto notes = owner.TakeNotes();
+        CHECK(std::any_of(notes.begin(), notes.end(), [](const std::string& n) {
+            return n.starts_with("a hit kept while our enemy was not here");
+        }));
+    }
+    SUBCASE("not back: dropped after 2 s with a problem line") {
+        Tick(owner, 2500 * kMs, {});
+        const auto notes = owner.TakeNotes();
+        CHECK(std::any_of(notes.begin(), notes.end(), [](const std::string& n) {
+            return n.starts_with("a hit for our enemy that was not here was lost");
+        }));
+        Tick(owner, 2600 * kMs, {Enemy(0x100, 0x11, 4)});
+        Own(owner, id, 1, 3);
+        CHECK(Tick(owner, 2700 * kMs, {Enemy(0x100, 0x11, 4)}).writes.empty());
     }
 }

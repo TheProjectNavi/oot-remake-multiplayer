@@ -7,6 +7,7 @@
 #include <cmath>
 #include <utility>
 
+#include "coop_boss.h"
 #include "coop_dungeon.h"
 #include "coop_rooms.h"
 
@@ -67,6 +68,12 @@ std::optional<Command> Parse(std::string_view text) {
     text.remove_prefix(1);
     const auto space = text.find_first_of(" \t");
     const std::string word = Lower(text.substr(0, space));
+    if (word == "unstuck") {
+        // design-unstuck-row-0143: the Unstuck row's command; anything after it is ignored
+        Command c;
+        c.kind = Command::Kind::unstuck;
+        return c;
+    }
     if (word != "teleport" && word != "tp") {
         return std::nullopt;
     }
@@ -384,10 +391,26 @@ std::vector<std::string> ScenesLike(std::string_view name, std::size_t most) {
 }
 
 std::optional<std::string> NearestStart(std::string_view scene, const Vec& to) {
+    return NearestStart(scene, to, nullptr);
+}
+
+std::optional<Vec> StartPlace(std::string_view scene, std::string_view start) {
+    for (const auto& p : kStartPoints) {
+        if (p.scene == scene && p.name == start) {
+            return Vec{p.x, p.y, p.z};
+        }
+    }
+    return std::nullopt;
+}
+
+std::optional<std::string> NearestStart(std::string_view scene, const Vec& to, const CoopBoss::Room* not_inside) {
     const StartPoint* best = nullptr;
     float best_d = 0.0f;
     for (const auto& p : kStartPoints) {
         if (p.scene != scene) {
+            continue;
+        }
+        if (not_inside != nullptr && CoopBoss::Inside(*not_inside, CoopBoss::Vec{p.x, p.y, p.z})) {
             continue;
         }
         const float dx = p.x - to.x;
@@ -809,6 +832,186 @@ MoveCheck CheckMove(const CoopRooms::Table& rooms, std::string_view scene, const
     }
     const float dx = to.x - from.x, dy = to.y - from.y, dz = to.z - from.z;
     return std::sqrt(dx * dx + dy * dy + dz * dz) <= kNearMove ? MoveCheck::ok : MoveCheck::too_far;
+}
+
+namespace {
+
+// review fix 2 (design-unstuck-row-0143 8d): scenes whose other start points are inner exits (Spirit Temple's hands,
+// Ice Cavern's back door): a nearest pick there could move a player forward, so Unstuck uses only the front door.
+struct FrontDoor {
+    std::string_view scene;
+    std::string_view start;
+};
+constexpr FrontDoor kFrontDoorOnly[] = {
+    {"SpiritTemple", "SpiritTemple_Entrance"},
+    {"IceCavern", "IceCavern_FromZoraFountain"},
+};
+
+std::optional<std::string_view> FrontDoorOf(std::string_view scene) {
+    for (const auto& f : kFrontDoorOnly) {
+        if (f.scene == scene) {
+            return f.start;
+        }
+    }
+    return std::nullopt;
+}
+
+bool DownVerb(std::optional<std::int32_t> verb) {
+    // Crawl (downed) 234, PreDie 141, LDamageStandUp 85 (getting up from lying): coop_boss.cpp MovableVerb's list
+    return verb && (*verb == 234 || *verb == 141 || *verb == 85);
+}
+
+} // namespace
+
+std::variant<UnstuckPlan, UnstuckNo> PlanUnstuck(const UnstuckIn& in) {
+    const Local& l = in.local;
+    if (!l.scene || !l.position || l.loading_banc || LoadReserved(l)) {
+        return UnstuckNo::loading;
+    }
+    if (l.event) {
+        return UnstuckNo::event;
+    }
+    if (in.hv_round || in.hv_spirit) {
+        return UnstuckNo::round;
+    }
+    // review fix 4: LastHurt is the server's time; compared with the server's clock (not known: not refused)
+    if (in.pvp_on && in.pvp_hurt_server_us != 0 && in.server_now_us != 0 && in.server_now_us >= in.pvp_hurt_server_us &&
+        in.server_now_us - in.pvp_hurt_server_us < kUnstuckPvpUs) {
+        return UnstuckNo::pvp_hit;
+    }
+    if (DownVerb(in.main_verb) || in.down_view) {
+        return UnstuckNo::down;
+    }
+    if (in.carried) {
+        return UnstuckNo::carried;
+    }
+    if (in.carrying) {
+        return UnstuckNo::carrying;
+    }
+    if (in.last_move_us != 0 && in.now_us >= in.last_move_us && in.now_us - in.last_move_us < kUnstuckCooldownUs) {
+        return UnstuckNo::cooldown;
+    }
+    if (!CoopBoss::MovableVerb(in.main_verb)) {
+        return UnstuckNo::not_ground;
+    }
+    UnstuckPlan plan;
+    plan.scene = *l.scene;
+    const CoopBoss::Room* room =
+        in.fight_room != nullptr && in.fight_room->scene == *l.scene ? in.fight_room : nullptr;
+    if (room != nullptr && CoopBoss::MayMoveIn(*room, in.boss_made)) {
+        // 8a: the fight's arrival spot for our number (the boss pull's own spot)
+        const CoopBoss::Vec to = CoopBoss::ArrivalFor(*room, in.self);
+        plan.kind = UnstuckPlan::Kind::fight_arrival;
+        plan.place = Vec{to.x, to.y, to.z};
+        return plan;
+    }
+    if (room == nullptr && l.fighting) {
+        return UnstuckNo::boss_fight;  // 8c
+    }
+    // 8b (a fight here, its boss not made by our game: never past the door) and 8d: an entrance start point
+    std::optional<std::string> start;
+    if (const auto front = FrontDoorOf(*l.scene)) {
+        const auto place = StartPlace(*l.scene, *front);
+        if (place && (room == nullptr || !CoopBoss::Inside(*room, CoopBoss::Vec{place->x, place->y, place->z}))) {
+            start = std::string(*front);
+        }
+    } else {
+        start = NearestStart(*l.scene, *l.position, room);
+    }
+    const auto place = start ? StartPlace(*l.scene, *start) : std::nullopt;
+    if (!place) {
+        return UnstuckNo::no_entrance;
+    }
+    plan.kind = UnstuckPlan::Kind::entrance;
+    plan.start = *start;
+    plan.place = *place;
+    plan.walk_in = room != nullptr;
+    return plan;
+}
+
+std::string UnstuckLine(UnstuckNo no, const UnstuckIn& in) {
+    switch (no) {
+    case UnstuckNo::loading: return "unstuck: wait until your game is loaded";
+    case UnstuckNo::event: return "unstuck: not during a cutscene or a talk";
+    case UnstuckNo::round: return "unstuck: not during a round";
+    case UnstuckNo::pvp_hit: return "unstuck: not while you are being fought";
+    case UnstuckNo::down: return "unstuck: not while you are down";
+    case UnstuckNo::carried: return "unstuck: not while carried";
+    case UnstuckNo::carrying: return "unstuck: put the player down first";
+    case UnstuckNo::cooldown: {
+        const std::uint64_t gone = in.now_us >= in.last_move_us ? in.now_us - in.last_move_us : 0;
+        const std::uint64_t left = gone < kUnstuckCooldownUs ? kUnstuckCooldownUs - gone : 0;
+        return "unstuck: wait " + std::to_string((left + 999'999) / 1'000'000) + " s";
+    }
+    case UnstuckNo::not_ground: return "unstuck: stand on the ground first";
+    case UnstuckNo::boss_fight: return "unstuck: not during your boss fight";
+    case UnstuckNo::no_entrance: return "unstuck: no entrance known for this place";
+    }
+    return "unstuck: not now";
+}
+
+std::string UnstuckDoneLine(const UnstuckPlan& plan) {
+    if (plan.kind == UnstuckPlan::Kind::fight_arrival) {
+        return "unstuck: at your spot in the boss room";
+    }
+    if (plan.walk_in) {
+        return "unstuck: at the entrance of this place: walk in through the boss door";
+    }
+    return "unstuck: at the entrance of this place";
+}
+
+void UnstuckWant::Press(std::uint64_t now_us, const std::optional<std::string>& scene) {
+    pending_ = true;
+    form_ended_ = false;
+    pressed_us_ = now_us;
+    scene_ = scene;
+}
+
+UnstuckWant::Step UnstuckWant::Tick(bool menu, bool formed, bool loading, const std::optional<std::string>& scene,
+                                    std::uint64_t now_us) {
+    if (!pending_) {
+        return Step::none;
+    }
+    if (loading || (scene && scene_ && *scene != *scene_)) {
+        pending_ = false;
+        return Step::dropped_scene;
+    }
+    if (now_us - pressed_us_ >= kWaitUs) {
+        pending_ = false;
+        return menu ? Step::dropped_menu : formed ? Step::dropped_form : Step::dropped_menu;
+    }
+    if (menu) {
+        return Step::wait;
+    }
+    if (formed) {
+        // Only Link's actor has a proven place move: our enemy form is left first (the native leave), once
+        return std::exchange(form_ended_, true) ? Step::wait : Step::end_form;
+    }
+    pending_ = false;
+    return Step::go;
+}
+
+std::optional<int> FallLoop::Add(std::optional<std::int32_t> main_verb, const std::optional<std::string>& scene,
+                                 std::uint64_t now_us) {
+    if (scene && *scene != scene_) {
+        scene_ = *scene;
+        times_.clear();
+        in_fall_ = false;
+    }
+    const bool falling = main_verb && *main_verb == kPreAbyss;
+    const bool edge = falling && !in_fall_;
+    // (a verb not read keeps the last state: no second edge from a frame the director did not read)
+    if (main_verb) {
+        in_fall_ = falling;
+    }
+    while (!times_.empty() && now_us - times_.front() >= kWindowUs) {
+        times_.erase(times_.begin());
+    }
+    if (!edge) {
+        return std::nullopt;
+    }
+    times_.push_back(now_us);
+    return static_cast<int>(times_.size());
 }
 
 } // namespace CoopTeleport

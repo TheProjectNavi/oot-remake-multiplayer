@@ -1,0 +1,6 @@
+# The next start's crash hint (kit-crash-next-start-hint-0143): id, a tab, the line the start says. Both kits' tests
+# (problem_send_test.ps1, test_problem_report_py.py) check their kit's table against this file, and that docs/setup.md
+# quotes each line, so the two kits and the guide say the same.
+overlay	Last time the game closed by itself in the graphics driver or an overlay (OBS game capture, Overwolf); not caused by co-op. Close OBS game capture (use Window or Display capture instead) and other overlays, update the GPU driver, then play.
+device-lost	Last time the game closed by itself: the graphics driver reset ("device lost"); not caused by co-op. Update the GPU driver and close overlays such as OBS game capture or Overwolf; on a small graphics card do not run two games at once.
+other	The game closed by itself last time; a report was made.

@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include "coop_i18n.h"
 #include "coop_lobby_tab.h"
 #include "coop_menu_nav.h"
 #include "coop_pause_tab.h"
@@ -863,6 +864,23 @@ TEST_CASE("Lobby tab: the host's held knock line names the oldest asker, then ho
     CHECK(KnockBanner({"Saria", "Mido"}) == "Saria and 1 more ask to join. Open the menu (-) to answer.");
     CHECK(KnockBanner({"Saria", "Mido", "Fado"}) == "Saria and 2 more ask to join. Open the menu (-) to answer.");
     CHECK(KnockBanner({"Saria"}, true) == "Saria asks to join.");
+    CHECK(KnockBanner({"Saria", "Mido"}, true) == "Saria and 1 more ask to join.");
+}
+
+TEST_CASE("Lobby tab: the knock line and the held join's clock read in a Chinese game, the names as they are") {
+    CoopI18n::ForceLanguage("zh-Hans");
+    CHECK(KnockBanner({"Saria"}) == "Saria 申请加入。打开菜单（-）来回应。");
+    CHECK(KnockBanner({"Saria"}, true) == "Saria 申请加入。");
+    CHECK(KnockBanner({"Link and 5 more", "Mido", "Fado"}) == "Link and 5 more 和另外 2 人申请加入。打开菜单（-）来回应。");
+    CHECK(KnockBanner({"Saria", "Mido"}, true) == "Saria 和另外 1 人申请加入。");
+    const Waiting held = WaitingText(3, "", true, 65999);   // (the tab's note rows go through Tr when drawn)
+    CHECK(CoopI18n::Tr(held.line) == "房主还没有回应（1:05）。");
+    CHECK(CoopI18n::Tr(held.next) == "房主可能正在过场中。给房主发消息，或保持此页打开：房主回应后你就会进入。");
+    CoopI18n::ForceLanguage("zh-Hant");
+    CHECK(KnockBanner({"Saria"}) == "Saria 申請加入。打開選單（-）來回應。");
+    CHECK(CoopI18n::Tr(held.line) == "房主還沒有回應（1:05）。");
+    CoopI18n::ForceLanguage(nullptr);
+    CHECK(KnockBanner({"Saria"}) == "Saria asks to join. Open the menu (-) to answer.");
 }
 
 TEST_CASE("Lobby tab: the Discord status line is Solo with co-op idle and the count in a session") {
@@ -1004,3 +1022,73 @@ TEST_CASE("public games: each room's tag (row 281, its randomizer seed) by its n
     CHECK(rooms[0].tag.empty());
 }
 
+
+// design-chat-global-private-0143 P3 -------------------------------------------------------------------------------
+
+TEST_CASE("lobby tab P3: Chat's To row: Everyone, then each player a private line can go to, round, sends to them") {
+    Tab t;
+    t.Show();
+    Lobby l = Game(false);
+    t.Set(l);
+    Open(t, "Chat");
+    CHECK_FALSE(Has(t.view(), "To"));   // (nobody to write to: no row, the page as before)
+    l.whisper_targets = {2, 3};
+    t.Set(l);
+    View v = t.view();
+    REQUIRE(Has(v, "To"));
+    CHECK(RowOf(v, "To") == RowOf(v, "Say something") + 1);   // (under Say something: the typing history stays above)
+    CHECK(v.rows[RowOf(v, "To")].value == "Everyone");
+    CHECK(v.rows[RowOf(v, "To")].kind == RowKind::kChoice);
+    t.Select(static_cast<std::size_t>(RowOf(v, "To")));
+    t.Press(Input::kRight);
+    CHECK(t.view().rows[RowOf(t.view(), "To")].value == "Saria");
+    CHECK(t.view().rows[RowOf(t.view(), "To")].own_value);
+    t.Press(Input::kDecide);   // (A steps on, as Right)
+    CHECK(t.view().rows[RowOf(t.view(), "To")].value == "Mido");
+    t.Press(Input::kRight);
+    CHECK(t.view().rows[RowOf(t.view(), "To")].value == "Everyone");   // (round)
+    t.Press(Input::kLeft);
+    CHECK(t.view().rows[RowOf(t.view(), "To")].value == "Mido");
+    // A quick message goes to Mido.
+    t.Select(static_cast<std::size_t>(RowOf(t.view(), "Quick message")));
+    t.Press(Input::kDecide);
+    auto r = t.TakeRequest();
+    REQUIRE(r);
+    CHECK(r->kind == Request::Kind::kSay);
+    CHECK(r->player == 3);
+    // Typed: the same.
+    t.Select(static_cast<std::size_t>(RowOf(t.view(), "Say something")));
+    t.Press(Input::kDecide);
+    REQUIRE(t.typing());
+    for (const char c : std::string("yo")) t.Char(static_cast<unsigned char>(c));
+    t.Press(Input::kDecide);
+    r = t.TakeRequest();
+    REQUIRE(r);
+    CHECK(r->name == "yo");
+    CHECK(r->player == 3);
+    // Mido leaves: to everyone again.
+    l.whisper_targets = {2};
+    t.Set(l);
+    CHECK(t.to() == 0);
+    CHECK(t.view().rows[RowOf(t.view(), "To")].value == "Everyone");
+}
+
+TEST_CASE("lobby tab P3: the To row takes one history row of the native list, so the page still fits") {
+    Tab t;
+    t.Show();
+    t.SetChatRows(3);
+    Lobby l = Game(false);
+    for (int i = 0; i < 6; ++i) l.chat.push_back(Said("Link", "line " + std::to_string(i), 1000 + 300000u * i, 1));
+    l.chat_seen_ms = 10000000;   // (all seen: no New row)
+    t.Set(l);
+    OpenChat(t);
+    REQUIRE(t.view().rows.size() == 5);   // (3 history rows + the 2 entry rows)
+    l.whisper_targets = {2};
+    t.Set(l);
+    View v = t.view();
+    CHECK(v.rows.size() == 5);   // (2 history rows + Say something, To, Quick message)
+    CHECK(v.rows[1].name == "line 5");
+    CHECK(Picked(v) == "Say something");
+    t.Press(Input::kUp);   // (one row older, in the smaller window)
+    CHECK(t.view().rows[1].name == "Link");
+}

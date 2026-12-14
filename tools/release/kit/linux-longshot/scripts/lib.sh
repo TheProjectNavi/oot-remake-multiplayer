@@ -21,6 +21,27 @@ say() { printf '%s\n' "$*"; }
 step() { printf '\n== %s\n' "$*"; }
 warn() { printf 'Note: %s\n' "$*" >&2; }
 
+# --- Free memory --------------------------------------------------------------------------------
+# What one game takes (docs/play-lan.md: "Each copy takes about 10 GB of RAM"; start-checks.ps1 on Windows).
+KIT_GAME_GB=10
+# Nothing, or one line: less free now (RAM + swap) than N games need. Never fails. KIT_MEMINFO: tests.
+kit_memory_problem() {   # N
+    local n=$1 free games
+    free=$(awk '$1 == "MemAvailable:" { a = $2 } $1 == "SwapFree:" { s = $2 } END { if (a == "") exit 1; printf "%d", int((a + s) / 1048576) }' \
+        "${KIT_MEMINFO:-/proc/meminfo}" 2>/dev/null) || return 0
+    ((n >= 1 && free < n * KIT_GAME_GB)) || return 0
+    games="$n games"
+    ((n > 1)) || games='1 game'
+    say "Not enough free memory for $games (about $((n * KIT_GAME_GB)) GB needed, $free GB free: RAM + swap). The game may close: close other programs, or make the swap file larger."
+}
+kit_memory_warn() {   # N; not at a restart from the game's menu (as play.ps1)
+    [[ -z ${SQUADALA_RESTART-} ]] || return 0
+    local line
+    line=$(kit_memory_problem "$1")
+    [[ -z $line ]] || warn "$line"
+    return 0
+}
+
 # --- The game file (.nup) found on this PC before anyone is asked (owner 12-10, 0.14.1; on Windows kit-paths.ps1
 # Get-KitNupPlaces / Find-KitGameNups / Select-KitGameNup). Every .nup question of the kit (build.sh's game and pack
 # retry, longshot-install.sh's start) calls kit_find_game_answer first; the question only when nothing good is found.
@@ -230,6 +251,25 @@ kit_dialog() {
     elif command -v notify-send >/dev/null 2>&1; then
         notify-send "OoT Co-op" "$1" >/dev/null 2>&1 || true
     fi
+}
+
+# A terminal window for a Tools file started without one (a file manager's double-click; Steam Deck Desktop Mode:
+# Konsole): runs bash FILE ARGS in the first terminal program found; the window stays open until Enter. Fails when
+# there is no desktop or no terminal program (the caller then says how).
+kit_open_terminal() {
+    local t run
+    [[ -n ${DISPLAY:-}${WAYLAND_DISPLAY:-} ]] || return 1
+    run=(bash -c 'bash "$@"; echo; read -r -p "Press Enter to close this window. " _' _ "$@")
+    for t in konsole gnome-terminal kgx xfce4-terminal x-terminal-emulator xterm; do
+        command -v "$t" >/dev/null 2>&1 || continue
+        case $t in
+            gnome-terminal | kgx) "$t" -- "${run[@]}" ;;
+            xfce4-terminal) "$t" -x "${run[@]}" ;;
+            *) "$t" -e "${run[@]}" ;;
+        esac >/dev/null 2>&1 &
+        return 0
+    done
+    return 1
 }
 
 fail() {
@@ -774,11 +814,18 @@ longshot_cache() {
 
 # --- Squadala's own places on Longshot 4 (the Linux twin of kit-paths.ps1 Get-KitV4Home / Get-KitV4Layout) -----------
 
-squadala_home() {   # SQUADALA_HOME, else <data home>/squadala (~/.local/share/squadala)
-    local h=${SQUADALA_HOME-} d
+# SQUADALA_HOME, else the folder <data home>/squadala-home.txt names (a home the start put on the file system of the
+# player's Longshot or kit: longshot-install.sh squadala_home_place, fix-disk-path-follows-longshot-0142), else
+# <data home>/squadala (~/.local/share/squadala)
+squadala_default_home() { local d; d=$(longshot_data_home); printf '%s\n' "${d%/longshot}/squadala"; }
+squadala_home_pointer() { local d; d=$(longshot_data_home); printf '%s\n' "${d%/longshot}/squadala-home.txt"; }
+squadala_home() {
+    local h=${SQUADALA_HOME-} p
     if [[ $h != /* ]]; then
-        d=$(longshot_data_home)
-        h=${d%/longshot}/squadala
+        h=
+        p=$(squadala_home_pointer)
+        if [[ -f $p ]]; then IFS= read -r h <"$p" || true; h=${h%$'\r'}; fi
+        [[ $h == /* ]] || h=$(squadala_default_home)
     fi
     printf '%s\n' "${h%/}"
 }

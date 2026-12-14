@@ -3,6 +3,7 @@
 #include <doctest/doctest.h>
 
 #include <cstdint>
+#include <string>
 
 #include "coop_stuck_load.h"
 
@@ -16,13 +17,15 @@ constexpr std::uint64_t kFrame = 16;
 struct Run {
     Watch w;
     std::uint64_t at = 1000;
-    int stuck = 0, ended = 0, unclear = 0;
+    int stuck = 0, ended = 0, unclear = 0, left = 0, still = 0;
     void For(std::uint64_t ms, Sample s) {
         for (std::uint64_t end = at + ms; at < end; at += kFrame) {
             switch (w.Frame(s, at)) {
             case Step::stuck: ++stuck; break;
             case Step::ended: ++ended; break;
             case Step::unclear: ++unclear; break;
+            case Step::left: ++left; break;
+            case Step::still: ++still; break;
             case Step::none: break;
             }
         }
@@ -336,4 +339,88 @@ TEST_CASE("load window line: minutes at the title before the opening warn as bef
     l.For(3 * kLongWindowFrames + 1, 3 * kLongWindowFrames + 300 * 60, true);
     CHECK(l.warn == 3);
     CHECK(l.opening == 1);
+}
+
+// tooling-stuck-load-record-0143 (rows 927 950 952): what the load was, and how it was left.
+TEST_CASE("stuck load record: a first load from the boot title says so, with the time since the menu went away") {
+    Run r;
+    r.For(5'000, kTitle);
+    r.For(3'000, kNoLink);   // (the title's menu went away: a file picked, the screen fades)
+    r.For(kStuckMs + 1'000, kLoading);
+    REQUIRE(r.stuck == 1);
+    CHECK(r.w.BeganAt() == Began::boot_title);
+    CHECK(r.w.MenuGoneMs() >= kStuckMs + 3'900);   // (3 s before the load, the load's 121 s)
+    CHECK(r.w.MenuGoneMs() <= kStuckMs + 4'100);
+}
+
+TEST_CASE("stuck load record: a load from a title reached from play, and one in play") {
+    Run r;
+    r.For(5'000, kTitle);
+    r.For(10'000, kLoading);
+    r.For(60'000, kPlay);
+    r.For(2'000, kTitle);   // (quit to the title)
+    r.For(kStuckMs + 1'000, kLoading);
+    REQUIRE(r.stuck == 1);
+    CHECK(r.w.BeganAt() == Began::title_from_play);
+    Run p;
+    p.For(5'000, kTitle);
+    p.For(10'000, kLoading);
+    p.For(60'000, kPlay);   // (a door: the next load begins in play)
+    p.For(kStuckMs + 1'000, kLoading);
+    REQUIRE(p.stuck == 1);
+    CHECK(p.w.BeganAt() == Began::play);
+}
+
+TEST_CASE("stuck load record: a marked load left for the title says so once, the record stays") {
+    Run r;
+    r.For(5'000, kTitle);
+    r.For(kStuckMs + 30'000, kLoading);
+    REQUIRE(r.stuck == 1);
+    r.For(2'000, kTitle);
+    CHECK(r.left == 1);
+    CHECK(r.w.LeftMs() >= kStuckMs + 29'000);
+    CHECK(r.w.Recorded());
+    CHECK_FALSE(r.w.Marked());
+    CHECK(r.w.Exit() == Step::none);   // (left already: the game's end adds nothing)
+    Run n;   // a load that was never marked: the title adds nothing
+    n.For(5'000, kTitle);
+    n.For(30'000, kLoading);
+    n.For(2'000, kTitle);
+    CHECK(n.left == 0);
+}
+
+TEST_CASE("stuck load record: still loading at 300 s once, the game's end leaves it (exit)") {
+    Run r;
+    r.For(5'000, kTitle);
+    r.For(kStillMs - kFrame * 2, kLoading);
+    CHECK(r.still == 0);
+    r.For(10 * 60'000, kLoading);
+    CHECK(r.still == 1);
+    CHECK(r.w.Exit() == Step::left);
+    CHECK(r.w.LeftMs() >= kStillMs + 9 * 60'000);
+    CHECK(r.w.Exit() == Step::none);   // (once)
+    Run e;   // the game ends while a load runs that was never marked
+    e.For(5'000, kTitle);
+    e.For(20'000, kLoading);
+    CHECK(e.w.Exit() == Step::none);
+}
+
+TEST_CASE("stuck load record: the record's lines") {
+    About a;
+    a.began = Began::play;
+    a.map = "spot00";
+    a.menu_gone_ms = 125'400;
+    a.coop = CoopState::guest;
+    a.save_coming = true;
+    a.free_mb = 572;
+    const std::string t = AboutText(a);
+    CHECK(t == "began in play (last map: spot00), 125 s after the title's menu went away; co-op guest, host's save "
+               "coming: yes, session live: no; opening: no; free memory: 572 MB");
+    About b;
+    CHECK(AboutText(b) == "began at the boot title, 0 s after the title's menu went away; solo, host's save coming: no, "
+                          "session live: no; opening: no; free memory: not read");
+    CHECK(t.size() < 200);   // (a kit's problem line is cut at 250)
+    CHECK(LeftLine(181'900, false) == "left with the load on after 181 s (title)");
+    CHECK(LeftLine(400'000, true) == "left with the load on after 400 s (exit)");
+    CHECK(StillLine() == "still loading at 300 s");
 }

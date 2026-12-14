@@ -1121,3 +1121,153 @@ TEST_CASE("native tags: row 468, parts orphaned before are taken back at the nex
     CHECK(g.Get<std::uint8_t>(Record(11) + T::addr::kPartTaken) == 1);
     CHECK(b.moved_parts() == 0);
 }
+
+// ---- mod API v5: the code mods' labels share the parts (design-mod-balloon-text-api phase 1) ----
+
+namespace {
+std::vector<T::Spot> TwentyTags() {
+    std::vector<T::Spot> far_to_near;
+    for (int i = 0; i < 20; ++i) far_to_near.push_back({"P" + std::to_string(i), 100.0f + i * 40.0f, 100.0f, 1.0f, 0x112233, ""});
+    far_to_near[19].alpha = 0;
+    far_to_near[18].name = "\x0E";
+    far_to_near[17].x = 5000.0f;
+    return far_to_near;
+}
+}  // namespace
+
+TEST_CASE("mod labels: with no labels PlanParts plans exactly as before (tags alone, HUD boxes or not)") {
+    const T::Box hud{-1920.0f, -1920.0f + 500.0f, 1080.0f - 1120.0f, 1080.0f - 830.0f};
+    const std::vector<std::vector<T::Spot>> fixtures = {
+        TwentyTags(), {{"Mido", 320, 300, 1.0f, 0x00FF00, ""}, {"Saria", 640, 300, 1.0f, 0xFF0000, " …"}}, {}};
+    for (const auto& spots : fixtures) {
+        for (const auto& keep : {std::vector<T::Box>{}, std::vector<T::Box>{hud}}) {
+            const auto before = T::PlanParts(spots, 1280, 720, keep);
+            std::vector<T::LabelFate> fates{T::LabelFate::shown};
+            const auto now = T::PlanParts(spots, 1280, 720, keep, {}, &fates);
+            REQUIRE(now.size() == before.size());
+            for (std::size_t i = 0; i < now.size(); ++i) {
+                CHECK(now[i].part == before[i].part);
+                CHECK(now[i].name == before[i].name);
+                CHECK(now[i].at == before[i].at);
+                CHECK(now[i].rgb == before[i].rgb);
+                CHECK(now[i].label == -1);
+            }
+            CHECK(fates.empty());
+        }
+    }
+}
+
+TEST_CASE("mod labels: the tags keep parts 15 down in their order, labels follow nearest first, 8 at most") {
+    const std::vector<T::Spot> tags = {{"Mido", 320, 300, 1.0f, 0x00FF00, ""}, {"Saria", 640, 300, 1.0f, 0xFF0000, ""}};
+    std::vector<T::Spot> labels;
+    for (int i = 0; i < 10; ++i) labels.push_back({"L" + std::to_string(i), 100.0f + i * 100.0f, 500.0f, 1.0f, 0xFF40C0FFu, ""});
+    std::vector<T::LabelFate> fates;
+    const auto plan = T::PlanParts(tags, 1280, 720, {}, labels, &fates);
+    REQUIRE(plan.size() == 2 + T::kMaxLabels);
+    CHECK(plan[0].name == "Saria");
+    CHECK(plan[0].part == 15);
+    CHECK(plan[1].name == "Mido");
+    CHECK(plan[1].part == 14);
+    for (std::size_t i = 0; i < T::kMaxLabels; ++i) {
+        CHECK(plan[2 + i].label == static_cast<int>(i));
+        CHECK(plan[2 + i].name == "L" + std::to_string(i));
+        CHECK(plan[2 + i].part == 13 - i);
+        CHECK(plan[2 + i].rgb == 0x40C0FFu);   // (higher bits dropped)
+    }
+    REQUIRE(fates.size() == 10);
+    for (std::size_t i = 0; i < 8; ++i) CHECK(fates[i] == T::LabelFate::shown);
+    CHECK(fates[8] == T::LabelFate::over_cap);
+    CHECK(fates[9] == T::LabelFate::over_cap);
+}
+
+TEST_CASE("mod labels: 15 tags in view leave no part for a label (over the cap), 13 leave two") {
+    std::vector<T::Spot> tags;
+    for (int i = 0; i < 15; ++i) tags.push_back({"P" + std::to_string(i), 100.0f + i * 50.0f, 300.0f, 1.0f, 0x112233, ""});
+    const std::vector<T::Spot> labels = {{"a", 640, 500, 1.0f, 1, ""}, {"b", 700, 500, 1.0f, 1, ""}, {"c", 800, 500, 1.0f, 1, ""}};
+    std::vector<T::LabelFate> fates;
+    auto plan = T::PlanParts(tags, 1280, 720, {}, labels, &fates);
+    CHECK(plan.size() == T::kMaxTags);
+    for (const auto& t : plan) CHECK(t.label == -1);
+    CHECK(fates == std::vector<T::LabelFate>(3, T::LabelFate::over_cap));
+    tags.resize(13);
+    plan = T::PlanParts(tags, 1280, 720, {}, labels, &fates);
+    REQUIRE(plan.size() == T::kMaxTags);
+    CHECK(plan[13].label == 0);
+    CHECK(plan[13].part == 2);
+    CHECK(plan[14].label == 1);
+    CHECK(plan[14].part == 1);   // (part 0 stays the game's)
+    CHECK(fates == std::vector<T::LabelFate>{T::LabelFate::shown, T::LabelFate::shown, T::LabelFate::over_cap});
+}
+
+TEST_CASE("mod labels: off the picture, not finite or empty after Clean are left out with why, the text is cleaned") {
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const std::vector<T::Spot> labels = {{"a\x0E" "b\x7F", 640, 300, 1.0f, 1, ""},
+                                         {"off", 5000, 300, 1.0f, 1, ""},
+                                         {"nan", nan, 300, 1.0f, 1, ""},
+                                         {"\x0E\x01", 640, 300, 1.0f, 1, ""},
+                                         {std::string(60, 'x'), 640, 400, 1.0f, 1, ""}};
+    std::vector<T::LabelFate> fates;
+    const auto plan = T::PlanParts({}, 1280, 720, {}, labels, &fates);
+    REQUIRE(plan.size() == 2);
+    CHECK(plan[0].name == "ab");
+    CHECK(plan[0].part == 15);
+    CHECK(plan[1].name == std::string(T::kNameBytes, 'x'));
+    CHECK(plan[1].label == 4);
+    CHECK(fates == std::vector<T::LabelFate>{T::LabelFate::shown, T::LabelFate::off_picture, T::LabelFate::bad,
+                                             T::LabelFate::bad, T::LabelFate::shown});
+}
+
+TEST_CASE("mod labels: a label keeps out of the HUD panels as a tag does, or is left out (in the HUD)") {
+    const T::Box hud{-1920.0f, -1920.0f + 500.0f, 1080.0f - 1120.0f, 1080.0f - 830.0f};
+    const std::vector<T::Spot> labels = {{"label", 100, 300, 1.0f, 1, ""}};   // (layout -1620, 180: in the HUD box)
+    std::vector<T::LabelFate> fates;
+    auto plan = T::PlanParts({}, 1280, 720, {hud}, labels, &fates);
+    REQUIRE(plan.size() == 1);
+    const auto at = T::LayoutPoint(100, 300, 1280, 720);
+    CHECK(plan[0].at != at);
+    CHECK(plan[0].at == *T::Avoid("label", at, {hud}, T::PictureHalf(1280, 720)));
+    CHECK(fates[0] == T::LabelFate::shown);
+    const T::Box all{-1920.0f, 1920.0f, -1080.0f, 1080.0f};
+    plan = T::PlanParts({}, 1280, 720, {all}, labels, &fates);
+    CHECK(plan.empty());
+    CHECK(fates[0] == T::LabelFate::in_hud);
+}
+
+TEST_CASE("mod labels: a label's part is taken, named and opened after the tags', cleared, it closes and goes back") {
+    FakeGame g;
+    SetUp(g);
+    const std::uint64_t pane = 0xc0000000, inner = 0xc0001000, box = 0xc0002000;
+    g.text_pane = pane, g.text_box = box;
+    g.Put<std::uint32_t>(pane + T::addr::kPaneFlags, 2u << 22);
+    g.Put<std::uint64_t>(pane + 8, inner);
+    g.Put<std::uint64_t>(inner + 8, box);
+    const std::uint64_t record14 = kScreen + T::addr::kPartTable + 14 * T::addr::kPartStride;
+    T::Balloons b;
+    const std::vector<T::Spot> tag = {{"Gerudo", 960.0f, 540.0f, 1.0f, 0x3030FF, ""}};
+    const std::vector<T::Spot> label = {{"label-mod", 400.0f, 600.0f, 1.0f, 0x40C0FF, ""}};
+    g.ms = 1000;
+    REQUIRE(b.Step(g, tag, 1920.0f, 1080.0f, {}, label));
+    CHECK(b.shown() == 2);
+    CHECK(b.label_fates() == std::vector<T::LabelFate>{T::LabelFate::shown});
+    CHECK(g.Get<std::uint8_t>(record14 + T::addr::kPartTaken) == 1);
+    CHECK(g.Get<std::uint8_t>(PartObj(14) + T::addr::kLayoutState) == 2);
+    CHECK(g.Str(g.next_malloc + T::Balloons::NameSlot(14, 0) + 24) == "label-mod");
+    // The label cleared (the tag stays): its part closes and is given back to the game.
+    g.ms += 16;
+    REQUIRE(b.Step(g, tag, 1920.0f, 1080.0f));
+    CHECK(b.shown() == 1);
+    CHECK(b.label_fates().empty());
+    CHECK(g.Get<std::uint8_t>(PartObj(14) + T::addr::kLayoutState) == 0);
+    CHECK(g.Get<std::uint8_t>(record14 + T::addr::kPartTaken) == 0);
+    // The game holds part 14 (its own balloon): the label takes the last free part instead (row 430's rule).
+    g.Put<std::uint8_t>(record14 + T::addr::kPartTaken, 1);
+    g.ms += 1000;
+    REQUIRE(b.Step(g, tag, 1920.0f, 1080.0f, {}, label));
+    CHECK(b.label_fates() == std::vector<T::LabelFate>{T::LabelFate::shown});
+    CHECK(g.Get<std::uint8_t>(kScreen + T::addr::kPartTable + 13 * T::addr::kPartStride + T::addr::kPartTaken) == 1);
+    // No balloon screen (the title, a load): no fates at all.
+    T::Balloons none;
+    FakeGame empty;
+    CHECK_FALSE(none.Step(empty, {}, 1920.0f, 1080.0f, {}, label));
+    CHECK(none.label_fates().empty());
+}

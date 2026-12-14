@@ -7,6 +7,7 @@
 
 #include "coop_spawn.h"
 #include "coop_seen.h"
+#include "coop_body_count.h"  // row 953: the game's actor count and our live copies
 #include "coop_caller_orders.h"
 
 #include "coop_every.h"
@@ -1480,6 +1481,12 @@ void Director::SetForms(std::uint64_t main_base, std::vector<Copy> copies) {
     next_forms_ = std::move(copies);
 }
 
+void Director::SetRogue(std::uint64_t main_base, std::vector<Copy> copies) {
+    std::lock_guard lock(mutex_);
+    next_rogue_base_ = main_base;
+    next_rogue_ = std::move(copies);
+}
+
 void Director::SetFormCopies(std::uint64_t main_base, std::vector<Copy> copies) {
     std::lock_guard lock(mutex_);
     next_form_copy_base_ = main_base;
@@ -2223,6 +2230,10 @@ void Director::NewFrame(CoopPuppet::Guest& guest, std::uint64_t now_ms) {
     emits_.clear();
     emit_found_ = false;
     emit_sound_ = false;
+    CoopBodyCount::Set(CoopBodyCount::Field::copies,  // row 953: our live copies in the game now
+                       static_cast<std::uint64_t>(std::count_if(slots_.begin(), slots_.end(), [](const Slot& s) {
+                           return s.key != 0 && s.taken != 0;
+                       })));
     {
         // Phase 2 (bomb share): our taken bombs whose handed fuse ran out
         // go off as a copy does (a bomb's life is 1; at 0 the game runs its
@@ -2261,7 +2272,8 @@ void Director::NewFrame(CoopPuppet::Guest& guest, std::uint64_t now_ms) {
                : next_drop_base_ != 0  ? next_drop_base_
                : next_ride_base_ != 0  ? next_ride_base_
                : next_form_base_ != 0  ? next_form_base_
-                                       : next_form_copy_base_;
+               : next_form_copy_base_ != 0 ? next_form_copy_base_
+                                           : next_rogue_base_;
         copies_ = next_;
         copies_ms_ = next_ms_;
         copies_.insert(copies_.end(), next_enemies_.begin(), next_enemies_.end());
@@ -2269,6 +2281,7 @@ void Director::NewFrame(CoopPuppet::Guest& guest, std::uint64_t now_ms) {
         copies_.insert(copies_.end(), next_rides_.begin(), next_rides_.end());
         copies_.insert(copies_.end(), next_forms_.begin(), next_forms_.end());
         copies_.insert(copies_.end(), next_form_copies_.begin(), next_form_copies_.end());
+        copies_.insert(copies_.end(), next_rogue_.begin(), next_rogue_.end());
     }
     // Row 479 (design-forms-0433 F3): a list emptied with base 0 (the last form, form copy, ride, drop or puppet
     // list gone) is not a new game. While a slot is in use the base is kept, so every live copy goes through the
@@ -3042,6 +3055,8 @@ public:
         TheDirector().SetScene(scene.value_or(std::string{}));
         TheDirector().SetInEvent(CoopObjects::LocalEvent());
         if (session == nullptr || !scene || scene->empty() || now_us == 0 || !Ready(system)) {
+            // Row 953 review: no walk, no count (a session's last count would stay in the solo line).
+            CoopBodyCount::Set(CoopBodyCount::Field::game_actors, 0);
             if (!scene || scene->empty()) {
                 TheDirector().SetOurLink(0);  // row 622: no scene, so our Link is not in the world (no stale actor)
             }
@@ -3519,6 +3534,7 @@ private:
             return false;
         }
         names_ = std::move(names);
+        CoopBodyCount::Set(CoopBodyCount::Field::game_actors, *count);  // row 953: every actor on the game's list
         return true;
     }
 

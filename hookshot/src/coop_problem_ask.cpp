@@ -2,6 +2,7 @@
 #include "coop_problem_ask.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <fstream>
 #include <iterator>
 #include <sstream>
@@ -192,14 +193,26 @@ std::vector<std::string> StuckNames(const std::filesystem::path& reports) {
     return names;
 }
 
-bool WriteStuck(const std::filesystem::path& reports, const std::string& name, const std::string& text) {
+bool WriteStuck(const std::filesystem::path& reports, const std::string& name, const std::string& text,
+                std::string* why) {
     std::error_code ec;
     const std::filesystem::path dir = reports / "coop-stuck";
+    const auto say = [why](std::string w) {
+        if (why) *why = std::move(w);
+        return false;
+    };
+    if (reports.empty()) return say("no bug-reports folder known");
     std::filesystem::create_directories(dir, ec);
+    if (ec) return say("its folder could not be made: " + ec.message());
+    errno = 0;
     std::ofstream out(dir / name, std::ios::binary | std::ios::trunc);
-    if (!out) return false;
+    if (!out) {
+        return say("it could not be opened: " +
+                   (errno != 0 ? std::error_code(errno, std::generic_category()).message() : std::string("no reason given")));
+    }
     out << text;
-    return static_cast<bool>(out.flush());
+    if (!out.flush()) return say("it could not be written (a full disk?)");
+    return true;
 }
 
 bool RemoveStuck(const std::filesystem::path& reports, const std::string& name) {
@@ -210,7 +223,18 @@ bool RemoveStuck(const std::filesystem::path& reports, const std::string& name) 
 
 bool StuckRecord::Write(const std::filesystem::path& reports, std::string name, const std::string& text) {
     reports_ = reports, name_ = std::move(name);   // (kept even when the write failed: Take then finds nothing)
-    return WriteStuck(reports_, name_, text);
+    why_.clear();
+    return WriteStuck(reports_, name_, text, &why_);
+}
+
+bool StuckRecord::Append(const std::string& text) {
+    if (name_.empty()) return false;
+    std::error_code ec;
+    if (!std::filesystem::exists(reports_ / "coop-stuck" / name_, ec)) return false;   // (not written, or taken)
+    std::ofstream out(reports_ / "coop-stuck" / name_, std::ios::binary | std::ios::app);
+    if (!out) return false;
+    out << text;
+    return static_cast<bool>(out.flush());
 }
 
 bool StuckRecord::Take() {

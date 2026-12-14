@@ -74,7 +74,7 @@ bool Told();
 inline bool KeepLocalNow() { return Told() && NotShared(); }
 
 // Not shared, a guest: the host's save (at join, and at Resync from host) is written with this game's own race with
-// that host (review of f36a8852; KeepRaceIn below). Each placement key in `skulltula_keys` and key + 2 take the race's
+// that host (review of f36a8852; KeepRaceIn below). Each placement key in `skulltula_keys` and its twin (gold_skulltula_twin) take the race's
 // state in the save's 64-bit key set, and the Int `count_hash` and the Bool `get_hash` take the race's value (0
 // without one). The save layout: tools/autotest/save_flags.py. A host's save that does not read as one is left as it
 // is.
@@ -90,7 +90,7 @@ struct GoldKept {
 };
 
 // Not shared: one player's race with one host's game (DECISIONS 2026-11-23 18:49): the Skulltulas it took (each
-// placement key and key + 2), its token count and IsGet. Kept per player and per host, beside coop.ini
+// placement key and its twin), its token count and IsGet. Kept per player and per host, beside coop.ini
 // (`gold-race/<race id>.txt`), so it is remembered between sessions and put back after every save load. Never taken
 // from the host's save or from the player's own (single-player) saves: a race with a host starts from 0 tokens.
 struct Race {
@@ -179,6 +179,18 @@ void SetPlaythrough(std::string playthrough);
 // on the session channel, reliable and in order).
 void MarkRaceSent(std::string id);
 bool RaceSendDue();
+
+// design-join-host-items-0143: the session's id (RaceId) is also the GAME id: which host save the session plays. The
+// host sends it in EVERY mode as the coop entry kGameKey (kRaceKey stays, Not shared only, for older guests); a guest
+// takes either. Each player's own values (rupees, ammo, bottles, life, magic) are kept per game id on its own PC
+// (CoopOwnRecord), so a first join has the host's values and a rejoin its own. Never in a log, chat line or lobby.
+inline constexpr std::string_view kGameKey = "game";
+std::optional<coop::protocol::ModSetting> GameSetting();   // the host's entry: any mode, with a known id
+// A host of its own session whose game id is not sent yet: its save waits (as RaceSendDue, in every mode), so a guest
+// has the id before the save it keeps its own values in. MarkRaceSent covers both keys (one id).
+bool GameIdSendDue();
+// This game hosts the session it started (not a host after a migration): its game id follows its playthrough.
+bool HostsOwn();
 
 // This player's race with the session's host (RaceId), in memory and in `dir` (SetRaceDir: `gold-race` beside
 // coop.ini). Any thread. TheRace: the race so far (read from its file the first time an id is asked; none: a race from

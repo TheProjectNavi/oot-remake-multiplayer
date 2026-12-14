@@ -276,6 +276,24 @@ TEST_CASE("host menu: an older caller's smaller struct is read only as far as it
     menu.Leave();
 }
 
+TEST_CASE("host menu: a join refused for a name no PC has (looked up off the game's threads) says why, nothing connects") {
+    Game game;
+    CoopHostMenu::Menu menu(game.hooks());
+    CHECK(menu.Refuse("'nopc' is neither an invite code nor an address this PC can find", HOS_COOP_PROBLEM_NO_TARGET) == 0);
+    CHECK(status_of(menu).state == HOS_COOP_FAILED);
+    CHECK(status_of(menu).problem == HOS_COOP_PROBLEM_NO_TARGET);
+    CHECK(std::string(status_of(menu).message).find("nopc") != std::string::npos);
+    CHECK_FALSE(game.target().has_value());
+    // A Join after it starts afresh (the failure is kept only until the next start).
+    HosCoopJoinOptions o{};
+    o.size = sizeof o;
+    o.target = "127.0.0.1:27600";
+    o.password = "pw-direct";
+    REQUIRE(menu.Join(&o) == 1);
+    CHECK(status_of(menu).state == HOS_COOP_CONNECTED);
+    menu.Leave();
+}
+
 TEST_CASE("host menu: Join by address needs the password, and with it the game connects there") {
     Game game;
     CoopHostMenu::Menu menu(game.hooks());

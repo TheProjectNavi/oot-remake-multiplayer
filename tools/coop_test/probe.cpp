@@ -188,6 +188,7 @@ void Probe::handle(const net::Event& event) {
       on_message(event.message, event.channel);
       break;
     case net::EventKind::chat:
+    case net::EventKind::whisper:
     case net::EventKind::player_joined:
     case net::EventKind::player_left:
     case net::EventKind::player_renamed:

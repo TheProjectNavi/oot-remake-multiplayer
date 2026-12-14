@@ -300,19 +300,78 @@ TEST_CASE("forms gate: P7 Big Octo counts its own kills") {
     CHECK(c->counter == "Enemy_MiddleBoss_BigOcto");
 }
 
-TEST_CASE("forms gate: every form open unless LICHII_COOP_FORMS_ALL is 0/off (fix-forms-locked-0140)") {
+TEST_CASE("forms gate: Unlock forms is the tab's choice, LICHII_COOP_FORMS_ALL 0/off or 1/on over it (kill-gate p1)") {
     CHECK(std::string_view(kAllSwitch) == "LICHII_COOP_FORMS_ALL");
-    // Owner test 0140-13: the kit sets no variable, so the forms on must open every kind (build 1: all forms open).
-    CHECK(AllSwitchOn(nullptr));
-    CHECK(AllSwitchOn(""));
-    CHECK(AllSwitchOn("1"));
-    CHECK(AllSwitchOn("on"));
-    CHECK(AllSwitchOn("yes please"));
-    // Only an explicit 0/off keeps the kill gate (its tests).
-    CHECK_FALSE(AllSwitchOn("0"));
-    CHECK_FALSE(AllSwitchOn("off"));
-    CHECK_FALSE(AllSwitchOn("OFF"));
-    CHECK_FALSE(AllSwitchOn("Off"));
+    // unset or any other word: the tab's choice (By kills / All open) counts
+    for (const char* none : {static_cast<const char*>(nullptr), "", "yes please", "2"}) {
+        CAPTURE((none ? none : "(unset)"));
+        CHECK_FALSE(AllOverride(none).has_value());
+        CHECK(AllOpen(none, true));
+        CHECK_FALSE(AllOpen(none, false));
+    }
+    // the lanes' override: 0/off = by kills, 1/on = all open, whatever the tab says
+    for (const char* off : {"0", "off", "OFF", "Off"}) {
+        CAPTURE(off);
+        CHECK(AllOverride(off) == std::optional<bool>(false));
+        CHECK_FALSE(AllOpen(off, true));
+        CHECK_FALSE(AllOpen(off, false));
+    }
+    for (const char* on : {"1", "on", "ON", "On"}) {
+        CAPTURE(on);
+        CHECK(AllOverride(on) == std::optional<bool>(true));
+        CHECK(AllOpen(on, true));
+        CHECK(AllOpen(on, false));
+    }
+}
+
+TEST_CASE("forms gate: Frame on an Unlock forms flip: rebase, one rule line, the set follows, nothing announced (kill-gate p1)") {
+    const std::vector<std::string_view> kinds{"Enemy_Wolfos", "Enemy_Moblin"};
+    const auto w = CounterFor("Enemy_Wolfos")->hash;
+    const auto m = CounterFor("Enemy_Moblin")->hash;
+    Save save;
+    save.ints[w] = 2;                            // on the way (2/8)
+    save.ints[m] = NeededFor("Enemy_Moblin");    // earned
+    Frame(false, false, kinds, save.Reader(), save.Writer(), 1, false);  // (clean state)
+    TakeBaselineLine();
+    TakeNewlyEarned();
+    // All open: every kind
+    Frame(true, true, kinds, save.Reader(), save.Writer(), 10, true);
+    CHECK(UnlockedKinds() == std::vector<std::string>{"Enemy_Wolfos", "Enemy_Moblin"});
+    const auto g0 = Generation();
+    // all -> kills: the set shrinks to the earned kinds, Generation up, no new kind, one rule line
+    auto lines = Frame(true, true, kinds, save.Reader(), save.Writer(), 11, false);
+    REQUIRE_FALSE(lines.empty());
+    CHECK(lines[0] == "unlock rule: by kills");
+    CHECK(std::count(lines.begin(), lines.end(), std::string("unlock rule: by kills")) == 1);
+    CHECK(UnlockedKinds() == std::vector<std::string>{"Enemy_Moblin"});
+    CHECK(Generation() > g0);
+    CHECK(TakeNewlyEarned().empty());
+    CHECK(Unlocked("Enemy_Moblin"));
+    CHECK_FALSE(Unlocked("Enemy_Wolfos"));
+    // a count that fills in "kills": one new kind
+    save.ints[w] = NeededFor("Enemy_Wolfos");
+    lines = Frame(true, true, kinds, save.Reader(), save.Writer(), 1000, false);
+    CHECK(TakeNewlyEarned() == std::vector<std::string>{"Enemy_Wolfos"});
+    // kills -> all: every kind, no new kind
+    save.ints[w] = 2;
+    lines = Frame(true, true, kinds, save.Reader(), save.Writer(), 2000, true);
+    REQUIRE_FALSE(lines.empty());
+    CHECK(lines[0] == "unlock rule: all open");
+    CHECK(UnlockedKinds() == std::vector<std::string>{"Enemy_Wolfos", "Enemy_Moblin"});
+    CHECK(TakeNewlyEarned().empty());
+    // a count that rises (or fills) in "all": none
+    save.ints[w] = NeededFor("Enemy_Wolfos");
+    Frame(true, true, kinds, save.Reader(), save.Writer(), 3000, true);
+    CHECK(TakeNewlyEarned().empty());
+    // the same rule again: no line
+    lines = Frame(true, true, kinds, save.Reader(), save.Writer(), 4000, true);
+    CHECK(std::none_of(lines.begin(), lines.end(), [](const std::string& l) { return l.rfind("unlock rule", 0) == 0; }));
+    // forms off, then on with the other rule: no rule line (the first in-play frame takes it)
+    Frame(false, true, kinds, save.Reader(), save.Writer(), 5000, true);
+    lines = Frame(true, true, kinds, save.Reader(), save.Writer(), 6000, false);
+    CHECK(std::none_of(lines.begin(), lines.end(), [](const std::string& l) { return l.rfind("unlock rule", 0) == 0; }));
+    Frame(false, false, kinds, save.Reader(), save.Writer(), 7000, false);
+    TakeBaselineLine();
 }
 
 TEST_CASE("forms gate: all unlocked offers every finished kind with no kill, and writes nothing") {
@@ -445,7 +504,7 @@ TEST_CASE("unlock notice book: Rebase (a load) makes the next read a baseline, t
     CHECK(b.Kinds() == std::vector<std::string>{"Enemy_Stalfos", "Enemy_Moblin"});
 }
 
-TEST_CASE("unlock notice book: with all ON a counter rise is new once per kind until Clear, off, a rise is nothing") {
+TEST_CASE("unlock notice book: with all ON nothing is new (no rise announces, kill-gate p1), off, a rise is nothing") {
     Two t;
     Book b;
     t.save.ints[t.stal] = 3;
@@ -457,10 +516,10 @@ TEST_CASE("unlock notice book: with all ON a counter rise is new once per kind u
     t.save.ints[t.mob] = 1;      // 0 -> 1
     CHECK_FALSE(b.Read(t.kinds, t.save.Reader(), true));  // (the unlocked set is the same: no Generation)
     CHECK(b.Generation() == g0 + 1);
-    CHECK(b.TakeNew() == std::vector<std::string>{"Enemy_Moblin"});
-    t.save.ints[t.stal] = 4;  // 3 -> 4
+    CHECK(b.TakeNew().empty());  // (all open: the form was open already)
+    t.save.ints[t.stal] = t.ns;  // filled with all ON: still nothing
     b.Read(t.kinds, t.save.Reader(), true);
-    CHECK(b.TakeNew() == std::vector<std::string>{"Enemy_Stalfos"});
+    CHECK(b.TakeNew().empty());
     t.save.ints[t.stal] = 5;  // 4 -> 5: not again
     b.Read(t.kinds, t.save.Reader(), true);
     CHECK(b.TakeNew().empty());
@@ -582,7 +641,7 @@ TEST_CASE("unlock counts: 7 of 8 is not unlocked, 8 is and is announced once, a 
     CHECK(loaded.TakeNew().empty());
 }
 
-TEST_CASE("unlock counts: switch ON every kind is on, the first rise announces once, ProgressOf keeps the real count") {
+TEST_CASE("unlock counts: all ON every kind is on, a rise announces nothing, ProgressOf keeps the real count") {
     const std::vector<std::string_view> kinds{"Enemy_Wolfos"};
     const auto h = CounterFor("Enemy_Wolfos")->hash;
     Save save;
@@ -594,7 +653,7 @@ TEST_CASE("unlock counts: switch ON every kind is on, the first rise announces o
     CHECK(b.TakeNew().empty());
     save.ints[h] = 3;
     b.Read(kinds, save.Reader(), true);
-    CHECK(b.TakeNew() == std::vector<std::string>{"Enemy_Wolfos"});
+    CHECK(b.TakeNew().empty());
     CHECK(b.ProgressOf("Enemy_Wolfos")->kills == 3);
     CHECK(b.ProgressOf("Enemy_Wolfos")->needed == 8);
     CHECK(b.Earned() == 0);

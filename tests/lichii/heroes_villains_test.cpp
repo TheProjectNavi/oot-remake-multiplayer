@@ -25,6 +25,16 @@ TEST_CASE("heroes villains: the hidden enemy is carried with the form") {
     CHECK_FALSE(hv::NeedsCarry({0, 0, 0}, {std::numeric_limits<float>::infinity(), 0, 0}));
 }
 
+TEST_CASE("heroes villains: the held enemy is kept above the form, out of its attacks' reach") {
+    const hv::Place form{-17.3f, 100.0f, 3.9f};
+    const hv::Place held = hv::HeldPlace(form);
+    CHECK(held[0] == form[0]);
+    CHECK(held[2] == form[2]);
+    CHECK(held[1] - form[1] >= 8.0f);  // (a Moblin's charge and club reach a few metres at most)
+    CHECK(hv::NeedsCarry(form, held));  // (one standing on the form's place is moved up)
+    CHECK_FALSE(hv::NeedsCarry(held, hv::HeldPlace(form)));
+}
+
 TEST_CASE("heroes villains: only a change of place ends a possession") {
     CHECK_FALSE(hv::PlaceEnds(false, false, false, false));
     CHECK(hv::PlaceEnds(true, false, false, false));

@@ -93,7 +93,7 @@ inline std::vector<Message> object_messages() {
   all.push_back(minimal);
   all.push_back(ObjectRemove{0, kMadeId, 0, RemoveReason::exploded, {1.0f, 2.0f, 3.0f}});
   all.push_back(Damage{4, kPlacedId, 3, 2, static_cast<std::uint8_t>(DamageCause::sword), {0.5f, 0.0f, -0.5f}, Vec3{0.5f, 1.5f, -0.5f}});
-  all.push_back(PlayerPose{2, {123456789, 7}, 0x00a1b2c3, {PoseBone{3, 0x1f, std::array<std::int16_t, 4>{0, 0, 0, 32767}, std::array<std::int16_t, 3>{-8192, 1, 2}, std::nullopt}, PoseBone{300, 0, std::nullopt, std::nullopt, std::array<std::int16_t, 3>{8192, 8192, 8192}}}});
+  all.push_back(PlayerPose{2, {123456789, 7}, 0x00a1b2c3, {PoseBone{3, 0x1f, std::uint32_t{0xDFF7FDFFu}, std::array<std::int16_t, 3>{-8192, 1, 2}, std::nullopt}, PoseBone{300, 0, std::nullopt, std::nullopt, std::array<std::int16_t, 3>{8192, 8192, 8192}}}});
   all.push_back(PlayerPose{0, {1, 1}, 1, {}});
   all.push_back(TimeOfDay{3, 86399, time_of_day::jump});
   all.push_back(TimeOfDay{0, 0, 0});
@@ -101,6 +101,16 @@ inline std::vector<Message> object_messages() {
   all.push_back(OcarinaNote{0, 0});
   all.push_back(OcarinaBend{2, -128, kOcarinaVibratoMost});
   all.push_back(OcarinaBend{0, 0, 0});
+  all.push_back(Whisper{0, 2, "meet at the well"});
+  all.push_back(Whisper{3, 16, "x"});
+  {
+    FlagDigest d{3, 0x9e3779b9u, 1200, 0x8000000000000001ull, {}};
+    for (std::size_t i = 0; i < d.buckets.size(); ++i) d.buckets[i] = static_cast<std::uint32_t>(i * 0x01010101u);
+    all.push_back(d);
+  }
+  all.push_back(FlagDigest{});
+  all.push_back(FlagDigestAsk{2, 0x12345678u, {0, 63, 7}});
+  all.push_back(FlagDigestAsk{0, 0, {5}});
   all.push_back(VoiceFrame{2, 65535, 0, {0xf8, 0xff, 0xfe}});
   all.push_back(VoiceFrame{0, 7, voice::end, {}});
   all.push_back(LinkSound{2, "Pl_Voice_Attack_00"});
@@ -136,9 +146,11 @@ inline std::vector<Message> object_messages() {
   all.push_back(PvpHurt{1, 3, 6, 0, pvp_hurt::died});
   all.push_back(DbnoMode{});
   all.push_back(DbnoMode{2, false, kDbnoMaxBleedS, kDbnoMinReviveTenths, kDbnoMaxReviveLife});
+  all.push_back(DbnoMode{1, true, 45, 50, 12, 0});
+  all.push_back(DbnoMode{1, true, 45, 50, 12, kDbnoMaxBossGrow});
   all.push_back(DbnoStatus{});
-  all.push_back(DbnoStatus{0, DbnoState::downed, 450, 0, 0});
-  all.push_back(DbnoStatus{3, DbnoState::downed, kDbnoMaxLeftTenths, 1, 255});
+  all.push_back(DbnoStatus{0, DbnoState::downed, 450, 0, 0, kDbnoMinReviveTenths});
+  all.push_back(DbnoStatus{3, DbnoState::downed, kDbnoMaxLeftTenths, 1, 255, kDbnoMaxReviveTenths});
   all.push_back(DbnoStatus{2, DbnoState::out, 0, 0, 0});
   all.push_back(DbnoRevive{0, 2, true});
   all.push_back(DbnoRevive{4, 1, false});
@@ -159,6 +171,11 @@ inline std::vector<Message> every_message() {
   claim[0] ^= 0x5A;
   all.push_back(RejoinClaim{claim});
   all.push_back(DungeonEvent{1, "InsideTheDekuTree", "InsideTheDekuTree_Gimmick_RoomD_PlatformUp"});
+  all.push_back(DoorPlay{1, 0x508e2bd85d7a21eaull, 0x9c2d1f00u});
+  all.push_back(PickupShare{2, 0x9e3779b9u, 7, 0, 5});
+  all.push_back(PickupShare{0, 1, 0, 8, kMaxPickupShareAmount});
+  all.push_back(StoryEnd{1, 0x12345678u, story_end::skipped});
+  all.push_back(StoryEnd{0, 7, 0});
   all.push_back(BossScene{2, "InsideTheDekuTree", 0, BossSceneKind::intro_start, {6.7f, 47.0f, 67.6f}});
   all.push_back(BossScene{0, "InsideGanonCastle", 9, BossSceneKind::outro_end, {}});
   all.push_back(BossHeart{0, 3, false, 16});

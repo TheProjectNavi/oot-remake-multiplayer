@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <vector>
 
 #include "coop_enemy_forms.h"
@@ -55,6 +56,7 @@ Output Spirit::Step(const Input& in) {
         return out;
     }
     if (!was_villain_ || in.thrown_out) {
+        pick_ = !was_villain_ && !in.thrown_out;
         was_villain_ = true;
         to_nearest_ = true;
         retry_at_ = 0;
@@ -73,11 +75,13 @@ Output Spirit::Step(const Input& in) {
     }
     if (hurt) {
         to_nearest_ = true;
+        pick_ = false;
         retry_at_ = 0;
     }
     // In a boss room before any Hero: out again. (A refused move keeps its wait.)
     if (in.boss_room_alone && !in.formed && !asked_auto_) {
         to_nearest_ = true;
+        pick_ = false;
     }
     if (in.moved) {
         if (!*in.moved && asked_auto_) {
@@ -100,10 +104,11 @@ Output Spirit::Step(const Input& in) {
     } else if (hold_since_ && in.now_ms - *hold_since_ >= kHoldMs && !in.formed) {
         hold_since_.reset();
         to_nearest_ = true;
+        pick_ = false;
         retry_at_ = 0;
     }
     if (in.formed) {
-        to_nearest_ = false;  // (taken another enemy, or still leaving this one: nothing owed from before)
+        to_nearest_ = pick_ = false;  // (taken another enemy, or still leaving this one: nothing owed from before)
         return out;
     }
 
@@ -121,7 +126,7 @@ Output Spirit::Step(const Input& in) {
             at_ = (next == heroes.end() ? heroes.front() : *next)->number;
             out.hop_to = at_;
             hopped_at_ = in.now_ms;
-            to_nearest_ = asked_auto_ = false;
+            to_nearest_ = asked_auto_ = pick_ = false;
             return out;
         }
     }
@@ -133,7 +138,26 @@ Output Spirit::Step(const Input& in) {
     for (const CoopDbno::Teammate* t : heroes) {
         if (!in.boss_room_alone && Beside(in, *t)) {
             at_ = t->number;
-            to_nearest_ = false;
+            to_nearest_ = pick_ = false;
+            return out;
+        }
+    }
+    // A side pick with a Hero in our scene (any Hero, downed or not): the new spirit stays where it is (Q3).
+    if (pick_ && in.scene) {
+        const CoopDbno::Teammate* near = nullptr;
+        float near_d2 = 0.0f;
+        for (const CoopDbno::Teammate& t : in.heroes) {
+            if (t.number == 0 || !t.scene || !coop::protocol::same_place(*t.scene, *in.scene)) continue;
+            const float dx = t.position ? (*t.position)[0] - in.position[0] : 0.0f;
+            const float dz = t.position ? (*t.position)[2] - in.position[2] : 0.0f;
+            if (near == nullptr || dx * dx + dz * dz < near_d2) {
+                near = &t;
+                near_d2 = dx * dx + dz * dz;
+            }
+        }
+        if (near != nullptr) {
+            at_ = near->number;
+            to_nearest_ = pick_ = false;
             return out;
         }
     }
@@ -152,9 +176,64 @@ Output Spirit::Step(const Input& in) {
     }
     at_ = (best != nullptr ? best : heroes.front())->number;
     out.hop_to = at_;
-    to_nearest_ = false;
+    to_nearest_ = pick_ = false;
     asked_auto_ = true;
     return out;
+}
+
+std::string_view YieldName(YieldWhy why) {
+    switch (why) {
+    case YieldWhy::event_or_menu:
+        return "event_or_menu";
+    case YieldWhy::act:
+        return "act";
+    case YieldWhy::none:
+        break;
+    }
+    return "none";
+}
+
+YieldWhy Yield::Step(const YieldInput& in) {
+    if (!in.spirit) {
+        *this = Yield{};
+        return YieldWhy::none;
+    }
+    if (in.a_act && !act_) {
+        act_ = true;
+        left_ground_ = false;
+        ground_frames_ = 0;
+        act_from_ms_ = in.now_ms;
+    }
+    if (act_) {
+        if (in.void_out) {
+            act_ = false;  // (fell out: flight again, the fall costs nothing as ever)
+        } else if (!in.movable) {
+            left_ground_ = true;
+            ground_frames_ = 0;
+        } else if (left_ground_) {
+            if (++ground_frames_ >= kActGroundFrames) act_ = false;
+        } else if (in.now_ms - std::min(in.now_ms, act_from_ms_) >= kActNeverMs) {
+            act_ = false;  // (the climb or crawl never started)
+        }
+    }
+    if (!in.free) return YieldWhy::event_or_menu;
+    return act_ ? YieldWhy::act : YieldWhy::none;
+}
+
+std::string SideLine(bool villain, const std::optional<SideMove>& moved, std::size_t count_before,
+                     std::size_t count_after, std::size_t enemies_before, std::size_t enemies_after) {
+    std::string line = std::string("hv side: now ") + (villain ? "villain" : "hero") + "; moved ";
+    if (moved) {
+        char d[32];
+        std::snprintf(d, sizeof d, "%.1f", moved->distance_m);
+        line += "beside player " + std::to_string(moved->player) + ", " + d + " m, same scene " +
+                (moved->same_scene ? "y" : "n");
+    } else {
+        line += "no";
+    }
+    line += "; difficulty count " + std::to_string(count_before) + " -> " + std::to_string(count_after) +
+            "; enemies live " + std::to_string(enemies_before) + " / " + std::to_string(enemies_after);
+    return line;
 }
 
 CoopDbno::Vec3 Velocity(float stick_x, float stick_y, float forward_x, float forward_z, bool up, bool down) {

@@ -232,6 +232,10 @@ public:
     // The tab sound the module starts at the strip's next update (R onto a - tab of ours, L off it: the game's own
     // mc_TabToRight / mc_TabToLeft, which its graph plays on MenuOverlay_00 for its own tabs). nullptr when none.
     const char* TakeStripSound() { return std::exchange(strip_sound_, nullptr); }
+    // A sound taken whose game call could not be made (nothing played): back in its queue for the next update that
+    // can call, unless a newer press queued one since (that one plays; never both, never twice).
+    void KeepPagesSound(const char* name) { if (pages_sound_ == nullptr) pages_sound_ = name; }
+    void KeepStripSound(const char* name) { if (strip_sound_ == nullptr) strip_sound_ = name; }
 
     // The - menu's tabs (0.11.9): usable once the module found the pack's three tabs in the strip
     // (SetMinusTabsUsable). R on Map (the - menu's last page, open and still) goes to the first of ours, R and L step
@@ -576,6 +580,9 @@ struct ListLine {
     // design-menu-ux 3.3 (G1): a list with no heading words whose ZL / ZR keys still show, each only while there is
     // more that way (the chat: bit 0 ZL older, bit 1 ZR newer). Read on line 0 with `paged`.
     std::uint8_t keys = 0;
+    // A note of co-op's menu (RowKind::kNote): words only, drawn as CoopTabLayout's kNote (no strip, no arrow). Before,
+    // it took the button's look, its right arrow too, on a line no pad or mouse could pick (0.14.1, a player's shot).
+    bool plain = false;
 };
 
 // Row 339b: the line of `lines` that is an empty list's note (ListLine::note) when it is the only line shown besides
@@ -837,7 +844,7 @@ struct FrameMap {
     CoopTabLayout::PageOut look{};
 };
 inline CoopTabLayout::Kind LineKind(const ListLine& l, bool field) {
-    return CoopTabLayout::KindOf(false, field, false, l.arrows, !l.value.empty());
+    return CoopTabLayout::KindOf(l.plain && !field, field, false, l.arrows, !l.value.empty());
 }
 inline FrameMap MapLines(const std::vector<ListLine>& lines, bool note, bool paged, bool typing) {
     FrameMap m;
@@ -1215,6 +1222,33 @@ inline constexpr std::uint64_t kHopMaxMs = 8000, kHopGapMs = 500;
 // screen, a load, typing) ends the hop at once with no more taps (kGiveUp); `lit`: the - menu's current category
 // (-1 not readable: waits).
 HopStep CharactersHopNext(CharactersHop& h, bool ours, bool minus_open, int lit, std::uint64_t now_ms);
+// fix-emerald-menu-stuck-0141: the Key Items "open performance" an event opens the - menu for (the Kokiri Emerald's
+// Dm_Kokiri_0130, GameData UI_IsImportantMenuOpenPerformance). Read from main 1.1.1: the strip (UIMenuOverlayScreen)
+// keeps that flag at +0x35d from its opening (f_80a88a40) and +0x35f once its reveal began (slot 96, f_83406560); the
+// menu manager's pouch object (+0x4e8) keeps the performance's step at +0x314: the stone flies onto the page (1 -> 2),
+// the strip plays its reveal and names tab 0 Key Items (3 -> 4), Key Items' screen waits its own animation and shows
+// its A key (5 -> 6, f_833fdaa0). SeqQueryIsClosableMinusMenuByBbutton (f_8331b980) lets B or A close the menu only at
+// 6, so a step that never moves keeps the menu up for good (the report: neither player could shut it).
+inline constexpr std::uint64_t kStripPerformance = 0x35d;   // strip +: u8 1 while opened for the performance
+inline constexpr std::uint64_t kStripRevealBegun = 0x35f;   // strip +: u8 1 once its reveal began
+inline constexpr std::uint64_t kPouchStep = 0x314;          // pouch object +: s32 the performance's step
+inline constexpr std::uint64_t kPouchReady = 0x311;         // pouch object +: u8 1 while Key Items' screen runs it
+inline constexpr int kPerformanceDone = 6;                  // the step at which B or A closes the menu
+// The backstop: a step below 6 that has not moved for this long, with B or A pressed, is set to 6 (the game's own
+// end of the performance) so the game's own close takes the next press and the event goes on. The whole performance
+// takes a few seconds in the original game.
+inline constexpr std::uint64_t kPerformanceStuckMs = 10000;
+struct PerformanceWatch {
+    bool on = false;
+    int step = -2;                 // the step last read (-1 not readable)
+    std::uint64_t step_ms = 0;     // when it was first read at that value (or last unstuck)
+};
+enum class PerformanceAct { kNone, kSay, kUnstick };
+// One strip update. `on`: the - menu's strip is open (state 1 or 2) with kStripPerformance set; `step`: the pouch
+// object's kPouchStep (-1 not readable); `pressed`: B or A was pressed since the last update. kSay: on or the step
+// changed (one log line each); kUnstick: on, the step readable, below kPerformanceDone, unchanged for
+// kPerformanceStuckMs, and pressed (the module writes kPerformanceDone and logs it; at most once per stuck spell).
+PerformanceAct PerformanceNext(PerformanceWatch& w, bool on, int step, bool pressed, std::uint64_t now_ms);
 // Row 288: the Characters page held while its layouts are not in the game (coop_rando.h OutsideLayouts: opening it
 // would crash). The page is the - menu's tab left of Key Items and the game's graph steps to it on its own L (ZL as
 // well: its tab keys come in pairs, MinusPad's R / ZR); the mouse's clicks on the strip are L and R taps through this
@@ -1315,6 +1349,9 @@ std::uint64_t OnPad(std::uint64_t buttons, std::int32_t stick[4]) noexcept;
 inline constexpr std::uint64_t kToTitleMs = 25000;
 void ToTitle() noexcept;
 bool GoingToTitle() noexcept;
+// The drive's phase: 0 none, 1 to System's Title Screen, 2 Title Screen pressed (the question comes), 3 answered. While
+// a map change is underway (CoopSceneFlow::Underway) the drive holds, as for an event (rows 860 890). Any thread.
+int ToTitlePhase() noexcept;
 // A test's view of the page (LICHII_COOP_TEST_STATE=1, CoopPause::Tick writes it): "key=value" words, one line.
 std::string TestState();
 // The System page's question's screen (UISystemWindowScreen: "Return to the title screen?").
@@ -1435,6 +1472,10 @@ PageCursor CursorAt(int row, std::uint32_t rows_shown, bool list, int line);
 // A row's alpha on the - menu's page: the framed one bright, the others a little dim, all dimmed while the list has the
 // pad.
 float MinusRowAlpha(const PageCursor& c, int r);
+// Whether the - page's words are read again at the next update (MinusWords): the Lobby tab's presses run on the game's
+// main thread a frame site later (CoopLobbyTab::NativeTick), so words read from a snapshot that does not hold every
+// queued press yet (fresh false) are stale; read again until it does. Every other tab's presses run at once.
+bool MinusWordsAgain(bool lobby, bool fresh);
 // A list pane's alpha on the - menu's page: `pickable` the panes that can be picked (bit i), `picked` the pane lit (co-op's
 // menu's own selection even while the rows have the pad): the heading (0) a little dim when it cannot be picked, a line of
 // text dim, and while the list has the pad the picked one bright and the others dimmed.
