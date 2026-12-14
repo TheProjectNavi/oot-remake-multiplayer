@@ -187,7 +187,7 @@ std::vector<proto::PvpHit> Attacker::Shot(proto::DamageCause cause, const Vec3& 
 }
 
 std::optional<Decision> Victim::Hit(const proto::PvpHit& hit, bool pvp_on, const Local& local,
-                                    const Hitter& attacker, std::uint64_t now_us) {
+                                    const Hitter& attacker) {
     if (!pvp_on || local.self == 0 || hit.victim != local.self || hit.player_number == local.self ||
         hit.player_number < 1 || hit.player_number > proto::kMaxPlayers) {
         return std::nullopt;
@@ -196,10 +196,8 @@ std::optional<Decision> Victim::Hit(const proto::PvpHit& hit, bool pvp_on, const
     d.hurt.attacker = hit.player_number;
     const std::int32_t life = std::clamp<std::int32_t>(local.life.value_or(0), 0, proto::kMaxPvpLife);
     d.hurt.life = life;
-    const bool mercy = last_hurt_us_ && now_us < *last_hurt_us_ + kMercyUs;
-    const bool guarded = !local.life || life <= 0 || local.event || Guarded(local.status) ||
-                         !local.scene || !attacker.known || Guarded(attacker.status) ||
-                         !attacker.scene || !coop::protocol::same_place(*attacker.scene, *local.scene) || mercy;
+    const bool guarded = !local.life || life <= 0 || local.rising || local.event || Guarded(local.status) ||
+                         !local.scene || !attacker.known;
     if (guarded) {
         d.hurt.flags = proto::pvp_hurt::guarded;
         return d;
@@ -211,7 +209,6 @@ std::optional<Decision> Victim::Hit(const proto::PvpHit& hit, bool pvp_on, const
     if (d.hurt.life == 0) {
         d.hurt.flags = proto::pvp_hurt::died;
     }
-    last_hurt_us_ = now_us;
     return d;
 }
 
@@ -283,8 +280,10 @@ bool LinkLifeWatch::Follow(std::vector<PendingGive>& gives, std::int32_t before,
         return false;
     }
     std::int32_t takes = 0;
+    std::int32_t written = 0;  // of those, the replays written into our Link's Life (row 371)
     for (const PendingGive& g : gives) {
         takes += g.replayed ? g.take : 0;
+        written += g.replayed && g.written ? g.take : 0;
     }
     const std::int32_t held = std::exchange(held_, 0);
     const std::int32_t carried = std::exchange(reached_, 0);
@@ -313,12 +312,15 @@ bool LinkLifeWatch::Follow(std::vector<PendingGive>& gives, std::int32_t before,
     if (fall == 0 || !id_read) {
         return false;  // (id not read: a fall is the landing, life <= expect books it, as before)
     }
-    // Our replayed id reached last read with no fall: this fall is its landing first.
-    const std::int32_t rest = fall - std::min(fall, carried);
     if (own_hit) {
-        Lower(gives, rest);  // a monster's hit: its id came with it
+        // A monster's hit: its id came with it. Our replayed id reached last read with no fall: this fall is its
+        // landing first.
+        Lower(gives, fall - std::min(fall, carried));
         return false;
     }
+    // No id moved: the landing of a replay reached last read, or of one written (row 371: our Link's id never
+    // moves for our replay), first; the rest is held for its id.
+    const std::int32_t rest = fall - std::min(fall, std::max(carried, written));
     if (rest > 0) {
         held_ = rest;  // no id moved: held one read for it
         return true;

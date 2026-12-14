@@ -62,6 +62,7 @@ OPTIONAL = (
     "Pack/Actor/Weapon_Lure.pack.zs",
     "Pack/Actor/Weapon_SinkingLure.pack.zs",
     "Pack/Actor/Item_Bomb.pack.zs",
+    "Pack/Actor/Item_Bombchu.pack.zs",  # fix-owner5c-u6: CoopShot_Bombchu (held bombchu stand-in)
     "Pack/Actor/Weapon_Boomerang.pack.zs",
     # Issue 199: the horse another player rides (build.py STAND_INS, CoopRide_Epona).
     "Pack/Actor/Animal_Epona_Adult.pack.zs",
@@ -78,12 +79,57 @@ OPTIONAL = (
     # The boots in the player models (look_items.BODY_BOOTS): a copy per tunic colour.
     "Tex/Mt_Boots_Player_Adult_Alb.bntx.zs",
     "Tex/Mt_Leather_Player_Child_Alb.bntx.zs",
+    "Tex/Mt_Glove_Player_Adult_Alb.bntx.zs",
+    "Tex/Mt_Leater_Upper_Player_Adult_Alb.bntx.zs",
+    "Tex/Mt_Hairs_Player_Adult_Alb.bntx.zs",   # (and Link's hair, hair-link)
     "Model/Player_Child.Player_Child.bfres.zs",
     "Model/Player_Adult.Player_Adult.bfres.zs",
+    # The native puppets' sources (build.py): perception (PERCEPTION_SOURCE, on by default), Ruto's LiftableRef
+    # and the carried pose's AS (--puppet-liftable: LIFTABLE_SOURCE, asb_carry's AS/Player_Child), the lock-on
+    # clients (--puppet-pvp: ATTENTION_SOURCE). Missing here, a .nup build had none of them: 'missing
+    # Pack/Actor/Npc_Zora_Ruto_Child_001.pack.zs' / 'Enemy_Amos.pack.zs' (proof-0116 lift and pvp PACK FAILs).
+    "Pack/Actor/InterestSpotActor.pack.zs",
+    "Pack/Actor/Npc_Zora_Ruto_Child_001.pack.zs",
+    "AS/Player_Child.root.asb.zs",
+    "Model/Npc_Zora_ZU_Ruto_Child.Npc_Zora_ZU_Ruto_Child.bfres.zs",   # (--puppet-carry: asb_carry.RUTO_SKELETON)
+    "Pack/Actor/Enemy_Amos.pack.zs",
+    # 0.13.0 release gate (testkit-0130 test_native_player, every kit's pack is made from the player's .nup): files
+    # the build reads straight from the romfs that no list here named, so a .nup build left them out while a RomFS
+    # folder (the test lanes) had them. tests/test_puppet_pack.py checks each against its source constant.
+    #  - native_copy.PLAYER_DEATH_TABLE: without it 'native copies left out' -> no CoopNative_<Age> copies at all,
+    #    every other player stayed the puppet (no native player for any kit player).
+    "System/CombinationDataTableData/Player_game__death__DeathReasonProcedures.pp__CombinationDataTableData.bgyml",
+    #  - build.FIELD_STAND_INS (row 343): another player's Din's Fire dome ('CoopFx_DinFire: no ExpandFireField').
+    "Pack/Actor/ExpandFireField.pack.zs",
+    #  - tag_table.GLOB (row 383): the _Pvp players' tags, so the lock-on cursor over a player is the red enemy
+    #    arrow ('0 files for RSDB/Tag...: the _Pvp players keep the normal lock-on cursor').
+    "RSDB/Tag.Product.*.rstbl.byml.zs",
 )
 
 REDUMP = ("Delete the folder {romfs} and dump again: Join.bat, right-click the game, "
           "Dump RomFS, Full. Keep the progress window open until it says it is done.")
+
+
+NUP_WORDS = ("Your game file is the .nup your dumper wrote when you dumped the game: one big file "
+             "(about 25 GB) whose name ends in .nup.")
+
+
+def not_nup(path):
+    """The problem with a file given as the game that is no .nup (longshot.exe: report Sammy-Sama 12-10, 0.14.0,
+    where it went to check_romfs as a folder: 'No folder ...longshot.exe', 'Delete the folder ...longshot.exe')."""
+    name = os.path.basename(path).lower()
+    if name in ("longshot.exe", "longshotlauncher.exe") or "longshotlauncher-data" in path.lower():
+        what = "that is Longshot's own program, not your game"
+    elif name.endswith((".exe", ".dll", ".bat", ".cmd", ".lnk", ".ps1")):
+        what = "that is a program, not your game"
+    elif name.endswith((".nsp", ".xci")):
+        what = "that is the Switch game itself, which this tool cannot read"
+    elif name.endswith(".nup"):
+        what = "it does not start like a .nup (damaged, or a download or copy that did not finish)"
+    else:
+        what = "it is not a .nup game file"
+    return Problem("not-nup", f"{path} is not your game file: {what}.",
+                   NUP_WORDS + " Give that file, or the romfs folder of a RomFS dump.")
 
 
 class Problem:
@@ -143,9 +189,13 @@ def _files(romfs):
 
 def check_romfs(romfs, any_version=False):
     """Problems with a romfs folder; empty when the pack tool can use it."""
-    redump = REDUMP.format(romfs=romfs)
+    if os.path.isfile(romfs):
+        return [not_nup(romfs)]
     if not os.path.isdir(romfs):
-        return [Problem("missing", f"No folder {romfs}.", redump)]
+        return [Problem("missing", f"Nothing is at {romfs}.",
+                        "Check the path. " + NUP_WORDS + " Give that file, or the romfs folder of a full RomFS dump "
+                        "(Join.bat, right-click the game, Dump RomFS, Full).")]
+    redump = REDUMP.format(romfs=romfs)
     first = next(_files(romfs), None)
     if first is None:
         return [Problem("skeleton", f"{romfs} has folders but no files: that is a Skeleton dump.",
@@ -346,9 +396,7 @@ def main(argv=None):
     if a.romfs:
         path = a.romfs
         if os.path.isfile(path):
-            problems = (check_nup(path, a.any_version) if nup.is_nup(path) else
-                        [Problem("not-nup", f"{path} is not a .nup file.",
-                                 "Give the game's .nup file, or the romfs folder of a RomFS dump.")])
+            problems = check_nup(path, a.any_version) if nup.is_nup(path) else [not_nup(path)]
         else:
             path = resolve(path)
             problems = check_romfs(path, a.any_version)

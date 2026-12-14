@@ -85,4 +85,28 @@ class ShowDelay {
   std::uint64_t last_us_ = 0;
 };
 
+// interactions-smooth P6 (design 6, Phase 6): the floor under every
+// player's delay. It was 100 ms; on a LAN (ages of a few ms) the delay sat
+// on that floor although the aim (90th percentile age + kMarginUs) was
+// 65-80 ms. 60 ms (kLanFloorUs) lets a LAN show each copy 20-40 ms sooner;
+// over the internet the aim is over 100 ms anyway (nothing changes). Pose
+// evenness: poses come every 33 ms (30 a second), so a 60 ms floor still
+// has the next pose in hand at a few ms age plus 25 ms of jitter.
+// LICHII_COOP_SHOW_DELAY_MS sets it (30..600 ms; "100": the old delay, the
+// fallback if a LAN stutters); anything else: kLanFloorUs.
+inline constexpr std::uint64_t kLanFloorUs = 60'000;
+inline constexpr std::uint64_t kOldFloorUs = 100'000;
+inline constexpr std::uint64_t kFloorMinUs = 30'000;
+inline constexpr std::uint64_t kFloorMaxUs = 600'000;
+inline std::uint64_t floor_from_ms(const char* ms) {
+  if (ms == nullptr || *ms == '\0') return kLanFloorUs;
+  std::uint64_t v = 0;
+  for (const char* c = ms; *c != '\0'; ++c) {
+    if (*c < '0' || *c > '9' || v > kFloorMaxUs) return kLanFloorUs;
+    v = v * 10 + static_cast<std::uint64_t>(*c - '0');
+  }
+  v *= 1000;
+  return v < kFloorMinUs || v > kFloorMaxUs ? kLanFloorUs : v;
+}
+
 }  // namespace coop::presence

@@ -107,6 +107,24 @@ TEST_CASE("snap: a warp (past kWarpM) is drawn at once and counted as a warp, no
     CHECK(m.NearSnaps() == 0);
 }
 
+TEST_CASE("interactions-smooth P1: EaseFrom draws from the game's place and eases to the target over its time") {
+    CoopSnap::Smoother s;
+    s.Set({0.0f, 0.0f, 0.0f});
+    s.EaseFrom({0.3f, 0.0f, 0.0f}, 200);  // a short gap (under kSnapM) is eased too, never one step
+    const CoopSnap::Vec3 target{0.0f, 0.0f, 0.0f};
+    auto d = s.Step(target, 1000);
+    CHECK(d[0] == doctest::Approx(0.3f));
+    d = s.Step(target, 1100);
+    CHECK(d[0] == doctest::Approx(0.15f));
+    d = s.Step(target, 1200);
+    CHECK(d[0] == doctest::Approx(0.0f));
+    // Far (under kWarpM): drawn from there too; past kWarpM: at once.
+    s.EaseFrom({3.0f, 0.0f, 0.0f}, 200);
+    CHECK(s.Step(target, 2000)[0] == doctest::Approx(3.0f));
+    s.EaseFrom({CoopSnap::kWarpM + 1.0f, 0.0f, 0.0f}, 200);
+    CHECK(s.Step(target, 3000)[0] == doctest::Approx(0.0f));
+}
+
 TEST_CASE("snap: the meter counts a near snap, and Set (a hide) starts again with no ease") {
     Meter m;
     m.Step({0, 0, 0});
@@ -214,4 +232,54 @@ TEST_CASE("snap: a long frame's run is no jump") {
     CHECK(s.Step({8.6f + 1.5f, 0, 0}, now, true, &jump) == Vec3{8.6f, 0, 0});
     CHECK(jump > 0.0f);
     CHECK(s.Easing());
+}
+
+// fix-194-cutscene-snapback: the pose stream across a whole short event, as DrawAt feeds the smoother: no drawn step
+// back toward where the event began when it ends, and no drawn step longer than one walking step plus kSnapM.
+TEST_CASE("snap: issue 194: our event (a hide) while they walk 6 m: shown again where they are, no step back") {
+    Smoother s;
+    Meter m;
+    std::uint64_t now = 0;
+    Vec3 at{0, 0, 0};
+    m.Step(s.Step(at, now));
+    for (int f = 0; f < 30; ++f) {  // our event: hidden, Set to their place each frame (coop_puppet.cpp hide branch)
+        now += 33;
+        at[0] += 0.2f;
+        s.Set(at);
+        m.Reset();
+    }
+    float worst = 0.0f;
+    Vec3 last = s.Step(at, now += 33);
+    CHECK(last[0] == doctest::Approx(at[0]));  // drawn where they are, not where our event began
+    for (int f = 0; f < 30; ++f) {
+        at[0] += 0.2f;
+        const Vec3 d = s.Step(at, now += 33);
+        CHECK(d[0] >= last[0]);  // never back
+        if (const auto snap = m.Step(d)) worst = std::max(worst, *snap);
+        last = d;
+    }
+    CHECK(worst == 0.0f);
+}
+
+TEST_CASE("snap: issue 194: their event (held, followed) through a door: its end draws no step back") {
+    Smoother s;
+    Meter m;
+    std::uint64_t now = 0;
+    Vec3 at{0, 0, 0};
+    m.Step(s.Step(at, now));
+    for (int f = 0; f < 45; ++f) {  // held: the event walks them 4.5 m through the door, followed at once
+        at[0] += 0.1f;
+        m.Step(s.Step(at, now += 33, false));
+    }
+    float worst = 0.0f;
+    Vec3 last = at;
+    for (int f = 0; f < 30; ++f) {  // the event ends: shown, they walk on
+        at[0] += 0.2f;
+        const Vec3 d = s.Step(at, now += 33);
+        CHECK(d[0] >= last[0]);
+        if (const auto snap = m.Step(d)) worst = std::max(worst, *snap);
+        last = d;
+    }
+    CHECK(worst == 0.0f);
+    CHECK_FALSE(s.Easing());
 }

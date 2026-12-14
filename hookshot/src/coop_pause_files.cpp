@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "coop_pause_files.h"
 #include "coop_title.h"
+#include "coop_file_write.h"
+#include "common/logging.h"
+#include "coop_off_frame.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -12,8 +15,17 @@
 #include <sstream>
 #include <system_error>
 
+#include "coop_gold_mode.h"
+#include "coop_race_mode.h"
+#include "coop_hv_mode.h"
+#include "coop_pause_world_mode.h"
+#include "coop_switch_stand_mode.h"
+#include "coop_pickup_share.h"
 #include "coop_name_privacy.h"
 #include "coop_runtime.h"
+#include "coop_host_sym.h"
+#include "coop_problem_ask.h"
+#include "coop_mod_library.h"
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -70,29 +82,37 @@ fs::path PathOf(const std::string& s) {
     return fs::path(std::u8string(s.begin(), s.end()));
 }
 
+// This module's file reads and writes, one at a time (a leaf lock: nothing else is called while it is held). Since
+// row 236 the menu reads its files outside its own lock (coop_pause.cpp Gather), so a read could meet a write's
+// move: on Windows the move over a file open for reading fails and the setting was not saved.
+static std::mutex& FilesMutex() {
+    static std::mutex mu;
+    return mu;
+}
+
 std::string ReadText(const fs::path& p) {
+    std::lock_guard lock(FilesMutex());
     std::ifstream f(p, std::ios::binary);
     std::ostringstream s;
     s << f.rdbuf();
     return s.str();
 }
 
-// Written whole: a new file beside it, then moved over the old one.
-bool WriteText(const fs::path& p, const std::string& text) {
-    const fs::path tmp = p.string() + ".new";
+// Written whole (CoopFileWrite::WriteWhole: a new file beside it, then moved over the old one, the move tried again for a
+// short while when another program holds the file). A failure is logged once, with the file, the step and the error.
+bool WriteText(const fs::path& p, const std::string& text, CoopFileWrite::Failure* why) {
+    CoopFileWrite::Failure failure;
     {
-        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-        if (!f || !(f << text) || !f.flush()) {
-            return false;
+        std::lock_guard lock(FilesMutex());
+        if (CoopFileWrite::WriteWhole(p, text, &failure)) {
+            return true;
         }
     }
-    std::error_code ec;
-    fs::rename(tmp, p, ec);
-    if (ec) {
-        fs::remove(tmp, ec);
-        return false;
+    LOG_WARNING(Core, "coop: settings file not written: {}", failure.Text());
+    if (why != nullptr) {
+        *why = failure;
     }
-    return true;
+    return false;
 }
 
 // The kit this game belongs to: OOT_COOP_KIT, the first line of coop-kit.txt
@@ -138,7 +158,27 @@ std::optional<fs::path> FindKit() {
 }
 
 fs::path CoopIni() {
+    // v4 (patches-v4 0028, design-longshot4-install A3 (5)): the coop.ini the bridge chose, the profile's
+    // <LONGSHOT_PROFILE>/squadala/coop.ini first, else the module home's; v3 (no such host function): beside the game.
+    using IniPathFn = const char* (*)();
+    if (const auto chosen = reinterpret_cast<IniPathFn>(CoopHostSym::Find("hos_coop_ini_path"))) {
+        if (const char* p = chosen(); p != nullptr && *p != '\0') {
+            const std::string u8(p);
+            return fs::path(std::u8string(u8.begin(), u8.end()));   // (UTF-8 from the bridge)
+        }
+    }
     return CoopRuntime::GameDir() / "coop.ini";
+}
+
+fs::path PlayerDir() {
+    // This game's own co-op folder: the chosen coop.ini's (v4 local co-op player 2-4: <profile>/squadala, where the kit
+    // writes coop.ini, coop-player.ini and player-key.txt; else the module home). The emulator code's ConfigDir
+    // (hookshot/compat path_util.h) is this folder, so CoopHook::Start reads the same coop.ini as LoadSettings above.
+    return CoopIni().parent_path();
+}
+
+fs::path BugReports() {
+    return CoopProblemAsk::ReportsFolder(CoopProblemAsk::ProgramFolder(), CoopRuntime::GameDir());
 }
 
 std::string Utf8Path(const fs::path& p) {
@@ -222,9 +262,18 @@ void CheckName() {
 
 CoopTitleMenu::Options ReadOptions() {
     CheckName();
-    const auto kit = CoopTitle::KitOptionsFile();   // (the one the game reads at its start, and Save writes)
+    // (the one the game reads at its start, and Save writes: with this game's coop-player.ini over it)
     const std::string coop = ReadText(CoopIni());
-    auto o = CoopTitleMenu::Options::Read(coop, kit ? ReadText(*kit) : std::string());
+    // (Longshot 4, LONGSHOT_PROFILE set: no split screen, whatever local_split says; the launcher's rule, local-coop.ps1)
+    const char* profile = std::getenv("LONGSHOT_PROFILE");
+    auto o = CoopTitleMenu::Options::Read(coop, CoopTitle::ReadKitOptions(), profile != nullptr && *profile != '\0');
+    // Row 63: the next Host's Gold Skulltula mode (a Host.bat start too: this is read at the module's start).
+    CoopGoldMode::SetChoice(o.gold_own ? CoopGoldMode::Mode::own : CoopGoldMode::Mode::shared);
+    CoopRaceMode::SetChoice(o.race);   // (race mode, the same way)
+    CoopSwitchStandMode::SetChoice(o.floor_switches);   // (shared floor switches too)
+    CoopPickupShare::SetChoice(o.pickups_shared);       // (and item pickups, design-shared-pickups-0143)
+    CoopPauseWorldMode::SetChoice(o.pause_world);       // (and the world runs in menus, row 299)
+    CoopHvMode::SetChoice(o.hv);                        // (Heroes vs Villains)
     if (o.name.empty() && !g_fallback_name.empty()) {
         o.name = g_fallback_name;
     }
@@ -254,28 +303,45 @@ std::string Narrow(const wchar_t* w) {
 }  // namespace
 #endif
 
+static_assert(kMaxClipboardChars > CoopMods::kMaxSettingValue, "a too-long paste must be seen as too long");
+#ifndef _WIN32
+static_assert(CoopClipboard::kMaxPasteBytes > CoopMods::kMaxSettingValue, "a too-long paste must be seen as too long");
+#endif
+
+#ifdef _WIN32
+namespace {
+// Another program (a chat app, a clipboard manager) may hold the clipboard for a moment: try for about half a second
+// (Sleep(15) is one 15.6 ms timer tick or two). Only on the clipboard's own thread (coop_clipboard_jobs.h, coop_pause.cpp
+// CopyThen / PasteThen): these waits held the menu's lock ~200 ms when they ran in the press (row 565).
+bool OpenClipboardTrying() {
+    for (int i = 0; i < 32; ++i) {
+        if (OpenClipboard(nullptr) != 0) {
+            return true;
+        }
+        Sleep(15);
+    }
+    return false;
+}
+}  // namespace
+#endif
+
 std::optional<std::string> ReadClipboard() {
     std::string out;
 #ifdef _WIN32
-    // Another program (a chat app, a clipboard manager) may hold the clipboard for a moment: try a few times.
-    bool open = false;
-    for (int i = 0; i < 10 && !(open = OpenClipboard(nullptr) != 0); ++i) {
-        Sleep(15);
+    if (!OpenClipboardTrying()) {
+        return std::nullopt;   // (said on the page: "another program had it open: press this again")
     }
-    if (!open) {
-        return std::nullopt;
-    }
-    // Read no further than the block holds (a program may leave the text unterminated), and at most 4096 characters.
+    // Read no further than the block holds (a program may leave the text unterminated), and at most kMaxClipboardChars.
     if (HANDLE h = GetClipboardData(CF_UNICODETEXT)) {
         if (const auto* w = static_cast<const wchar_t*>(GlobalLock(h))) {
-            const std::size_t room = std::min<std::size_t>(GlobalSize(h) / sizeof(wchar_t), 4096);
+            const std::size_t room = std::min<std::size_t>(GlobalSize(h) / sizeof(wchar_t), kMaxClipboardChars);
             const std::wstring text(w, wcsnlen(w, room));
             GlobalUnlock(h);
             out = Narrow(text.c_str());
         }
     } else if (HANDLE a = GetClipboardData(CF_TEXT)) {   // only 8-bit text on it (some older programs)
         if (const auto* s = static_cast<const char*>(GlobalLock(a))) {
-            out.assign(s, strnlen(s, std::min<std::size_t>(GlobalSize(a), 4096)));
+            out.assign(s, strnlen(s, std::min<std::size_t>(GlobalSize(a), kMaxClipboardChars)));
             GlobalUnlock(a);
         }
     }
@@ -298,7 +364,7 @@ std::string ClipboardText() {
 bool SetClipboardText(const std::string& text) {
 #ifdef _WIN32
     const std::wstring w = Wide(text);
-    if (!OpenClipboard(nullptr)) {
+    if (!OpenClipboardTrying()) {
         return false;
     }
     EmptyClipboard();
@@ -426,6 +492,23 @@ std::vector<CoopTitleMenu::LocalCard> LocalCards() {
     }
 #endif
     return out;
+}
+
+std::optional<std::vector<CoopTitleMenu::LocalCard>> KeptLocalCards(std::uint64_t now_ms, bool prime) {
+    static std::mutex mutex;
+    static std::optional<std::vector<CoopTitleMenu::LocalCard>> kept;
+    static std::uint64_t asked_ms = 0;
+    static CoopOffFrame::Slot slot;   // (after the others: its end waits for a read still running, which uses them)
+    std::lock_guard lock(mutex);
+    const bool due = asked_ms == 0 || (!prime && now_ms - asked_ms >= kLocalCardsEveryMs);
+    if (due && slot.Start([] {
+            std::vector<CoopTitleMenu::LocalCard> got = LocalCards();
+            std::lock_guard done(mutex);
+            kept = std::move(got);
+        })) {
+        asked_ms = now_ms == 0 ? 1 : now_ms;
+    }
+    return kept;
 }
 
 }  // namespace CoopFiles

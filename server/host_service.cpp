@@ -11,6 +11,7 @@
 
 #include "coop/protocol/join_password.hpp"
 #include "coop/protocol/messages.hpp"
+#include "coop/protocol/mod_world.hpp"
 #include "join_helper.hpp"
 #include "options.hpp"
 #include "nat_net.hpp"
@@ -78,6 +79,19 @@ std::string host_memory_line(const Session::Sizes& s, const EnetServer::Queues& 
          " scenes, actions " + n(s.actions) + "; enet: " + n(q.peers) + " peers, out " + n(q.outgoing_bytes) +
          " B (largest " + n(q.largest_outgoing) + "), in " + n(q.waiting_bytes) + " B, unreliable not queued " +
          n(q.unreliable_skipped) + ", dropped for backlog " + n(q.backlog_drops);
+}
+
+std::string refused_sends_line(const EnetServer::RefusedSends& refused, std::size_t most) {
+  std::vector<std::pair<std::uint64_t, std::uint16_t>> all;
+  for (const auto& [type, n] : refused.by_type) all.push_back({n, type});
+  std::stable_sort(all.begin(), all.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+  std::string by;
+  for (std::size_t i = 0; i < all.size() && i < most; ++i) {
+    by += (by.empty() ? "" : ", ") + coop::protocol::type_name(all[i].second) + " " + std::to_string(all[i].first);
+  }
+  return "messages the server could not send: reliable " + std::to_string(refused.reliable) + ", unreliable " +
+         std::to_string(refused.unreliable) + (by.empty() ? "" : " (" + by + ")") + "; players dropped to rejoin " +
+         std::to_string(refused.drops);
 }
 
 std::string HostService::memory_line() const {
@@ -242,9 +256,11 @@ bool HostService::start(std::string& error) {
     c.bind = config_.helper_bind;
     c.log = config_.log;
     mapping_ = std::make_unique<upnp::Mapping>(c);
+    bool taken = false;   // (UPnP error 718: an old forward of this port; PCP / NAT-PMP cannot help either)
     if (mapping_->open()) {
       if (const auto ip = upnp::parse_ipv4(mapping_->external_address())) forwarded_ = nat::Addr{*ip, server_->port()};
     } else {
+      taken = mapping_->failure() == upnp::Failure::kPortTaken;
       mapping_.reset();
       // Routers without UPnP (or with it off) often take PCP or NAT-PMP.
       pcp::Config p;
@@ -261,7 +277,11 @@ bool HostService::start(std::string& error) {
         pcp_.reset();
       }
     }
-    if (!mapping_ && !pcp_) {
+    if (!mapping_ && !pcp_ && taken) {
+      set_message("the router did not open the port: it already forwards it to another device (or to an old address "
+                  "of this PC)",
+                  HostProblem::kUpnpPortTaken);
+    } else if (!mapping_ && !pcp_) {
       set_message("the router did not open the port (UPnP, PCP and NAT-PMP are off on it, or it said no)",
                   HostProblem::kUpnp);
     } else {
@@ -289,9 +309,15 @@ bool HostService::start(std::string& error) {
           const Session& session = server_->session();
           e.players = static_cast<std::uint8_t>(std::min<std::size_t>(session.player_count(), 255));
           e.max_players = config_.session.max_players;
-          e.version = config_.public_game ? protocol::public_listing_version() : protocol::kProtocolVersion;
+          // (the lobby's difficulty in the version's bits 8 to 10, protocol/difficulty.hpp: the list shows it, and it
+          // follows the host's changes, each listing round as the players)
+          e.version = protocol::with_listed_difficulty(
+              config_.public_game ? protocol::public_listing_version() : protocol::kProtocolVersion,
+              session.difficulty_choice());
           return e;
         };
+        static_assert(coop::protocol::kMaxWorldTagBytes == relay::kMaxRoomTagBytes);
+        c.tag = [this]() { return server_->session().world_tag(); };
         if (config_.public_game && config_.official_key) {
           const protocol::OfficialSeed key = *config_.official_key;
           const std::string signed_relay = config_.official_relay;
@@ -307,6 +333,16 @@ bool HostService::start(std::string& error) {
         }
       }
       c.log = [this](const std::string& text) { say("relay: " + text); };
+      // The direct way (issue 261): a guest's answer code through the relay, as if the host pasted it. Only with an
+      // invite code (a public game has none: nobody learns this PC's address), and only a code made with the join
+      // password gets the address back (add_answer checks its signature; then the punches start).
+      if (config_.invite) {
+        c.direct = [this](const std::string& answer) -> std::optional<relay::DirectAddress> {
+          if (!rendezvous_ || !invite_where_ || stopped_) return std::nullopt;
+          if (add_answer(answer) != nat::CodeError::kOk) return std::nullopt;
+          return relay::DirectAddress{invite_where_->ip, invite_where_->port};
+        };
+      }
       const std::string relay_text = config_.relay_via;
       c.on_room = [this, relay_text](const std::string& room) {
         say("relay: room \"" + room + "\" is yours. Friends join with " + room + "@" + relay_text);
@@ -422,26 +458,43 @@ void HostService::say_counts() {
   }
   if (now.rate_limited != shown_limited_ &&
       (shown_limited_ == 0 || now.rate_limited / 100 != shown_limited_ / 100)) {
-    say("messages over a player's rate dropped so far: " + count(now.rate_limited));
+    // Row 405: and whose and which (a puppet's stream cut shows as PLAYER_POSE / PLAYER_SAMPLE here).
+    const std::string by = rate_limited_text(now);
+    say("messages over a player's rate dropped so far: " + count(now.rate_limited) + (by.empty() ? "" : " (" + by + ")"));
   }
   shown_limited_ = now.rate_limited;
+  // fix-net-silent-drops-0143: messages ENet refused, the first at once, then at most every 10 s while more come.
+  const EnetServer::RefusedSends& refused = server_->refused_sends();
+  if (const std::uint64_t sends = refused.reliable + refused.unreliable;
+      sends != shown_refused_ && (shown_refused_ == 0 || now_ms() - refused_at_ >= 10'000)) {
+    shown_refused_ = sends;
+    refused_at_ = now_ms();
+    say(refused_sends_line(refused));
+  }
   // Enemy counts (issues 105, 133), at most every 5 s while they change.
   const std::uint64_t enemies =
       now.group_links + now.group_refused + now.damage_relayed + now.damage_dropped + now.damage_returned +
-      now.damage_held + now.dead_told + now.boss_turns + now.enemy_turns;
+      now.damage_held + now.dead_told + now.ownerless_taken + now.spawn_held + now.dead_reset + now.boss_turns + now.boss_part_moves + now.enemy_turns + now.keyed_dropped + now.boss_finish_kept;
   if (config_.counts && enemies != shown_enemies_ && now_ms() - enemies_at_ >= 5000) {
     shown_enemies_ = enemies;
     enemies_at_ = now_ms();
     say("enemies: group entries taken " + count(now.group_links) + ", refused " + count(now.group_refused) +
         "; damage relayed " + count(now.damage_relayed) + ", dropped " + count(now.damage_dropped) +
         ", given back across a hand-over " + count(now.damage_returned) + ", kept through the owner hold " +
-        count(now.damage_held) + "; kills told late " + count(now.dead_told) +
-        "; boss turns " + count(now.boss_turns) + ", enemy turns " + count(now.enemy_turns));
+        count(now.damage_held) + "; kills told late " + count(now.dead_told) + "; no-owner enemies given one " +
+        count(now.ownerless_taken) + ", kills reset at a respawn " + count(now.dead_reset) +
+        ", announces kept through the owner hold " + count(now.spawn_held) +
+        "; boss turns " + count(now.boss_turns) + ", boss part moves " + count(now.boss_part_moves) + ", enemy turns " + count(now.enemy_turns) +
+        "; keyed values not kept (list full) " + count(now.keyed_dropped) +
+        "; boss finishes kept " + count(now.boss_finish_kept));  // row 215 (Session::keeps_finish)
   }
 }
 
 void HostService::service(std::uint32_t wait_ms) {
   if (!server_ || stopped_) return;
+  // fix-net-stall-drop-0143: relayed datagrams that waited while this thread stood still are handed to the server's
+  // socket first, so a late round reads them before ENet judges its peers (coop/net/enet_late_round.hpp).
+  if (link_) link_->service();
   // Relayed datagrams wait for this round: keep it short with a relay.
   server_->service(link_ && wait_ms > 1 ? 1 : wait_ms);
   if (link_) link_->service();
@@ -469,21 +522,40 @@ void HostService::service(std::uint32_t wait_ms) {
 void HostService::stop() {
   if (!server_ || stopped_) return;
   stopped_ = true;
-  if (link_) link_->stop();
-  if (mapping_) mapping_->close();
-  if (pcp_) pcp_->close();
   const Stats& stats = server_->session().stats();
   say("stopping; relayed " + count(stats.relayed) + ", dropped " + count(stats.dropped()) + ", half-open refused " +
       count(stats.half_open_limited) + ", not allowed " + count(stats.not_allowed));
+  say("enemies with no owner given one " + count(stats.ownerless_taken) + ", kills reset at a respawn " +
+      count(stats.dead_reset) + ", announces kept through the owner hold " + count(stats.spawn_held));
   say("host save loads " + count(stats.host_resets) + ", over the rate " + count(stats.rate_limited) + " dropped, " + count(stats.rate_deferred) + " waited");
+  // fix-scene-relay-order-0143: switches, gimmicks and platforms from a scene their sender had left, and the ones sent
+  // again to a player who came into their scene just after.
+  say("scene relays late dropped " + count(stats.scene_relay_late) + ", sent again to players coming in " +
+      count(stats.scene_relay_replayed));
   say("flags relayed " + count(stats.flag_relayed) + ", refused " + count(stats.flag_refused) + ", clashes " +
       count(stats.flag_clashes) + "; join relayed " + count(stats.join_relayed) + ", not there " +
       count(stats.join_not_there) + ", dropped " + count(stats.join_dropped));
+  if (const EnetServer::RefusedSends& refused = server_->refused_sends(); refused.reliable + refused.unreliable != 0) {
+    say(refused_sends_line(refused));  // fix-net-silent-drops-0143: in the stop's totals too
+  }
+  if (const std::uint64_t full = link_ ? link_->flows_refused() : 0; full != 0) {
+    say("relay: " + count(full) + " guest datagram(s) not taken: the relay link was full");
+  }
   if (config_.session.approve_joins) {
     say("host approval: asked " + count(stats.joins_held) + ", let in " + count(stats.joins_allowed) +
         ", turned away " + count(stats.joins_denied) + ", no answer " + count(stats.joins_unanswered) +
-        ", in without asking " + count(stats.joins_remembered));
+        ", in without asking " + count(stats.joins_remembered + stats.joins_let_in_before) + ", replaced " +
+        count(stats.joins_replaced));
   }
+  // The host's own stop (its Leave; a dedicated server's Ctrl+C): its games are told, so they stop and say "the host
+  // ended the session" instead of trying again (defaults-0130). After the totals above (a held joiner dropped here is
+  // not counted as the session's), before the relay link goes: its games hear it too.
+  if (const std::size_t told = server_->end_session(); told != 0) {
+    say("told " + count(told) + " connection(s) the host ended the session");
+  }
+  if (link_) link_->stop();
+  if (mapping_) mapping_->close();
+  if (pcp_) pcp_->close();
   std::lock_guard lock(status_mutex_);
   status_.state = HostState::kStopped;
   status_.players = 0;

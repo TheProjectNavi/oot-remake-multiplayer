@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "coop_pickups.h"
+#include "coop_gold_mode.h"
 
 #include <algorithm>
 #include <charconv>
+#include <cstdlib>
 #include <fstream>
 #include <iterator>
 #include <mutex>
@@ -95,6 +97,9 @@ void Note(std::string_view name, std::uint64_t hash) {
     if (hash == 0 || hash == ~std::uint64_t{0} || !IsPickup(name)) {
         return;
     }
+    if (CoopGoldMode::NotShared() && (name == "Enemy_Skulltula_Gold" || name == "Obj_Token_Gold")) {
+        return;  // row 63, Not shared: each game's Gold Skulltulas are its own
+    }
     Noted& n = TheNoted();
     std::lock_guard lock(n.mutex);
     if (n.order.size() < kMaxKeys && n.known.insert(hash).second) {
@@ -156,8 +161,9 @@ std::optional<OneTime> ParseOneTime(std::string_view text, std::string* why) {
             line.remove_suffix(1);
         }
         if (number == 1) {
-            if (line != "coop-one-time-keys 1") {
-                return fail(number, "not a one-time list (coop-one-time-keys 1)");
+            if (line != "coop-one-time-keys 1" && line != "coop-one-time-keys 2" && line != "coop-one-time-keys 3" &&
+                line != "coop-one-time-keys 4") {
+                return fail(number, "not a one-time list (coop-one-time-keys 1 to 4)");
             }
             head = true;
             continue;
@@ -187,15 +193,55 @@ std::optional<OneTime> ParseOneTime(std::string_view text, std::string* why) {
             served = true;
             continue;
         }
+        if (line.starts_with("flag ")) {
+            // Row 471: a gold-twin spot's RandoBrk.* Bool hash (u32).
+            const std::string_view hex = line.substr(5);
+            std::uint64_t flag = 0;
+            if (hex.empty() || hex.size() > 8 || !Hex(hex, flag) || flag == 0) {
+                return fail(number, "a bad flag");
+            }
+            out.flags.push_back(static_cast<std::uint32_t>(flag));
+            continue;
+        }
+        if (line.starts_with("heart ")) {
+            // Rows 514/515: `heart <hex> piece|container` (the placement's actor, from the game's own Banc), or
+            // `heart <8 hex> chest|reward` (a named Bool: a chest's opened flag, a reward's flag; head 4).
+            const std::string_view rest = line.substr(6);
+            const std::size_t space = rest.find(' ');
+            if (space == std::string_view::npos) {
+                return fail(number, "a heart line without its kind");
+            }
+            const std::string_view kind = rest.substr(space + 1);
+            std::uint64_t key = 0;
+            if (!Hex(rest.substr(0, space), key) || key == 0 || key == ~std::uint64_t{0}) {
+                return fail(number, "a bad heart key");
+            }
+            HeartSource source = HeartSource::piece;
+            if (kind == "container") {
+                source = HeartSource::container;
+            } else if (kind == "chest") {
+                source = HeartSource::chest;
+            } else if (kind == "reward") {
+                source = HeartSource::reward;
+            } else if (kind != "piece") {
+                return fail(number, "a heart line that is not a piece, a container, a chest or a reward");
+            }
+            if ((source == HeartSource::chest || source == HeartSource::reward) && key > 0xffffffffu) {
+                return fail(number, "a heart chest or reward line whose flag is not a 32-bit hash");
+            }
+            out.hearts.push_back(OneTimeHeart{key, source});
+            continue;
+        }
         const bool pickup = line.starts_with("pickup ");
-        if (!pickup && !line.starts_with("holder ")) {
-            return fail(number, "not a pickup or holder line");
+        const bool twin = line.starts_with("twin ");
+        if (!pickup && !twin && !line.starts_with("holder ")) {
+            return fail(number, "not a pickup, holder, twin or flag line");
         }
         std::uint64_t key = 0;
-        if (!Hex(line.substr(7), key) || key == 0 || key == ~std::uint64_t{0}) {
+        if (!Hex(line.substr(twin ? 5 : 7), key) || key == 0 || key == ~std::uint64_t{0}) {
             return fail(number, "a bad key");
         }
-        (pickup ? out.pickups : out.holders).push_back(key);
+        (pickup ? out.pickups : twin ? out.twins : out.holders).push_back(key);
     }
     if (!head) {
         return fail(1, "empty");
@@ -204,6 +250,46 @@ std::optional<OneTime> ParseOneTime(std::string_view text, std::string* why) {
         return fail(number, "no served line");
     }
     return out;
+}
+
+std::string MergeSaidOf(std::string_view text, std::string_view head, std::string_view needle, std::size_t most) {
+    std::vector<std::string_view> lines;
+    while (!text.empty()) {
+        const std::size_t nl = text.find('\n');
+        std::string_view line = text.substr(0, nl);
+        if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+        if (!line.empty()) lines.push_back(line);
+        if (nl == std::string_view::npos) break;
+        text.remove_prefix(nl + 1);
+    }
+    // fix-start-merge-essentials-0142: the merge's why lines too (a size-table step that ended it, the game files
+    // not read or not in place, a downloaded mod that wins a table), so the refusal line names why the list is missing.
+    const auto why = [](std::string_view l) {
+        return l.substr(0, 23) == "Size tables: not merged" || l.substr(0, 20) == "Game files: not read" ||
+               l.substr(0, 25) == "Game files: another start" ||
+               l.find("wins it") != std::string_view::npos;
+    };
+    std::string out;
+    std::size_t taken = 0;
+    std::size_t whys = 0;
+    for (std::size_t i = 0; i + 1 < lines.size(); ++i) {
+        const std::string_view l = lines[i];
+        const bool own = l.substr(0, head.size()) == head &&
+                         (needle.empty() || l.find(needle) != std::string_view::npos);
+        if (own ? taken++ >= most : (!why(l) || whys++ >= most)) continue;
+        out += (out.empty() ? "" : "; ") + std::string(l);
+    }
+    if (!lines.empty()) out += (out.empty() ? "the start merge's last word: " : "; the start merge's last word: ") +
+                               std::string(lines.back());
+    return out;
+}
+
+std::string StartMergeSaid(std::string_view head, std::string_view needle) {
+    const char* env = std::getenv(kStartMergeOutEnv);
+    if (env == nullptr || *env == '\0') return {};
+    const auto text = ReadBytes(PathOf(env));
+    if (!text) return std::string("the start merge left no ") + env;
+    return MergeSaidOf(*text, head, needle);
 }
 
 std::optional<OneTime> LoadOneTime(const std::string& file, std::string& note) {
@@ -226,13 +312,19 @@ std::optional<OneTime> LoadOneTime(const std::string& file, std::string& note) {
         return std::nullopt;
     }
     note.clear();
-    if (!list->holders.empty()) {
+    if (!list->holders.empty() || !list->twins.empty() || !list->flags.empty()) {
         const auto now = list->served.empty() ? std::nullopt : ReadBytes(path.parent_path() / PathOf(list->served));
         if (!now || Fnv64Hex(*now) != list->served_fnv) {
-            note = std::to_string(list->holders.size()) + " one-time holders left out: " +
+            // (Row 471: a gold twin's pickup and flag are the seed's own rows too: kept from another seed, they
+            // would share keys and flags the served game does not have. The heart lines stay, as the pickups: they
+            // are the game's own Banc's placements.)
+            note = std::to_string(list->holders.size()) + " one-time holders, " + std::to_string(list->twins.size()) +
+                   " gold-twin pickups and " + std::to_string(list->flags.size()) + " gold-twin flags left out: " +
                    (list->served.empty() ? std::string("no served list") : list->served) +
                    " changed since the kit's start (start the game from the kit again)";
             list->holders.clear();
+            list->twins.clear();
+            list->flags.clear();
         }
     }
     return list;
@@ -245,6 +337,7 @@ void SetOneTime(const OneTime& list) {
     l.holders.clear();
     l.all.insert(list.pickups.begin(), list.pickups.end());
     l.all.insert(list.holders.begin(), list.holders.end());
+    l.all.insert(list.twins.begin(), list.twins.end());  // (row 471: by key, like a pickup; not a holder)
     l.holders.insert(list.holders.begin(), list.holders.end());
 }
 

@@ -1,17 +1,23 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // The pose copy (coop_pose.h). No emulator header, so the unit tests build it.
 #include "coop_pose.h"
+#include "coop_mem_probe.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
 #include <map>
+#include <memory>
 #include <mutex>
+#include <set>
 
 #include "coop/net/client.hpp"
 #include "coop/protocol/messages.hpp"
+#include "coop_fairy.h"
 #include "coop_puppet.h"
 #include "coop_show_delay.h"
 
@@ -78,14 +84,68 @@ Rows QuatToRows(const Quat& in) {
             2 * (x * z - y * w),     2 * (y * z + x * w),     1 - 2 * (x * x + y * y)};
 }
 
-std::array<std::int16_t, 4> Pack(const Quat& in) {
-    const Quat q = Normalised(in);
-    return {ToS16(q[0], 32767.0f), ToS16(q[1], 32767.0f), ToS16(q[2], 32767.0f),
-            ToS16(q[3], 32767.0f)};
+std::uint32_t PackRot32(const Quat& in) {
+    Quat q = Normalised(in);
+    std::uint32_t largest = 0;
+    for (std::uint32_t i = 1; i < 4; ++i) {
+        if (std::fabs(q[i]) > std::fabs(q[largest])) largest = i;
+    }
+    if (q[largest] < 0.0f) {
+        for (float& v : q) v = -v;
+    }
+    // The floor of each sent part (at most kRot32Steps - 1, so floor + 1 is still a value).
+    std::array<std::uint32_t, 3> low{};
+    std::size_t k = 0;
+    for (std::uint32_t i = 0; i < 4; ++i) {
+        if (i == largest) continue;
+        const float unit = (std::clamp(q[i], -kRot32Range, kRot32Range) + kRot32Range) / (2.0f * kRot32Range);
+        const float at = std::floor(unit * static_cast<float>(kRot32Steps));
+        low[k++] = std::min(static_cast<std::uint32_t>(std::max(0.0f, at)), kRot32Steps - 1);  // max(0, NaN) = 0: no cast of NaN
+    }
+    // The 8 floor/ceil choices (bit 2: the first sent part, bit 0: the last); plain rounding is one of them.
+    std::uint32_t best = 0;
+    float best_off = 8.0f;  // above any distance of two unit quaternions (at most 4)
+    for (std::uint32_t choice = 0; choice < 8; ++choice) {
+        std::uint32_t packed = largest << (3 * kRot32Bits);
+        for (std::size_t p = 0; p < 3; ++p) {
+            const std::uint32_t v = low[p] + ((choice >> (2 - p)) & 1u);
+            packed |= v << ((2 - p) * kRot32Bits);
+        }
+        // The nearest by the squared distance to q or -q (= 2 - 2|dot|, but exact in float where 1 - |dot| is ~1e-7).
+        const Quat d = UnpackRot32(packed);
+        float same = 0.0f, flipped = 0.0f;
+        for (std::size_t i = 0; i < 4; ++i) {
+            same += (q[i] - d[i]) * (q[i] - d[i]);
+            flipped += (q[i] + d[i]) * (q[i] + d[i]);
+        }
+        const float off = std::min(same, flipped);
+        if (off < best_off) {
+            best_off = off;
+            best = packed;
+        }
+    }
+    return best;
 }
 
-Quat Unpack(const std::array<std::int16_t, 4>& in) {
-    return Normalised({in[0] / 32767.0f, in[1] / 32767.0f, in[2] / 32767.0f, in[3] / 32767.0f});
+Quat UnpackRot32(std::uint32_t packed) {
+    const std::uint32_t largest = (packed >> (3 * kRot32Bits)) & 3u;
+    constexpr std::uint32_t kMask = (1u << kRot32Bits) - 1u;
+    Quat q{};
+    float sum = 0.0f;
+    int shift = 2 * kRot32Bits;
+    for (std::uint32_t i = 0; i < 4; ++i) {
+        if (i == largest) continue;
+        const std::uint32_t v = std::min((packed >> shift) & kMask, kRot32Steps);
+        q[i] = static_cast<float>(v) / static_cast<float>(kRot32Steps) * (2.0f * kRot32Range) - kRot32Range;
+        sum += q[i] * q[i];
+        shift -= kRot32Bits;
+    }
+    q[largest] = std::sqrt(std::max(0.0f, 1.0f - sum));
+    q = Normalised(q);
+    if (q[3] < 0.0f) {
+        for (float& v : q) v = -v;
+    }
+    return q;
 }
 
 std::array<std::int16_t, 3> PackUnit(const Vec3& v) {
@@ -118,6 +178,10 @@ std::uint32_t SkeletonId(std::uint32_t bone_count, std::string_view model_name) 
 
 std::uint32_t BoneCountOf(std::uint32_t skeleton) {
     return skeleton & 0x1ffu;
+}
+
+std::uint32_t NaviSkeletonId(std::uint32_t bone_count) {
+    return SkeletonId(bone_count, kNaviActor);
 }
 
 namespace {
@@ -349,7 +413,21 @@ int BonePicker::Change(const proto::PoseBone& then, const proto::PoseBone& now) 
             most = std::max(most, std::abs(int{(*a)[k]} - int{(*b)[k]}));
         }
     };
-    part(then.rotation, now.rotation);
+    if (then.rotation.has_value() != now.rotation.has_value()) {
+        most = kFar;
+    } else if (then.rotation && *then.rotation != *now.rotation) {
+        // pose-rot32: two u32s cannot be diffed part by part (the left-out part may differ): compare the unpacked
+        // rotations (q and -q are one). Measured in the old s16 units (1/32767 of a part), so a rotation weighs against
+        // translation and age in the pick order as before; one packing step is ~45 of them (> kBoneStep), so any
+        // change of the packed rotation counts.
+        const Quat a = UnpackRot32(*then.rotation), b = UnpackRot32(*now.rotation);
+        float same = 0.0f, flipped = 0.0f;
+        for (std::size_t k = 0; k < 4; ++k) {
+            same = std::max(same, std::fabs(a[k] - b[k]));
+            flipped = std::max(flipped, std::fabs(a[k] + b[k]));
+        }
+        most = std::max(most, static_cast<int>(std::min(same, flipped) * 32767.0f));
+    }
     part(then.translation, now.translation);
     part(then.scale, now.scale);
     if (then.flags != now.flags) most = std::max(most, kBoneStep + 1);
@@ -357,7 +435,7 @@ int BonePicker::Change(const proto::PoseBone& then, const proto::PoseBone& now) 
 }
 
 std::size_t WireBytes(const proto::PoseBone& bone) {
-    return 4 + (bone.rotation ? 8 : 0) + (bone.translation ? 6 : 0) + (bone.scale ? 6 : 0);
+    return 4 + (bone.rotation ? 4 : 0) + (bone.translation ? 6 : 0) + (bone.scale ? 6 : 0);
 }
 
 std::size_t WireBytes(const proto::PlayerPose& pose) {
@@ -379,7 +457,7 @@ std::size_t BudgetFor(std::size_t watchers) {
 StreamPlan PlanFor(std::size_t watchers) {
     const std::size_t share = ShareFor(watchers);  // bytes a second, our stream
     StreamPlan plan;
-    if (share >= static_cast<std::size_t>(kFastHz) * kFullBodyBones * kBoneBytes) {
+    if (share >= static_cast<std::size_t>(kFastHz) * kFullBodyBones * kPlanBoneBytes) {
         plan.hz = kFastHz;
     }
     plan.bytes = std::max(share * static_cast<std::size_t>(plan.IntervalMs()) / 1000, kFloorSendBytes);
@@ -559,7 +637,11 @@ std::optional<Pose> Track::At(std::uint64_t now_ms, std::uint64_t delay_ms) cons
 std::optional<float> Evenness::Step(const Pose& shown, std::uint64_t now_ms, int* moving) {
     if (start_ms_ == 0 || now_ms < start_ms_) start_ms_ = now_ms;
     const std::uint64_t dt = last_ms_ != 0 && now_ms > last_ms_ ? now_ms - last_ms_ : 0;
-    if (last_ && SameBones(*last_, shown) && dt > 0) {
+    // carry-smooth-0121 (b): a gap of kEvenGapMs or more is no frame step: the puppet was not written meanwhile (carried:
+    // AsShown, its AS shows the carried pose; its poses stopped; out of view). Compared across it, every bone held before
+    // the gap counted as a jump at once (rc11 B 8392 'raw 6.13, jumps 33.2/s' = ~141 bones in one step after a carry).
+    // It starts again, as a puppet coming into view does.
+    if (last_ && SameBones(*last_, shown) && dt > 0 && dt < kEvenGapMs) {
         held_.resize(shown.bones.size(), static_cast<std::uint8_t>(kNotMoved));
         float change = 0.0f;
         for (std::size_t i = 0; i < shown.bones.size(); ++i) {
@@ -644,9 +726,11 @@ Rows RowsOf(const LocalMtx& b) {
 }
 
 struct Skeleton {
+    std::uint64_t object = 0;  // the skeleton object (the world build's x0)
     std::uint64_t local = 0;
     std::uint32_t count = 0;
     std::string model;  // "Player_Child", "Player_Adult"
+    std::uint64_t resource = 0;  // its FMDL
 };
 
 // Actor -> its skeleton's local transform array, checking the model is one.
@@ -666,6 +750,8 @@ std::optional<Skeleton> FindSkeleton(CoopPuppet::Guest& guest, std::uint64_t act
         return std::nullopt;
     }
     Skeleton s;
+    s.object = at;
+    s.resource = resource;
     std::uint16_t count = 0;
     if (!ReadValue(guest, at + addr::kBoneCount, count) ||
         !ReadValue(guest, at + addr::kLocalArray, s.local) || s.local == 0 || count == 0 ||
@@ -694,6 +780,40 @@ std::optional<std::string> ModelNameOf(CoopPuppet::Guest& guest, std::uint64_t a
         return std::nullopt;
     }
     return s->model;
+}
+
+std::optional<BoneTable> BoneTableOf(CoopPuppet::Guest& guest, std::uint64_t actor) {
+    constexpr std::uint64_t kFmdlSkeleton = 0x18, kFsklBones = 0x10, kFsklCount = 0x38, kBoneStride = 0x58,
+                            kBoneParent = 0x22;
+    const auto s = actor != 0 ? FindSkeleton(guest, actor) : std::nullopt;
+    if (!s) {
+        return std::nullopt;
+    }
+    std::uint64_t fskl = 0, bones = 0;
+    std::uint16_t count = 0;
+    char magic[4]{};
+    if (!ReadValue(guest, s->resource + kFmdlSkeleton, fskl) || !guest.Read(fskl, magic, sizeof(magic)) ||
+        std::memcmp(magic, "FSKL", 4) != 0 || !ReadValue(guest, fskl + kFsklBones, bones) ||
+        !ReadValue(guest, fskl + kFsklCount, count) || count != s->count) {
+        return std::nullopt;
+    }
+    BoneTable t;
+    t.skeleton = SkeletonId(s->count, s->model);
+    t.names.reserve(count);
+    t.parents.reserve(count);
+    for (std::uint16_t k = 0; k < count; ++k) {
+        const std::uint64_t b = bones + kBoneStride * k;
+        std::uint64_t name = 0;
+        std::uint16_t length = 0, parent = 0;
+        char text[64]{};
+        if (!ReadValue(guest, b, name) || !ReadValue(guest, name, length) || length == 0 || length >= sizeof(text) ||
+            !guest.Read(name + 2, text, length) || !ReadValue(guest, b + kBoneParent, parent)) {
+            return std::nullopt;
+        }
+        t.names.emplace_back(text, length);
+        t.parents.push_back(parent == 0xffff ? -1 : static_cast<int>(parent));
+    }
+    return t;
 }
 
 // The local player's actor, as coop::host::PlayerReader finds it (addresses.hpp).
@@ -758,8 +878,42 @@ struct Written {
     float rows[12]{};
 };
 
-struct State {
-    std::mutex mutex;
+// anim-sync P4: one posed bone as the world build's wrap writes it into the skeleton's locals (the parts the pose has;
+// the flag bits always, as WritePose writes them: the calc skips rotation/translation/scale by those bits).
+struct PosedBone {
+    std::uint16_t index = 0;
+    std::uint32_t flag_bits = 0;  // already shifted (kFlagShift)
+    bool rotation = false, translation = false, scale = false;
+    float rows[9]{};
+    float t[3]{};
+    float s[3]{};
+};
+// One skeleton's prepared write: the object (the wrap's x0), and the local array + bone count it was prepared from.
+struct SnapTarget {
+    std::uint64_t object = 0, local = 0, actor = 0;
+    std::uint32_t count = 0;
+    std::uint8_t number = 0;  // whose pose (0: the debug puppet)
+    bool copy = false;        // a copy of another body (WriteCopies), not a puppet or piece
+    std::string model;
+    std::vector<PosedBone> bones;
+};
+// What PublishPoses hands the game threads: immutable once published; built[i] set by the wrap that wrote targets[i].
+struct Snapshot {
+    std::uint64_t made_ms = 0;
+    std::vector<SnapTarget> targets;
+    std::unique_ptr<std::atomic<std::uint8_t>[]> built;
+};
+SnapshotRcu<Snapshot> g_snapshots;  // published by PublishPoses, read by the wraps (ApplyAtWorldBuild); coop_pose.h
+std::atomic<bool> g_world_wrap{false};
+
+std::uint64_t SteadyMs() {
+    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                          std::chrono::steady_clock::now().time_since_epoch())
+                                          .count());
+}
+
+// Everything but the lock, so ResetForTests can put it all back to a fresh start at once.
+struct StateData {
     std::function<void(const std::string&)> log;
     bool debug = false;
     bool no_as = false;
@@ -785,6 +939,47 @@ struct State {
     };
     std::map<std::uint32_t, PieceSent> pieces_sent;
     std::size_t piece_turn = 0;
+    // Row 316: our own Npc_Navi (CoopFairy::FindActor, again every kNaviSearchMs while not found).
+    std::uint64_t navi = 0, navi_search_ms = 0;
+    bool navi_searched = false;
+    unsigned navi_written = 0;
+    // navi-pose-budget: her pose (NaviSkeletonId), apart from the held pieces: she goes after Link's
+    // body, in what his moving bones leave, and at least every kNaviMinGapMs in a small slot
+    // (TakeOutgoing). Her picker is pieces_sent[her id].
+    std::optional<Pose> navi_outbox;
+    std::uint64_t navi_sent_ms = 0;  // her last pose sent
+    unsigned navi_sent_n = 0;
+    // anim-sync-all P1: our sources by kind (SetSources), each read whole with Link's skeleton (one per skeleton id,
+    // B2), and one picker per skeleton id (B1: a shared picker starts over at each turn, BonePicker::Pick).
+    std::array<std::vector<std::uint64_t>, kSourceKinds> sources;
+    std::vector<Pose> copies_outbox;
+    struct CopySent {
+        BonePicker picker{kBoneRefreshMs};
+        std::uint64_t out_ms = 0;
+    };
+    std::map<std::uint32_t, CopySent> copies_sent;
+    // Receiver: the copy WriteCopies chose for each actor (its player and skeleton id), and since when each
+    // player's track of an id has come while a copy waits for it (B3, kCopyWholeMs). Key: number << 32 | id.
+    struct CopyDrive {
+        std::uint8_t number = 0;
+        std::uint32_t skeleton = 0;
+    };
+    std::map<std::uint64_t, CopyDrive> copy_targets;
+    std::map<std::uint64_t, std::uint64_t> copy_since_ms;
+    // N5 proof (review-fix-anim-sync-p1 item 1): a copy whose skeleton id differs from the source's gets no track,
+    // so nothing is written and, without these, nothing told it apart from 'no horse sent'. The sender logs each
+    // source's model + id once (sources_logged: actor -> id); the receiver logs each chosen copy's model + id and
+    // whether its player has a fresh track of that id, again when that changes (copies_logged, by actor).
+    std::map<std::uint64_t, std::uint32_t> sources_logged;
+    struct CopyLogged {
+        std::uint8_t number = 0;
+        std::uint32_t skeleton = 0;
+        bool matched = false;
+    };
+    std::map<std::uint64_t, CopyLogged> copies_logged;
+    unsigned copies_sent_n = 0, copies_written = 0, copies_waiting = 0, copies_kept = 0, copies_overwritten = 0;
+    unsigned copies_unmatched = 0;  // chosen copies with no fresh track of their id (an older game, none sent, or N5)
+    std::size_t copies_bones = 0;  // B4: our copies' bones in the newest send that carried one
     // Which of Link's moving bones go in the next pose (what plan.bytes leaves them).
     BonePicker picker;
     // Every bone whole (StillPicker), from the same read as outbox.
@@ -796,6 +991,8 @@ struct State {
     // Received, per player 1 to kMaxPlayers, one track per skeleton: Link's
     // body and each held piece arrive as poses of their own skeleton.
     std::array<std::map<std::uint32_t, Track>, std::size_t{proto::kMaxPlayers} + 1> tracks;
+    // Phase 3 of design-ocarina-songs-heard: per player and skeleton, when each bone was last in a received pose.
+    std::array<std::map<std::uint32_t, std::vector<std::uint64_t>>, std::size_t{proto::kMaxPlayers} + 1> heard;
     // What was last written to each puppet, to see whether the game keeps it.
     std::vector<Written> written_last;
     // puppet-anim: when each player's body pose was last written on its
@@ -811,6 +1008,26 @@ struct State {
     std::map<std::uint8_t, Evenness> evenness;  // the puppets' shown body pose
     unsigned sent = 0, received = 0, written = 0, refused = 0, kept = 0, overwritten = 0;
     unsigned pieces_sent_n = 0, pieces_written = 0;
+    // carry-fable-5 (TakeWritesOf): the one watched actor and its counts.
+    std::uint64_t watch_actor = 0;
+    ActorWrites watch;
+    // anim-sync P4 (AtWorldBuild): the frame's prepared writes (WritePose), one per skeleton object; the snapshots
+    // published before and not freed yet (a wrap was inside); per actor, frames published and built from them this
+    // second; actors whose 'not built' line was said (once each).
+    std::vector<SnapTarget> staged;
+    bool retired_said = false;   // (the replaced snapshots themselves: g_snapshots)
+    struct BuiltCount {
+        unsigned published = 0, built = 0;
+        std::uint8_t number = 0;
+        bool copy = false;
+        std::string model;
+    };
+    std::map<std::uint64_t, BuiltCount> built_counts;
+    std::set<std::uint64_t> not_built_said;
+    std::uint64_t built_ms = 0;
+};
+struct State : public StateData {
+    std::mutex mutex;
 };
 
 // What was last written: kept for this many actors (puppets and pieces).
@@ -880,12 +1097,125 @@ std::optional<Pose> ReadLocal(State& s, CoopPuppet::Guest& guest, std::uint64_t 
     return pose;
 }
 
+// design-pose-rot32 P0 proof: LICHII_COOP_POSE_CAPTURE=<file> writes our Link's whole local pose (every bone: the
+// rotation as RowsToQuat gives it to the packing, translation, scale) at most every 1000 / kSendHz ms, kCaptureFrames
+// poses (~30 s), with the skeleton's bone names and parents first (BoneTableOf), for tests/lichii/pose_test.cpp's
+// "rot32 on a captured pose stream" (POSE_CAPTURE=<file>). Off (no read, no file) without the variable. Log lines:
+// "pose: capture <file>: started (<model>, <n> bones)" and "pose: capture <file>: <n> poses written, closed".
+inline constexpr int kCaptureFrames = 450;
+struct PoseCapture {
+    std::FILE* file = nullptr;
+    std::string path;
+    std::uint32_t skeleton = 0;
+    int frames = 0;
+    std::uint64_t last_ms = 0;
+    bool done = false;
+};
+PoseCapture& Capture() {
+    static PoseCapture capture = [] {
+        PoseCapture c;
+        const char* v = std::getenv("LICHII_COOP_POSE_CAPTURE");
+        if (v == nullptr || *v == '\0' || std::strcmp(v, "0") == 0) c.done = true;
+        else c.path = v;
+        return c;
+    }();
+    return capture;
+}
+
+// Calc thread, under the lock, after ReadLocal (s.still_outbox: every bone of this frame).
+void CaptureFrame(State& s, CoopPuppet::Guest& guest, std::uint64_t player, std::uint64_t now_ms) {
+    PoseCapture& c = Capture();
+    if (c.done || !s.still_outbox) return;
+    const Pose& pose = *s.still_outbox;
+    if (c.file != nullptr && now_ms - std::min(now_ms, c.last_ms) < 1000 / kSendHz) return;
+    if (c.file == nullptr || c.skeleton != pose.skeleton) {
+        const auto table = BoneTableOf(guest, player);
+        if (!table || table->skeleton != pose.skeleton) return;  // (again next frame)
+        if (c.file == nullptr) {
+            c.file = std::fopen(c.path.c_str(), "w");
+            if (c.file == nullptr) {
+                c.done = true;
+                Say(s, "capture " + c.path + ": cannot open, no capture");
+                return;
+            }
+            std::fprintf(c.file, "# squadala pose capture 1 (design-pose-rot32 P0)\n");
+        }
+        c.skeleton = pose.skeleton;
+        std::fprintf(c.file, "skeleton %u %s %zu\n", static_cast<unsigned>(pose.skeleton), s.local_model.c_str(),
+                     table->names.size());
+        for (std::size_t i = 0; i < table->names.size(); ++i) {
+            std::fprintf(c.file, "bone %zu %d %s\n", i, table->parents[i], table->names[i].c_str());
+        }
+        Say(s, "capture " + c.path + ": started (" + s.local_model + ", " + std::to_string(table->names.size()) +
+                   " bones)");
+    }
+    c.last_ms = now_ms;
+    std::fprintf(c.file, "frame %llu\n", static_cast<unsigned long long>(now_ms));
+    for (const BonePose& b : pose.bones) {
+        if (!b.rotation || !b.translation || !b.scale) continue;
+        const Quat& q = *b.rotation;
+        const Vec3& t = *b.translation;
+        const Vec3& k = *b.scale;
+        std::fprintf(c.file, "%u %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g\n", static_cast<unsigned>(b.bone),
+                     q[0], q[1], q[2], q[3], t[0], t[1], t[2], k[0], k[1], k[2]);
+    }
+    if (++c.frames >= kCaptureFrames) {
+        std::fclose(c.file);
+        c.file = nullptr;
+        c.done = true;
+        Say(s, "capture " + c.path + ": " + std::to_string(c.frames) + " poses written, closed");
+    }
+}
+
+inline constexpr std::uint64_t kNaviSearchMs = 500;  // as CoopFairy::Wings::kSearchMs
+static_assert(kNaviMinGapMs * 2 < kFreshMs, "her slot comes well inside kFreshMs");
+
+std::atomic<std::uint64_t>& OurNaviCell() {
+    static std::atomic<std::uint64_t> navi{0};
+    return navi;
+}
+
+bool NaviPoseOn() {
+    static const bool on = [] {
+        const char* v = std::getenv("LICHII_COOP_NAVI_POSE");
+        return v == nullptr || std::strcmp(v, "0") != 0;
+    }();
+    return on;
+}
+
+std::string Hex(std::uint64_t v) {
+    char buf[24];
+    std::snprintf(buf, sizeof(buf), "0x%llx", static_cast<unsigned long long>(v));
+    return buf;
+}
+
+std::string IdText(std::uint32_t skeleton) {
+    return Hex(skeleton) + " (" + std::to_string(BoneCountOf(skeleton)) + " bones)";
+}
+
+const char* SourceName(std::size_t kind) {
+    static constexpr const char* kNames[kSourceKinds] = {"horse", "shot", "form"};
+    return kind < kSourceKinds ? kNames[kind] : "?";
+}
+
+// Calc thread, under the lock, sender (N5): each source's model + skeleton id, once per source (and again when its id
+// changes), so the other game's copy line can be held against it.
+void LogSource(State& s, std::size_t kind, std::uint64_t actor, const Skeleton& skel) {
+    const std::uint32_t id = SkeletonId(skel.count, skel.model);
+    const auto it = s.sources_logged.find(actor);
+    if (it != s.sources_logged.end() && it->second == id) return;
+    s.sources_logged[actor] = id;
+    Say(s, std::string("source ") + SourceName(kind) + ": actor " + Hex(actor) + " model " + skel.model + " id " +
+               IdText(id) + ", sent as its own pose");
+}
+
 // Calc thread, under the lock: every bone of a held piece, as a pose. A
 // piece is small, so all its bones go, not only the ones that moved since a
 // first read: the puppet's copy of the piece may start in another state
 // (pulled back) than ours did.
-std::optional<Pose> ReadPiece(CoopPuppet::Guest& guest, const Skeleton& skel) {
-    if (skel.count > kMaxPieceBones) return std::nullopt;
+std::optional<Pose> ReadPiece(CoopPuppet::Guest& guest, const Skeleton& skel,
+                              std::uint32_t max_bones = kMaxPieceBones) {
+    if (skel.count > max_bones) return std::nullopt;
     std::vector<LocalMtx> bones(skel.count);
     if (!guest.Read(skel.local, bones.data(), bones.size() * sizeof(LocalMtx))) {
         return std::nullopt;
@@ -930,9 +1260,47 @@ std::vector<std::uint64_t> HeldPieces(CoopPuppet::Guest& guest, std::uint64_t ac
 }
 
 // Calc thread, under the lock: the pose onto a puppet's skeleton.
-bool WritePose(State& s, CoopPuppet::Guest& guest, std::uint64_t actor, const Pose& pose) {
+// `as_id` (row 316, a fairy): the id the actor's skeleton counts as, in place of its own model's.
+// anim-sync P4: with the world wrap (AtWorldBuild) and no as_id (Navi's stays direct) the pose is only prepared here,
+// written by ApplyAtWorldBuild at the skeleton's world build after its AS (PublishPoses); the old kept/overwritten
+// probe is blind to the AS (probe-anim-p4) and is not run then (PublishPoses counts built instead).
+bool WritePose(State& s, CoopPuppet::Guest& guest, std::uint64_t actor, const Pose& pose,
+               std::optional<std::uint32_t> as_id = std::nullopt, std::uint8_t number = 0, bool copy = false) {
     const auto skel = FindSkeleton(guest, actor);
-    if (!skel || SkeletonId(skel->count, skel->model) != pose.skeleton) return false;
+    if (!skel || (as_id ? *as_id : SkeletonId(skel->count, skel->model)) != pose.skeleton) return false;
+    if (!as_id && g_world_wrap.load(std::memory_order_relaxed)) {
+        SnapTarget t{skel->object, skel->local, actor, skel->count, number, copy, skel->model, {}};
+        t.bones.reserve(pose.bones.size());
+        for (const BonePose& b : pose.bones) {
+            if (b.bone >= skel->count) continue;
+            PosedBone p;
+            p.index = b.bone;
+            p.flag_bits = (std::uint32_t{b.flags} << addr::kFlagShift) & addr::kFlagMask;
+            if (b.rotation) {
+                const Rows r = QuatToRows(*b.rotation);
+                std::copy_n(r.data(), 9, p.rows);
+                p.rotation = true;
+            }
+            if (b.translation) {
+                std::copy_n(b.translation->data(), 3, p.t);
+                p.translation = true;
+            }
+            if (b.scale) {
+                std::copy_n(b.scale->data(), 3, p.s);
+                p.scale = true;
+            }
+            t.bones.push_back(p);
+        }
+        // (one write per skeleton a frame, the last as the direct write's last would have been)
+        const auto same = std::find_if(s.staged.begin(), s.staged.end(),
+                                       [&](const SnapTarget& o) { return o.object == t.object; });
+        if (same != s.staged.end()) {
+            *same = std::move(t);
+        } else {
+            s.staged.push_back(std::move(t));
+        }
+        return true;
+    }
     std::vector<LocalMtx> bones(skel->count);
     if (!guest.Read(skel->local, bones.data(), bones.size() * sizeof(LocalMtx))) return false;
 
@@ -943,8 +1311,10 @@ bool WritePose(State& s, CoopPuppet::Guest& guest, std::uint64_t actor, const Po
         last->bone < bones.size()) {
         if (Moved(bones[last->bone].rows, last->rows, 12)) {
             ++s.overwritten;
+            if (actor == s.watch_actor) ++s.watch.overwritten;
         } else {
             ++s.kept;
+            if (actor == s.watch_actor) ++s.watch.kept;
         }
     }
 
@@ -999,13 +1369,54 @@ void SetLog(std::function<void(const std::string&)> log, bool debug, bool as_too
     s.no_as = !as_too;
 }
 
+namespace {
+std::atomic<std::uint32_t> g_as_shown{0};
+}  // namespace
+
+void SetAsShown(std::uint32_t players) { g_as_shown.store(players, std::memory_order_relaxed); }
+
+void ResetForTests() {
+    State& s = S();
+    std::lock_guard lock(s.mutex);
+    static_cast<StateData&>(s) = StateData();
+    g_as_shown.store(0, std::memory_order_relaxed);
+    g_snapshots.Reset();
+    g_world_wrap.store(false);
+}
+
+bool AsShown(std::uint8_t number) {
+    return number != 0 && number < 32 && (g_as_shown.load(std::memory_order_relaxed) & (1u << number)) != 0;
+}
+
 bool Drives(std::uint8_t number, std::uint64_t now_ms) {
+    if (AsShown(number)) return false;  // lift-anim-0131: a carried player plays its carried pose
     State& s = S();
     std::lock_guard lock(s.mutex);
     if (!s.no_as || number == 0 || number >= s.tracks.size()) return false;
     std::uint64_t last = 0;
     for (const auto& [skeleton, track] : s.tracks[number]) last = std::max(last, track.last_ms());
     return last != 0 && now_ms - std::min(now_ms, last) < kFreshMs;
+}
+
+bool Comes(std::uint8_t number, std::uint64_t now_ms) {
+    State& s = S();
+    std::lock_guard lock(s.mutex);
+    if (number == 0 || number >= s.tracks.size()) return false;
+    std::uint64_t last = 0;
+    for (const auto& [skeleton, track] : s.tracks[number]) last = std::max(last, track.last_ms());
+    // (one that arrived a moment after the asker read its clock still counts; one from another time does not)
+    return last != 0 && last <= now_ms + 50 && now_ms - std::min(now_ms, last) < kFreshMs;
+}
+
+ActorWrites TakeWritesOf(std::uint64_t actor) {
+    State& s = S();
+    std::lock_guard lock(s.mutex);
+    if (actor != s.watch_actor) {
+        s.watch_actor = actor;
+        s.watch = ActorWrites{};
+        return ActorWrites{};
+    }
+    return std::exchange(s.watch, ActorWrites{});
 }
 
 bool Writes(std::uint8_t number, std::uint64_t now_ms) {
@@ -1064,7 +1475,7 @@ Wrote WriteFor(State& s, CoopPuppet::Guest& guest, std::uint8_t number, std::uin
         }
     }
     if (!pose) return Wrote::none;
-    return WritePose(s, guest, actor, *pose) ? Wrote::written : Wrote::refused;
+    return WritePose(s, guest, actor, *pose, std::nullopt, number) ? Wrote::written : Wrote::refused;
 }
 
 }  // namespace
@@ -1080,6 +1491,7 @@ void OnCalcFrame(CoopPuppet::Guest& guest, std::uint64_t main_base,
             s.last_size = local->bones.size();
             s.outbox = std::move(local);
             s.outbox_ms = now_ms;
+            CaptureFrame(s, guest, player, now_ms);  // design-pose-rot32 P0: LICHII_COOP_POSE_CAPTURE only
             s.pieces_outbox.clear();
             for (const std::uint64_t piece : HeldPieces(guest, player)) {
                 if (const auto skel = FindSkeleton(guest, piece)) {
@@ -1088,12 +1500,60 @@ void OnCalcFrame(CoopPuppet::Guest& guest, std::uint64_t main_base,
                     }
                 }
             }
+            // Row 316: our own Navi, found here for her pose and her effects (OurNavi, the effect sender).
+            if (s.navi != 0 && !CoopFairy::ActorNamed(guest, s.navi, kNaviActor)) {
+                s.navi = 0;  // a load made a new one (or none)
+            }
+            if (s.navi == 0 && (!s.navi_searched || now_ms - std::min(now_ms, s.navi_search_ms) >= kNaviSearchMs)) {
+                s.navi_searched = true;
+                s.navi_search_ms = now_ms;
+                s.navi = CoopFairy::FindActor(guest, main_base, kNaviActor);
+            }
+            const bool navi_out = s.navi != 0 && CoopFairy::ActorPresent(guest, s.navi);
+            OurNaviCell().store(navi_out ? s.navi : 0, std::memory_order_relaxed);
+            // Her pose (NaviSkeletonId), while she is out: not a held piece (navi-pose-budget, TakeOutgoing).
+            s.navi_outbox.reset();
+            if (NaviPoseOn()) {
+                if (navi_out) {
+                    if (const auto skel = FindSkeleton(guest, s.navi)) {
+                        if (auto pose = ReadPiece(guest, *skel)) {
+                            pose->skeleton = NaviSkeletonId(skel->count);
+                            s.navi_outbox = std::move(*pose);
+                        }
+                    }
+                }
+            }
+            // anim-sync-all P1: our copies' bodies (our Epona), every bone; one source per skeleton id (B2).
+            s.copies_outbox.clear();
+            if (CopyPoseOn()) {
+                for (std::size_t k = 0; k < s.sources.size(); ++k) {
+                    for (const std::uint64_t actor : s.sources[k]) {
+                        if (actor == 0 || actor == player) continue;
+                        const auto skel = FindSkeleton(guest, actor);
+                        if (!skel || skel->model.empty()) continue;
+                        LogSource(s, k, actor, *skel);
+                        auto pose = ReadPiece(guest, *skel, static_cast<std::uint32_t>(kMaxBones));
+                        if (!pose || std::any_of(s.copies_outbox.begin(), s.copies_outbox.end(),
+                                                 [&](const Pose& p) { return p.skeleton == pose->skeleton; })) {
+                            continue;
+                        }
+                        s.copies_outbox.push_back(std::move(*pose));
+                    }
+                }
+            }
             ++s.outbox_serial;
         }
     }
+    if (player == 0) {
+        OurNaviCell().store(0, std::memory_order_relaxed);  // no Link (title, a load): no Navi of ours to send
+    }
     for (const auto& [number, actor] : puppets) {
         if (actor == 0 || number >= s.tracks.size()) continue;
+        if (AsShown(number)) continue;  // lift-anim-0131: carried: its AS command shows it, not its bones
         const Wrote body = WriteFor(s, guest, number, actor, now_ms, true);
+        if (actor == s.watch_actor) {
+            ++(body == Wrote::written ? s.watch.written : body == Wrote::refused ? s.watch.refused : s.watch.none);
+        }
         if (body == Wrote::written) {
             ++s.written;
             s.body_written_ms[number] = now_ms;
@@ -1127,12 +1587,295 @@ void OnCalcFrame(CoopPuppet::Guest& guest, std::uint64_t main_base,
                    " written/s, " + std::to_string(s.refused) + " refused/s; held pieces " +
                    std::to_string(s.pieces_outbox.size()) + " ours, " +
                    std::to_string(s.pieces_sent_n) + " sent/s, " + std::to_string(s.pieces_written) +
-                   " written/s; last write kept " +
-                   std::to_string(s.kept) + ", overwritten " + std::to_string(s.overwritten) +
-                   facing);
+                   " written/s; Navi " + std::to_string(s.navi_sent_n) + " sent/s; " +
+                   // anim-sync P4: at the world build, built from ours or not (the old probe is blind to the AS)
+                   (AtWorldBuild() ? "at the world build: built " : "last write kept ") + std::to_string(s.kept) +
+                   (AtWorldBuild() ? ", not built " : ", overwritten ") + std::to_string(s.overwritten) +
+                   // anim-sync-all P1 (N1, B4): our copies' poses sent (bones in the newest), theirs written on our
+                   // copies, whether the copy's game kept them, and copies still waiting for a whole track (B3).
+                   "; copies " + std::to_string(s.copies_outbox.size()) + " ours, " +
+                   std::to_string(s.copies_sent_n) + " sent/s x " + std::to_string(s.copies_bones) + " bones, " +
+                   std::to_string(s.copies_written) + " written/s, kept " + std::to_string(s.copies_kept) +
+                   ", overwritten " + std::to_string(s.copies_overwritten) + ", waiting " +
+                   std::to_string(s.copies_waiting) + ", no track " + std::to_string(s.copies_unmatched) + facing);
         s.sent = s.received = s.written = s.refused = s.kept = s.overwritten = 0;
-        s.pieces_sent_n = s.pieces_written = 0;
+        s.pieces_sent_n = s.pieces_written = s.navi_sent_n = 0;
+        s.copies_sent_n = s.copies_written = s.copies_kept = s.copies_overwritten = s.copies_waiting = 0;
+        s.copies_unmatched = 0;
     }
+}
+
+bool CopyPoseOn() {
+    static const bool on = [] {
+        const char* v = std::getenv("LICHII_COOP_COPY_POSE");
+        return v == nullptr || std::strcmp(v, "0") != 0;
+    }();
+    return on;
+}
+
+void SetSources(SourceKind kind, std::vector<std::uint64_t> actors) {
+    const auto k = static_cast<std::size_t>(kind);
+    if (k >= kSourceKinds) return;
+    State& s = S();
+    std::lock_guard lock(s.mutex);
+    s.sources[k] = std::move(actors);
+    // A source again later (a new ride) is logged again.
+    std::erase_if(s.sources_logged, [&](const auto& kv) {
+        return std::none_of(s.sources.begin(), s.sources.end(), [&](const auto& kind) {
+            return std::find(kind.begin(), kind.end(), kv.first) != kind.end();
+        });
+    });
+}
+
+namespace {
+
+std::uint64_t CopyKey(std::uint8_t number, std::uint32_t skeleton) {
+    return (std::uint64_t{number} << 32) | skeleton;
+}
+
+// Under the lock: player `number`'s track of `skeleton` when a pose of it came in the last kFreshMs.
+const Track* FreshTrack(const State& s, std::uint8_t number, std::uint32_t skeleton, std::uint64_t now_ms) {
+    if (number == 0 || number >= s.tracks.size()) return nullptr;
+    const auto& tracks = s.tracks[number];
+    const auto it = tracks.find(skeleton);
+    if (it == tracks.end() || now_ms - std::min(now_ms, it->second.last_ms()) >= kFreshMs) return nullptr;
+    return &it->second;
+}
+
+// B3: every bone of the skeleton has come once (Fill keeps each), or kCopyWholeMs since a copy first waited on it.
+bool CopyWhole(const State& s, std::uint8_t number, std::uint32_t skeleton, const Track& track, std::uint64_t now_ms) {
+    if (track.Bones() >= BoneCountOf(skeleton)) return true;
+    const auto since = s.copy_since_ms.find(CopyKey(number, skeleton));
+    return since != s.copy_since_ms.end() && now_ms - std::min(now_ms, since->second) >= kCopyWholeMs;
+}
+
+// Under the lock, receiver (N5): copy `t` (chosen for its player and id) logged when first chosen and whenever its
+// player's fresh track of that id comes or goes. Without one: that player's fresh tracks of more than kMaxPieceBones
+// bones (bodies: Link's and any source's), so a source whose id differs from the copy's shows here.
+void LogCopy(State& s, CoopPuppet::Guest& guest, const CopyTarget& t, std::uint32_t skeleton, bool matched,
+             std::uint64_t now_ms) {
+    const auto it = s.copies_logged.find(t.actor);
+    if (it != s.copies_logged.end() && it->second.number == t.number && it->second.skeleton == skeleton &&
+        it->second.matched == matched) {
+        return;
+    }
+    s.copies_logged[t.actor] = StateData::CopyLogged{t.number, skeleton, matched};
+    const auto skel = FindSkeleton(guest, t.actor);
+    std::string line = "copy of P" + std::to_string(t.number) + ": actor " + Hex(t.actor) + " model " +
+                       (skel ? skel->model : std::string("?")) + " id " + IdText(skeleton);
+    if (matched) {
+        line += ": matched, P" + std::to_string(t.number) + "'s track of it is fresh";
+    } else {
+        line += ": unmatched, no fresh track of it from P" + std::to_string(t.number) + "; its fresh bodies:";
+        bool any = false;
+        if (t.number < s.tracks.size()) {
+            for (const auto& [id, track] : s.tracks[t.number]) {
+                if (BoneCountOf(id) <= kMaxPieceBones || now_ms - std::min(now_ms, track.last_ms()) >= kFreshMs) continue;
+                line += " " + IdText(id);
+                any = true;
+            }
+        }
+        if (!any) line += " none";
+    }
+    Say(s, line);
+}
+
+bool DrivesCopyLocked(const State& s, std::uint8_t number, std::uint32_t skeleton, std::uint64_t now_ms) {
+    if (!s.no_as || !CopyPoseOn()) return false;  // LICHII_COOP_POSE_AS=1: the AS commands play as well
+    const Track* track = FreshTrack(s, number, skeleton, now_ms);
+    return track != nullptr && CopyWhole(s, number, skeleton, *track, now_ms);
+}
+
+}  // namespace
+
+void WriteCopies(CoopPuppet::Guest& guest, const std::vector<CopyTarget>& targets, std::uint64_t now_ms) {
+    State& s = S();
+    std::lock_guard lock(s.mutex);
+    // B2: one copy per player and skeleton id, the newest (highest order); the others keep their AS.
+    struct Chosen {
+        const CopyTarget* target = nullptr;
+        std::uint32_t skeleton = 0;
+    };
+    std::map<std::uint64_t, Chosen> chosen;
+    if (CopyPoseOn()) {
+        for (const CopyTarget& t : targets) {
+            if (t.actor == 0 || t.number == 0 || t.number >= s.tracks.size()) continue;
+            const auto skel = FindSkeleton(guest, t.actor);
+            if (!skel) continue;
+            const std::uint32_t id = SkeletonId(skel->count, skel->model);
+            Chosen& c = chosen[CopyKey(t.number, id)];
+            if (c.target == nullptr || t.order > c.target->order) c = Chosen{&t, id};
+        }
+    }
+    std::map<std::uint64_t, StateData::CopyDrive> drive;
+    for (const auto& [key, c] : chosen) {
+        const CopyTarget& t = *c.target;
+        drive[t.actor] = StateData::CopyDrive{t.number, c.skeleton};
+        const Track* track = FreshTrack(s, t.number, c.skeleton, now_ms);
+        LogCopy(s, guest, t, c.skeleton, track != nullptr, now_ms);
+        if (track == nullptr) {
+            ++s.copies_unmatched;
+            s.copy_since_ms.erase(key);  // none (an older game) or stopped: its AS commands, as before
+            continue;
+        }
+        s.copy_since_ms.emplace(key, now_ms);
+        if (!CopyWhole(s, t.number, c.skeleton, *track, now_ms)) {
+            ++s.copies_waiting;  // B3: not a mixed body (part pose, part AS frame)
+            continue;
+        }
+        const auto pose = track->At(now_ms, CoopShowDelay::Us(t.number) / 1000);
+        if (!pose) continue;
+        const unsigned kept = s.kept, overwritten = s.overwritten;
+        if (WritePose(s, guest, t.actor, *pose, std::nullopt, t.number, true)) {
+            ++s.copies_written;
+            s.copies_kept += s.kept - kept;
+            s.copies_overwritten += s.overwritten - overwritten;
+        }
+    }
+    std::erase_if(s.copy_since_ms, [&](const auto& kv) { return chosen.count(kv.first) == 0; });
+    std::erase_if(s.copies_logged, [&](const auto& kv) { return drive.count(kv.first) == 0; });
+    s.copy_targets = std::move(drive);
+    if (s.written_last.size() > kWrittenKeep) {
+        s.written_last.erase(s.written_last.begin(),
+                             s.written_last.end() - static_cast<std::ptrdiff_t>(kWrittenKeep));
+    }
+}
+
+bool DrivesCopy(std::uint8_t number, std::uint32_t skeleton, std::uint64_t now_ms) {
+    State& s = S();
+    std::lock_guard lock(s.mutex);
+    return DrivesCopyLocked(s, number, skeleton, now_ms);
+}
+
+bool DrivesCopyActor(std::uint64_t actor, std::uint64_t now_ms) {
+    if (actor == 0) return false;
+    State& s = S();
+    std::lock_guard lock(s.mutex);
+    const auto it = s.copy_targets.find(actor);
+    return it != s.copy_targets.end() && DrivesCopyLocked(s, it->second.number, it->second.skeleton, now_ms);
+}
+
+void SetWorldWrap(bool in) { g_world_wrap.store(in); }
+
+bool AtWorldBuild() { return g_world_wrap.load(std::memory_order_relaxed); }
+
+bool FormPoseOn() {
+    static const bool on = [] {
+        const char* v = std::getenv("LICHII_COOP_FORM_POSE");
+        return v == nullptr || std::strcmp(v, "0") != 0;
+    }();
+    return on;
+}
+
+namespace {
+
+// Calc thread, under the lock: a snapshot taken back from the game threads, counted per actor (published, built).
+void Tally(State& s, const Snapshot& old) {
+    for (std::size_t i = 0; i < old.targets.size(); ++i) {
+        const SnapTarget& t = old.targets[i];
+        const bool built = old.built[i].load(std::memory_order_relaxed) != 0;
+        auto& c = s.built_counts[t.actor];
+        ++c.published;
+        c.built += built ? 1 : 0;
+        c.number = t.number;
+        c.copy = t.copy;
+        c.model = t.model;
+        // (the old kept/overwritten counts now mean: drawn from ours or not, the blind probe being off)
+        ++(built ? s.kept : s.overwritten);
+        if (t.copy) ++(built ? s.copies_kept : s.copies_overwritten);
+        if (t.actor == s.watch_actor) ++(built ? s.watch.kept : s.watch.overwritten);
+    }
+}
+
+}  // namespace
+
+void PublishPoses() {
+    if (!g_world_wrap.load(std::memory_order_relaxed)) return;
+    State& s = S();
+    std::lock_guard lock(s.mutex);
+    // Nothing staged: nothing published (null), so every skeleton build takes the fast path again (audit v4-17 #2).
+    std::unique_ptr<Snapshot> snap;
+    if (!s.staged.empty()) {
+        snap = std::make_unique<Snapshot>();
+        snap->made_ms = SteadyMs();
+        snap->targets = std::move(s.staged);
+        snap->built = std::make_unique<std::atomic<std::uint8_t>[]>(snap->targets.size());
+        for (std::size_t i = 0; i < snap->targets.size(); ++i) snap->built[i].store(0, std::memory_order_relaxed);
+    }
+    s.staged.clear();
+    // (SnapshotRcu, coop_pose.h: a replaced snapshot is freed once every wrap that may hold it has left)
+    // (Tally runs on the replaced snapshot inside Publish, before its Reclaim can free it: audit v4-17 round 2)
+    g_snapshots.Publish(std::move(snap), [&s](const Snapshot& old) { Tally(s, old); });
+    if (g_snapshots.Held() > 64 && !s.retired_said) {
+        s.retired_said = true;
+        Say(s, "the world build's wraps held a snapshot over 64 frames (" + std::to_string(g_snapshots.Held()) +
+                   " not freed yet)");
+    }
+    const std::uint64_t now = SteadyMs();
+    if (now - std::min(now, s.built_ms) < 1000) return;
+    s.built_ms = now;
+    // design-anim-sync-p4-r3 step 4 (case b): a copy published a whole second and never built from its skeleton (the
+    // skeleton we write is not the one drawn): said once per actor, debug or not.
+    // Issue #242: said-once marks of copies long gone (their addresses only grew over a session) past a cap.
+    CoopMemProbe::TrimToLive(s.not_built_said, CoopMemProbe::kNoteCap,
+                             [&s](std::uint64_t a) { return s.built_counts.count(a) != 0; });
+    for (const auto& [actor, c] : s.built_counts) {
+        if (c.published == 0 || c.built != 0 || !s.not_built_said.insert(actor).second) continue;
+        if (s.log) {
+            s.log("pose: P" + std::to_string(c.number) + "'s " + (c.model.empty() ? std::string("?") : c.model) +
+                  (c.copy ? " copy" : " puppet") + " was not built from its skeleton this second (published " +
+                  std::to_string(c.published) + ", built 0): culled, or the skeleton written is not the one drawn");
+        }
+    }
+    s.built_counts.clear();
+}
+
+bool ApplyAtWorldBuild(CoopPuppet::Guest& guest, std::uint64_t skeleton) {
+    if (skeleton == 0 || g_snapshots.Empty()) return false;  // (the fast path)
+    const auto pin = g_snapshots.Enter();
+    const Snapshot* snap = pin.snap;
+    bool wrote = false;
+    if (snap != nullptr) {
+        for (std::size_t i = 0; i < snap->targets.size(); ++i) {
+            const SnapTarget& t = snap->targets[i];
+            if (t.object != skeleton) continue;
+            // review-design-anim-sync-p4-r3 item 2: a snapshot is up to a frame old; a freed actor's skeleton address
+            // reused by another model must get nothing of ours: its local array and bone count must still be ours.
+            std::uint64_t local = 0;
+            std::uint16_t count = 0;
+            const std::uint64_t now = SteadyMs();
+            if (now - std::min(now, snap->made_ms) > kSnapshotMaxMs ||
+                !guest.Read(skeleton + addr::kLocalArray, &local, sizeof local) || local != t.local ||
+                !guest.Read(skeleton + addr::kBoneCount, &count, sizeof count) || count != t.count) {
+                break;
+            }
+            for (const PosedBone& b : t.bones) {
+                if (b.index >= t.count) continue;
+                const std::uint64_t at = t.local + std::uint64_t{b.index} * addr::kLocalStride;
+                LocalMtx m;
+                if (!guest.Read(at, &m, sizeof m)) continue;
+                m.flags = (m.flags & ~addr::kFlagMask) | b.flag_bits;
+                if (b.rotation) {
+                    for (std::size_t row = 0; row < 3; ++row) {
+                        for (std::size_t col = 0; col < 3; ++col) m.rows[row * 4 + col] = b.rows[row * 3 + col];
+                    }
+                }
+                if (b.translation) std::copy_n(b.t, 3, m.translation);
+                if (b.scale) std::copy_n(b.s, 3, m.scale);
+                wrote = guest.Write(at, &m, sizeof m) || wrote;
+            }
+            snap->built[i].store(1, std::memory_order_relaxed);
+            break;
+        }
+    }
+    g_snapshots.Leave(pin);
+    return wrote;
+}
+
+std::size_t RetiredForTests() {
+    State& s = S();
+    std::lock_guard lock(s.mutex);
+    return g_snapshots.Held();
 }
 
 namespace {
@@ -1144,7 +1887,7 @@ std::vector<proto::PoseBone> Encode(const Pose& pose) {
         proto::PoseBone out;
         out.bone = b.bone;
         out.flags = b.flags;
-        if (b.rotation) out.rotation = Pack(*b.rotation);
+        if (b.rotation) out.rotation = PackRot32(*b.rotation);
         if (b.translation) out.translation = PackUnit(*b.translation);
         if (b.scale) out.scale = PackUnit(*b.scale);
         bones.push_back(out);
@@ -1153,6 +1896,28 @@ std::vector<proto::PoseBone> Encode(const Pose& pose) {
 }
 
 }  // namespace
+
+std::uint64_t OurNavi() {
+    return OurNaviCell().load(std::memory_order_relaxed);
+}
+
+bool WriteNavi(CoopPuppet::Guest& guest, std::uint8_t number, std::uint64_t fairy, std::uint64_t now_ms) {
+    if (!NaviPoseOn() || fairy == 0 || number == 0) return false;
+    State& s = S();
+    std::lock_guard lock(s.mutex);
+    if (number >= s.tracks.size()) return false;
+    const auto skel = FindSkeleton(guest, fairy);
+    if (!skel) return false;
+    const std::uint32_t id = NaviSkeletonId(skel->count);
+    const auto& tracks = s.tracks[number];
+    const auto it = tracks.find(id);
+    // A stopped stream (their Navi put away, a load) is not held for ever: the caller's fallback beat takes over.
+    if (it == tracks.end() || now_ms - std::min(now_ms, it->second.last_ms()) >= kFreshMs) return false;
+    const auto pose = it->second.At(now_ms, CoopShowDelay::Us(number) / 1000);
+    if (!pose || !WritePose(s, guest, fairy, *pose, id)) return false;
+    ++s.navi_written;
+    return true;
+}
 
 std::vector<proto::PlayerPose> TakeOutgoing(std::uint64_t server_now_us, std::uint64_t now_ms) {
     std::vector<proto::PlayerPose> out;
@@ -1193,7 +1958,8 @@ std::vector<proto::PlayerPose> TakeOutgoing(std::uint64_t server_now_us, std::ui
     // puppet-budget: everything this send carries fits plan.bytes on the wire (headers included):
     // first up to kStillBones whole bones (issue 152: a bone held still at its own value), then
     // the held pieces (issue 158) in at most half of what is left, then Link's moving bones in the
-    // rest. A bone that goes whole is not sent again as a moving one.
+    // rest, then our Navi (row 316) in what those leave. A bone that goes whole is not sent again as
+    // a moving one.
     std::size_t left = s.plan.bytes - kPoseHeaderBytes;
     std::vector<proto::PoseBone> whole;
     if (s.still_outbox && s.still_outbox->skeleton == body.skeleton) {
@@ -1208,25 +1974,76 @@ std::vector<proto::PlayerPose> TakeOutgoing(std::uint64_t server_now_us, std::ui
     // Each piece in our hands as a pose of its own skeleton: its changed bones, and the rest
     // now and then while it holds still (a late joiner, a lost packet). The first piece to
     // pick turns each send, so one piece moving all the time never starves another.
+    // anim-sync-all P1 (B4): our copies' bodies (our Epona) share the pieces' half and their turn, each by its own
+    // picker (B1: changed bones first, the refresh tier for the rest); never bytes Link's moving bones keep.
     std::size_t room = left / 2;
     std::vector<proto::PlayerPose> pieces;
-    const std::size_t n_pieces = s.pieces_outbox.size();
-    const std::size_t turn = n_pieces == 0 ? 0 : s.piece_turn++ % n_pieces;
-    for (std::size_t k = 0; k < n_pieces; ++k) {
-        const Pose& piece = s.pieces_outbox[(turn + k) % n_pieces];
+    struct Extra {
+        const Pose* pose = nullptr;
+        BonePicker* picker = nullptr;
+        bool copy = false;
+    };
+    std::vector<Extra> extras;
+    for (const Pose& piece : s.pieces_outbox) {
         auto& p = s.pieces_sent[piece.skeleton];
         p.out_ms = now_ms;
+        extras.push_back(Extra{&piece, &p.picker, false});
+    }
+    for (const Pose& body_copy : s.copies_outbox) {
+        auto& p = s.copies_sent[body_copy.skeleton];
+        p.out_ms = now_ms;
+        extras.push_back(Extra{&body_copy, &p.picker, true});
+    }
+    const std::size_t n_extras = extras.size();
+    const std::size_t turn = n_extras == 0 ? 0 : s.piece_turn++ % n_extras;
+    for (std::size_t k = 0; k < n_extras; ++k) {
+        const Extra& e = extras[(turn + k) % n_extras];
         if (room <= kPoseHeaderBytes) continue;
         proto::PlayerPose m;
-        m.time = {server_now_us, 0};
-        m.skeleton = piece.skeleton;
-        m.bones = p.picker.Pick(piece.skeleton, Encode(piece), now_ms, room - kPoseHeaderBytes);
+        // A copy's body was read on Link's frame: stamped as his pose is (shown in step with him).
+        m.time = {e.copy ? body.time.server_time_us : server_now_us, 0};
+        m.skeleton = e.pose->skeleton;
+        m.bones = e.picker->Pick(e.pose->skeleton, Encode(*e.pose), now_ms, room - kPoseHeaderBytes);
         if (m.bones.empty()) continue;
+        if (e.copy) {
+            ++s.copies_sent_n;
+            s.copies_bones = m.bones.size();
+        }
         room -= WireBytes(m);
         left -= WireBytes(m);
         pieces.push_back(std::move(m));
     }
-    body.bones = MergeBones(s.picker.Pick(body.skeleton, Encode(*s.outbox), now_ms, left, going), whole);
+    // navi-pose-budget (next-audit F1): our Navi apart from the held pieces. Her wings and hover change
+    // every frame, so as a held piece she took her whole share of every send (~420 B of the 864 B floor)
+    // and Link's moving bones per send fell by half at 3+ players. Now she goes in what his moving bones
+    // leave, plus, when that left her out for kNaviMinGapMs (Link walking on a small share fills it all),
+    // one slot of at most 1 / kNaviSlotDiv of what is left before his moving bones: her most-changed bones,
+    // the rest a send later. Her stream so never stops for kFreshMs while she is out (no flip to the other
+    // games' local beat and back), and his body gives her about a quarter of one send in ~4.
+    const auto& navi = s.navi_outbox;
+    State::PieceSent* navi_p = nullptr;
+    proto::PlayerPose navi_m;
+    const auto pick_navi = [&](std::size_t bytes) {
+        if (navi_p == nullptr || !navi_m.bones.empty() || bytes <= kPoseHeaderBytes) return;
+        navi_m.time = {server_now_us, 0};
+        navi_m.skeleton = navi->skeleton;
+        navi_m.bones = navi_p->picker.Pick(navi->skeleton, Encode(*navi), now_ms, bytes - kPoseHeaderBytes);
+        if (!navi_m.bones.empty()) left -= WireBytes(navi_m);
+    };
+    if (navi) {
+        navi_p = &s.pieces_sent[navi->skeleton];
+        navi_p->out_ms = now_ms;
+        if (now_ms - std::min(now_ms, s.navi_sent_ms) >= kNaviMinGapMs) pick_navi(left / kNaviSlotDiv);
+    }
+    const std::vector<proto::PoseBone> moving = s.picker.Pick(body.skeleton, Encode(*s.outbox), now_ms, left, going);
+    for (const proto::PoseBone& b : moving) left -= WireBytes(b);
+    body.bones = MergeBones(moving, whole);
+    pick_navi(left);  // not yet in this send: what his moving bones left
+    if (!navi_m.bones.empty()) {
+        s.navi_sent_ms = now_ms;
+        pieces.push_back(std::move(navi_m));
+        ++s.navi_sent_n;
+    }
     s.last_bones = body.bones.size();
     s.last_bytes = WireBytes(body);
     out.push_back(std::move(body));
@@ -1234,11 +2051,17 @@ std::vector<proto::PlayerPose> TakeOutgoing(std::uint64_t server_now_us, std::ui
     for (proto::PlayerPose& m : pieces) {
         m.time.sequence = ++s.sequence;
         s.last_bytes += WireBytes(m);
+        const bool navi = s.navi_outbox && m.skeleton == s.navi_outbox->skeleton;
+        const bool copy = std::any_of(s.copies_outbox.begin(), s.copies_outbox.end(),
+                                      [&](const Pose& p) { return p.skeleton == m.skeleton; });
         out.push_back(std::move(m));
-        ++s.pieces_sent_n;
+        if (!navi && !copy) ++s.pieces_sent_n;
     }
     std::erase_if(s.pieces_sent, [&](const auto& kv) {
         return now_ms - kv.second.out_ms > 10 * kPieceRefreshMs;  // put away long ago
+    });
+    std::erase_if(s.copies_sent, [&](const auto& kv) {
+        return now_ms - kv.second.out_ms > 10 * kPieceRefreshMs;  // a source gone long ago
     });
     return out;
 }
@@ -1273,7 +2096,7 @@ void Receive(const proto::PlayerPose& m, std::uint64_t now_ms) {
         BonePose out;
         out.bone = b.bone;
         out.flags = b.flags;
-        if (b.rotation) out.rotation = Unpack(*b.rotation);
+        if (b.rotation) out.rotation = UnpackRot32(*b.rotation);
         if (b.translation) out.translation = UnpackUnit(*b.translation);
         if (b.scale) out.scale = UnpackUnit(*b.scale);
         pose.bones.push_back(out);
@@ -1292,6 +2115,12 @@ void Receive(const proto::PlayerPose& m, std::uint64_t now_ms) {
             made_ms = static_cast<std::uint64_t>(made);
         }
     }
+    auto& heard = s.heard[m.player_number][m.skeleton];
+    for (const proto::PoseBone& b : m.bones) {
+        if (b.bone >= kMaxBones) continue;
+        if (heard.size() <= b.bone) heard.resize(std::size_t{b.bone} + 1, 0);
+        heard[b.bone] = now_ms;
+    }
     track.Add(std::move(pose), now_ms, made_ms);  // idle-twitch: slow bones eased
     // Skeletons not heard from for a while (a piece put away, the other age).
     std::erase_if(tracks, [&](const auto& kv) {
@@ -1304,7 +2133,45 @@ void Receive(const proto::PlayerPose& m, std::uint64_t now_ms) {
         }
         tracks.erase(oldest);
     }
+    std::erase_if(s.heard[m.player_number], [&](const auto& kv) { return !tracks.contains(kv.first); });
     ++s.received;
+}
+
+std::optional<Quat> LocalRotation(CoopPuppet::Guest& guest, std::uint64_t actor, std::uint16_t bone) {
+    const auto skel = actor != 0 ? FindSkeleton(guest, actor) : std::nullopt;
+    LocalMtx m{};
+    if (!skel || bone >= skel->count ||
+        !guest.Read(skel->local + std::uint64_t{bone} * addr::kLocalStride, &m, sizeof m)) {
+        return std::nullopt;
+    }
+    return RowsToQuat(RowsOf(m));
+}
+
+std::optional<Quat> HeardRotation(std::uint8_t number, std::uint32_t skeleton, std::uint16_t bone) {
+    State& s = S();
+    std::lock_guard lock(s.mutex);
+    if (number >= s.tracks.size()) return std::nullopt;
+    const auto it = s.tracks[number].find(skeleton);
+    if (it == s.tracks[number].end()) return std::nullopt;
+    Pose none;
+    none.skeleton = skeleton;
+    for (const BonePose& b : it->second.Fill(std::move(none)).bones) {
+        if (b.bone == bone) return b.rotation;
+    }
+    return std::nullopt;
+}
+
+std::vector<std::uint16_t> BonesHeard(std::uint8_t number, std::uint32_t skeleton, std::uint64_t since_ms) {
+    State& s = S();
+    std::lock_guard lock(s.mutex);
+    std::vector<std::uint16_t> out;
+    if (number >= s.heard.size()) return out;
+    const auto it = s.heard[number].find(skeleton);
+    if (it == s.heard[number].end()) return out;
+    for (std::size_t b = 0; b < it->second.size(); ++b) {
+        if (it->second[b] != 0 && it->second[b] >= since_ms) out.push_back(static_cast<std::uint16_t>(b));
+    }
+    return out;
 }
 
 }  // namespace CoopPose

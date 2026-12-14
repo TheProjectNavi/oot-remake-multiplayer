@@ -1,0 +1,195 @@
+coop: v4 player setup slots (rows 522 + 527): coop.playerLifeSlot/IdSlot replace sites, only our Link's setup writes M+0x468/0x480
+
+Base: Longshot v4.1.0 + patches-v4 0001-0015. Apply with: git apply hookshot/patches-v4/0016-coop-v4-player-id-slot.patch
+
+diff --git a/builder/crates/sites/tests/site_owners.txt b/builder/crates/sites/tests/site_owners.txt
+index 6d841ff65..089acd743 100644
+--- a/builder/crates/sites/tests/site_owners.txt
++++ b/builder/crates/sites/tests/site_owners.txt
+@@ -325,6 +325,8 @@ coop.native.stepSwitchPlayer	core
+ coop.playerPos	core
+ coop.playerDir	core
+ coop.playerSlot	core
++coop.playerLifeSlot	core
++coop.playerIdSlot	core
+ coop.padOffButtons	core
+ coop.padButtons	core
+ coop.padOffSticks	core
+diff --git a/game/crates/game-core/src/engine.rs b/game/crates/game-core/src/engine.rs
+index 957b61fc0..16b4ab171 100644
+--- a/game/crates/game-core/src/engine.rs
++++ b/game/crates/game-core/src/engine.rs
+@@ -123,6 +123,8 @@ pub fn callbacks() -> Vec<EngineCallback> {
+         EngineCallback { site: "coop.playerPos", handler: Handler::C(host_sys::sites::coop_player_pos()) },
+         EngineCallback { site: "coop.playerDir", handler: Handler::C(host_sys::sites::coop_player_dir()) },
+         EngineCallback { site: "coop.playerSlot", handler: Handler::C(host_sys::sites::coop_player_slot()) },
++        EngineCallback { site: "coop.playerLifeSlot", handler: Handler::C(host_sys::sites::coop_player_life_slot()) },
++        EngineCallback { site: "coop.playerIdSlot", handler: Handler::C(host_sys::sites::coop_player_id_slot()) },
+         EngineCallback { site: "coop.padOffButtons", handler: Handler::C(host_sys::sites::coop_pad_off_buttons()) },
+         EngineCallback { site: "coop.padButtons", handler: Handler::C(host_sys::sites::coop_pad_buttons()) },
+         EngineCallback { site: "coop.padOffSticks", handler: Handler::C(host_sys::sites::coop_pad_off_sticks()) },
+diff --git a/game/crates/host-sys/src/ffi.rs b/game/crates/host-sys/src/ffi.rs
+index 9774b5a22..9bde912b0 100644
+--- a/game/crates/host-sys/src/ffi.rs
++++ b/game/crates/host-sys/src/ffi.rs
+@@ -145,6 +145,12 @@ unsafe extern "C" {
+     pub fn hos_coop_site_player_dir(c: *mut Ctx) -> c_int;
+     /// host/coop_bridge.c: `coop.playerSlot`, the system list for the saved place (0 for another player's Player).
+     pub fn hos_coop_site_player_slot(c: *mut Ctx) -> c_int;
++    /// host/coop_bridge.c: `coop.playerLifeSlot`, the Player setup's life receiver load (the slot's own value for
++    /// another player's Player).
++    pub fn hos_coop_site_player_life_slot(c: *mut Ctx) -> c_int;
++    /// host/coop_bridge.c: `coop.playerIdSlot`, the Player setup's player id load (the slot's own value for another
++    /// player's Player).
++    pub fn hos_coop_site_player_id_slot(c: *mut Ctx) -> c_int;
+     /// host/coop_bridge.c: `coop.padOffButtons`, the Player's pad read handed to the co-op module (pad site 22); 0.
+     pub fn hos_coop_site_pad_off_buttons(c: *mut Ctx) -> c_int;
+     /// host/coop_bridge.c: `coop.padButtons`, the Player's pad read handed to the co-op module (pad site 20); 0.
+diff --git a/game/crates/host-sys/src/sites.rs b/game/crates/host-sys/src/sites.rs
+index 8e1dd12fb..2c4974df5 100644
+--- a/game/crates/host-sys/src/sites.rs
++++ b/game/crates/host-sys/src/sites.rs
+@@ -51,6 +51,10 @@ site_fns! {
+     coop_player_dir => hos_coop_site_player_dir;
+     /// `coop.playerSlot`: only our Link writes the saved place (host/coop_bridge.c).
+     coop_player_slot => hos_coop_site_player_slot;
++    /// `coop.playerLifeSlot`: only our Link's setup writes the game's life receiver slot (host/coop_bridge.c).
++    coop_player_life_slot => hos_coop_site_player_life_slot;
++    /// `coop.playerIdSlot`: only our Link's setup writes the game's player id slot (host/coop_bridge.c).
++    coop_player_id_slot => hos_coop_site_player_id_slot;
+     /// `coop.padOffButtons`: the Player's pad read, to the co-op module (host/coop_bridge.c).
+     coop_pad_off_buttons => hos_coop_site_pad_off_buttons;
+     /// `coop.padButtons`: the Player's pad read, to the co-op module (host/coop_bridge.c).
+diff --git a/game/sites/sites.toml b/game/sites/sites.toml
+index 5fe19ce7d..acac16dba 100644
+--- a/game/sites/sites.toml
++++ b/game/sites/sites.toml
+@@ -5221,3 +5221,37 @@ offset = 0x44
+ to = 0xac
+ at = "jump"
+ builds.e0f3ccfa = { fn = "f_80e64720" }
++
++# Co-op: only our own Link's setup writes the game-wide one-player slots of the GameData manager M = [[main+0x4c7e0d0]]
++# in the Player's setup f_82e8e640 (main+0x2e6e640; oot-remake-multiplayer rows 522 + 527): the life receiver
++# M+0x468 (`ldr w10, [x22, #0x3e8]` at +0x220, stored only when the slot is ~0) and the player id M+0x480 (`ldr w10,
++# [x22, #0x18]` at +0x228, stored always). For another player's Player (x22: named Coop..., or listed by the module:
++# a native copy, a local co-op seat's Link) w10 = the slot's own value, so the game's store writes back what is there;
++# our Link and every other actor get the game's own load (host/coop_bridge.c makes it). thread: the Player setup is not
++# the frame step; "worker" as docs/dev/reference/hooks.md says when not sure (the handler only reads guest memory and the
++# module's lists).
++[[site]]
++name = "coop.playerLifeSlot"
++engine = "hos_coop_site_player_life_slot"
++doc = "The Player's setup is about to load its life receiver (w10) for the game's one life receiver slot; another player's Player loads the slot's own value"
++shape = "data"
++thread = "worker"
++args = ["x22:ptr:actor"]
++signature = "54000061 b943eaca"   # (b.ne +0xc; ldr w10, [x22, #0x3e8])
++signature_offset = 0x21c
++offset = 0x220
++at = "replace"
++builds.e0f3ccfa = { fn = "f_82e8e640" }
++
++[[site]]
++name = "coop.playerIdSlot"
++engine = "hos_coop_site_player_id_slot"
++doc = "The Player's setup is about to load its actor id (w10) for the game's one player id slot; another player's Player loads the slot's own value"
++shape = "data"
++thread = "worker"
++args = ["x22:ptr:actor"]
++signature = "b904692a b9401aca"   # (str w10, [x9, #0x468]; ldr w10, [x22, #0x18])
++signature_offset = 0x224
++offset = 0x228
++at = "replace"
++builds.e0f3ccfa = { fn = "f_82e8e640" }
+diff --git a/host/coop_bridge.c b/host/coop_bridge.c
+index 13b3f9999..9b311281b 100644
+--- a/host/coop_bridge.c
++++ b/host/coop_bridge.c
+@@ -317,8 +317,7 @@ int hos_coop_site_native_x9(Ctx *c) {
+    for every other actor the game's own instruction, made here. Another player's: named Coop... ([actor+0x260]), or its
+    component table ([actor+0x270]) listed by the module (host/coop_native_guard.c: a native copy, a local seat's Link). */
+ int hos_coop_seat_link(uint64_t table);
+-static int other_player(const Ctx *c, int *named) {
+-    const uint64_t a = c->x[21];
++static int other_player(uint64_t a, int *named) {
+     *named = 0;
+     if (a < 0x100000) return 0;
+     uint64_t n, t;
+@@ -328,15 +327,15 @@ static int other_player(const Ctx *c, int *named) {
+     *named = s && s[0] == 'C' && s[1] == 'o' && s[2] == 'o' && s[3] == 'p';
+     return *named || (t >= 0x100000 && (hos_coop_native_copy(t) || hos_coop_seat_link(t)));
+ }
+-static void other_said(const Ctx *c, int named, const char *what, volatile long *said) {
++static void other_said(uint64_t a, int named, const char *what, volatile long *said) {
+     if (__atomic_fetch_add(said, 1, __ATOMIC_RELAXED) < 4)
+-        hos_log("coop: player slot: actor %#llx (%s) is another player's: %s stays our Link's", (unsigned long long)c->x[21],
++        hos_log("coop: player slot: actor %#llx (%s) is another player's: %s stays our Link's", (unsigned long long)a,
+                 named ? "ours by name" : "listed", what);
+ }
+ static void hash_high(Ctx *c, uint32_t high, const char *what, volatile long *said) {
+     int named;
+-    if (other_player(c, &named)) {
+-        other_said(c, named, what, said);
++    if (other_player(c->x[21], &named)) {
++        other_said(c->x[21], named, what, said);
+         c->x[3] = 0;
+     } else
+         c->x[3] = (uint64_t)(((uint32_t)c->x[3] & 0xffffu) | high);   /* (the movk: a w register, the top half 0) */
+@@ -354,14 +353,41 @@ int hos_coop_site_player_dir(Ctx *c) {
+ int hos_coop_site_player_slot(Ctx *c) {
+     static volatile long said;
+     int named;
+-    if (other_player(c, &named)) {
+-        other_said(c, named, "the saved place", &said);
++    if (other_player(c->x[21], &named)) {
++        other_said(c->x[21], named, "the saved place", &said);
+         c->x[8] = 0;
+     } else
+         memcpy(&c->x[8], A64_PTR(c->x[24] + 0x1f0), sizeof c->x[8]);   /* (ldr x8, [x24, #0x1f0]) */
+     return 0;
+ }
+ 
++/* (rows 522 + 527) coop.playerLifeSlot / playerIdSlot (`replace` in f_82e8e640, the Player's setup, x22 = the Player,
++   x9 = M, the GameData manager): the setup loads its life receiver [x22+0x3e8] for M+0x468 (stored only when the slot
++   is ~0) and its actor id [x22+0x18] for M+0x480 (stored always), and every Player is set up, a co-op copy's too. For
++   another player's Player (other_player above) w10 = the slot's own value, so the store writes back what is there (an
++   empty ~0 slot stays empty); our Link and every other actor get the game's own 4-byte load (the top half of x10 0). */
++static void slot_load(Ctx *c, uint64_t field, uint64_t slot, const char *what, volatile long *said) {
++    const uint64_t a = c->x[22], m = c->x[9];
++    uint32_t w = 0;
++    int named;
++    if (a >= 0x100000 && m >= 0x100000 && other_player(a, &named)) {
++        other_said(a, named, what, said);
++        memcpy(&w, A64_PTR(m + slot), sizeof w);
++    } else
++        memcpy(&w, A64_PTR(a + field), sizeof w);
++    c->x[10] = w;
++}
++int hos_coop_site_player_life_slot(Ctx *c) {
++    static volatile long said;
++    slot_load(c, 0x3e8, 0x468, "the life receiver slot", &said);   /* (ldr w10, [x22, #0x3e8]) */
++    return 0;
++}
++int hos_coop_site_player_id_slot(Ctx *c) {
++    static volatile long said;
++    slot_load(c, 0x18, 0x480, "the player id slot", &said);   /* (ldr w10, [x22, #0x18]) */
++    return 0;
++}
++
+ /* coop.pad* (v3 patch 0017, rows 368/369): the Player's real pad read f_80594ab0 (main+0x574ab0), after four of its
+    instructions; the registers go to the module as v3's Lifter.after did (host/coop_world.c hos_coop_wrap, phase 2 = a
+    site, ids 20-23 as the module's CoopPlayerInput): it keeps the game's read for our Link and puts another player's
+diff --git a/host/game_host.h b/host/game_host.h
+index 6767489c5..4e97f7a62 100644
+--- a/host/game_host.h
++++ b/host/game_host.h
+@@ -205,6 +205,8 @@ int hos_coop_site_native_x9(Ctx *c);
+ int hos_coop_site_player_pos(Ctx *c);    /* (coop.playerPos/Dir/Slot: only our Link writes the one-player slots) */
+ int hos_coop_site_player_dir(Ctx *c);
+ int hos_coop_site_player_slot(Ctx *c);
++int hos_coop_site_player_life_slot(Ctx *c);   /* (coop.playerLifeSlot/IdSlot: only our Link's setup writes M+0x468/0x480) */
++int hos_coop_site_player_id_slot(Ctx *c);
+ int hos_coop_site_pad_buttons(Ctx *c);       /* (coop.pad*: the Player's pad read to the module, ids 20-23; 0) */
+ int hos_coop_site_pad_sticks(Ctx *c);
+ int hos_coop_site_pad_off_buttons(Ctx *c);

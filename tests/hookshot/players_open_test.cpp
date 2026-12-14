@@ -147,3 +147,51 @@ TEST_CASE("F6 players: Minus only in free play (no event, load or other screen)"
     open.free_play = false;
     CHECK(in_menu.Next(open, 0) == Step::kTapL);
 }
+
+// F6's run under CoopNavLock (coop_pause_tab_module.cpp OnPad): while the run is on, the page and the game get its taps
+// only; the read after its end the player's own press goes through.
+#include "coop_nav_lock.h"
+
+TEST_CASE("F6 players: a player's L, R, B, Minus or A during the run does not reach the page, after it it does") {
+    constexpr std::uint64_t kA = 0x1, kB = 0x2, kL = 0x400, kR = 0x800, kMinus = 0x800000;   // (any distinct bits)
+    const std::uint64_t player = kA | kB | kL | kR;
+    CoopNavLock::Track lock;
+    Run r;
+    r.Start(0, true);   // (the - menu up: L taps to Multiplayer)
+    const auto read = [&](const Seen& seen, std::uint64_t now) {
+        std::uint64_t in = player;
+        bool held = false;
+        lock.Note(r.On(), player, now, &held);
+        if (held) in = 0;
+        if (r.On()) {
+            switch (r.Next(seen, now)) {
+            case Step::kPressMinus: in |= kMinus; break;
+            case Step::kTapL: in |= kL; break;
+            case Step::kTapR: in |= kR; break;
+            default: break;
+            }
+        }
+        return in;
+    };
+    CHECK(read(Open(2), 0) == kL);                               // (its tap, not the player's A B R)
+    CHECK(read(Open(1), 100) == 0);                              // (its wait: nothing of the player's)
+    CHECK(read(Open(1), CoopPlayersOpen::kTapGapMs) == kL);
+    CHECK(read(Open(0), CoopPlayersOpen::kTapGapMs + 50) == 0);  // (kShowPlayers: done this read)
+    CHECK_FALSE(r.On());
+    CHECK(read(Open(0), CoopPlayersOpen::kTapGapMs + 66) == player);   // (the next read: the player's own)
+    CHECK_FALSE(lock.Held(CoopPlayersOpen::kTapGapMs + 66));
+}
+
+TEST_CASE("F6 players: given up, the player's pad is back the next read") {
+    CoopNavLock::Track lock;
+    Run r;
+    r.Start(0, false);
+    bool held = false;
+    lock.Note(r.On(), 0x1, 0, &held);
+    CHECK(held);
+    Seen typing = Shut();
+    typing.blocked = true;
+    CHECK(r.Next(typing, 10) == Step::kGiveUp);
+    lock.Note(r.On(), 0x1, 26, &held);
+    CHECK_FALSE(held);
+}

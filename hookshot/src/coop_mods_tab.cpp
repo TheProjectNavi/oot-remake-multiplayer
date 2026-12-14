@@ -2,9 +2,11 @@
 // Loader at every view; the module's glue at the end.
 #include "coop_mods_tab.h"
 
+#include "coop_forms_switch.h"
 #include "coop_rando.h"
 #include "coop_i18n.h"
 #include "coop_text_fit.h"
+#include "coop_pause_tab.h"
 
 #include <algorithm>
 #include <cmath>
@@ -131,7 +133,12 @@ struct Piece {
     int cells = 1;
     bool space = false;
     bool stops = false;
+    bool ends = false;   // a sentence's end (. ! ? and the Chinese ones): HelpPages' page break of choice
 };
+
+bool Ends(std::uint32_t cp) {
+    return cp == '.' || cp == '!' || cp == '?' || cp == 0x3002 || cp == 0xFF01 || cp == 0xFF1F;
+}
 
 
 bool Stops(std::uint32_t cp) {
@@ -184,6 +191,7 @@ std::vector<Piece> Pieces(const std::string& text) {
         p.cells = CoopTextFit::Half(cp);   // (half-letters: the native list's own measure, coop_text_fit.h)
         p.space = cp == ' ';
         p.stops = Stops(cp);
+        p.ends = Ends(cp);
         out.push_back(std::move(p));
         i += n;
     }
@@ -256,19 +264,105 @@ std::vector<std::string> NoteLines(const std::string& text) {
     return out;
 }
 
+namespace {
+// native-tabs P4 (D7): a setting the co-op host sets, on a guest's page (the same words as the guest's Game rules note)
+const char* const kHostSetsThis = "The host sets this";
+
+// Does the text fit the help box whole (no cut, no "...")? A fifth line would show as a cut.
+bool FitsHelp(const std::string& text) {
+    const std::string shown = CoopPauseTab::HelpText(text, CoopPauseTab::kHelpWidth, CoopPauseTab::kHelpLines + 1);
+    return std::count(shown.begin(), shown.end(), '\n') + 1 <= static_cast<std::ptrdiff_t>(CoopPauseTab::kHelpLines);
+}
+
+// The mod's about text: the note first (what to do: build it, rename the folder), then the description, each put in
+// the player's language by itself for the kit's own mod (the pair is no line of the table); a mod's own words as they are.
+std::string AboutText(const CoopMods::Row& m, bool kit) {
+    const auto say = [&](const std::string& t) { return kit ? CoopI18n::Tr(t) : t; };
+    std::string out;
+    if (!m.note.empty()) out = say(m.note);
+    if (!m.description.empty()) out += (out.empty() ? "" : "\n") + say(m.description);
+    return out;
+}
+}  // namespace
+
+std::vector<std::string> HelpPages(const std::string& text) {
+    std::vector<std::string> pages;
+    const std::vector<Piece> pieces = Pieces(text);
+    std::size_t i = 0;
+    while (i < pieces.size()) {
+        if (pieces[i].space) {
+            ++i;
+            continue;
+        }
+        std::string cur;
+        std::size_t took = 0, brk = 0, end = 0;
+        for (std::size_t k = i; k < pieces.size(); ++k) {
+            if (!FitsHelp(cur + pieces[k].bytes)) break;
+            cur += pieces[k].bytes;
+            ++took;
+            if (pieces[k].space || pieces[k].stops || pieces[k].bytes == "\n") brk = took;
+            // (a sentence's end: a stop with a space, a line end or nothing after it, or a Chinese one; "1.1.1" is none)
+            const bool next_breaks = k + 1 >= pieces.size() || pieces[k + 1].space || pieces[k + 1].bytes == "\n";
+            if ((pieces[k].ends && (next_breaks || pieces[k].bytes.size() > 1)) || pieces[k].bytes == "\n") end = took;
+        }
+        // tabs-card-0121 (rc4: the Mods list's help read "... A new seed needs a restart of the"): a page ends where a
+        // sentence does when one ends in its second half, else where a word does; the list shows the first page alone.
+        if (i + took < pieces.size() && end > 0 && end * 2 >= took) brk = end;
+        if (i + took < pieces.size() && brk > 0 && brk * 2 >= took) {   // (a page ends where a sentence or word does)
+            cur.clear();
+            for (std::size_t k = 0; k < brk; ++k) cur += pieces[i + k].bytes;
+            took = brk;
+        }
+        if (took == 0) {
+            took = 1;
+            cur = pieces[i].bytes;
+        }
+        while (!cur.empty() && (cur.back() == ' ' || cur.back() == '\n')) cur.pop_back();
+        if (!cur.empty()) pages.push_back(std::move(cur));
+        i += took;
+    }
+    return pages;
+}
+
+const std::vector<std::string>& Tab::AboutPages(const std::string& text) const {
+    if (text != pages_for_) {
+        pages_ = HelpPages(text);
+        pages_for_ = text;
+    }
+    return pages_;
+}
+
 Tab::Tab(Sources sources) : src_(std::move(sources)) {}
 
 void Tab::Say(std::string line) {
     note_ = std::move(line);
 }
 
+void Tab::Poll() {
+    if (src_.loader == nullptr) return;
+    std::string said;
+    for (const std::string& line : src_.loader->PollEdits()) said += (said.empty() ? "" : "\n") + line;
+    if (!said.empty()) Say(std::move(said));
+}
+
 void Tab::Show() {
     if (src_.loader != nullptr) src_.loader->Refresh();
     note_.clear();
-    Clamp();
+    asking_ = false;
+    Clamp();   // (row 355 (d): the row picked where it is now; the rows may have changed while hidden)
+}
+
+const std::string* Tab::PendingFor(const CoopMods::SettingRow& s) const {
+    if (pending_key_.empty() || pending_mod_ != mod_ || pending_key_ != s.setting.key || s.locked ||
+        pending_base_ != s.value) {
+        return nullptr;  // (the stored value changed meanwhile, as by the host's: the browse is over)
+    }
+    return &pending_value_;
 }
 
 void Tab::Hide() {
+    DropPending();
+    asking_ = false;
     typing_ = false;
     typed_.clear();
     paste_wanted_ = false;
@@ -288,16 +382,29 @@ std::vector<Tab::Line> Tab::Lines() const {
         l.act = Act::kNote;
         out.push_back(std::move(l));
     };
+    if (asking_) {   // native-tabs P4 (N11, A13): the question page, as co-op's menu's (No, stay first; B is No)
+        Line title;
+        title.row = Make("Reset the game?", "", RowKind::kHeading);
+        out.push_back(title);
+        const std::string help = "Closes the game, lets Squadala bring it up to date with your mods and randomizer, and "
+                                 "starts it again. Save first.";
+        Line no;
+        no.row = Make("No, stay", "", RowKind::kAction);
+        no.act = Act::kNo;
+        no.help = help;
+        out.push_back(no);
+        Line yes;
+        yes.row = Make("Yes", "", RowKind::kAction);
+        yes.act = Act::kYes;
+        yes.help = help;
+        out.push_back(yes);
+        return out;
+    }
     if (mod_.empty()) {
-        const CoopMods::Restart restart = src_.loader->RestartNeeded();
-        for (const std::string& why : restart.why) {
-            for (const std::string& line : NoteLines("Restart needed: " + why)) note(line);
-        }
-        if (src_.coop) {
-            for (const std::string& line : src_.coop()) {
-                for (const std::string& part : NoteLines(line)) note(part);
-            }
-        }
+        // fix-rc-mods-tab-0141 (owner 12-11 on the 0.14.1 rc: "it's flooded with incoherent messages. It should only
+        // have the mods"): the list is the mods alone. What needs a restart and co-op's word on the mods were note rows
+        // here, each sentence broken into rows over the list (7 of them pushed the mods to page 2 of 3); they are one
+        // short line at the top of the help box now (ListNotice, view()), never rows.
         if (rows.empty()) {
             for (const std::string& line : NoteLines("No mods in " + CoopMods::ToUtf8(src_.loader->Root()) +
                                                      ". Put each mod in its own folder there.")) {
@@ -306,11 +413,34 @@ std::vector<Tab::Line> Tab::Lines() const {
         }
         for (const CoopMods::Row& m : rows) {
             Line l;
-            const bool kit = m.id == CoopRando::kId;   // (the others' title, version and text are the mod author's own)
-            if (m.id == CoopRando::kId) {
+            bool rando_locked = false;   // (the randomizer's row bound to a host-locked "on": a guest's)
+            // (the others' title, version and text are the mod author's own; the kit's own two have table lines)
+            const bool kit = m.id == CoopRando::kId || m.id == CoopFormsSwitch::kId;
+            if (m.id == CoopRando::kId || m.id == CoopFormsSwitch::kId) {
                 // The randomizer's row is its name and a Settings button: its own switch ("Randomizer") is on its
-                // page, so an Off / On here (the mod's) would read as the randomizer's.
+                // page, so an Off / On here (the mod's) would read as the randomizer's. The same for Enemy forms
+                // (forms-default-off-0140: its own "Enemy forms" toggle is the switch, the row is always on;
+                // design-form-kill-gate-on-0143, owner 12-13 Q3: the same row rule as the randomizer's, below, A opens
+                // its page with "Enemy forms" and "Unlock forms").
                 l.row = Make(m.title, "Settings", RowKind::kAction);
+                l.row.own_name = false;  // (the kit's: its name has table lines)
+                // native-tabs P4 (B9: every mod row is an On/Off box): the randomizer's row is its own switch, its
+                // setting "on" (Left / Right flip it; in co-op the host's: a press says so), A opens its page. Enemy
+                // forms' row the same (its setting "on", CoopFormsSwitch::kKey).
+                for (const CoopMods::SettingRow& s : src_.loader->Settings(m.name)) {
+                    if (s.setting.key != "on" ||
+                        s.setting.type != CoopMods::SettingType::Toggle) {
+                        continue;
+                    }
+                    l.row = Make(m.title, "", RowKind::kToggle);
+                    l.row.own_name = false;
+                    l.row.on = s.value == "1";
+                    // (a guest's: the host's switch, locked; the row looks fixed and says so, as Enemy forms' row)
+                    l.row.fixed = s.locked;
+                    rando_locked = s.locked;
+                    l.key = s.setting.key;
+                    l.mod = m.name;
+                }
             } else {
                 l.row = Make(m.title + (m.version.empty() || m.version == "0" ? "" : " " + m.version), "",
                              RowKind::kToggle);
@@ -320,10 +450,20 @@ std::vector<Tab::Line> Tab::Lines() const {
             }
             l.act = Act::kMod;
             l.name = m.name;
-            l.help = m.description;
-            if (!m.note.empty()) l.help += (l.help.empty() ? "" : "\n") + m.note;
-            l.own_help = !kit;
+            // (what to do first, then what the mod is; the first page of it: the whole is the About row on its page)
+            const std::vector<std::string>& about = AboutPages(AboutText(m, kit));
+            l.help = about.empty() ? std::string() : about.front();
+            l.own_help = true;   // (already in the player's language where it is the table's)
+            if (rando_locked) l.help = CoopI18n::Tr(kHostSetsThis);   // (A still opens its page, with its About)
             out.push_back(std::move(l));
+        }
+        if (restart_) {   // (rows 472 + 473: last, below every mod; pressed twice, as Longshot's Gameplay Restart)
+            Line r;
+            r.row = Make("Reset game", "", RowKind::kAction);
+            r.act = Act::kReset;
+            r.help = "Closes the game, lets Squadala bring it up to date with your mods and randomizer, and starts it "
+                     "again. Save first.";
+            out.push_back(std::move(r));
         }
         return out;
     }
@@ -335,70 +475,78 @@ std::vector<Tab::Line> Tab::Lines() const {
     const CoopMods::Row& m = *it;
     // (only the kit's own mod, the randomizer, has its words in the table; every other mod's title, description, author,
     // note and settings are its author's own text, shown as they are: a mod called "Swords" is not 剑)
-    const bool kit = m.id == CoopRando::kId;
-    Line head;
-    head.row = Make(m.title, "", RowKind::kHeading);
-    head.row.own_name = !kit;
-    out.push_back(head);
-    if (!m.description.empty()) {
-        for (const std::string& line : NoteLines(m.description)) note(line, !kit);
-    }
+    const bool kit = m.id == CoopRando::kId || m.id == CoopFormsSwitch::kId;  // (Enemy forms: also the kit's own)
+    // native-tabs P4 (review 1: a mod's page fits the sheet's 7 slots): the mod's name is the page's title in the left
+    // column (view(): PageTitle), not a heading row, and its By line goes first in its About (the help), not a note row.
+    std::string by;
     if (!m.author.empty()) {
         // The table's words around the author and the version, and the author's own
         // text through it too (the kit's randomizer writes a sentence there, which
         // the table has; a mod's own name is not in it and stays as it is).
-        std::string by = CoopI18n::Tr("By") + " " + (kit ? CoopI18n::Tr(m.author) : m.author);
+        // (the words around the author are in the player's language, the author's are its own)
+        by = CoopI18n::Tr("By") + " " + (kit ? CoopI18n::Tr(m.author) : m.author);
         if (!m.version.empty()) {
             by += CoopI18n::Tr(", version") + " " + m.version;
         }
-        note(std::move(by), true);   // (the words around the author are in the player's language, the author's are its own)
     }
-    if (!m.note.empty()) {
-        for (const std::string& line : NoteLines(m.note)) note(line, !kit);
+    // fix-mods-rando-page-fit-0141: the randomizer's status ("seed ... is built now") is no note row above the page
+    // (with it, About and the six settings the page was 8 rows, past the sheet's 7): it is the first line of the help of
+    // its switch row, "Randomizer", below (a guest's: after "The host sets this").
+    std::string rando_status;
+    if (m.id == CoopRando::kId && src_.rando) rando_status = src_.rando();
+    // owner6 (2026-12-09, "buttons that don't do anything"): an About of one page is no row (A on it did nothing);
+    // its text is the help of the page's rows with none of their own, and goes before the On row's.
+    std::string about_once;
+    const std::size_t about_at = out.size();   // (where the About row stands; its text as notes here when no row takes it)
+    {   // About: the note, then the description, a page of the help box at a time (A or Left / Right turns the page)
+        const std::string text = AboutText(m, kit);
+        const std::vector<std::string>& pages = AboutPages(by.empty() ? text : text.empty() ? by : by + "\n" + text);
+        if (pages.size() == 1) about_once = pages.front();
+        if (pages.size() > 1) {
+            const std::size_t at = std::min(about_page_, pages.size() - 1);
+            Line a;
+            a.row = Make("About", pages.size() > 1 ? std::to_string(at + 1) + "/" + std::to_string(pages.size()) : "",
+                         RowKind::kAction);
+            a.act = Act::kAbout;
+            a.help = pages[at];
+            a.own_help = true;   // (a mod's own words, or already in the player's language)
+            a.pages = pages.size();
+            out.push_back(std::move(a));
+        }
     }
-    if (m.id == CoopRando::kId && src_.rando) {
-        if (std::string r = src_.rando(); !r.empty()) note("Randomizer: " + r);
+    // owner6 (2026-12-09): no row here that does nothing. The kit's own mods (the randomizer, Enemy forms) are pinned
+    // on: their switch is their own setting below, so a mod On row (fixed) was a second, dead control. No Move up /
+    // Move down either ("they don't do anything": the Squadala window's list is the order a v4 game plays).
+    // owner6: a mod that cannot be switched has no On row (A on it did nothing): its state shows on its list row
+    if (!kit && m.can_switch) {
+        Line on;
+        on.row = Make("On", "", RowKind::kToggle);
+        on.row.on = m.on;
+        on.act = Act::kOn;
+        on.help = "Off: the game leaves this mod out from its next start.";
+        out.push_back(on);
     }
-    Line on;
-    on.row = Make("On", "", RowKind::kToggle);
-    on.row.on = m.on;
-    on.row.fixed = !m.can_switch;
-    on.act = Act::kOn;
-    on.help = m.can_switch ? "Off: the game leaves this mod out from its next start." : m.note;
-    on.own_help = !m.can_switch && !kit;   // (a mod's note)
-    out.push_back(on);
-    for (const auto& [act, name, help] :
-         {std::tuple{Act::kUp, "Move up", "Up: it wins a file it shares with the mods under it."},
-          std::tuple{Act::kDown, "Move down", "Down: the mods above it win a file they share."}}) {
-        Line l;
-        l.row = Make(name, "", RowKind::kAction);
-        l.row.fixed = !m.can_move;
-        l.act = act;
-        l.help = help;
-        out.push_back(l);
-    }
+    // (native-tabs P4: no "Settings" heading row: it took one of the sheet's 7 slots and named nothing to pick; the
+    // settings follow the On row, as on co-op's own pages)
     const std::vector<CoopMods::SettingRow> settings = src_.loader->Settings(mod_);
-    if (!settings.empty()) {
-        Line h;
-        h.row = Make("Settings", "", RowKind::kHeading);
-        out.push_back(h);
-    }
     for (const CoopMods::SettingRow& s : settings) {
         Line l;
         l.act = Act::kSetting;
         l.name = s.setting.key;
         const std::string caption = s.setting.name.empty() ? s.setting.key : s.setting.name;
+        const std::string* pending = PendingFor(s);   // (row 359: browsed, not set yet)
+        const std::string& value = pending != nullptr ? *pending : s.value;
         switch (s.setting.type) {
         case CoopMods::SettingType::Toggle:
             l.row = Make(caption, "", RowKind::kToggle);
             l.row.on = s.value == "1";
             break;
         case CoopMods::SettingType::Choice: {
-            std::string shown = s.value;
+            std::string shown = value;
             std::size_t at = 0;
             for (std::size_t i = 0; i < s.setting.choices.size(); ++i) {
-                if (s.setting.choices[i].first == s.value) {
-                    shown = s.setting.choices[i].second.empty() ? s.value : s.setting.choices[i].second;
+                if (s.setting.choices[i].first == value) {
+                    shown = s.setting.choices[i].second.empty() ? value : s.setting.choices[i].second;
                     at = i;
                 }
             }
@@ -408,8 +556,8 @@ std::vector<Tab::Line> Tab::Lines() const {
             break;
         }
         case CoopMods::SettingType::Number: {
-            l.row = Make(caption, s.value, RowKind::kChoice);
-            const double v = std::atof(s.value.c_str());
+            l.row = Make(caption, value, RowKind::kChoice);
+            const double v = std::atof(value.c_str());
             l.row.left = v > s.setting.min;
             l.row.right = v < s.setting.max;
             break;
@@ -425,12 +573,71 @@ std::vector<Tab::Line> Tab::Lines() const {
         // The setting's own help and the restart note are two lines of the table,
         // put together here: the joined paragraph ("... (for it). Counts after a
         // restart.") is not a line of any table, so it would stay English.
-        l.help = s.locked ? CoopI18n::Tr("In this co-op game the host sets this.") : s.setting.help;
+        l.help = s.locked ? CoopI18n::Tr(kHostSetsThis) : s.setting.help;
         l.own_help = !kit && !s.locked;
         if (s.setting.restart) {
             l.help += (l.help.empty() ? "" : " ") + CoopI18n::Tr("Counts after a restart.");
         }
+        if (m.id == CoopFormsSwitch::kId && s.setting.key == CoopFormsSwitch::kButtonKey && !s.locked) {
+            // design-form-buttons-0143 phase 4: the controls as the game has them now (patch 0093 / v4 0054); an older
+            // game has none and keeps the fixed help above (in the player's language)
+            if (std::string live = CoopFormsSwitch::ButtonHelpNow(); !live.empty()) {
+                l.help = std::move(live);
+                l.own_help = true;
+            }
+        }
+        if (m.id == CoopRando::kId && s.setting.key == "settings" && src_.rando_settings && pending == nullptr) {
+            // design-rando-settings-menu-0143 phase 1: a pasted string's help says what it changes, in OOTRR's own
+            // English words (Q2: shown as OOTRR words them in every language), then the row's own help as far as fits.
+            if (const std::string valid = CoopRando::SettingsString(s.value); !valid.empty()) {
+                if (const std::string words = src_.rando_settings(valid); !words.empty()) {
+                    // (one sentence after the other, not a new line: the box shows the first page alone, and a page
+                    // ends at a line end, which would leave the row's own words out)
+                    const std::vector<std::string> pages =
+                        HelpPages(words + (words.back() == '.' ? " " : ". ") + (l.own_help ? l.help : CoopI18n::Tr(l.help)));
+                    l.help = pages.empty() ? words : pages.front();
+                    l.own_help = true;
+                }
+            }
+        }
+        if (pending != nullptr) {
+            // (row 359: A sets it; the line is already in the player's language, shown as it is)
+            l.help = CoopI18n::Tr("Press again to confirm");
+            l.own_help = true;
+        } else if (!rando_status.empty() && s.setting.key == "on") {
+            // (the randomizer's status, a line of the table by itself: "Randomizer: {}"; a guest's row says first
+            // that the host sets it)
+            const std::string own = l.own_help ? l.help : CoopI18n::Tr(l.help);
+            const std::string status = CoopI18n::Tr("Randomizer: " + rando_status);
+            l.help = own.empty() ? status : s.locked ? own + "\n" + status : status + "\n" + own;
+            l.own_help = true;
+        }
         out.push_back(std::move(l));
+    }
+    if (!about_once.empty()) {
+        bool taken = false;
+        for (Line& l : out) {
+            if (!Selectable(l)) continue;
+            if (l.help.empty()) {
+                l.help = about_once, l.own_help = true, taken = true;
+            } else if (l.act == Act::kOn) {   // (its own line is the table's: put in the player's language first)
+                l.help = about_once + " " + (l.own_help ? l.help : CoopI18n::Tr(l.help)), l.own_help = true, taken = true;
+            }
+        }
+        // (owner6 review: no row took it: a mod that cannot be switched and has no settings, or whose rows all have
+        // their own help, as the randomizer's. Its note (why it is fixed) and description then stand on the page as
+        // notes where the About row was, so the page never loses them and is never only its title.)
+        if (!taken) {
+            std::vector<Line> notes;
+            for (const std::string& line : NoteLines(about_once)) {
+                Line n;
+                n.row = Make(line, "", RowKind::kNote);
+                n.row.own_name = true;   // (a mod's own words, or already in the player's language)
+                n.act = Act::kNote;
+                notes.push_back(std::move(n));
+            }
+            out.insert(out.begin() + static_cast<std::ptrdiff_t>(about_at), notes.begin(), notes.end());
+        }
     }
     return out;
 }
@@ -439,34 +646,56 @@ bool Tab::Selectable(const Line& l) {
     return l.row.kind != RowKind::kHeading && l.row.kind != RowKind::kNote;
 }
 
+namespace {
+// The row that can be picked nearest `from` in `lines` (at it, else the first after it, else the last before it).
+template <class L, class Pick>
+std::size_t NearestPickable(const std::vector<L>& lines, std::size_t from, Pick pick) {
+    if (lines.empty()) return 0;
+    from = std::min(from, lines.size() - 1);
+    if (pick(lines[from])) return from;
+    for (std::size_t i = from; i < lines.size(); ++i) {
+        if (pick(lines[i])) return i;
+    }
+    for (std::size_t i = from; i-- > 0;) {
+        if (pick(lines[i])) return i;
+    }
+    return from;
+}
+}  // namespace
+
+std::size_t Tab::Resolve(const std::vector<Line>& lines) const {
+    if (picked_known_) {
+        for (std::size_t i = 0; i < lines.size(); ++i) {
+            const Line& l = lines[i];
+            if (Selectable(l) && l.act == picked_act_ && l.name == picked_name_ && l.row.name == picked_caption_) return i;
+        }
+    }
+    return NearestPickable(lines, selected_, &Tab::Selectable);
+}
+
+void Tab::Remember(const std::vector<Line>& lines) {
+    picked_known_ = selected_ < lines.size() && Selectable(lines[selected_]);
+    if (!picked_known_) return;
+    const Line& l = lines[selected_];
+    picked_act_ = l.act, picked_name_ = l.name, picked_caption_ = l.row.name;
+}
+
 void Tab::Clamp() {
+    // (row 355 (d): by the row's identity first: a press may itself add or take away a note line above it, e.g. a
+    // mod switched on the list brings the "Restart needed" note; by place only for a row that is gone)
     const std::vector<Line> lines = Lines();
-    if (lines.empty()) {
-        selected_ = 0;
-        return;
-    }
-    selected_ = std::min(selected_, lines.size() - 1);
-    if (Selectable(lines[selected_])) return;
-    for (std::size_t i = selected_; i < lines.size(); ++i) {
-        if (Selectable(lines[i])) {
-            selected_ = i;
-            return;
-        }
-    }
-    for (std::size_t i = selected_; i-- > 0;) {
-        if (Selectable(lines[i])) {
-            selected_ = i;
-            return;
-        }
-    }
+    selected_ = Resolve(lines);
+    Remember(lines);
 }
 
 void Tab::Move(int step) {
+    DropPending();   // (row 359: a browsed value not confirmed is dropped)
     const std::vector<Line> lines = Lines();
     const auto n = static_cast<std::ptrdiff_t>(lines.size());
     for (std::ptrdiff_t i = static_cast<std::ptrdiff_t>(selected_) + step; i >= 0 && i < n; i += step) {
         if (Selectable(lines[static_cast<std::size_t>(i)])) {
             selected_ = static_cast<std::size_t>(i);
+            Remember(lines);   // (row 355 (d): the row moved to, by identity)
             return;
         }
     }
@@ -479,37 +708,58 @@ void Tab::Change(const Line& l, int step) {
     switch (l.act) {
     case Act::kMod:
     case Act::kOn: {
-        const std::string name = l.act == Act::kMod ? l.name : mod_;
-        if (l.row.kind == RowKind::kToggle && ((step > 0) != l.row.on)) {
-            ok = loader.SetOn(name, step > 0, &problem);
+        // native-tabs P4 (D4, N10): an On/Off box flips on Left and on Right alike (both ways always work)
+        if (l.row.kind != RowKind::kToggle) break;
+        if (!l.key.empty()) {   // (the randomizer's row: its own switch setting)
+            FlipSetting(l.mod, l.key, l.row.on);
+            return;
         }
+        const std::string name = l.act == Act::kMod ? l.name : mod_;
+        ok = loader.SetOn(name, !l.row.on, &problem);
         break;
     }
+    case Act::kAbout:
+        if (l.pages > 1) about_page_ = (about_page_ + l.pages + static_cast<std::size_t>(step > 0 ? 1 : l.pages - 1)) % l.pages;
+        break;
     case Act::kSetting: {
-        for (const CoopMods::SettingRow& s : loader.Settings(mod_)) {
+        const std::string mod = l.mod.empty() ? mod_ : l.mod;   // (Enemy forms' row on the list: its own mod)
+        for (const CoopMods::SettingRow& s : loader.Settings(mod)) {
             if (s.setting.key != l.name) continue;
             if (s.locked) {
                 ok = false;
-                problem = "In this co-op game the host sets this.";
+                problem = kHostSetsThis;
                 break;
             }
-            std::string value = s.value;
+            // Row 359: a "restart" choice or number is browsed (pending_*), set by A (Decide) only.
+            const bool browse = s.setting.restart && (s.setting.type == CoopMods::SettingType::Choice ||
+                                                      s.setting.type == CoopMods::SettingType::Number);
+            const std::string* pending = PendingFor(s);
+            const std::string from = pending != nullptr ? *pending : s.value;
+            std::string value = from;
             if (s.setting.type == CoopMods::SettingType::Toggle) {
-                value = step > 0 ? "1" : "0";
+                value = l.row.on ? "0" : "1";   // (native-tabs P4, D4: Left and Right both flip it)
             } else if (s.setting.type == CoopMods::SettingType::Choice) {
                 const auto& c = s.setting.choices;
-                auto at = std::find_if(c.begin(), c.end(), [&](const auto& p) { return p.first == s.value; });
+                auto at = std::find_if(c.begin(), c.end(), [&](const auto& p) { return p.first == from; });
                 const std::ptrdiff_t i = at == c.end() ? 0 : (at - c.begin()) + step;
                 if (i < 0 || i >= static_cast<std::ptrdiff_t>(c.size())) break;
                 value = c[static_cast<std::size_t>(i)].first;
             } else if (s.setting.type == CoopMods::SettingType::Number) {
-                const double v = std::clamp(std::atof(s.value.c_str()) + step * s.setting.step, s.setting.min,
+                const double v = std::clamp(std::atof(from.c_str()) + step * s.setting.step, s.setting.min,
                                             s.setting.max);
                 value = NumberText(v);
             } else {
                 break;
             }
-            if (value != s.value) ok = loader.Set(mod_, l.name, value, &problem);
+            if (browse) {
+                if (value == s.value) {
+                    DropPending();   // back on the value set: nothing to confirm
+                } else {
+                    pending_mod_ = mod, pending_key_ = l.name, pending_value_ = value, pending_base_ = s.value;
+                }
+            } else if (value != s.value) {
+                ok = loader.Set(mod, l.name, value, &problem);
+            }
         }
         break;
     }
@@ -525,23 +775,48 @@ void Tab::Decide(const Line& l) {
     case Act::kMod:
         list_selected_ = selected_;
         mod_ = l.name;
+        about_page_ = 0;
         selected_ = 0;
+        picked_known_ = false;   // (row 355 (d): the page's first row that can be picked)
         Clamp();
         return;
     case Act::kOn:
         Change(l, l.row.on ? -1 : 1);
         return;
-    case Act::kUp:
-    case Act::kDown:
-        if (!src_.loader->Move(mod_, l.act == Act::kUp ? -1 : 1, &problem)) Say(problem);
+    case Act::kAbout:
+        Change(l, 1);
+        return;
+    case Act::kReset:   // (native-tabs P4: asks first, on its question page; No, stay under the cursor)
+        DropPending();
+        asking_ = true;
+        selected_ = 1;
+        picked_known_ = false;
+        Clamp();
+        return;
+    case Act::kNo:
+        Answer(false);
+        return;
+    case Act::kYes:
+        Answer(true);
         return;
     case Act::kSetting:
         if (l.row.fixed) {
-            Say("In this co-op game the host sets this.");
+            Say(kHostSetsThis);
             return;
         }
         if (l.row.kind == RowKind::kToggle) {
             Change(l, l.row.on ? -1 : 1);
+        } else if (!pending_key_.empty() && pending_mod_ == mod_ && pending_key_ == l.name) {
+            // Row 359: the browsed value is set now (the one Set: the randomizer builds and shares only this one).
+            for (const CoopMods::SettingRow& s : src_.loader->Settings(mod_)) {
+                if (const std::string* pending = PendingFor(s)) {
+                    const std::string value = *pending;
+                    DropPending();
+                    if (!src_.loader->Set(mod_, l.name, value, &problem)) Say(problem);
+                    return;
+                }
+            }
+            DropPending();   // (its stored value changed meanwhile: nothing set)
         } else if (l.row.kind == RowKind::kAction) {  // text: type it
             for (const CoopMods::SettingRow& s : src_.loader->Settings(mod_)) {
                 if (s.setting.key == l.name) typed_ = s.value;
@@ -556,9 +831,42 @@ void Tab::Decide(const Line& l) {
     }
 }
 
+void Tab::Answer(bool yes) {
+    asking_ = false;
+    // (back on the Reset game row, wherever the list has it now)
+    const std::vector<Line> list = Lines();
+    for (std::size_t i = 0; i < list.size(); ++i) {
+        if (list[i].act == Act::kReset) selected_ = i;
+    }
+    picked_known_ = false;
+    Remember(list);
+    if (yes) {
+        Say("Resetting the game...");
+        if (restart_) restart_();
+    }
+}
+
+bool Tab::FlipSetting(const std::string& mod, const std::string& key, bool on) {
+    for (const CoopMods::SettingRow& s : src_.loader->Settings(mod)) {
+        if (s.setting.key != key) continue;
+        if (s.locked) {
+            Say(kHostSetsThis);
+            return false;
+        }
+        std::string problem;
+        if (!src_.loader->Set(mod, key, on ? "0" : "1", &problem)) {
+            Say(problem);
+            return false;
+        }
+        return true;
+    }
+    return false;
+}
+
 bool Tab::Press(Input input) {
     if (src_.loader == nullptr) return false;
     const std::vector<Line> lines = Lines();
+    Sync(lines);   // (row 355 (d): the press is for the row the player sees picked)
     if (typing_) {
         if (input == Input::kErase) {
             EraseUtf8(typed_);
@@ -572,6 +880,10 @@ bool Tab::Press(Input input) {
         return true;
     }
     note_.clear();
+    if (asking_ && input == Input::kBack) {   // (the question page: B is No, stay)
+        Answer(false);
+        return true;
+    }
     switch (input) {
     case Input::kUp: Move(-1); break;
     case Input::kDown: Move(1); break;
@@ -590,8 +902,20 @@ bool Tab::Press(Input input) {
         break;
     case Input::kBack:
         if (mod_.empty()) return false;
-        mod_.clear();
-        selected_ = list_selected_;
+        DropPending();
+        {
+            const std::string was = mod_;
+            mod_.clear();
+            about_page_ = 0;
+            selected_ = list_selected_;
+            picked_known_ = false;
+            // (row 355 (d): back on the row of the mod whose page it was, wherever the list has it now)
+            const std::vector<Line> list = Lines();
+            for (std::size_t i = 0; i < list.size(); ++i) {
+                if (list[i].act == Act::kMod && list[i].name == was) selected_ = i;
+            }
+            Remember(list);
+        }
         break;
     case Input::kErase: break;
     }
@@ -602,7 +926,10 @@ bool Tab::Press(Input input) {
 void Tab::Select(std::size_t row) {
     if (typing_) return;
     const std::vector<Line> lines = Lines();
-    if (row < lines.size() && Selectable(lines[row])) selected_ = row;
+    if (row < lines.size() && Selectable(lines[row])) {
+        if (row != selected_) DropPending();
+        selected_ = row, Remember(lines);
+    }
 }
 
 void Tab::Click(std::size_t row, int side) {
@@ -635,7 +962,7 @@ std::size_t Tab::MaxLength(const std::string& key) const {
 
 void Tab::AskPaste(const Line& l) {
     if (l.row.fixed) {
-        Say("In this co-op game the host sets this.");
+        Say(kHostSetsThis);
         return;
     }
     paste_wanted_ = true;
@@ -649,6 +976,7 @@ bool Tab::TakePasteRequest() {
 void Tab::Paste(const std::optional<std::string>& clip, bool into_typing) {
     if (src_.loader == nullptr) return;
     const std::vector<Line> lines = Lines();
+    Sync(lines);   // (row 355 (d))
     if (selected_ >= lines.size() || !IsText(lines[selected_])) return;
     const Line& l = lines[selected_];
     if (into_typing ? !typing_ : (typing_ || paste_for_ != mod_ + "\n" + l.name)) {
@@ -684,29 +1012,62 @@ void Tab::Paste(const std::optional<std::string>& clip, bool into_typing) {
     }
 }
 
+bool Tab::SetTyped(const std::vector<std::uint32_t>& text) {
+    if (!typing_) return false;
+    typed_.clear();
+    for (const std::uint32_t cp : text) Char(cp);
+    return true;
+}
+
 bool Tab::Char(std::uint32_t cp) {
     if (!typing_) return false;
     if (cp < 0x20 || cp == 0x7F || cp > 0x10FFFF || (cp >= 0xD800 && cp < 0xE000)) return true;
     const std::vector<Line> lines = Lines();
+    Sync(lines);   // (row 355 (d))
     const std::size_t max = selected_ < lines.size() ? MaxLength(lines[selected_].name) : CoopMods::kMaxSettingValue;
     std::string one;
     AppendUtf8(one, cp);
-    if (typed_.size() + one.size() <= max) typed_ += one;   // (the setting's own max_length, not only the 512 cap)
+    if (typed_.size() + one.size() <= max) typed_ += one;   // (the setting's own max_length, not only kMaxSettingValue)
     return true;
+}
+
+std::string Tab::PageTitle() const {
+    if (src_.loader == nullptr || mod_.empty() || asking_) return {};
+    for (const CoopMods::Row& m : src_.loader->Rows()) {
+        if (m.name != mod_) continue;
+        // (the kit's own mods' names have table lines; every other mod's is its author's own, shown as it is)
+        const bool kit = m.id == CoopRando::kId || m.id == CoopFormsSwitch::kId;
+        return kit ? CoopI18n::Tr(m.title) : m.title;
+    }
+    return {};
+}
+
+std::string Tab::ListNotice() const {
+    if (src_.loader == nullptr || !mod_.empty() || asking_) return {};
+    // (one line: the restart first, as Reset game is the answer; the reasons stay in the log and on the mod's page)
+    if (src_.loader->RestartNeeded().needed) return CoopI18n::Tr("Reset the game to use the changes.");
+    if (src_.coop) {
+        for (const std::string& line : src_.coop()) {
+            if (!line.empty()) return CoopI18n::Tr(line);
+        }
+    }
+    return {};
 }
 
 CoopPauseMenu::View Tab::view() const {
     CoopPauseMenu::View v;
     const std::vector<Line> lines = Lines();
     for (const Line& l : lines) v.rows.push_back(l.row);
-    if (selected_ < lines.size() && Selectable(lines[selected_])) {
-        v.selected = static_cast<int>(selected_);
-        const Line& l = lines[selected_];
+    // (row 355 (d): the row picked where it is now, not the place it had: a note above it may have come or gone)
+    const std::size_t selected = Resolve(lines);
+    if (selected < lines.size() && Selectable(lines[selected])) {
+        v.selected = static_cast<int>(selected);
+        const Line& l = lines[selected];
         // (a mod's title, caption and help are its author's own text: not looked up in the table)
         v.help_title = l.row.own_name ? l.row.name : CoopI18n::Tr(l.row.name);
         v.help = l.own_help ? l.help : CoopI18n::Tr(l.help);
         if (typing_) {
-            v.rows[selected_].value = TailShown(typed_) + "_";   // (the end: where the next character goes)
+            v.rows[selected].value = TailShown(typed_) + "_";   // (the end: where the next character goes)
             v.typing = true;
             v.help = CoopI18n::Tr("Type or Ctrl+V, then Enter. Esc: as it was.");   // (a line of the table: keep it whole)
             // (the module's split shape reads "12 characters (34 of 64 bytes)" whole)
@@ -715,15 +1076,27 @@ CoopPauseMenu::View Tab::view() const {
                                   " bytes)");
         }
     }
+    if (!typing_) {
+        // (fix-rc-mods-tab-0141: the list's notice heads the help box; the box shows one page, so the row's own help
+        // follows as far as it fits)
+        if (const std::string notice = ListNotice(); !notice.empty()) {
+            const std::vector<std::string> pages = HelpPages(v.help.empty() ? notice : notice + "\n" + v.help);
+            v.help = pages.empty() ? notice : pages.front();
+        }
+    }
     if (!note_.empty()) {
         v.gold = note_;
     } else if (src_.loader != nullptr && src_.loader->RestartNeeded().needed) {
-        v.gold = CoopI18n::Tr("Restart the game to use the changes.");
+        v.gold = CoopI18n::Tr("Reset the game to use the changes.");
     }
-    const bool on_text = !typing_ && selected_ < lines.size() && IsText(lines[selected_]) && !lines[selected_].row.fixed;
-    v.change = typing_ ? "" : CoopI18n::Tr(on_text ? "Paste" : "Switch");
-    v.confirm = typing_ ? CoopI18n::Tr("Done") : CoopI18n::Tr(mod_.empty() ? "Open" : "Choose");
-    v.back = CoopI18n::Tr(mod_.empty() && !typing_ ? "Close" : "Back");
+    const bool on_text = !typing_ && selected < lines.size() && IsText(lines[selected]) && !lines[selected].row.fixed;
+    // (the question page: Left / Right do nothing there, so no Switch prompt)
+    v.change = typing_ || asking_ ? "" : CoopI18n::Tr(on_text ? "Paste" : "Switch");
+    v.title = PageTitle();
+    const bool on_reset = !typing_ && selected < lines.size() && lines[selected].act == Act::kReset;
+    v.confirm = typing_ ? CoopI18n::Tr("Done")
+                        : CoopI18n::Tr(on_reset ? "Reset" : mod_.empty() && !asking_ ? "Open" : "Choose");
+    v.back = CoopI18n::Tr(mod_.empty() && !typing_ && !asking_ ? "Close" : "Back");
     return v;
 }
 

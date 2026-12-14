@@ -4,6 +4,14 @@
 // sends, compares and hands the host's values to the loader.
 #include "coop_mod_share.h"
 
+#include "coop_gold_mode.h"
+#include "coop_hv_mode.h"
+#include "coop_race_mode.h"
+#include "coop_pause_world_mode.h"
+#include "coop_pickup_share.h"
+#include "coop_switch_stand_mode.h"
+
+#include <array>
 #include <map>
 #include <mutex>
 #include <utility>
@@ -11,6 +19,8 @@
 
 #include "coop/host/session.hpp"
 #include "coop/net/client.hpp"
+#include "coop/protocol/mod_world.hpp"
+#include "coop/protocol/race.hpp"
 
 namespace CoopModShare {
 
@@ -25,18 +35,20 @@ std::string Short(const proto::ModEntry& e) {
 struct Glue {
     std::mutex mutex;
     Provider provider;
+    bool provider_expected = false;  // ExpectProvider until SetProvider
     bool connected = false;
     bool hosting = false;
     std::uint8_t host_number = 0;
     std::map<std::uint8_t, proto::ModList> lists;  // the others', by number
     std::map<std::uint8_t, std::string> names;
-    bool list_sent = false;  // on this connection
+    std::optional<proto::ModList> list_sent;  // on this connection
     std::optional<std::vector<proto::ModSetting>> shared_sent;
     bool host_values_due = false;  // the present thread hands host_values on
     std::optional<std::vector<proto::ModSetting>> host_values;
     std::vector<std::string> differences;     // as last told
     std::map<std::uint8_t, std::size_t> guests_told;  // host: differences last told per guest
     std::map<std::uint8_t, int> seedless;  // a player's seed against the host's, as last told: 0 same, 1 none, 2 other files (#59)
+    std::optional<proto::JoinWorld> refusal;  // seed gate: the last REFUSED wrong_world's world, until taken
     std::vector<std::string> lines;
     void Line(std::string text) {
         if (lines.size() < 32) {
@@ -49,7 +61,7 @@ struct Glue {
         host_number = 0;
         lists.clear();
         names.clear();
-        list_sent = false;
+        list_sent.reset();
         shared_sent.reset();
         host_values.reset();
         host_values_due = true;
@@ -65,6 +77,34 @@ Glue& TheGlue() {
 }
 
 }  // namespace
+
+void FitSettings(std::vector<proto::ModSetting>& settings) {
+    // Whole entries only, never a cut value (a cut settings string is another world). The randomizer's entries are
+    // counted first, for both limits (bytes and kMaxModSettingEntries), so other mods' entries can never push the host's
+    // OOTRR settings string or seed out (the guest would build its own settings: another world); they always fit
+    // (30000 + a seed and a few words < 48 KiB, a handful of entries). Co-op's own values lead the rest (the caller
+    // puts them first), so they come next.
+    std::vector<bool> keep(settings.size(), false);
+    std::size_t bytes = 0;
+    std::size_t count = 0;
+    for (const bool rando : {true, false}) {
+        for (std::size_t i = 0; i < settings.size() && count < proto::kMaxModSettingEntries; ++i) {
+            const proto::ModSetting& s = settings[i];
+            if ((s.mod_id == proto::kRandoModId) != rando || s.value.size() > proto::kMaxModSettingValueChars ||
+                bytes + s.value.size() > proto::kMaxModSettingValuesBytes) {
+                continue;
+            }
+            bytes += s.value.size();
+            ++count;
+            keep[i] = true;
+        }
+    }
+    std::vector<proto::ModSetting> kept;
+    for (std::size_t i = 0; i < settings.size(); ++i) {
+        if (keep[i]) kept.push_back(std::move(settings[i]));
+    }
+    settings = std::move(kept);
+}
 
 std::vector<std::string> Compare(const proto::ModList& host, const proto::ModList& mine, std::size_t max) {
     std::vector<std::string> out;
@@ -82,6 +122,7 @@ std::vector<std::string> Compare(const proto::ModList& host, const proto::ModLis
         }
         return nullptr;
     };
+    int kit_other = 0;  // > 0: the host's kit is older (its hashes made an older way), < 0: ours is
     for (const auto& h : host.mods) {
         const proto::ModEntry* m = find(mine, h.id);
         if (m == nullptr) {
@@ -90,8 +131,17 @@ std::vector<std::string> Compare(const proto::ModList& host, const proto::ModLis
             add(h.id + ": you have " + (m->version.empty() ? "no version" : m->version) + ", the host " +
                 (h.version.empty() ? "no version" : h.version));
         } else if (m->hash != h.hash && m->hash != proto::ModHash{} && h.hash != proto::ModHash{}) {
-            add(Short(h) + ": your files differ from the host's");
+            if (HashWay(m->hash) == HashWay(h.hash)) {
+                add(Short(h) + ": your files differ from the host's");
+            } else if (kit_other == 0) {
+                kit_other = HashWay(m->hash) > HashWay(h.hash) ? 1 : -1;
+            }
         }
+    }
+    if (kit_other > 0) {
+        add("the host's kit is older than yours: its mod files can't be checked against yours (the host updates)");
+    } else if (kit_other < 0) {
+        add("your kit is older than the host's: your mod files can't be checked against its (update to its kit)");
     }
     for (const auto& m : mine.mods) {
         if (find(host, m.id) == nullptr) {
@@ -104,44 +154,19 @@ std::vector<std::string> Compare(const proto::ModList& host, const proto::ModLis
     return out;
 }
 
-bool IsSeedId(std::string_view id) {
-    constexpr std::string_view prefix = "randomizer-";
-    if (id.size() <= prefix.size() || id.substr(0, prefix.size()) != prefix) return false;
-    for (const char c : id.substr(prefix.size())) {
-        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-')) return false;
-    }
-    return true;
-}
-
-namespace {
-std::string SeedWordOf(const std::string& id) {
-    std::string word = id.substr(std::string_view("randomizer-").size());
-    for (char& c : word) {
-        if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
-    }
-    return word;
-}
-}  // namespace
-
+// The seed checks are coop/protocol/mod_world.hpp's (row 281: the server holds a player out of the world by the same
+// rule).
+void MarkHashWay(proto::ModHash& hash) { proto::mark_hash_way(hash); }
+std::uint8_t HashWay(const proto::ModHash& hash) { return proto::hash_way(hash); }
+bool IsSeedId(std::string_view id) { return proto::is_seed_id(id); }
 std::string SeedMissing(const proto::ModList& host, const proto::ModList& theirs) {
-    for (const auto& h : host.mods) {
-        if (!IsSeedId(h.id)) continue;
-        bool has = false;
-        for (const auto& t : theirs.mods) has = has || t.id == h.id;
-        if (has) continue;
-        return SeedWordOf(h.id);
-    }
-    return {};
+    return proto::seed_missing(host, theirs);
 }
-
 std::string SeedFilesOther(const proto::ModList& host, const proto::ModList& theirs) {
-    for (const auto& h : host.mods) {
-        if (!IsSeedId(h.id) || h.hash == proto::ModHash{}) continue;
-        for (const auto& t : theirs.mods) {
-            if (t.id == h.id && t.hash != proto::ModHash{} && t.hash != h.hash) return SeedWordOf(h.id);
-        }
-    }
-    return {};
+    return proto::seed_files_other(host, theirs);
+}
+int SeedKitOther(const proto::ModList& host, const proto::ModList& theirs, std::string* seed) {
+    return proto::seed_kit_other(host, theirs, seed);
 }
 
 namespace {
@@ -152,8 +177,18 @@ std::string Who(std::uint8_t number, std::string_view name) {
 
 std::string SeedlessLine(std::uint8_t number, std::string_view name, std::string_view seed) {
     return "Mods: " + Who(number, name) + " runs WITHOUT the randomizer seed " + std::string(seed) +
-           ": that game is the base game, another world (other items in chests); its chat says why";
+           ": the base game (other items in chests), another world than the host's";
 }
+
+std::string SeedExtraLine(std::uint8_t number, std::string_view name, std::string_view seed) {
+    return "Mods: " + Who(number, name) + " plays the randomizer seed " + std::string(seed) +
+           ", not the host's: another world";
+}
+
+std::string RandoSettingsName(const std::optional<std::vector<proto::ModSetting>>& host_values) {
+    return host_values ? proto::rando_settings_name(*host_values) : std::string();   // (one home: mod_world)
+}
+
 
 std::string SeedlessMineLine(std::string_view seed) {
     return "Mods: you run WITHOUT the host's randomizer seed " + std::string(seed) +
@@ -173,14 +208,59 @@ std::string SeedOtherMineLine(std::string_view seed) {
            "update to the host's kit";
 }
 
+std::string SeedKitLine(std::uint8_t number, std::string_view name, std::string_view seed, bool newer) {
+    return "Mods: " + Who(number, name) + " is on " + (newer ? "a newer" : "an older") +
+           " kit than the host's, so its randomizer seed " + std::string(seed) +
+           " can't be checked (it may be another world); " +
+           (newer ? "the host updates to it" : "it updates to the host's kit");
+}
+
+std::string SeedKitMineLine(std::string_view seed, bool newer) {
+    return newer ? "Mods: the host's kit is older than yours, so its randomizer seed " + std::string(seed) +
+                       " can't be checked against yours (it may be another world): the host updates to your kit"
+                 : "Mods: your kit is older than the host's, so your randomizer seed " + std::string(seed) +
+                       " can't be checked against its (it may be another world): update to the host's kit";
+}
+
 std::string SeedBackLine(std::uint8_t number, std::string_view name) {
     return "Mods: " + Who(number, name) + " runs the host's randomizer seed now";
+}
+
+std::optional<std::vector<proto::ModEntry>> HelloSeeds() {
+    Provider p;
+    bool expected = false;
+    {
+        Glue& g = TheGlue();
+        std::lock_guard lock(g.mutex);
+        p = g.provider;
+        expected = g.provider_expected;
+    }
+    if (!p.mine) {
+        if (expected) return std::nullopt;  // (the mod loader starts after co-op: its seeds are not known yet)
+        return std::vector<proto::ModEntry>{};  // (no mod loader: the base game)
+    }
+    if (p.hashed && !p.hashed()) return std::nullopt;   // (asked first: true, then `mine` is final)
+    const std::optional<proto::ModList> mine = p.mine();
+    return mine ? proto::seed_entries(*mine) : std::vector<proto::ModEntry>{};
+}
+
+std::optional<proto::JoinWorld> TakeRefusal() {
+    Glue& g = TheGlue();
+    std::lock_guard lock(g.mutex);
+    return std::exchange(g.refusal, std::nullopt);
 }
 
 void SetProvider(Provider provider) {
     Glue& g = TheGlue();
     std::lock_guard lock(g.mutex);
     g.provider = std::move(provider);
+    g.provider_expected = false;
+}
+
+void ExpectProvider() {
+    Glue& g = TheGlue();
+    std::lock_guard lock(g.mutex);
+    if (!g.provider.mine) g.provider_expected = true;
 }
 
 void OnEvent(const coop::net::Event& event, coop::net::Client& client) {
@@ -191,9 +271,23 @@ void OnEvent(const coop::net::Event& event, coop::net::Client& client) {
     case EventKind::welcomed:
     case EventKind::reconnected:
     case EventKind::disconnected:
+        if (event.kind == EventKind::disconnected) {
+            CoopPauseWorldMode::OnLeft();  // (a game alone pauses as in solo)
+            CoopHvMode::OnLeft();
+        }
         g.Reset();  // each connection starts with nothing; the server gives the rest
         g.connected = event.kind != EventKind::disconnected;
         g.hosting = g.connected && client.is_host();
+        if (event.kind == EventKind::welcomed) {
+            // A new session: Shared until its host says (a rejoin keeps it). The first player in is the host
+            // from here and gets no host change: its own choice is in force now.
+            CoopGoldMode::OnWelcomed(g.hosting);  // (coop_hook.cpp logs the mode)
+            CoopRaceMode::OnWelcomed(g.hosting);
+            CoopSwitchStandMode::OnWelcomed(g.hosting);
+            CoopPickupShare::OnWelcomed(g.hosting);
+            CoopPauseWorldMode::OnWelcomed(g.hosting);
+            CoopHvMode::OnWelcomed(g.hosting);
+        }
         g.host_number = client.host_number();
         for (const auto& p : client.players()) {
             g.names[p.number] = p.nickname;
@@ -206,13 +300,23 @@ void OnEvent(const coop::net::Event& event, coop::net::Client& client) {
         if (g.hosting) {
             g.host_values.reset();
             g.host_values_due = true;
+            CoopGoldMode::OnHosting();  // our choice, unless a host before us told the session's mode
+            CoopRaceMode::OnHosting();
+            CoopSwitchStandMode::OnHosting();
+            CoopPickupShare::OnHosting();
+            CoopPauseWorldMode::OnHosting();
+            CoopHvMode::OnHosting();
         }
         g.differences.clear();
         g.guests_told.clear();
         g.seedless.clear();
         return;
     case EventKind::player_joined:
+    case EventKind::player_renamed:
         g.names[event.player] = event.nickname;
+        return;
+    case EventKind::refused:
+        if (event.world) g.refusal = event.world;  // seed gate: the menu offers to play the host's seed
         return;
     case EventKind::player_left:
         g.lists.erase(event.player);
@@ -231,6 +335,12 @@ void OnEvent(const coop::net::Event& event, coop::net::Client& client) {
         if (!g.hosting) {
             g.host_values = settings->settings;
             g.host_values_due = true;
+            CoopGoldMode::OnHostSettings(settings->settings);
+            CoopRaceMode::OnHostSettings(settings->settings);
+            CoopSwitchStandMode::OnHostSettings(settings->settings);
+            CoopPickupShare::OnHostSettings(settings->settings);
+            CoopPauseWorldMode::OnHostSettings(settings->settings);
+            CoopHvMode::OnHostSettings(settings->settings);
         }
     }
 }
@@ -239,6 +349,7 @@ void Frame(coop::host::Session* session) {
     Glue& g = TheGlue();
     std::optional<proto::Message> send_list;
     std::optional<proto::Message> send_settings;
+    std::string race_in_settings;   // the race id send_settings carries (CoopGoldMode::MarkRaceSent once sent)
     std::optional<std::optional<std::vector<proto::ModSetting>>> hand_on;
     std::function<void(std::optional<std::vector<proto::ModSetting>>)> host_values;
     {
@@ -249,22 +360,49 @@ void Frame(coop::host::Session* session) {
             host_values = g.provider.host_values;
         }
         if (session != nullptr && g.connected) {
+            const bool hashed = !g.provider.hashed || g.provider.hashed();  // (asked first: true, then `mine` is final)
             const std::optional<proto::ModList> mine = g.provider.mine ? g.provider.mine() : std::nullopt;
-            if (mine && !g.list_sent) {
-                g.list_sent = true;
+            if (mine && g.list_sent != mine) {
+                g.list_sent = mine;
                 send_list = *mine;
             }
-            if (g.hosting && g.provider.shared) {
-                std::vector<proto::ModSetting> shared = g.provider.shared();
-                if (shared.size() > proto::kMaxModSettingEntries) {
-                    shared.resize(proto::kMaxModSettingEntries);
+            if (g.hosting) {
+                // Co-op's own host settings first (CoopGoldMode: the mode in force and, Not shared, the race id;
+                // never cut off below), then the mods'. A mod that calls itself "coop" cannot give the same keys.
+                std::vector<proto::ModSetting> shared{CoopGoldMode::AsSetting(CoopGoldMode::InForce()),
+                                                      CoopRaceMode::AsSetting(), CoopSwitchStandMode::AsSetting(),
+                                                      CoopPauseWorldMode::AsSetting(), CoopPickupShare::AsSetting()};
+                for (proto::ModSetting& s : CoopHvMode::AsSettings()) shared.push_back(std::move(s));
+                if (auto race = CoopGoldMode::RaceSetting()) {
+                    race_in_settings = race->value;
+                    shared.push_back(std::move(*race));
                 }
+                // design-join-host-items-0143: the game id in every mode (the save waits for it: GameIdSendDue).
+                if (auto game = CoopGoldMode::GameSetting()) {
+                    race_in_settings = game->value;
+                    shared.push_back(std::move(*game));
+                }
+                if (g.provider.shared) {
+                    for (proto::ModSetting& s : g.provider.shared()) {
+                        if (s.mod_id != CoopGoldMode::kModId ||
+                            (s.key != CoopGoldMode::kKey && s.key != CoopGoldMode::kRaceKey &&
+                             s.key != CoopGoldMode::kGameKey &&
+                             s.key != proto::kRaceKey && s.key != CoopSwitchStandMode::kKey &&
+                             s.key != CoopPauseWorldMode::kKey && s.key != CoopPickupShare::kKey &&
+                             !CoopHvMode::OwnKey(s))) {
+                            shared.push_back(std::move(s));
+                        }
+                    }
+                }
+                FitSettings(shared);   // (at most kMaxModSettingEntries, the randomizer's kept first)
                 if (g.shared_sent != shared) {
                     g.shared_sent = shared;
                     send_settings = proto::ModSettings{proto::kPlayerSelf, std::move(shared)};
+                } else if (!race_in_settings.empty()) {
+                    CoopGoldMode::MarkRaceSent(race_in_settings);   // (sent before)
                 }
             }
-            if (mine && !g.hosting) {
+            if (mine && hashed && !g.hosting) {
                 const auto host = g.lists.find(g.host_number);
                 if (host != g.lists.end()) {
                     std::vector<std::string> diff = Compare(host->second, *mine);
@@ -273,6 +411,8 @@ void Frame(coop::host::Session* session) {
                             g.Line(SeedlessMineLine(seed));  // (the other differences are in the Mods tab)
                         } else if (const std::string other = SeedFilesOther(host->second, *mine); !other.empty()) {
                             g.Line(SeedOtherMineLine(other));
+                        } else if (std::string kit_seed; const int kit = SeedKitOther(host->second, *mine, &kit_seed)) {
+                            g.Line(SeedKitMineLine(kit_seed, kit > 0));
                         } else if (!diff.empty()) {
                             g.Line("Mods: yours differ from the host's (" + diff.front() +
                                    (diff.size() > 1 ? ", ..." : "") + "): see the Mods tab");
@@ -295,12 +435,20 @@ void Frame(coop::host::Session* session) {
             if (host_list != nullptr) {
                 for (const auto& [number, list] : g.lists) {
                     if (!g.hosting && number == g.host_number) continue;
-                    // 0: the host's seed, 1: none (SeedMissing), 2: other files (SeedFilesOther: another kit)
+                    // 0: the host's seed, 1: none (SeedMissing), 2: other files (SeedFilesOther: another kit),
+                    // 3 / 4: hashed another way (SeedKitOther: the player's kit is older / newer than the host's)
                     std::string seed = SeedMissing(*host_list, list);
                     int state = seed.empty() ? 0 : 1;
                     if (state == 0) {
                         seed = SeedFilesOther(*host_list, list);
                         if (!seed.empty()) state = 2;
+                    }
+                    if (state == 0) {
+                        if (const int kit = SeedKitOther(*host_list, list, &seed)) state = kit > 0 ? 4 : 3;
+                    }
+                    if (state == 0) {
+                        seed = proto::seed_extra(*host_list, list);
+                        if (!seed.empty()) state = 5;  // a seed the host does not play
                     }
                     const auto told = g.seedless.try_emplace(number, 0).first;
                     if (told->second == state) continue;
@@ -309,10 +457,12 @@ void Frame(coop::host::Session* session) {
                     const std::string who = name != g.names.end() ? name->second : std::string();
                     g.Line(state == 1   ? SeedlessLine(number, who, seed)
                            : state == 2 ? SeedOtherLine(number, who, seed)
+                           : state == 5 ? SeedExtraLine(number, who, seed)
+                           : state >= 3 ? SeedKitLine(number, who, seed, state == 4)
                                         : SeedBackLine(number, who));
                 }
             }
-            if (mine && g.hosting) {
+            if (mine && hashed && g.hosting) {
                 for (const auto& [number, list] : g.lists) {
                     const std::size_t n = Compare(*mine, list, 1000).size();
                     const auto told = g.guests_told.find(number);
@@ -339,10 +489,13 @@ void Frame(coop::host::Session* session) {
         const bool sent = session->with_client([&](coop::net::Client& client) {
             return client.state() == coop::net::State::connected && client.send(**m);
         });
+        if (sent && m == &send_settings && !race_in_settings.empty()) {
+            CoopGoldMode::MarkRaceSent(race_in_settings);
+        }
         if (!sent) {
             std::lock_guard lock(g.mutex);
             if (m == &send_list) {
-                g.list_sent = false;  // the next frame tries again
+                g.list_sent.reset();  // the next frame tries again
             } else {
                 g.shared_sent.reset();
             }

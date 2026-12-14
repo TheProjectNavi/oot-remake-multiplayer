@@ -19,7 +19,8 @@
 //    does: by default the loading zone's own event Dm_SY_BancChangeGo with
 //    NextBanc, NextStartPos and the entrance's arrival event (ArrivalEvent),
 //    started by our Link (map_event; teleport-direct-0116). It is asked again
-//    every 3 s while no event runs, at most kMaxEventAsks times, until the
+//    3 s after the last event ended (never while the game reserved our scene,
+//    row 329), at most kMaxEventAsks times, until the
 //    game takes it (it starts loading, or empties the request), then waits
 //    for the scene to settle, asks the player again for where it stands now,
 //    and moves there (in a dungeon into any room: moving Link loads his room,
@@ -40,10 +41,16 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <variant>
 #include <vector>
 
 #include "coop/protocol/messages.hpp"
 #include "coop_rooms.h"
+
+namespace CoopBoss {
+struct Room;
+}
 
 namespace CoopTeleport {
 
@@ -77,12 +84,19 @@ MoveCheck CheckMove(const CoopRooms::Table& rooms, std::string_view scene, const
 // written from the game's scene files by tools/puppet_pack/start_points.py).
 // Nothing for a scene we have no start point of.
 std::optional<std::string> NearestStart(std::string_view scene, const Vec& to);
+// design-unstuck-row-0143: the same, but never a start point Inside `not_inside` (null: any).
+std::optional<std::string> NearestStart(std::string_view scene, const Vec& to, const CoopBoss::Room* not_inside);
+// A start point's place (nothing: no such start point in the table).
+std::optional<Vec> StartPlace(std::string_view scene, std::string_view start);
 
 // Whether `scene` is a scene name the game has, as far as the code knows: every scene of coop_start_points.inc
 // (the entrance scenes) and the boss-rush interval room. Exact match, case and all. The test warp checks it before
 // it writes a scene into the game (a name the game does not have, such as "Market" for Market_Child, crashed a game
 // worker right after the load began, 2026-11-23). A scene the list lacks is a scene to add there, not to let through.
 bool IsKnownScene(std::string_view scene);
+// The first start point the list has for `scene` (a boss stage has just one, named like the scene): what a warp with no
+// entrance uses. Nothing for a scene the list lacks.
+std::optional<std::string> DefaultStart(std::string_view scene);
 // The known scenes that `name` is the start of (a name given without its age: "Market" gives Market_Adult and
 // Market_Child), for the "did you mean" of an error. At most `most`, in list order.
 std::vector<std::string> ScenesLike(std::string_view name, std::size_t most = 6);
@@ -92,9 +106,116 @@ std::vector<std::string> ScenesLike(std::string_view name, std::size_t most = 6)
 // Longshot's teleport table took them from the game), else the plain Dm_SY_BancChangeArrive.
 std::string ArrivalEvent(std::string_view scene, std::string_view start);
 
+// Whether the arrival at `start` in `scene` has a starter: false only for a row of coop_start_points.inc whose scene
+// has no entrance actor (FieldAndDungeonEntranceEventRequestActor) of that name: the 25 boss stages and EnemyMuseum.
+// A start the list lacks is taken to have one (nothing of the game's reservation is changed for it).
+bool ArrivalHasStarter(std::string_view scene, std::string_view start);
+
+// Issue 289. Dm_SY_BancChangeGo reserves the arrival event's starter by the start's name
+// (Sequence_ReservedEventStarterName = its argument NextStartPos), and after the load Sequence/AfterChangeBanc.module
+// looks the entrance actor of that name up (SeqQueryEventSubstituteStarterMgrTryGetActor). A boss stage has none:
+// the arrival event never began there (no event after the load in three runs' logs) and the module's
+// SeqExecuteWaitEventStart kept the loading fade up for good. The game's own entries to those stages reserve the
+// starter '' (DreamBossStage's EventReserveBancChange: EventStarterName ''), which the module answers by asking the
+// arrival event at once with no starter. So for a start with no entrance actor the reserved starter is emptied after
+// the game's event wrote it: the same reservation the game makes. Pure: the glue reads the flags and writes.
+class ArrivalStarter {
+public:
+    // Our map change event was asked for `scene` at `start`. Nothing to do (not active) when that start has a starter,
+    // unless `always` (ArrivalWatch's retry: the arrival never began with the starter the game reserved).
+    void Begin(std::string_view scene, std::string_view start, std::uint64_t now_us, bool always = false);
+    // Once a frame while active, with the game's Sequence_ReservedNextBanc, Sequence_ReservedEventStarterName and
+    // Sequence_IsLoadingBanc (nothing: not read). True: write '' into Sequence_ReservedEventStarterName now.
+    bool Tick(const std::optional<std::string>& reserved_banc, const std::optional<std::string>& reserved_starter,
+              bool loading, std::uint64_t now_us);
+    bool active() const { return active_; }
+    int writes() const { return writes_; }  // '' asked so far for this map change
+    const std::string& scene() const { return scene_; }
+    const std::string& start() const { return start_; }
+
+    // The game's event reserves within its fade; never seen in this time, the event was not taken.
+    static constexpr std::uint64_t kUnseenUs = 10'000'000;
+    // Seen: the reservation is the game's until its load ended and it cleared it; a load never takes this long.
+    static constexpr std::uint64_t kSeenUs = 120'000'000;
+
+private:
+    bool active_ = false;
+    bool seen_ = false;    // the game's reservation of our scene was read
+    bool loaded_ = false;  // a load ran since
+    int writes_ = 0;
+    std::uint64_t since_us_ = 0;
+    std::string scene_, start_;
+};
+
+// Rows 289 + 329b (respawn-289): a watchdog on every map change event of ours (a /teleport to another scene, the
+// respawn beside a partner elsewhere, the respawn's entrance when it could not be a place move, the play-test warp).
+// Our Go event always reserves its arrival event (BootEventName), so a trip that arrived always has an event begin
+// after its load; the black of rows 289/329b is a load that ended with no event ever beginning and the loading fade
+// kept closed (Sequence/AfterChangeBanc's SeqExecuteWaitEventStart). Nothing watched that before: black for good.
+// Now, kStuckUs after the load ended with no event begun and the game's reservation of our scene still standing, the
+// map change is asked again (Retry) with the arrival's starter emptied: the reservation the game's own entries make
+// where no entrance actor answers, the one that let the arrival begin in game (row 289). At most kMaxRetries; then
+// given up with a line for the player. Pure: the glue reads the flags and acts.
+class ArrivalWatch {
+public:
+    enum class Act : std::uint8_t {
+        none,
+        arrived,  // an event (the arrival) began after the load: over
+        retry,    // ask the map change event to scene()/start() again, its arrival starter emptied (the watch waits
+                  // for that ask: Begin with retry; not asked within kRetryWaitUs = gave_up, never silence)
+        gave_up,  // still no arrival after kMaxRetries asks, or a retry never asked: over
+        untaken,  // the game never reserved our scene: over (Link was never moved; nothing black)
+    };
+    static constexpr std::uint64_t kUnseenUs = ArrivalStarter::kUnseenUs;
+    // A load ended with no event begun for this long. The arrival event begins within about a second after a load
+    // (dungeon respawns, warps in the logs); AfterChangeBanc's own fallback for a starter it cannot get waits 120
+    // frames (4 s at 30 fps) and then asks the event with no starter: past both.
+    static constexpr std::uint64_t kStuckUs = 8'000'000;
+    static constexpr int kMaxRetries = 2;
+    // A load that never ends (a slow PC loads for a minute, row 366): no retry in the middle of it; over after this.
+    static constexpr std::uint64_t kLoadCapUs = 300'000'000;
+    // A retry not asked within this (no free frame, our Link's actor missing: row 329b's scene with no Link) is given
+    // up. The glue holds the retry while it cannot be asked (want_map, about 5 s of busy frames), so past that.
+    static constexpr std::uint64_t kRetryWaitUs = 15'000'000;
+
+    // Our map change event was asked for `scene` at `start`. `retry`: our own Retry asked again (the count is kept).
+    void Begin(std::string_view scene, std::string_view start, std::uint64_t now_us, bool retry = false);
+    // Each frame while active: the game's Sequence_ReservedNextBanc (nothing: not read), Sequence_IsLoadingBanc and
+    // whether an event runs (our Link's or any).
+    Act Tick(const std::optional<std::string>& reserved_banc, bool loading, bool event, std::uint64_t now_us);
+    bool active() const { return active_; }
+    bool retry_pending() const { return pending_; }  // a retry was handed out and not asked yet
+    int retries() const { return retries_; }
+    const std::string& scene() const { return scene_; }
+    const std::string& start() const { return start_; }
+
+private:
+    bool active_ = false;
+    bool seen_ = false;     // the game's reservation of our scene was read
+    bool loaded_ = false;   // a load ran since
+    bool pending_ = false;  // Act::retry handed out, waiting for its Begin(retry)
+    int retries_ = 0;
+    std::uint64_t since_us_ = 0;     // Begin, then the reservation seen, then the load's end
+    std::uint64_t load_us_ = 0;      // the load began
+    std::string scene_, start_;
+};
+
+// The respawn 'to the entrance' (Down but not out): always our own scene again, so a place move to the entrance's
+// start point nearest us (CoopBoss::MoveLink: the move loads Link's room), not a map change: no load, no arrival
+// event, nothing that can stay black (respawn-289; the map change it was before stayed black in boss stages, row
+// 289). The map change event is kept only as the fallback when the move cannot be asked.
+struct EntranceRespawn {
+    std::string scene;
+    std::string start;
+    std::optional<Vec> place;  // the start point's position: the place move
+};
+// Nothing when our scene, place or a start point of the scene is not known.
+struct Local;
+std::optional<EntranceRespawn> PlanEntranceRespawn(const Local& local);
+
 // A chat line that is a command, not chat. "/teleport" alone lists players.
 struct Command {
-    enum class Kind : std::uint8_t { list, go };
+    enum class Kind : std::uint8_t { list, go, unstuck };  // unstuck: "/unstuck" (design-unstuck-row-0143), no argument
     Kind kind = Kind::list;
     std::string name;  // go: what the player typed after the command
 };
@@ -133,7 +254,23 @@ struct Local {
     // Sequence_IsLoadingBanc (BeforeChangeBanc sets it while a scene loads).
     std::optional<std::string> reserved_banc;
     bool loading_banc = false;
+    // teleport-load-0130: the game's - or + menu is in front. Main.module's selector runs its MinusMenu / PlusMenu case
+    // then, never its Event case (docs/scenes.md "How the game changes scene"), so a map change event that runs under
+    // the menu (the host's "world runs in menus", row 299) reserves its scene but the load waits for the menu to close.
+    bool menu = false;
+    // teleport-load-0130: Sequence_ControlInEvent is ChangeBancOnEvent: the game's own event has asked the load of the
+    // reserved scene and waits for it (Event.module runs ChangeBancOnEvent.module). Emptying the reservation then
+    // strands that event: black picture, event on, no load, forever (owner's game 2026-12-03).
+    bool load_pending = false;
 };
+
+// Row 329: the game has reserved a scene load that has not begun yet
+// (Sequence_ReservedNextBanc names a scene other than this one, no load runs):
+// the gap of a frame or two between a map change event's end and its load. A
+// map change event of ours asked in that gap has the load begin inside it and
+// the arrival never comes (black picture at 60 fps, no Link), so none is asked
+// then: not a teleport's re-ask, not the respawn's entrance, not a warp.
+bool LoadReserved(const Local& local);
 
 // The age a scene is for, from its name (X_Child, X_Adult); nothing for a
 // scene of both ages (dungeons, most interiors).
@@ -197,6 +334,11 @@ public:
     // event, whose arrival event hands Link back.
     static constexpr std::uint64_t kEventAgainUs = 3'000'000;
     static constexpr int kMaxEventAsks = 3;
+    // teleport-load-0130 follow-up (gamebreak-sweep-0130): a game menu in front holds the give-up clock (Local::menu),
+    // but at most this long in one stretch: a menu reading that stuck at true would otherwise keep the trip (and
+    // Underway(), which refuses the other players' events) for ever. Past it the clock runs again: kGiveUpUs later
+    // the trip is given up as any other, and the player can /teleport again.
+    static constexpr std::uint64_t kMenuWaitUs = 300'000'000;
 
     // map_event false: no event of ours, the request waits for the player's
     // own talk or sign (LICHII_COOP_TELEPORT_EVENT=0).
@@ -212,7 +354,9 @@ public:
         bool cancel_scene = false;           // clear our scene change request and its switch (settled, given up)
         bool release = false;                // the game took it: drop only the free-play switch
         bool game_cleared = false;           // the game emptied our request itself (after its arrival): log only
+        bool menu_wait_over = false;         // the menu wait passed kMenuWaitUs: the give-up clock runs again (log only)
         bool start_event = false;            // map_event: ask the map change event to scene/start (no event runs)
+        bool no_starter = false;             // with start_event: ArrivalWatch's retry: the arrival starter emptied, kept count
         // With cancel_scene, not arrived (given up, the player left, a new
         // /teleport) and no load ran in this trip: put back the start name the
         // game had before our first ask, so it does not keep a start of a
@@ -250,12 +394,137 @@ private:
     bool map_event_ = false;      // the game's map change event carries the trip (else a talk or sign)
     std::uint64_t event_us_ = 0;  // travelling: the last map change event asked
     int event_asks_ = 0;          // travelling: map change events asked in this trip
+    bool menu_up_ = false;        // travelling: a game menu was in front at the last tick
+    std::uint64_t menu_us_ = 0;   // travelling, menu_up_: since the menu came up
+    bool menu_over_ = false;      // travelling: this stretch's menu wait already passed kMenuWaitUs (said once)
     std::uint64_t settle_us_ = 0; // settling: since the scene was in
     bool taken_ = false;          // travelling: the game took the request
     bool seen_request_ = false;   // travelling: the game's flag showed our request
     bool loaded_ = false;         // this trip: a load ran (then the old start name is stale)
     bool requested_ = false;      // our request may still be in the game (asked, not yet emptied)
     std::uint64_t taken_us_ = 0;
+};
+
+// Who asked a Beside / ToEntrance move (fix-hv-barrier): down but not out's respawn or a Heroes vs Villains spirit's hop.
+enum class Asker : std::uint8_t { dbno, hv_spirit, unstuck };
+
+// How the last asked move went, kept for the one who asked it. Down but not out runs after the teleport each frame and
+// the spirit before it, so a plain "taken once" result went to down but not out every time: the spirit's hop was never
+// told done, its height stayed off for good (lane NEXT2-110: X did nothing after a hop). Each asker takes only its own.
+class MoveResult {
+public:
+    // A move asked: what was known of the one before is dropped.
+    void Ask(Asker asker) { asker_ = asker, result_.reset(); }
+    void Done(bool moved) { result_ = moved; }
+    // The result, once known and only for the one who asked; taken once.
+    std::optional<bool> Take(Asker asker) {
+        if (asker != asker_) return std::nullopt;
+        return std::exchange(result_, std::nullopt);
+    }
+
+private:
+    Asker asker_ = Asker::dbno;
+    std::optional<bool> result_;
+};
+
+// design-unstuck-row-0143 phase 1: Multiplayer > Your game > Unstuck and "/unstuck". Our Link is put at the nearest
+// entrance of his scene (in a running boss fight: at his arrival spot of the boss room) by the place move
+// (CoopBoss::MoveLink, as the entrance respawn): no load, never past a boss door, never out of a fight or a round.
+// PlanUnstuck decides it from what the hook reads (pure, tested in tests/lichii/teleport_test.cpp).
+enum class UnstuckNo : std::uint8_t {
+    loading,      // 1: no scene or place, a load runs or is reserved
+    event,        // 2: an event has control
+    round,        // 3: a Heroes vs Villains round runs, or we are a Villain spirit
+    pvp_hit,      // 3: PvP on, our Link was hit by a player less than kUnstuckPvpUs ago
+    down,         // 4: downed (Crawl, PreDie, getting up, or the down-but-not-out view)
+    carried,      // 5: another player holds our Link
+    carrying,     // 5: our Link holds another player
+    cooldown,     // 6: kUnstuckCooldownUs after the last move carried out
+    not_ground,   // 7: the main verb is not a ground verb (MovableVerb)
+    boss_fight,   // 8c: our boss fight runs and no room of it is known here
+    no_entrance,  // 8d: no start point known for this scene
+};
+inline constexpr std::uint64_t kUnstuckCooldownUs = 30'000'000;
+inline constexpr std::uint64_t kUnstuckPvpUs = 15'000'000;  // on the server's clock (CoopPvp::LastHurt)
+
+struct UnstuckIn {
+    Local local;               // scene, place, event, fighting (our boss fight), reserved / loading scene
+    std::uint8_t self = 0;     // our player number (the arrival spot; 0: not known, the room's own arrival)
+    bool hv_round = false;     // CoopHvSideGame::RoundRunning
+    bool hv_spirit = false;    // CoopHvSpiritGame::Active
+    bool pvp_on = false;       // CoopPvp::SwitchOn
+    std::uint64_t pvp_hurt_server_us = 0;  // CoopPvp::LastHurt (0: never)
+    std::uint64_t server_now_us = 0;       // the session's server clock (0: not known)
+    std::optional<std::int32_t> main_verb;  // CoopPuppet::OurLinkMainVerb (nothing: not read)
+    bool down_view = false;    // CoopDbno::Shown
+    bool carried = false;      // CoopLiftPlayerGame::Carried
+    bool carrying = false;     // CoopLiftPlayerGame::Lifting
+    std::uint64_t now_us = 0;
+    std::uint64_t last_move_us = 0;  // the last Unstuck move carried out (0: none)
+    const CoopBoss::Room* fight_room = nullptr;  // a fight (intro or fight phase) in our scene (Director::FightRoomIn)
+    std::optional<bool> boss_made;   // our game has made that room's boss (CoopObjects::LastBossAlive of AppearBodies)
+};
+
+struct UnstuckPlan {
+    enum class Kind : std::uint8_t { fight_arrival, entrance };
+    Kind kind = Kind::entrance;
+    Vec place;
+    std::string scene;
+    std::string start;       // entrance: the start point's name; fight_arrival: ""
+    bool walk_in = false;    // 8b: a fight runs here but our game has not made its boss: walk in through the door
+};
+
+// First match wins: 1 loading, 2 event, 3 round / PvP hit, 4 down, 5 carried / carrying, 6 cooldown, 7 not on the
+// ground, 8 the target (a: the fight's arrival spot, b: the nearest start outside the room, c: refused, d: the nearest
+// start point; Spirit Temple and Ice Cavern only their front door).
+std::variant<UnstuckPlan, UnstuckNo> PlanUnstuck(const UnstuckIn& in);
+// The chat line of a refusal ("unstuck: ..."); the input gives the cooldown's seconds left.
+std::string UnstuckLine(UnstuckNo no, const UnstuckIn& in);
+// The chat line of a plan carried out.
+std::string UnstuckDoneLine(const UnstuckPlan& plan);
+
+// The press, kept until the game's menu closes (the move is asked on the first free frame), at most kWaitUs.
+class UnstuckWant {
+public:
+    static constexpr std::uint64_t kWaitUs = 10'000'000;
+    enum class Step : std::uint8_t {
+        none,          // nothing pressed
+        wait,          // pressed: a menu in front, or our form still ending
+        end_form,      // our enemy form is on: end it first (once), then wait for it to be gone
+        go,            // plan again and move now (the want is spent)
+        dropped_menu,  // kWaitUs passed under a menu
+        dropped_form,  // kWaitUs passed and the form never ended
+        dropped_scene, // the scene changed or a load ran
+    };
+    void Press(std::uint64_t now_us, const std::optional<std::string>& scene);
+    void Drop() { pending_ = false; }
+    bool Pending() const { return pending_; }
+    Step Tick(bool menu, bool formed, bool loading, const std::optional<std::string>& scene, std::uint64_t now_us);
+
+private:
+    bool pending_ = false;
+    bool form_ended_ = false;
+    std::uint64_t pressed_us_ = 0;
+    std::optional<std::string> scene_;
+};
+
+// Our Link's void-outs (the game's PreAbyss, verb 156): rising edges counted per scene over kWindowUs. Phase 1 only
+// logs the count (design N2); a scene change empties it.
+class FallLoop {
+public:
+    static constexpr std::int32_t kPreAbyss = 156;
+    static constexpr int kFalls = 3;
+    static constexpr std::uint64_t kWindowUs = 30'000'000;
+    // A rising edge of PreAbyss this frame: the falls in the window, this one included; nothing otherwise.
+    std::optional<int> Add(std::optional<std::int32_t> main_verb, const std::optional<std::string>& scene,
+                           std::uint64_t now_us);
+    bool Due() const { return static_cast<int>(times_.size()) >= kFalls; }
+    void Clear() { times_.clear(); }
+
+private:
+    bool in_fall_ = false;
+    std::string scene_;
+    std::vector<std::uint64_t> times_;
 };
 
 } // namespace CoopTeleport

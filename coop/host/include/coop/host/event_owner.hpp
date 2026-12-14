@@ -75,6 +75,27 @@ inline bool event_blocks_revive(bool event_running, EventWhose whose) {
   return event_running && whose != EventWhose::others;
 }
 
+// U13 (report 530): a downed Link's body (coop_dbno_game.cpp body.event) is the game's while an event holds our Link:
+// our own event, or our free Ocarina. The Ocarina's event runs as long as it is out (Dm_SY_Ocarina); a Crawl asked
+// under it left it open for the whole down (no - menu, no HUD) until a revive's Wait ended it. Another player's event
+// replayed here leaves our Link free (it crawls). PvP still hits an Ocarina player (our_link_in_event is unchanged).
+inline bool event_holds_downed_link(bool event_running, EventWhose whose) {
+  return event_running && whose != EventWhose::others;
+}
+
+// U13 round 2 (review-discord-u13): the free play itself, the only event a downed Link's B may close. The game's
+// own Dm_SY_Ocarina request, never our Link's Ocarina animation: a staged song event (Malon's lesson, geno log
+// 216586) also reads "ocarina" by the animation while text, a lesson prompt or a song's reaction runs. The other
+// free-Ocarina setting, PlayOcarina_Base, is left out: no player log names it, so a teaching prompt using it is
+// not ruled out (B there would cancel a lesson).
+inline bool ocarina_free_play_setting(std::string_view setting) { return setting == "Dm_SY_Ocarina"; }
+
+// U13: our free play is out now (its event runs, decided by its Dm_SY_Ocarina request): a downed Link gets B (the
+// game's own put-away) for it. `by_request` is EventOwnerTracker::FreePlayByRequest (PlayerReading::free_play).
+inline bool free_ocarina_out(bool event_running, EventWhose whose, bool by_request) {
+  return event_running && whose == EventWhose::ocarina && by_request;
+}
+
 // local_event_hides with the owner: only our own event hides the others (not another player's
 // replayed here, not the Ocarina by its event or by our Link's animation).
 inline bool local_event_hides(bool event_running, EventWhose whose, const std::optional<std::string_view>& own_anim) {
@@ -114,6 +135,7 @@ class EventOwnerTracker {
   // applied in a run used to stay pending and decide the run after it, even minutes later).
   void GameAsked(std::string_view name) {
     asked_ocarina_ = free_ocarina_event(name);
+    asked_free_play_ = ocarina_free_play_setting(name);
     asked_ = true;
   }
 
@@ -130,14 +152,17 @@ class EventOwnerTracker {
     if (!running) {
       running_ = false;
       ocarina_ = false;
+      free_play_ = false;
       by_ = By::none;
       return EventWhose::ours;
     }
     if (!running_) {  // the run starts: the request taken for it, if the wrap saw one
       running_ = true;
       ocarina_ = asked_ && asked_ocarina_;
+      free_play_ = asked_ && asked_free_play_;
     } else if (asked_) {  // taken in the run: a song's reaction ends the free play; a new free play starts one
       ocarina_ = asked_ocarina_;
+      free_play_ = asked_free_play_;
     }
     asked_ = false;  // a request is used by the run of the frame it was taken in, or the run it starts
     if (ocarina_) {
@@ -156,12 +181,18 @@ class EventOwnerTracker {
   // animation (both the free Ocarina).
   By Decided() const { return by_; }
 
+  // U13 round 2: the running event is our free play by its Dm_SY_Ocarina request (By::request), not by our Link's
+  // animation nor PlayOcarina_Base: the only one a downed Link's B may close (free_ocarina_out).
+  bool FreePlayByRequest() const { return by_ == By::request && free_play_; }
+
  private:
   std::string scene_;
   bool asked_ = false;
   bool asked_ocarina_ = false;
   bool running_ = false;
   bool ocarina_ = false;
+  bool asked_free_play_ = false;
+  bool free_play_ = false;
   By by_ = By::none;
 };
 

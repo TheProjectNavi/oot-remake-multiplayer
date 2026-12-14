@@ -3,6 +3,7 @@
 // the table's lines, the lines the tab builds around a number, a name or a
 // code (Tr()'s shapes), and the English a table does not have.
 #include <doctest/doctest.h>
+#include "coop_test_paths.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -14,9 +15,13 @@
 #include <vector>
 
 #include "coop_i18n.h"
+#include "coop_list_pages.h"
+#include "coop_look_menu.h"
 #include "coop_lobby_tab.h"
+#include "coop_native_ui.h"
 #include "coop_pause_menu.h"
 #include "coop_pause_tab.h"
+#include "coop_text_fit.h"
 #include "coop_title_native.h"
 
 namespace {
@@ -120,6 +125,27 @@ TEST_CASE("coop i18n: the boss room's leave notices around a name (#50)") {
     // A name that starts like another shape's fixed start is still this line.
     CHECK(CoopI18n::Tr(hans, "Player1 took the blue warp") == "Player1 进入了蓝色传送光");
     CHECK(CoopI18n::Tr(nullptr, "Saria took the blue warp") == "Saria took the blue warp");
+}
+
+TEST_CASE("coop i18n: the form unlock notice around the game's name of the enemy (design-form-unlock-banner)") {
+    const CoopI18n::Lang* hans = ByCode("zh-Hans");
+    const std::string line = "Stalfos form unlocked! Hold the left stick down to swap.";
+    // English: the line is itself, built or looked up.
+    CHECK(CoopI18n::Tr(nullptr, line) == line);
+    CoopI18n::ForceLanguage("en");
+    CHECK(CoopI18n::TrAround("", "Stalfos", " form unlocked! Hold the left stick down to swap.") == line);
+    CHECK(CoopI18n::TrAround("", "Stalchild", " form unlocked! Child Link can swap to it.") ==
+          "Stalchild form unlocked! Child Link can swap to it.");
+    CoopI18n::ForceLanguage(nullptr);
+    // A table with no row for it (no zh rows are added, rule): English with the name in place; the " left" / "Player {}"
+    // shapes never take the line (a name that reads like one stays as it is).
+    CHECK(CoopI18n::Tr(hans, line) == line);
+    CHECK(CoopI18n::Tr(hans, "Saria left form unlocked! Hold the left stick down to swap.") ==
+          "Saria left form unlocked! Hold the left stick down to swap.");
+    CoopI18n::ForceLanguage("zh-Hans");
+    CHECK(CoopI18n::TrAround("", "Player 2", " form unlocked! Hold the left stick down to swap.") ==
+          "Player 2 form unlocked! Hold the left stick down to swap.");
+    CoopI18n::ForceLanguage(nullptr);
 }
 
 TEST_CASE("coop i18n: the chat's join and leave notices around a name") {
@@ -280,14 +306,14 @@ TEST_CASE("coop i18n: the pause menu's Multiplayer tab (the game's own page)") {
     CHECK(CoopI18n::Tr(hans, "Hosting") == "房间已开");
     CHECK(CoopI18n::Tr(hant, "Hosting") == "房間已開");
     CHECK(CoopI18n::Tr(hans, "Copy invite code") == "复制邀请码");
-    CHECK(CoopI18n::Tr(hans, "Players: just you") == "人数：只有你");
+    CHECK(CoopI18n::Tr(hans, "Players (just you)") == "人数：只有你");
     CHECK(CoopI18n::Tr(hans, "Stop hosting") == "停止房间");
     CHECK(CoopI18n::Tr(hans, "Host a game") == "创建房间");
     CHECK(CoopI18n::Tr(hans, "Join a game") == "加入房间");
     // The rows with a value: the whole row is the shape's line.
     CHECK(CoopI18n::Tr(hans, "Room: 7QK-2") == "房间：7QK-2");
     CHECK(CoopI18n::Tr(hans, "Copy room: 7QK-2") == "复制房间：7QK-2");
-    CHECK(CoopI18n::Tr(hans, "Players: 3") == "人数：3");
+    CHECK(CoopI18n::Tr(hans, "Players (3)") == "人数：3");
     CHECK(CoopI18n::Tr(hans, "Let in Saria") == "放行 Saria");
     CHECK(CoopI18n::Tr(hans, "Let in Saria (+2)") == "放行 Saria（+2）");
     CHECK(CoopI18n::Tr(hant, "Let in Saria (+2)") == "放行 Saria（+2）");
@@ -309,12 +335,11 @@ TEST_CASE("coop i18n: the pause menu's Multiplayer tab (the game's own page)") {
 TEST_CASE("coop i18n: the commands' help, the save notices and the teleport refusals") {
     const CoopI18n::Lang* hans = ByCode("zh-Hans");
     const CoopI18n::Lang* hant = ByCode("zh-Hant");
-    // The Longshot menu's Commands page (coop_pause_menu.cpp's Commands): the two new in 0.11.7.
-    CHECK(CoopI18n::Tr(hans, "The host only: turns away the player who asks to join. Add always to keep them out "
-                              "until you stop hosting.") .rfind("仅房主：", 0) == 0);
-    CHECK(CoopI18n::Tr(hant, "The host only, when a player asks to join (approve_joins = on in coop-options.ini): "
-                              "lets them in (the one who asked first, or by name). Add always to let them in "
-                              "without asking until you stop hosting.").rfind("僅房主：", 0) == 0);
+    // The Longshot menu's Commands page (coop_pause_menu.cpp's Commands). (fix-menu-help-fit-0141: /deny's and
+    // /allow's helps were shortened to fit the - page, English only now; two host-only helps that kept their lines)
+    CHECK(CoopI18n::Tr(hans, "The host only: takes that player out of the game. They can join again.").rfind("仅房主：", 0) == 0);
+    CHECK(CoopI18n::Tr(hant, "The host only: how long a downed player waits for a revive, 10 to 240 seconds.")
+              .rfind("僅房主：", 0) == 0);
     // The guest's save lines (coop/host/src/save_transfer.cpp's GuestNotices; the chat draws them).
     CHECK(CoopI18n::Tr(hans, "The host's save is coming: load a save once the chat says Success.") ==
           "房主的存档马上到：等聊天显示 Success 再载入存档。");
@@ -591,7 +616,6 @@ TEST_CASE("coop i18n: 0.11.8's screens (PR #308): the Multiplayer page, co-op's 
     CHECK(CoopI18n::Tr(hans, "Settings and look") == "设置与外观");
     CHECK(CoopI18n::Tr(hans, "Hosting: just you") == "房间中：只有你");
     CHECK(CoopI18n::Tr(hans, "Hosting: 3 players") == "房间中：3 人");
-    CHECK(CoopI18n::Tr(hans, "Search: A to type") == "搜索：按A输入");
     CHECK(CoopI18n::Tr(hans, "Search: kokiri") == "搜索：kokiri");
     CHECK(CoopI18n::Tr(hans, "Show: Open games") == "显示：可加入的房间");
     CHECK(CoopI18n::Tr(hant, "Sort: Most players") == "排序：人多的在前");
@@ -645,7 +669,7 @@ TEST_CASE("coop i18n: 0.11.9's - menu screens and Customize (ui-tabs)") {
     CHECK(CoopI18n::Tr(hans, "Your game: 3 ask") == "你的房间：3 人申请加入");
     CHECK(CoopI18n::Tr(hans, "Saria (host)") == "Saria（房主）");
     CHECK(CoopI18n::Tr(hans, "Find a game") == "找房间");
-    CHECK(CoopI18n::Tr(hant, "Debug") == "偵錯");
+    CHECK(CoopI18n::Tr(hant, "Controls") == "操作");
 }
 
 TEST_CASE("coop i18n: a character not downloaded (Snail's Character Select, coop_char_slots.h)") {
@@ -666,6 +690,30 @@ TEST_CASE("coop i18n: a character not downloaded (Snail's Character Select, coop
 // menu-parity-0119 (the owner: "no English left on zh games"): every row the pause menu's native co-op pages show, in
 // every view and every state of co-op the rows have words for, is a line (or a shape) of both Chinese tables, and so
 // is every row and help of Co-op settings, host rows included. A row left English fails here with its words.
+// design-native-tabs-redesign P2: its new keys and row helps are English only for now (no new zh lines in P2;
+// the zh tables were only trimmed). A row or help that is one of them is not "English left over".
+const char* const kEnOnlyP2[] = {
+    // fix-menu-nits-pages-0141 (M9 solo Down but not out; M7 the local co-op steps' real file): English only
+    "Not in a game: nothing to switch. Every game you host starts with it on; change it there (as /dbno on and /dbno off).",
+    "Steps: docs/play-lan.md on the project's GitHub page.",
+    "Two full games on this PC (experimental), 10 GB of RAM each.",
+    "The host sets this",
+    "Sets the rules for the next game you host",
+    "Start the games?",
+    "Games near you",
+    "Public games",
+    "Type an address",
+    "List options",
+    "Leave this game first (Your game page).",
+    "A search, what to show and the order, and Refresh.",
+    "The games hosted on your home network.",
+    "The public games on your relay: anyone can join them.",
+    "A room name, or the host's IP address or PC name, with its port and the join password.",
+};
+bool EnOnlyP2(const std::string& s) {
+    return std::find(std::begin(kEnOnlyP2), std::end(kEnOnlyP2), s) != std::end(kEnOnlyP2);
+}
+
 TEST_CASE("coop i18n: every native co-op row in every view and state has its Chinese") {
     using namespace CoopPauseTab;
     const CoopI18n::Lang* langs[] = {ByCode("zh-Hans"), ByCode("zh-Hant")};
@@ -705,14 +753,7 @@ TEST_CASE("coop i18n: every native co-op row in every view and state has its Chi
         states.push_back(h);
         h.asking = {"Mido", "Saria"}, h.s.asking = true, h.s.invite = true;
         states.push_back(h);
-        h.confirm_leave = true;
-        states.push_back(h);
-        h.confirm_click = true;
-        states.push_back(h);
-        h.confirm_leave = h.confirm_click = false;
         h.player_name = "Mido", h.names = names;
-        states.push_back(h);
-        h.confirm_kick = true;
         states.push_back(h);
     }
     {
@@ -722,9 +763,7 @@ TEST_CASE("coop i18n: every native co-op row in every view and state has its Chi
         states.push_back(g);
         g.connecting = false, g.players = 3, g.host_name = "Saria", g.s.can_resync = true;
         states.push_back(g);
-        g.confirm_leave = true;
-        states.push_back(g);
-        g.confirm_leave = false, g.s.wait_host = true;
+        g.s.wait_host = true;
         states.push_back(g);
         g.s.wait_host = false, g.turned_away = "full";
         states.push_back(g);
@@ -734,21 +773,18 @@ TEST_CASE("coop i18n: every native co-op row in every view and state has its Chi
     }
     const auto english = [&](const std::string& row) {   // (a row that only holds a name is the name in any language)
         if (row.empty() || std::find(names.begin(), names.end(), row) != names.end()) return false;
+        // (row 340's Chat row and quick messages: English for now, we add no zh strings)
+        for (const char* own : {"Chat", "Hi!", "Follow me!", "Wait for me!", "Thanks!"}) {
+            if (row == own) return false;
+        }
         if (row.find_first_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz") == std::string::npos) return false;
         for (const CoopI18n::Lang* lang : langs) {
             if (CoopI18n::Tr(lang, row) == row) return true;
         }
         return false;
     };
-    const View views[] = {View::kMain, View::kPlayers, View::kLetIn, View::kJoin, View::kSession, View::kPlayer,
-                          View::kPlayerHost, View::kLan, View::kLanGame, View::kPassword, View::kMenu, View::kHost};
     for (const SessionView& v : states) {
-        for (const View view : views) {
-            for (const std::string& row : RowTexts(view, v)) CHECK_MESSAGE(!english(row), row);
-        }
-        for (const MinusPage page : {MinusPage::kMultiplayer, MinusPage::kLobby}) {
-            for (const std::string& row : RowTexts(page, v)) CHECK_MESSAGE(!english(row), row);
-        }
+        for (const std::string& row : RowTexts(v)) CHECK_MESSAGE(!english(row), row);   // (the + page's rows)
     }
     // Co-op settings, as the hub's list shows it: not in a session, hosting with the rules in force, and as a guest.
     std::vector<CoopPauseMenu::Session> sessions(3);
@@ -758,18 +794,22 @@ TEST_CASE("coop i18n: every native co-op row in every view and state has its Chi
         CoopPauseMenu::Menu m;
         m.Show(CoopTitleMenu::Options{});
         m.SetSession(ss);
-        m.Open(CoopPauseMenu::Page::kSettings);
+        for (const CoopPauseMenu::Page page : {CoopPauseMenu::Page::kRules, CoopPauseMenu::Page::kDownButNotOut}) {
+        m.Open(page);   // (design-menu-ux 3.1: Game rules and its Down but not out page)
         const std::size_t rows = m.view().rows.size();
         for (std::size_t i = 0; i < rows; ++i) {
             m.Select(i);
             const CoopPauseMenu::View mv = m.view();
             const CoopPauseMenu::Row& r = mv.rows[i];
-            const bool host_row = r.name == "Game" || r.name == "Approve joins" || r.name == "PvP" ||
-                                  r.name == "Down but not out" || r.name == "Bleed-out time" ||
-                                  r.name == "Revive hold" || r.name == "Revive hearts";
+            // (Game rules' "Down but not out" row opens its page: its own words are checked there)
+            const bool host_row = page == CoopPauseMenu::Page::kRules
+                                      ? r.name == "PvP"
+                                      : r.name == "Down but not out" || r.name == "Bleed-out time" ||
+                                            r.name == "Revive hold" || r.name == "Revive hearts";
             if (!host_row) continue;   // (the other rows' words: the 0.11.7 and 0.11.8 cases above)
             CHECK_MESSAGE(!english(r.name), r.name);
-            if (static_cast<std::size_t>(mv.selected) == i) CHECK_MESSAGE(!english(mv.help), mv.help);
+            if (static_cast<std::size_t>(mv.selected) == i) CHECK_MESSAGE((EnOnlyP2(mv.help) || !english(mv.help)), mv.help);
+        }
         }
     }
 }
@@ -799,9 +839,9 @@ TEST_CASE("coop i18n: the title's Host and Join pages, Who can join (title-join,
     for (const CoopI18n::Lang* lang : {hans, hant}) {
         REQUIRE(lang != nullptr);
         // each is a line of the table, not English
-        for (const char* en : {"Who can join", "Private", "Public", "Public, password", "Code", "Press again",
+        for (const char* en : {"Who can join", "Private", "Public", "Public, password", "Code",
                                "Enter a code or address", "Paste a code", "Type an address",
-                               "A: Join   B: Back   Y: Refresh", "Joins the game with this password.",
+                               "Joins the game with this password.",
                                "Paste a code or type an address first.", "talking", "muted"}) {
             const std::string tr = CoopI18n::Tr(lang, en);
             CHECK_MESSAGE(tr != en, en);
@@ -822,7 +862,55 @@ TEST_CASE("coop i18n: the title's Host and Join pages, Who can join (title-join,
     // (the short page header: the name column cuts at 30 bytes and the full "第1页，共3页" shape was cut off mid-word)
     CHECK(CoopI18n::Tr(hans, "Co-op settings  < 1 of 3 >") == "联机设置  < 1/3 >");
     CHECK(CoopI18n::Tr(hant, "Customize Link  < 4 of 4 >") == "自訂林克  < 4/4 >");
+    // (row 370: the foot's row of a list that scrolls: its count taken from the translated line, never English)
+    {
+        CoopPauseTab::ListLine head{CoopI18n::Tr(hans, "Co-op settings  < 1 of 3 >"), ""};
+        head.counted = true;
+        head.name_tail = CoopPauseTab::WordTail(head.name, CoopI18n::Tr(hans, "Co-op settings"));
+        CHECK(head.name_tail == "  < 1/3 >");
+        const CoopPauseTab::ListLine foot = CoopPauseTab::BottomHeading(head, false);
+        CHECK(foot.name == "联机设置");
+        CHECK(foot.value == "< 1/3 >");
+        CHECK(CoopPauseTab::WordTail("Commands  < 2 of 5 >", "Commands") == "  < 2 of 5 >");
+        CHECK(CoopPauseTab::WordTail("Commands", "Commands").empty());
+        CHECK(CoopPauseTab::WordTail("Other  < 2 of 5 >", "Commands").empty());
+    }
 }
+
+namespace {
+
+std::string NoSpaces(const std::string& s) {
+    std::string out;
+    for (const char c : s) {
+        if (c != ' ' && c != '\n') out += c;
+    }
+    return out;
+}
+
+// A help on the - page's caption (HelpPager): every page within kHelpLines lines, every line no wider than the caption's
+// pane (kHelpWidth: a 40-letter line ran off the screen's left edge, native-ui-help-bb852f626), no word lost or added
+// (so no "..."). Returns its pages.
+std::size_t CheckHelpPages(const std::string& text) {
+    CoopPauseTab::HelpPager pager;
+    std::string all;
+    (void)pager.Shown(text, 0);
+    for (std::size_t p = 0; p < pager.Pages(); ++p) {
+        const std::string shown = pager.Shown(text, p * CoopPauseTab::kHelpPageMs);
+        CHECK_MESSAGE(std::count(shown.begin(), shown.end(), '\n') < static_cast<long>(CoopPauseTab::kHelpLines),
+                      "page " << p << " past the caption: " << text);
+        for (std::size_t at = 0; at <= shown.size();) {
+            const std::size_t end = std::min(shown.find('\n', at), shown.size());
+            const std::string line = shown.substr(at, end - at);
+            CHECK_MESSAGE(CoopNativeUi::Width(line) <= CoopPauseTab::kHelpWidth, "off the caption: " << line);
+            at = end + 1;
+        }
+        all += shown;
+    }
+    CHECK_MESSAGE(NoSpaces(all) == NoSpaces(text), "words lost or added: " << text);
+    return pager.Pages();
+}
+
+}  // namespace
 
 TEST_CASE("coop i18n (help-lines): every row's help on the - page has a line in both Chinese tables and fits the caption") {
     const CoopI18n::Lang* hans = ByCode("zh-Hans");
@@ -830,26 +918,32 @@ TEST_CASE("coop i18n (help-lines): every row's help on the - page has a line in 
     REQUIRE(hans != nullptr);
     REQUIRE(hant != nullptr);
     std::vector<std::string> helps;
-    // Every action but kNone (the enum's last is kViewHostSettings) has a help.
+    // Every action but kNone up to kMenuTab has a help with Chinese lines (kChatPage after it, row 282:
+    // its help in English only, as we add no Chinese lines).
     for (int a = static_cast<int>(CoopPauseTab::RowAction::kNone) + 1;
-         a <= static_cast<int>(CoopPauseTab::RowAction::kViewHostSettings); ++a) {
+         a <= static_cast<int>(CoopPauseTab::RowAction::kMenuTab); ++a) {
         const std::string h = CoopPauseTab::RowHelp(static_cast<CoopPauseTab::RowAction>(a));
         CHECK_MESSAGE(!h.empty(), "no help for RowAction " << a);
         helps.push_back(h);
     }
     CHECK(std::string(CoopPauseTab::RowHelp(CoopPauseTab::RowAction::kNone)).empty());
     for (int tab = 0; tab < 5; ++tab) helps.push_back(CoopPauseTab::MenuTabHelp(tab));
-    helps.push_back(CoopPauseTab::kGameHelp);
-    helps.push_back(CoopPauseTab::kTypingHelp);
+    // (kTypingHelp: the letter rows' keys, design-menu-ux G4: English for now, we add no zh strings)
+    // (fix-menu-help-fit-0141, owner yes 12-11: Customize Link's and Settings' helps were shortened to fit the caption,
+    // so they lost their Chinese lines: English on a Chinese game, and they still fit)
+    const std::vector<std::string> english_only{CoopPauseMenu::kCustomizeHelp, CoopPauseMenu::kSettingsHelp};
     for (const std::string& en : helps) {
         if (en.empty()) continue;
+        if (std::find(english_only.begin(), english_only.end(), en) != english_only.end()) {
+            CheckHelpPages(en);
+            continue;
+        }
         for (const CoopI18n::Lang* lang : {hans, hant}) {
             const std::string zh = Line(*lang, en.c_str());
             CHECK_MESSAGE(!zh.empty(), lang->code << " has no line for: " << en);
-            // The caption holds a few short lines: the help, wrapped, is not cut with "..." in any language.
-            CHECK_MESSAGE(CoopPauseTab::HelpText(zh).find("...") == std::string::npos, lang->code << " too long: " << en);
+            CheckHelpPages(zh);
         }
-        CHECK_MESSAGE(CoopPauseTab::HelpText(en).find("...") == std::string::npos, "English too long: " << en);
+        CheckHelpPages(en);
     }
 }
 
@@ -889,6 +983,17 @@ TEST_CASE("coop i18n (own text): the menu's text fields keep what the player typ
     choice.kind = CoopPauseMenu::RowKind::kChoice;
     choice.left = choice.right = true;
     CHECK(CoopPauseTab::MenuValue(choice, false) == "< On >");   // (a mod's own choice word)
+    {   // (row 339b, 2e: between the row's own arrows the choice's word is in the player's language, a mod's own as it is)
+        CoopPauseMenu::Row ours{"Some row", "On", CoopPauseMenu::RowKind::kChoice};
+        ours.left = ours.right = true;
+        CoopPauseMenu::View cv;
+        cv.rows = {ours, choice};
+        const CoopPauseTab::MenuList cl = CoopPauseTab::MenuLines(cv, 0, 0, false, 8);
+        CHECK(cl.lines[1].value == "开启");
+        CHECK(cl.lines[1].arrows);
+        CHECK(cl.lines[2].value == (choice.own_value ? "On" : "开启"));
+        CHECK(cl.lines[2].arrows);
+    }
 
     CoopPauseMenu::View v;
     v.rows = {Field("Your name", "Link"), Field("Room name", "On"), Field("Port", "Off")};
@@ -935,73 +1040,38 @@ TEST_CASE("coop i18n (own text): the title's buttons and the typing look keep a 
     CHECK(look.texts[static_cast<std::size_t>(CoopTitleNative::Key::kLetter)].rfind("字母", 0) == 0);
 }
 
-TEST_CASE("coop i18n (own text): the Players view's player rows are names, not lines of the table") {
-    const Hans hans;
-    CoopPauseTab::SessionView v;
-    v.names = {"Link", "Saria (host)", "Link (you)"};
-    const std::vector<std::string> rows = CoopPauseTab::RowTexts(CoopPauseTab::View::kPlayers, v);
-    CHECK(rows[0] == "Link");              // (not 林克)
-    CHECK(rows[1] == "Saria（房主）");     // (what is added after the name is the table's)
-    CHECK(rows[2] == "Link（你）");
-    CHECK(rows[CoopPauseTab::kRows - 1] == CoopI18n::Tr("Back"));
-}
-
 TEST_CASE("coop i18n (own text): the details list and the browser's list keep a room's, a host's and a game's own name") {
     const Hans hans;
     CoopPauseTab::SessionView idle;
     idle.s.auto_rejoin = true;
     idle.room_name = "Link";
-    std::vector<CoopPauseTab::ListLine> d = CoopPauseTab::DetailLines(CoopPauseTab::View::kMain, idle);
+    std::vector<CoopPauseTab::ListLine> d = CoopPauseTab::DetailLines(idle);
     CHECK(d[1].name == "房间名");
     CHECK(d[1].value == "Link");
     CHECK(d[1].own_value);   // (the module draws the lines as they are)
     idle.room_name = "On";
-    CHECK(CoopPauseTab::DetailLines(CoopPauseTab::View::kMain, idle)[1].value == "On");
+    CHECK(CoopPauseTab::DetailLines(idle)[1].value == "On");
     idle.room_name.clear();
-    CHECK(CoopPauseTab::DetailLines(CoopPauseTab::View::kMain, idle)[1].value == "无");   // (the placeholder is ours)
+    CHECK(CoopPauseTab::DetailLines(idle)[1].value == "无");   // (the placeholder is ours)
 
     CoopPauseTab::SessionView hosting;
     hosting.s.hosting = true;
     hosting.s.in_one = true;
     hosting.room = "Kokiri Forest";
     hosting.players = 1;
-    d = CoopPauseTab::DetailLines(CoopPauseTab::View::kMain, hosting);
+    d = CoopPauseTab::DetailLines(hosting);
     CHECK(d[1].name == CoopI18n::Tr("Room"));
     CHECK(d[1].value == "Kokiri Forest");   // (a place of the game's, but this one is the player's room name)
 
-    CoopPauseTab::SessionView browse;
-    browse.s.online = true;
-    browse.relay_set = true;
-    browse.s.online_listed = 2;
-    browse.online_list = {CoopPauseTab::ListLine{"Link", "Public game", CoopPauseTab::RowAction::kNone, false, true, true},
-                          CoopPauseTab::ListLine{"On", "Full", CoopPauseTab::RowAction::kNone, false, true, true}};
-    const std::vector<CoopPauseTab::ListLine> lines = CoopPauseTab::ListLines(browse);
-    CHECK(lines[1].name == "Link");   // (a room called Link)
-    CHECK(lines[2].name == "On");
-    CHECK(lines[1].own_name);
 }
 
-TEST_CASE("coop i18n (own text): the Lobby tab's players, hosts and public games are shown as they are") {
+TEST_CASE("coop i18n (own text): the Lobby tab's players and hosts are shown as they are") {
     const Hans hans;
     CoopLobbyTab::Tab t;
     t.Show();
-    CoopLobbyTab::Lobby l;
-    l.games = {CoopLobbyTab::PublicGame{"link", "Link", "Public game, Players 1/8", true, true}};
-    t.Set(l);
-    CoopPauseMenu::View v = t.view();
-    bool flagged = false;
-    for (const CoopPauseMenu::Row& r : v.rows) {
-        if (r.name == "Link") flagged = r.own_name;
-    }
-    CHECK(flagged);
-    CoopPauseTab::MenuList list = CoopPauseTab::MenuLines(v, 0, 0, false, 8);
-    bool seen = false;
-    for (const CoopPauseTab::ListLine& line : list.lines) {
-        CHECK(line.name != "林克");
-        seen = seen || line.name == "Link";
-    }
-    CHECK(seen);
-
+    CoopPauseMenu::View v;
+    CoopPauseTab::MenuList list;
+    // (design-menu-ux G2: out of a game the Lobby is one note; Join a game on the Multiplayer tab lists public games)
     CoopLobbyTab::Lobby in;
     in.connected = true;
     in.max_players = 4;
@@ -1011,7 +1081,13 @@ TEST_CASE("coop i18n (own text): the Lobby tab's players, hosts and public games
     other.number = 2, other.name = "On";
     in.players = {me, other};
     t.Set(in);
+    t.Press(CoopPauseMenu::Input::kDecide);   // (the top page's Players button: the Players page)
     v = t.view();
+    bool flagged = false;
+    for (const CoopPauseMenu::Row& r : v.rows) {
+        if (r.name.rfind("Link", 0) == 0) flagged = r.own_name;
+    }
+    CHECK(flagged);
     list = CoopPauseTab::MenuLines(v, 0, 0, false, 8);
     bool named = false;
     for (const CoopPauseTab::ListLine& line : list.lines) {
@@ -1020,58 +1096,6 @@ TEST_CASE("coop i18n (own text): the Lobby tab's players, hosts and public games
         named = named || line.name == "On";
     }
     CHECK(named);
-}
-
-TEST_CASE("coop i18n (own text): a line built around a name takes the template only, the name goes in as it is") {
-    const Hans hans;
-    // The names that are also words of the table, or places of the game, or read like the end of a line.
-    for (const char* name : {"Link", "On", "Saria", "Hyrule Field", "Kokiri Forest", "x left", "2 items", "Someone"}) {
-        CAPTURE(name);
-        CHECK(CoopI18n::TrAround("Let in ", name) == std::string("放行 ") + name);
-        CHECK(CoopI18n::TrAround("", name, " (you)") == std::string(name) + "（你）");
-        // (the same lines as Tr() of the finished line, for the names no word or place of the game reads like)
-    }
-    CHECK(CoopI18n::TrAround("Let in ", "Saria") == CoopI18n::Tr("Let in Saria"));
-    // Tr() itself keeps a name that is a word or a place as it is, in the chat's notices and the shapes
-    CHECK(CoopI18n::Tr("Link joined") == "Link 加入了");
-    CHECK(CoopI18n::Tr("On left") == "On 离开了");
-    CHECK(CoopI18n::Tr("Hyrule Field joined") == "Hyrule Field 加入了");
-    CHECK(CoopI18n::Tr("Let in Hyrule Field") == "放行 Hyrule Field");
-    CHECK(CoopI18n::Tr("Let in Link") == "放行 Link");
-    CHECK(CoopI18n::Tr("teleport: Link is coming to you") == CoopI18n::TrAround("teleport: ", "Link", " is coming to you"));
-    CHECK(CoopI18n::Tr("teleport: Link is coming to you").find("林克") == std::string::npos);
-    // The game's own stand-ins for no name are still the table's words, and a scene the game names is still translated.
-    CHECK(CoopI18n::Tr("Someone joined") == "某人 加入了");
-    CHECK(CoopI18n::Tr("teleport: stopped: you left Hyrule Field") == "传送：已停下：你离开了 海拉鲁平原");
-    CHECK(CoopI18n::Tr("teleport: Hyrule Field is coming to you").find("海拉鲁平原") == std::string::npos);   // (a player's name)
-
-    // The page's rows built around a name (Let in, Refuse, Teleport to, Kick, Joined, Room, Your game ...)
-    CoopPauseTab::SessionView v;
-    v.s.hosting = true;
-    v.asking = {"Link"};
-    std::vector<std::string> rows = CoopPauseTab::RowTexts(CoopPauseTab::View::kLetIn, v);
-    CHECK(rows[0] == "放行 Link");
-    CHECK(rows[1] == CoopI18n::TrAround("Refuse ", "Link"));
-    CHECK(rows[1].find("林克") == std::string::npos);
-    v.asking = {"Hyrule Field"};
-    CHECK(CoopPauseTab::RowTexts(CoopPauseTab::View::kLetIn, v)[0] == "放行 Hyrule Field");
-    CoopPauseTab::SessionView who;
-    who.s.player = 2;
-    who.player_name = "Link";
-    CHECK(CoopPauseTab::RowTexts(CoopPauseTab::View::kPlayer, who)[0] == CoopI18n::TrAround("Teleport to ", "Link"));
-    CHECK(CoopPauseTab::RowTexts(CoopPauseTab::View::kPlayer, who)[0].find("林克") == std::string::npos);
-    who.s.player = 1;
-    CHECK(CoopPauseTab::RowTexts(CoopPauseTab::View::kPlayer, who)[0] == "Link（你）");
-    CoopPauseTab::SessionView in;
-    in.s.in_one = true;
-    in.host_name = "Link";
-    in.room = "On";
-    CHECK(CoopPauseTab::RowTexts(CoopPauseTab::View::kSession, in)[0] == CoopI18n::TrAround("Joined ", "Link"));
-    CoopPauseTab::SessionView room;
-    room.s.hosting = true;
-    room.s.in_one = true;
-    room.room = "On";
-    CHECK(CoopPauseTab::RowTexts(CoopPauseTab::View::kSession, room)[1] == CoopI18n::TrAround("Copy room: ", "On"));
 }
 
 TEST_CASE("coop i18n: native rows show a table only when the game's own font set has its letters (row 139)") {
@@ -1110,4 +1134,220 @@ TEST_CASE("coop i18n: native rows show a table only when the game's own font set
         if (CoopI18n::kLangs[i].entries == nullptr) continue;
         CHECK(CoopI18n::Shown(&CoopI18n::kLangs[i], CoopI18n::kLangs[i].code) == &CoopI18n::kLangs[i]);
     }
+}
+
+TEST_CASE("coop i18n: the Gold Skulltulas row's joined help lines are translated whole") {
+    // Review of f36a8852: HostRuleLines joins two table lines; Tr has a line for each joined shape.
+    for (const char* code : {"zh-Hans", "zh-Hant"}) {
+        CAPTURE(code);
+        const CoopI18n::Lang* lang = ByCode(code);
+        REQUIRE(lang != nullptr);
+        for (const char* first : {"Applies at your next Host: stop hosting, then start again.",
+                                  "Your own setting for the next game you host; the game you are in keeps its host's."}) {
+            for (const char* now : {"This game: Shared.", "This game: Not shared."}) {
+                const std::string en = std::string(first) + " " + now;
+                CAPTURE(en);
+                const std::string zh = CoopI18n::Tr(lang, en);
+                CHECK(zh == CoopI18n::Tr(lang, first) + CoopI18n::Tr(lang, now));
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The - page's caption holds 4 lines of 18.6 em (CoopPauseTab::HelpText). Before 0.12.0 a longer help (the
+// Settings page's Saves, Microphone, Relay, Local co-op's steps: 24 of the menu's helps) was cut with "...", the rest
+// never readable (native-ui-audit). Then it showed a page at a time (HelpPager); since fix-menu-help-fit-0141 every
+// help of ours fits the 4 lines (the pager stays for a mod's About and the title's hint line).
+namespace {
+
+// Every help co-op's menu shows for a row: each page, each row, idle, hosting and joined, each switch both ways.
+std::vector<std::string> MenuHelps() {
+    using CoopPauseMenu::Input;
+    using CoopPauseMenu::Page;
+    std::vector<std::string> out;
+    std::vector<CoopPauseMenu::Session> sessions(3);
+    sessions[1].state = CoopPauseMenu::Session::State::kHosting;
+    sessions[1].hosting = true, sessions[1].players = 2, sessions[1].code = "ABCDE-FGHJK", sessions[1].code_done = true;
+    sessions[2].state = CoopPauseMenu::Session::State::kJoined;
+    sessions[2].players = 2;
+    CoopTitleMenu::Options voice_on;   // (voice is off by default, row 401: its Voice mode row only shows while on)
+    voice_on.voice = true;
+    for (const auto& session : sessions) {
+        for (const auto& [page, options] : std::vector<std::pair<Page, CoopTitleMenu::Options>>{
+                 {Page::kMain, {}}, {Page::kHost, {}}, {Page::kJoin, {}}, {Page::kLocal, {}}, {Page::kSettings, {}},
+                 {Page::kSettings, voice_on}, {Page::kCommands, {}}, {Page::kCustomize, {}}, {Page::kFind, {}}}) {
+            CoopPauseMenu::Menu m;
+            m.Show(options);
+            m.SetSession(session);
+            m.Open(page);
+            const std::size_t rows = m.view().rows.size();
+            for (std::size_t r = 0; r < rows && r < 64; ++r) {
+                m.Select(r);
+                if (m.view().typing) continue;
+                out.push_back(m.view().help);
+                for (const Input step : {Input::kRight, Input::kLeft}) {
+                    m.Select(r);
+                    m.Press(step);
+                    (void)m.TakeRequest();
+                    if (m.page() == page && !m.view().typing) out.push_back(m.view().help);
+                }
+            }
+        }
+    }
+    // (fix-menu-help-fit-0141-2) The Customize page with a Character Select character picked: each row's help, then
+    // kCharacterNote after it.
+    {
+        CoopPauseMenu::Menu m;
+        m.Show({});
+        m.SetCharacter(true);
+        m.Open(Page::kCustomize);
+        const std::size_t rows = m.view().rows.size();
+        for (std::size_t r = 0; r < rows && r < 64; ++r) {
+            m.Select(r);
+            if (!m.view().typing) out.push_back(m.view().help);
+        }
+    }
+    // The look page in pages (Character Select's Customize screen, coop_snail_custom.h): every page of Link's and of a
+    // character's, with and without its gear pages, every row.
+    for (const std::uint16_t character : {std::uint16_t{0}, std::uint16_t{9}}) {
+        for (const bool gear : {false, true}) {
+            CoopLookMenu::Page p;
+            p.SetPaged(true);
+            p.Open(CoopLook::Look{});
+            p.SetCharacter(character, gear);
+            for (std::size_t g = 0; g < p.GroupsOffered(); ++g) {
+                const std::size_t rows = p.view().rows.size();
+                for (std::size_t r = 0; r < rows; ++r) {
+                    p.Select(r);
+                    out.push_back(p.view().help);
+                }
+                p.Press(CoopLookMenu::Input::kPageNext);
+            }
+        }
+    }
+    for (const auto& c : CoopPauseMenu::Commands()) out.emplace_back(c.help);
+    // (Open the chat's help names the chat key: every key it can be, fix-menu-help-fit-0141)
+    for (const std::string& key : CoopTitleMenu::ChatKeys()) {
+        CoopTitleMenu::Options keyed;
+        keyed.chat_key = key;
+        CoopPauseMenu::Menu m;
+        m.Show(keyed);
+        m.Open(CoopPauseMenu::Page::kCommands);
+        m.Select(0);
+        out.push_back(m.view().help);
+    }
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    out.erase(std::remove(out.begin(), out.end(), std::string()), out.end());
+    return out;
+}
+
+}  // namespace
+
+TEST_CASE("coop i18n (help pages): the caption's lines end by the letters' width, not their number") {
+    // (40 letters each: wide ones take more lines than narrow ones, both inside the pane)
+    std::string wide, narrow;
+    for (int i = 0; i < 8; ++i) wide += "WWWW ", narrow += "iiii ";
+    const std::string w = CoopPauseTab::HelpText(wide), n = CoopPauseTab::HelpText(narrow);
+    CHECK(std::count(w.begin(), w.end(), '\n') > std::count(n.begin(), n.end(), '\n'));
+    CheckHelpPages(wide + wide + narrow);
+    // The run's help: its first line of 40 letters was cut at the screen's left edge.
+    CheckHelpPages("When you host with a room name, the room shows on your relay's public list (Browse games), so "
+                   "players can pick it. Never your join password. Off: only players who know the name find it.");
+}
+
+TEST_CASE("coop i18n (help pages): a help longer than the caption turns its pages, round again, a new one at page 1") {
+    CoopPauseTab::HelpPager pager;
+    CHECK(pager.Shown("", 0).empty());
+    const std::string shortish = "Two players on this PC.";
+    CHECK(pager.Shown(shortish, 100) == shortish);
+    CHECK(pager.Shown(shortish, 100 + 5 * CoopPauseTab::kHelpPageMs) == shortish);   // (one page: it stays)
+    std::string longer;
+    for (int i = 0; i < 12; ++i) longer += "Sentence number " + std::to_string(i) + " is here. ";
+    const std::string first = pager.Shown(longer, 1000);
+    REQUIRE(pager.Pages() >= 3);
+    CHECK(first.find("Sentence number 0") == 0);
+    CHECK(pager.Shown(longer, 1000 + CoopPauseTab::kHelpPageMs - 1) == first);
+    const std::string second = pager.Shown(longer, 1000 + CoopPauseTab::kHelpPageMs);
+    CHECK(second != first);
+    CHECK(pager.Shown(longer, 1000 + pager.Pages() * CoopPauseTab::kHelpPageMs) == first);   // (round again)
+    CHECK(pager.Shown(shortish, 1000 + CoopPauseTab::kHelpPageMs) == shortish);
+    CHECK(pager.Shown(longer, 50000) == first);   // (back to it: from its first page)
+    CHECK(pager.Shown("", 50001).empty());
+}
+
+TEST_CASE("coop i18n (help pages): every help of co-op's menu shows whole on the caption, English and Chinese") {
+    const std::vector<std::string> helps = MenuHelps();
+    REQUIRE(helps.size() > 40);
+    for (const std::string& en : helps) {
+        std::vector<std::string> texts{en};
+        for (const char* code : {"zh-Hans", "zh-Hant"}) {
+            const CoopI18n::Lang* lang = ByCode(code);
+            REQUIRE(lang != nullptr);
+            if (std::string zh = Line(*lang, en.c_str()); !zh.empty()) texts.push_back(std::move(zh));
+        }
+        // (fix-menu-help-fit-0141, owner yes 12-11: none of ours turns pages on a timer any more, one glance reads it;
+        // a help whose English was shortened lost its Chinese line, so a Chinese game shows it in English)
+        for (const std::string& text : texts) CHECK_MESSAGE(CheckHelpPages(text) == 1, "past the caption's 4 lines: " << text);
+    }
+}
+
+// The title's hint line is one centred line under the buttons: a help as long as Fit's 159 letters ran past both
+// edges of the screen (native-ui-audit). Every help now shows in parts of at most kHintLetters, the page in front.
+TEST_CASE("coop i18n (help pages): the title's hint line shows every help in parts that fit the screen") {
+    const std::string lead = CoopListPages::Line(9, 16, true) + "   ";   // (a long front: "Page 10/16 (ZL/ZR)")
+    const std::size_t letters = CoopTitleNative::kHintLetters - (CoopTextFit::Halves(lead) + 1) / 2;
+    const std::size_t bytes = CoopTitleNative::kHintBytes - lead.size();
+    for (const std::string& en : MenuHelps()) {
+        std::vector<std::string> texts{en};
+        for (const char* code : {"zh-Hans", "zh-Hant"}) {
+            if (std::string zh = Line(*ByCode(code), en.c_str()); !zh.empty()) texts.push_back(std::move(zh));
+        }
+        for (const std::string& text : texts) {
+            std::string all;
+            for (const std::string& part : CoopPauseTab::LinePages(text, letters, bytes)) {
+                CHECK_MESSAGE(CoopTextFit::Halves(part) <= 2 * letters, "too wide: " << part);
+                CHECK_MESSAGE(part.size() <= bytes, "too long: " << part);
+                CHECK(!part.empty());
+                all += part;
+            }
+            CHECK_MESSAGE(NoSpaces(all) == NoSpaces(text), "words lost or added: " << text);
+        }
+    }
+    // On the title: the selected row's long help, a part at a time, the page in front of each.
+    CoopPauseMenu::View v;
+    for (int i = 0; i < 30; ++i) {
+        CoopPauseMenu::Row r;
+        r.name = "Row " + std::to_string(i);
+        v.rows.push_back(r);
+    }
+    v.selected = 0;
+    v.help = "The microphone your voice is recorded from. Default: the one Longshot's Insert menu chooses (Gameplay: "
+             "Microphone), the Ocarina's too. Left and Right go through the microphones plugged in now. One unplugged: "
+             "the others hear nothing until it is back.";
+    CoopPauseTab::HelpPager pager;
+    const CoopTitleNative::Look first = CoopTitleNative::LookFor(v, 0, CoopTitleNative::kButtons, &pager, 0);
+    REQUIRE(first.pages > 1);
+    CHECK(first.hint.rfind(CoopListPages::Line(0, first.pages, true) + "   The microphone", 0) == 0);
+    CHECK(first.hint.find("...") == std::string::npos);
+    CHECK(CoopTextFit::Halves(first.hint) <= 2 * CoopTitleNative::kHintLetters);
+    REQUIRE(pager.Pages() > 1);
+    const CoopTitleNative::Look next =
+        CoopTitleNative::LookFor(v, 0, CoopTitleNative::kButtons, &pager, CoopPauseTab::kHelpPageMs);
+    CHECK(next.hint != first.hint);
+    CHECK(next.hint.rfind(CoopListPages::Line(0, first.pages, true) + "   ", 0) == 0);
+    CHECK(CoopTitleNative::LookFor(v, 0).hint == first.hint);   // (no pager: the first part)
+}
+
+
+
+TEST_CASE("coop i18n: the lines of a new name") {
+    const CoopI18n::Lang* hans = ByCode("zh-Hans");
+    const CoopI18n::Lang* hant = ByCode("zh-Hant");
+    CHECK(CoopI18n::Tr(hans, "Saria is now called Malon") == "Saria 现在叫 Malon");
+    CHECK(CoopI18n::Tr(hant, "you are now called Malon") == "你現在叫 Malon");
+    CHECK(CoopI18n::Tr(hans, "that name is in use here or not allowed: you are still Saria") ==
+          "这个名字这里有人在用，或者不允许：你还叫 Saria");
+    CHECK(CoopI18n::Tr(hant, "Saved. Your new name counts now.") == "已儲存。新名字現在就生效。");
 }

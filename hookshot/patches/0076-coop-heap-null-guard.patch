@@ -1,0 +1,121 @@
+From 66e396cc0ca42157f5bd469380b1e037c88de5a2 Mon Sep 17 00:00:00 2001
+From: coop-fetch <coop-fetch@localhost>
+Date: Fri, 4 Dec 2026 00:20:00 -0900
+Subject: [PATCH] Co-op heap guard: a pool heap the game could not make takes
+ the game's null return
+
+main+0x9c0a80 makes a kind's pool heap on demand. Its heap create
+(bl main+0x9c00b0 at main+0x9c0b40) returns 0 when the parent heap
+cannot give the size, and main+0x9c0b44 writes through the result
+without a check (add x8, x0, #0xa8; ldclr): guest 0xa8, a crash. The
+co-op host hit it twice walking from Hyrule Field into the Market
+(kind 0x3b, 1.5 MB, an AI node's enter step on a BaseProc job thread).
+
+nx2/coop_heap_null_guard.py: Lifter.unless (patch 0023) at
+main+0x9c0b44: when x0 is 0, go to main+0x9c0cd4, the function's own
+null return for kind -1 (same sp, the normal epilogue, nothing put in
+the pool table). One log line each time (at most 8): kind, parent heap
+and the two callers' return addresses. A made heap runs as shipped.
+Build e0f3ccfa only, words checked. Called from nx2/coop_hooks.py
+install().
+---
+ nx2/coop_heap_null_guard.py | 73 +++++++++++++++++++++++++++++++++++++
+ nx2/coop_hooks.py           |  2 +
+ 2 files changed, 75 insertions(+)
+ create mode 100644 nx2/coop_heap_null_guard.py
+
+diff --git a/nx2/coop_heap_null_guard.py b/nx2/coop_heap_null_guard.py
+new file mode 100644
+index 000000000..9db37616e
+--- /dev/null
++++ b/nx2/coop_heap_null_guard.py
+@@ -0,0 +1,73 @@
++"""Co-op's guard for a pool heap the game could not make (oot-remake-multiplayer's patch 0076, its docs/hookshot.md
++"Pool heap guard"; rows 448 and 500).
++
++main+0x9c0a80 makes the pool heap of a kind on demand (x0 the manager, x1 the parent heap, w3 the kind, x7 a heap
++that is there already). With none there it asks the manager's config ([x0+0x48]) for the kind's name (vtable +0x28) and
++size (+0xe0) and calls the heap create main+0x9c00b0 (size, name, parent, align 8) at main+0x9c0b40. The create returns
++0 when the parent cannot give the size (its cbz at main+0x9c0120 -> main+0x9c01b0, before it registers anything), and
++main+0x9c0b44 writes through it without a check (`add x8, x0, #0xa8; ... ldclr w9, w8, [x8]`): guest 0xa8, a crash.
++The host hit it twice walking from Hyrule Field into the Market (kind 0x3b, 1.5 MB, an AI node's enter step on a
++BaseProc job thread).
++
++The guard: before main+0x9c0b44, when x0 is 0, go to main+0x9c0cd4 (`mov x21, xzr; b main+0x9c0be4`), the function's
++own null return for kind -1 (the b.eq at main+0x9c0aa4). Same sp, the normal epilogue, nothing stored in the manager's
++pool table, so the next ask makes the pool once the parent has room. The callers of this chain that the crash goes
++through ignore the result or test it; one does not (main+0x2893c10, a fixed hash: `ldr x8, [x20]` after it), which
++would then fault at guest 0 instead of 0xa8: no worse than today. A made heap runs as shipped.
++
++One log line each time (at most 8 a run): the kind (w20), the parent heap (x22) and the return addresses of this
++function's caller and the caller's caller (the saved x30 of the two frames, [x29+8] and [[x29]+8], top bits off). The
++size is in no register any more, and the config's name call is not made from here (a job thread).
++
++The words are checked and the build id; another game version leaves the guard out.
++"""
++
++MAIN = 0x80020000
++BUILD_ID = "e0f3ccfaf50065ae4ea01eb5aeb13b1a45da3348"
++SITE = 0x9c0b44           # add x8, x0, #0xa8: x0 = the new heap, or 0
++NULL_RETURN = 0x9c0cd4    # mov x21, xzr: the function's own null return (kind -1)
++WORDS = ((0x9c0aa0, 0x3100047f),   # cmn w3, #1
++         (0x9c0aa4, 0x54001180),   # b.eq main+0x9c0cd4: kind -1 -> the null return
++         (0x9c0ac0, 0x2a0303f4),   # mov w20, w3: the kind
++         (0x9c0ac8, 0xaa0103f6),   # mov x22, x1: the parent heap
++         (0x9c0b40, 0x97fffd5c),   # bl main+0x9c00b0: the heap create
++         (0x9c0b44, 0x9102a008),   # add x8, x0, #0xa8
++         (0x9c0b48, 0x52800089),   # mov w9, #4
++         (0x9c0b4c, 0xaa0003fb),   # mov x27, x0
++         (0x9c0b50, 0xb8291108),   # ldclr w9, w8, [x8]: the write through the new heap
++         (0x9c0cd4, 0xaa1f03f5),   # mov x21, xzr
++         (0x9c0cd8, 0x17ffffc3))   # b main+0x9c0be4: the epilogue, x0 = x21
++COND = "c->x[0] == 0"
++TEXT = ("{ extern void hos_log(const char *fmt, ...); static volatile long said; "
++        "if (said++ < 8) { uint64_t coop_f = c->x[29], coop_l1 = 0, coop_l2 = 0; "
++        "if (coop_f) { coop_l1 = *(uint64_t *)A64_PTR(coop_f + 8) & 0xffffffffffull; "
++        "coop_f = *(uint64_t *)A64_PTR(coop_f); "
++        "if (coop_f) coop_l2 = *(uint64_t *)A64_PTR(coop_f + 8) & 0xffffffffffull; } "
++        "hos_log(\"coop: heap: pool kind %%#x not made (parent %%#llx, caller lr %%#llx, %%#llx): the game's null \"\n"
++        "\"return taken (nx2/coop_heap_null_guard.py)\", (unsigned)(uint32_t)c->x[20], "
++        "(unsigned long long)c->x[22], (unsigned long long)coop_l1, (unsigned long long)coop_l2); } "
++        "goto L_%08x; }   /* (nx2/coop_heap_null_guard.py) */") % (MAIN + NULL_RETURN)
++
++
++def install(lifter, img, build_id):
++    """The guard into lifter.unless (patch 0023); nothing when the build or a word differs. Returns 1 when it went in."""
++    if build_id != BUILD_ID:
++        print("co-op heap guard: build %s is not %s: left out" % (build_id or "?", BUILD_ID))
++        return 0
++    for off, want in WORDS:
++        try:
++            have = img.word(MAIN + off)
++        except Exception:
++            have = None
++        if have != want:
++            print("co-op heap guard: main+%#x holds %s, not %08x: left out" % (
++                off, "?" if have is None else "%08x" % have, want))
++            return 0
++    pc = MAIN + SITE
++    if pc in lifter.unless:
++        print("co-op heap guard: main+%#x is guarded already: left out" % SITE)
++        return 0
++    lifter.unless[pc] = (COND, TEXT)
++    print("co-op heap guard: at main+%#x (a pool heap the game could not make takes main+%#x, its null return)" % (
++        SITE, NULL_RETURN))
++    return 1
+diff --git a/nx2/coop_hooks.py b/nx2/coop_hooks.py
+index b54d33077..a33f712af 100644
+--- a/nx2/coop_hooks.py
++++ b/nx2/coop_hooks.py
+@@ -73,6 +73,8 @@ def install(lifter, img, build_id):
+     coop_puppet_guard.install(lifter, img, build_id)
+     import coop_puppet_bow_guard   # (patch 0038: a bow or slingshot the other players' Link wears)
+     coop_puppet_bow_guard.install(lifter, img, build_id)
++    import coop_heap_null_guard   # (patch 0076: a pool heap the game could not make takes the game's null return)
++    coop_heap_null_guard.install(lifter, img, build_id)
+     import coop_platform_lift   # (patch 0003: looping platforms' pause counters)
+     coop_platform_lift.install(lifter, img, build_id)
+     import coop_title_hooks   # (patch 0004: the title menu)
+-- 
+2.56.0.windows.4
+

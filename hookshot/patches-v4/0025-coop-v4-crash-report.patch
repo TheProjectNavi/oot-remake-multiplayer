@@ -1,0 +1,1042 @@
+coop: v4 crash report, nothing to Longshot (v3 0027): no report address, no performance statistics, no build report, co-op's page instead of Longshot's issues, co-op's own log lines out of every report, release label off, Save my pipeline list never shown
+
+Base: Longshot v4.1.0 + patches-v4 0001-0015. Apply with: git apply hookshot/patches-v4/0025-coop-v4-crash-report.patch
+v4.1.0 port: Longshot #3451/#3447 (settings_before, the run's lines from its start, [longshot pre-crash] lines): co-op's filter before them; coop::private reads through the pre-crash mark.
+
+A co-op build is not Longshot's to support (owner's decision, 2026-11-17): it sends nothing to Longshot's services,
+files nothing with Longshot and never says it is a Longshot release (design-longshot4-p4 2.7, G5).
+- assets/addresses.ini: crash_reports and perf_reports empty (no Report automatically, no silent send=1, no perf post).
+- gpu/vk/perf_report.cpp: perf_report_init never starts, whatever a stamp in the folder says.
+- builder/crates/crash/src/build_report.rs: ADDRESS empty; send posts nothing without an https address; offered()
+  gates the error window's Send report, --send-build-statistics and the build_report event (longshot-builder after.rs).
+- crash names.rs ISSUES = co-op's page (docs/setup.md#reporting-a-problem); Longshot's prefilled form link
+  (ISSUE_FORM, issue_url, IssueFields) removed; Report manually opens ISSUES (flow.rs); the window's words, the
+  box after Report and the saved report's first lines say how to send it to co-op (facts.rs, names.rs, report.rs).
+- crash report.rs: the release label is forced false (facts::release could call our packaged build a release).
+- crash coop.rs: v3's host/hos_coop_crash.h rule in Rust (every leading tag and level word, a family holding
+  the word "coop"); store.rs's two log readers (report lines, crash lines),
+  diag.rs's zip and build-driver bug_report.rs's copied logs skip co-op's lines; longshot_log.txt keeps them.
+- build-driver bug_report.rs: ISSUES = crash::names::ISSUES, no Longshot form link.
+- share.rs / pipeline_share.rs ISSUE_URL = co-op's page; game/mods/developer: Save my pipeline list hidden by an
+  always-true hideWhen (the row stays the anchor of the 11 rows placed after it).
+- tests/test_coop_crash_report.py: no data-services.magicbean.dev outside docs and tests, and every site above;
+  tests/test_bug_report.py and test_pipeline_share.py re-pointed.
+
+diff --git a/assets/addresses.ini b/assets/addresses.ini
+index a9048d683..471d69a90 100644
+--- a/assets/addresses.ini
++++ b/assets/addresses.ini
+@@ -2,7 +2,8 @@
+ # Read by longshot-builder (into a game folder's longshot_version.txt, where the game and `longshot-builder perf-report`
+ # read it). A key left out or empty turns that use off: nothing is sent, and what was waiting stays for next time.
+ [addresses]
++# (oot-remake-multiplayer's patch-v4 0025) Both empty: a co-op build sends nothing to Longshot's services.
+ # Longshot-api's telemetry (/telemetry/crash): POST a crash report (the crash window's Report automatically), kept where only the team reads it
+-crash_reports = https://data-services.magicbean.dev/telemetry/crash
++crash_reports =
+ # Longshot-api's telemetry (/telemetry/perf): POST a performance summary (the launcher's Send performance statistics)
+-perf_reports = https://data-services.magicbean.dev/telemetry/perf
++perf_reports =
+diff --git a/builder/crates/build-assets/src/share.rs b/builder/crates/build-assets/src/share.rs
+index 75c2386ba..1173d3f1f 100644
+--- a/builder/crates/build-assets/src/share.rs
++++ b/builder/crates/build-assets/src/share.rs
+@@ -16,8 +16,11 @@ use std::collections::BTreeMap;
+ use std::io::Write;
+ use std::path::{Path, PathBuf};
+ 
+-/// The issue the zip goes to.
+-pub const ISSUE_URL: &str = "https://git.magicbean.dev/MagicBeanDev/Longshot/issues/14";
++/// Where the zip goes: co-op's page on reporting a problem (oot-remake-multiplayer's patch-v4 0025: a co-op
++/// build files nothing with Longshot, so not its "Submit your pipelines" issue; the game's row is hidden,
++/// game/mods/developer).
++pub const ISSUE_URL: &str =
++    "https://github.com/daurosk/oot-remake-multiplayer/blob/main/docs/setup.md#reporting-a-problem";
+ /// The list, in the shader cache folder (the game folder's `cache/`, or the shared one: gpu/vk/vk_paths.h cache_path).
+ pub const LIST: &str = "longshot_pipeline_states.bin";
+ /// The report, in the zip.
+diff --git a/builder/crates/build-driver/src/bug_report.rs b/builder/crates/build-driver/src/bug_report.rs
+index e93734d5a..0cea65d78 100644
+--- a/builder/crates/build-driver/src/bug_report.rs
++++ b/builder/crates/build-driver/src/bug_report.rs
+@@ -19,12 +19,9 @@ pub const LOG_CAP: u64 = 10 << 20;
+ const LOG_HEAD: u64 = 1 << 20;
+ /// The largest picture taken.
+ pub const PICTURE_MAX: u64 = 32 << 20;
+-const ISSUES: &str = "https://git.magicbean.dev/MagicBeanDev/Longshot/issues/new/choose";
+-const FORM: &str =
+-    "https://git.magicbean.dev/MagicBeanDev/Longshot/issues/new?template=.forgejo/ISSUE_TEMPLATE/1-game-problem.yml";
+-/// The link's longest: a player who is not signed in is sent to the sign-in page, which keeps the address in a
+-/// cookie of about 4 KB; 2000 passes it, and every browser and chat program takes it.
+-const LINK_MAX: usize = 2000;
++/// (oot-remake-multiplayer's patch-v4 0025) Co-op's page on reporting a problem, the crash window's own: a co-op
++/// build files nothing with Longshot (no issue chooser, no prefilled game-problem form link).
++const ISSUES: &str = crash::names::ISSUES;
+ 
+ /// What the game sends (`bug_report`'s args).
+ #[derive(Clone, Debug, Default, PartialEq, Eq)]
+@@ -206,6 +203,10 @@ pub fn copy_log(from: &Path, to: &Path, who: &Who) -> LogFacts {
+         if n == 0 {
+             break;
+         }
++        if crash::coop::private(&String::from_utf8_lossy(&line)) {
++            at += n as u64; // (patch-v4 0025: co-op's lines stay out of the copy, which is attached to issues)
++            continue;
++        }
+         let clean = who.redact_bytes(&line);
+         take_facts(&String::from_utf8_lossy(&clean), &mut f);
+         if at < gap_from || at >= gap_to {
+@@ -224,17 +225,6 @@ pub fn copy_log(from: &Path, to: &Path, who: &Who) -> LogFacts {
+     f
+ }
+ 
+-fn url_part(s: &str) -> String {
+-    s.bytes()
+-        .map(|c| {
+-            if c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.' | b'~') {
+-                (c as char).to_string()
+-            } else {
+-                format!("%{c:02X}")
+-            }
+-        })
+-        .collect()
+-}
+ 
+ /// The report's folder made in `reports` (`<stamp>`, `<stamp>-2`...): its path.
+ fn new_folder(reports: &Path, stamp: &str) -> Result<PathBuf, String> {
+@@ -289,8 +279,8 @@ pub fn write(game: &Path, asked: &Asked, picture: Option<&mut fs::File>, here: &
+     } else {
+         asked.options.clone()
+     };
+-    let (sw, names) = switches(&here.switches);
+-    let settings = options.clone()
++    let (sw, _) = switches(&here.switches);
++    let settings = options
+         + &if sw.is_empty() {
+             "Switches set: none.\n".to_string()
+         } else {
+@@ -347,53 +337,16 @@ pub fn write(game: &Path, asked: &Asked, picture: Option<&mut fs::File>, here: &
+         }
+     }
+     let gpu = if asked.gpu.is_empty() { "Not known: the game has no Vulkan device." } else { asked.gpu.as_str() };
+-    // (the link fills in the form's one-line answers and, while the whole link stays within LINK_MAX, the options
+-    // changed and the switches' names, never a switch's value, which only report.txt has; when they do not fit, the
+-    // options and how many switches; else only the counts. Forgejo fills a form's field from the query's field:<id>)
+-    let mut link = format!(
+-        "{FORM}&field:version={}{}&field:gpu={}&field:system={}",
+-        url_part(&asked.version),
+-        if now.map.is_empty() { String::new() } else { format!("&field:where={}", url_part(&now.map)) },
+-        url_part(gpu),
+-        url_part(&here.system)
+-    );
+-    let count = |s: &str| s.matches('\n').count();
+-    let named = if sw.is_empty() {
+-        "Switches set: none.\n".to_string()
+-    } else {
+-        format!("Switches set (their values are in the attached report.txt): {names}.\n")
+-    };
+-    let listed = if sw.is_empty() {
+-        String::new()
+-    } else {
+-        format!("Switches set: {}, listed in the attached report.txt.\n", count(&sw))
+-    };
+-    let mut link_short = false;
+-    for s in [
+-        options.clone() + &named,
+-        options.clone() + &listed,
+-        format!(
+-            "{} Insert menu options changed and {} switches set, listed in the attached report.txt.\n",
+-            count(&asked.options),
+-            count(&sw)
+-        ),
+-    ] {
+-        let part = format!("&field:settings={}", url_part(&s));
+-        if link.len() + part.len() <= LINK_MAX {
+-            link += &part;
+-            break;
+-        }
+-        link_short = true;
+-    }
++    // (patch-v4 0025: co-op's page on reporting a problem, crash::names::ISSUES; no link to Longshot's prefilled form)
+     let text = format!(
+         "Longshot bug report, made by the Insert menu's Bug report on {}.\n\n\
+-         To send it: open {ISSUES} and choose Game problem (or the link at the end of this file, which fills in the \
+-         answers below), copy the answers below into the fields of the same names, say what happened, and drag the \
+-         files of this folder, this one too, into the issue.\n\n\
++         To send it: open {ISSUES} (the co-op kit's page on reporting a problem; this is a co-op build, not Longshot's \
++         to fix) and send this folder's files as it says: /bugreport on Discord, or a GitHub issue with the answers \
++         below, what happened, and the files of this folder, this one too. Nothing has been sent.\n\n\
+          ### Longshot version\n\n{}\n\n### Where in the game\n\n{where_}\n\n### Graphics card and driver version\n\n{gpu}\n\n\
+          ### CPU, RAM and operating system\n\n{}\n\n### Changes from the defaults\n\n{settings}\n### longshot_log.txt\n\n{logs_text}\n\
+          ### Screenshots or video\n\n{}\n\n### What this folder holds\n\n{files}. Nothing else from this PC: no saves, no game \
+-         files, not the options file itself.\n\nThe link with the answers filled in{}:\n{link}\n",
++         files, not the options file itself.\n",
+         here.when,
+         asked.version,
+         here.system,
+@@ -402,11 +355,6 @@ pub fn write(game: &Path, asked: &Asked, picture: Option<&mut fs::File>, here: &
+         } else {
+             "No picture: the game showed no new frame while the report was made, or its picture could not be written."
+         },
+-        if link_short {
+-            " (the changes from the defaults in short: the switches' names did not fit in a link)"
+-        } else {
+-            ""
+-        },
+     );
+     fs::write(dir.join("report.txt"), text).map_err(|e| format!("report.txt could not be written ({e})"))?;
+     Ok(dir)
+@@ -451,7 +399,9 @@ mod tests {
+         fs::create_dir_all(game.join("logs")).unwrap();
+         fs::write(
+             game.join("logs/longshot_log.txt"),
+-            "[hos host] longshot v3.1.0\n[hos Main] map: Kokiri Forest\n[hos Main] reading /home/ann/mods/x\n",
++            "[hos host] longshot v3.1.0\n[hos host] coop: server 203.0.113.5:9000, nickname Ann\n\
++             [hos Main] map: Kokiri Forest\n[hos Main] [warn] coop voice: Ann's microphone\n\
++             [hos Main] reading /home/ann/mods/x\n",
+         )
+         .unwrap();
+         fs::write(game.join("logs/longshot_log.1.txt"), "[hos host] longshot v3.0.9\n[hos Main] FATAL: lost\n")
+@@ -485,10 +435,13 @@ mod tests {
+             "longshot_log.1.txt: the run before's log (longshot v3.0.9)",
+             "The run before's first sign of trouble: [hos Main] FATAL: lost",
+             "picture.png: the game's picture",
+-            "field:where=Kokiri%20Forest",
++            crash::names::ISSUES,
+         ] {
+             assert!(text.contains(want), "{want:?} not in\n{text}");
+         }
++        for gone in ["MagicBeanDev", "field:", "Game problem"] {
++            assert!(!text.contains(gone), "{gone:?} in\n{text}");
++        }
+         assert_eq!(
+             fs::read_to_string(dir.join("longshot_log.txt")).unwrap(),
+             "[hos host] longshot v3.1.0\n[hos Main] map: Kokiri Forest\n[hos Main] reading ~/mods/x\n"
+diff --git a/builder/crates/crash/src/build_report.rs b/builder/crates/crash/src/build_report.rs
+index 06fcbaf30..88cfff50c 100644
+--- a/builder/crates/crash/src/build_report.rs
++++ b/builder/crates/crash/src/build_report.rs
+@@ -15,8 +15,16 @@
+ use crate::clean::json;
+ use std::fmt::Write as _;
+ 
+-/// Where reports go (the launcher's BuildReports.Address).
+-pub const ADDRESS: &str = "https://data-services.magicbean.dev/telemetry/build";
++/// Where reports go (the launcher's BuildReports.Address). (oot-remake-multiplayer's patch-v4 0025) None: a co-op
++/// build sends nothing to Longshot's services, so neither Send report nor the automatic statistics is offered
++/// ([`offered`]) and [`send`] posts nothing.
++pub const ADDRESS: &str = "";
++
++/// Whether a build report can be sent at all: only to an https:// [`ADDRESS`] (none in a co-op build).
++#[must_use]
++pub fn offered() -> bool {
++    ADDRESS.starts_with("https://")
++}
+ /// Who sent it.
+ pub const CLIENT: &str = "longshot-builder";
+ /// The user agent it is posted with.
+@@ -415,6 +423,10 @@ impl Build {
+ /// Posts a build report: sent, what the page says, whether trying again could help ([`crate::names::answer`]'s
+ /// words, the build's server).
+ pub fn send(json_text: &str, payload: &std::path::Path, address: &str) -> (bool, String, bool) {
++    if !address.starts_with("https://") {
++        // (patch-v4 0025: no address, nothing posted, no file written)
++        return (false, "Not sent: this build sends nothing to Longshot's services.".into(), false);
++    }
+     if std::fs::write(payload, json_text).is_err() {
+         return (false, "Not sent: the report could not be saved for sending.".into(), false);
+     }
+@@ -498,4 +510,14 @@ mod tests {
+         );
+         assert!(cut("é😀x", 2) == "é" && cut("é😀x", 3) == "é😀");
+     }
++
++    /// (patch-v4 0025) A co-op build has no report address: nothing offered, nothing posted, no payload written.
++    #[test]
++    fn a_co_op_build_sends_no_build_report() {
++        assert!(!offered());
++        let payload = std::env::temp_dir().join(format!("crash-build-report-none-{}.json", std::process::id()));
++        let _ = std::fs::remove_file(&payload);
++        let (sent, said, again) = send("{}", &payload, ADDRESS);
++        assert!(!sent && !again && said.starts_with("Not sent") && !payload.exists());
++    }
+ }
+diff --git a/builder/crates/crash/src/coop.rs b/builder/crates/crash/src/coop.rs
+new file mode 100644
+index 000000000..7d5c9f4c9
+--- /dev/null
++++ b/builder/crates/crash/src/coop.rs
+@@ -0,0 +1,111 @@
++//! (oot-remake-multiplayer's patch-v4 0025) Co-op's own log lines, kept out of everything that leaves the PC.
++//!
++//! The co-op module logs through hos_log (host/coop_bridge.c's bridge_log), so a run's log holds the server's address
++//! and the players' nicknames. The reports a player saves or sends (the crash window's report text, the diagnostics zip,
++//! the Insert menu's Bug report's copied logs) skip such a line; longshot_log.txt itself keeps it (co-op's own
++//! /bugreport and collect-logs need it). Ported from v3's host/hos_coop_crash.h (patch 0027), rule for rule.
++//!
++//! A line as hos_log writes it (host/hos_thread.c hos_vlog): `[hos <thread>] [<level>] <text>`, the level tag only when
++//! not info; a held line (patch-v4 0039) `[hos <thread>] [held] <text>`; the crash writer puts `[longshot pre-crash] `
++//! before a line. The module's own level word (`debug: `, `warning: `, `error: `, `critical: `,
++//! hookshot/compat/common/logging.h) may lead the text. (fix-crash-privacy-filter) The rule: every leading `[...]` tag
++//! skipped (any number, the pre-crash mark too), then every level word, then the text's family (the words before its
++//! first `:`, within FAMILY_MAX bytes) is co-op's when it holds the word `coop` (any case, a whole word): `coop:`,
++//! `coop voice:`, `fairy coop:`, `coop camera:` and any new co-op family alike (unknown words with `coop`: co-op's, the
++//! safe side). The module (lichii/hook/coop_log_quiet.h CoopFamily) also starts every line it writes with `coop: `.
++
++/// A family longer than this is no family (v3's HOS_COOP_CRASH_FAMILY_MAX).
++pub const FAMILY_MAX: usize = 32;
++
++const LEVELS: [&str; 4] = ["debug: ", "warning: ", "error: ", "critical: "];
++
++/// One `[...] ` at the start of `s`, when there is one, skipped (with the spaces after it).
++fn skip_tag(s: &str) -> &str {
++    if !s.starts_with('[') {
++        return s;
++    }
++    match s.find(']') {
++        Some(end) => s[end + 1..].trim_start_matches(' '),
++        None => s,
++    }
++}
++
++/// Whether `line` is one of co-op's own lines (its end of line or not), also as the crash writer drains it
++/// (host/hos_thread.c's `[longshot pre-crash] ` before the line, store.rs RunLog::crash_lines).
++pub fn private(line: &str) -> bool {
++    let mut p = line;
++    loop {
++        let q = skip_tag(p);
++        if q.len() == p.len() {
++            break;
++        }
++        p = q;
++    }
++    'more: loop {
++        for level in LEVELS {
++            if let Some(rest) = p.strip_prefix(level) {
++                p = rest;
++                continue 'more;
++            }
++        }
++        break;
++    }
++    let b = p.as_bytes();
++    let mut n = 0;
++    while n < FAMILY_MAX && n < b.len() && b[n] != b':' && b[n] != b'\n' {
++        n += 1;
++    }
++    if n >= b.len() || b[n] != b':' {
++        return false;
++    }
++    let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
++    (0..n.saturating_sub(3)).any(|i| {
++        b[i..i + 4].eq_ignore_ascii_case(b"coop") && (i == 0 || !word(b[i - 1])) && (i + 4 == n || !word(b[i + 4]))
++    })
++}
++
++#[cfg(test)]
++mod tests {
++    use super::private;
++
++    #[test]
++    fn co_ops_lines_are_known_and_no_other() {
++        for line in [
++            "[hos host] coop: module started (C:\\g\\squadala\\hookshot_coop.dll)",
++            "[hos Main] coop: player slot: actor 0x1 (Link) is another player's\n",
++            "[hos Main] [warn] coop voice: the microphone did not open",
++            "[hos Main] [error] warning: coop: server 203.0.113.5:9000 did not answer",
++            "[hos coop] critical: coop: lost the session",
++            "coop: no tags at all",
++            "[hos Main] error: coop voice: dauro joined",
++            "[longshot pre-crash] [hos Main] [error] warning: coop: server 203.0.113.5:9000 did not answer",
++            "[longshot pre-crash] [hos coop] coop: lost the session",
++            "[longshot pre-crash] [hos Main] [held] coop: host: memory: 12 MB; server 203.0.113.5:9000",
++            "[longshot pre-crash] [hos Main] [held] [debug] debug: coop: player 2 'Saria' joined",
++            "[hos Main] debug: coop: chat: Mido: meet at the well",
++            "[hos Main] fairy coop: P2 fairy at 1 2 3",
++            "[hos Main] [held] fairy coop: puppet: P2 'Saria' steps: 5 frames",
++            "[hos Main] coop camera: node 0x1 flags 0 0",
++            "[hos Main] [a] [b] [c] [d] coop: invite code ABCD-1234",
++            "[hos Main] Coop Lobby: Saria",
++        ] {
++            assert!(private(line), "{line:?} is co-op's");
++        }
++        for line in [
++            "[hos host] longshot v4.0.0 (source 1234abcd)",
++            "[hos Main] map: Kokiri Forest",
++            "[hos Main] [warn] vk: coop: not at the text's start",
++            "[hos Main] cooperative: not co-op's word",
++            "[hos Main] [error] coopx: another word",
++            "[longshot pre-crash] [hos Main] map: Kokiri Forest",
++            "[hos Main] info: coop: info is not a level word the module writes",
++            "[longshot pre-crash] [hos Main] [error] CRASH: exception 0xc0000005 at longshot.exe+0x1a2b3c",
++            "[hos Main] [held] vk: status: 3.1 of 15.9 GB",
++            "[hos Main] coop and nothing after",
++            "[hos Main",
++            "",
++        ] {
++            assert!(!private(line), "{line:?} is not co-op's");
++        }
++    }
++}
+diff --git a/builder/crates/crash/src/diag.rs b/builder/crates/crash/src/diag.rs
+index 09c38205a..8376606f9 100644
+--- a/builder/crates/crash/src/diag.rs
++++ b/builder/crates/crash/src/diag.rs
+@@ -111,7 +111,9 @@ pub fn write(b: &Bundle, out: &Path, who: &Who) -> std::io::Result<()> {
+             }
+             name = format!("{n}-{base}");
+         }
+-        let clean: String = text.split_inclusive('\n').map(|l| scrub(who, l)).collect();
++        // (patch-v4 0025: co-op's lines stay out of the bundle, which is attached to public issues)
++        let clean: String =
++            text.split_inclusive('\n').filter(|l| !crate::coop::private(l)).map(|l| scrub(who, l)).collect();
+         entries.push((name, clean.into_bytes()));
+     }
+     let system =
+@@ -151,4 +153,32 @@ mod tests {
+         std::io::Read::read_to_string(&mut d, &mut s).unwrap();
+         assert_eq!(s, "hello hello hello");
+     }
++
++    /// (patch-v4 0025) Co-op's own lines (server address, nicknames) never go into the bundle; the rest does.
++    #[test]
++    fn co_ops_lines_stay_out_of_the_bundle() {
++        let dir = std::env::temp_dir().join(format!("crash-diag-coop-{}", std::process::id()));
++        let _ = std::fs::remove_dir_all(&dir);
++        std::fs::create_dir_all(&dir).unwrap();
++        let log = dir.join("longshot_log.txt");
++        std::fs::write(
++            &log,
++            "[hos host] longshot v4.0.0\n[hos host] coop: server 203.0.113.5:9000, nickname Ann\n\
++             [hos Main] [warn] warning: coop voice: Ann's microphone\n[hos Main] map: Kokiri Forest\n",
++        )
++        .unwrap();
++        let mut b = Bundle::default();
++        b.add(&log);
++        let out = dir.join("diagnostics.zip");
++        let who = Who { home: "/home/ann".into(), user: "ann".into(), ..Who::default() };
++        write(&b, &out, &who).unwrap();
++        let z = std::fs::read(&out).unwrap();
++        let n = u16::from_le_bytes([z[26], z[27]]) as usize;
++        let size = u32::from_le_bytes(z[18..22].try_into().unwrap()) as usize;
++        let mut d = flate2::read::DeflateDecoder::new(&z[30 + n..30 + n + size]);
++        let mut s = String::new();
++        std::io::Read::read_to_string(&mut d, &mut s).unwrap();
++        assert_eq!(s, "[hos host] longshot v4.0.0\n[hos Main] map: Kokiri Forest\n");
++        let _ = std::fs::remove_dir_all(&dir);
++    }
+ }
+diff --git a/builder/crates/crash/src/facts.rs b/builder/crates/crash/src/facts.rs
+index 5a1c149ce..a6e0ad71d 100644
+--- a/builder/crates/crash/src/facts.rs
++++ b/builder/crates/crash/src/facts.rs
+@@ -652,8 +652,8 @@ pub fn message(v: Verdict, stage: Stage, cause: Cause, send: bool) -> String {
+         headline(if v == Verdict::Start { "Longshot stopped" } else { "Longshot closed unexpectedly" }, stage);
+     format!(
+         "{headline}.\n\nWhat went wrong: {}\n\n{}Report manually copies a report to your clipboard (the error, your PC's hardware \
+-         and the end of the log, with your home folder and user name taken out) and opens Longshot's issue form in your \
+-         browser, for you to paste it into. {}",
++         and the end of the log, with your home folder and user name taken out) and opens the co-op kit's page on \
++         reporting a problem in your browser (this is a co-op build: not Longshot's to fix; patch-v4 0025). {}",
+         cause.text(),
+         if send {
+             "Report automatically shows you what would go to the Longshot team, and sends it only when you press Send.\n\n"
+diff --git a/builder/crates/crash/src/facts/tests.rs b/builder/crates/crash/src/facts/tests.rs
+index d28652863..2ff6bc68f 100644
+--- a/builder/crates/crash/src/facts/tests.rs
++++ b/builder/crates/crash/src/facts/tests.rs
+@@ -2,7 +2,7 @@
+ 
+ use super::*;
+ use crate::clean::{self, clean, json, report_line, setting, value_shown};
+-use crate::names::{self, IssueFields};
++use crate::names;
+ use crate::redact::Who;
+ 
+ const RUN: &str = "0123456789abcdef0123456789abcdef";
+@@ -468,29 +468,6 @@ fn a_normal_exit_is_no_crash() {
+     assert_eq!(v(&none, &failed, Some(3)).0, Verdict::Start);
+ }
+ 
+-#[test]
+-fn the_issue_link_fits() {
+-    let url = names::issue_url(&IssueFields {
+-        title: "Game: Longshot closed unexpectedly during the start",
+-        version: "v3.1.0 (source 1234abcd)",
+-        gpu: "NVIDIA GeForce RTX 3090, NVIDIA 580.95.05",
+-        system: "Ryzen 7 7700 (16 threads), 32 GB, Windows 11 (build 26100)",
+-        what: "Longshot closed unexpectedly during the start. An unexpected error.",
+-        ..IssueFields::default()
+-    });
+-    assert!(url.starts_with(&format!("{}&", names::ISSUE_FORM)) && url.len() <= 2000);
+-    assert!(
+-        url.contains("&field:version=v3.1.0%20%28source%201234abcd%29")
+-            && url.contains("&field:kind=Crash%2C%20freeze")
+-    );
+-    assert!(!url.contains("field:track") && !url.contains("field:where"));
+-    let long = names::issue_url(&IssueFields { version: "v1", what: &"w".repeat(3000), ..IssueFields::default() });
+-    assert!(
+-        long.len() <= 2000 && !long.contains("field:what") && long.contains("field:version=v1"),
+-        "what does not fit is left out"
+-    );
+-}
+-
+ #[test]
+ fn the_box_after_report_never_says_copied_when_nothing_took_it() {
+     use names::{Copied, clip_tools, ready_text};
+diff --git a/builder/crates/crash/src/flow.rs b/builder/crates/crash/src/flow.rs
+index 1ec028198..b1b40ef57 100644
+--- a/builder/crates/crash/src/flow.rs
++++ b/builder/crates/crash/src/flow.rs
+@@ -158,7 +158,8 @@ fn send_report(s: &Shown, ui: &mut dyn Pages, desk: &mut Desk) -> bool {
+     sent
+ }
+ 
+-/// Report manually: the report on the clipboard, saved as `pending/report-<UTC>.txt`, the issue form opened; the box
++/// Report manually: the report on the clipboard, saved as `pending/report-<UTC>.txt`, co-op's page on reporting a
++/// problem opened (patch-v4 0025: [`names::ISSUES`], not Longshot's form); the box
+ /// that says so (Open the report, Done).
+ fn report(s: &Shown, ui: &mut dyn Pages, desk: &mut Desk) {
+     let now = store::now();
+@@ -170,7 +171,7 @@ fn report(s: &Shown, ui: &mut dyn Pages, desk: &mut Desk) {
+         store::prune_reports(&s.paths);
+     }
+     let copied = (desk.clipboard)(&text);
+-    let opened = (desk.open)(&s.issue_url(&card));
++    let opened = (desk.open)(names::ISSUES);
+     let local = path.display().to_string();
+     let m = names::ready_text(copied, opened, saved.then_some(local.as_str()));
+     let buttons: &[&str] = if saved { &["Open the report", "Done"] } else { &["Done"] };
+diff --git a/builder/crates/crash/src/lib.rs b/builder/crates/crash/src/lib.rs
+index 167313e45..341e0fa40 100644
+--- a/builder/crates/crash/src/lib.rs
++++ b/builder/crates/crash/src/lib.rs
+@@ -17,6 +17,7 @@
+ 
+ pub mod build_report;
+ pub mod clean;
++pub mod coop;
+ pub mod desk;
+ pub mod diag;
+ pub mod facts;
+diff --git a/builder/crates/crash/src/names.rs b/builder/crates/crash/src/names.rs
+index e1a5cd3e5..053e8c9b2 100644
+--- a/builder/crates/crash/src/names.rs
++++ b/builder/crates/crash/src/names.rs
+@@ -1,14 +1,18 @@
+ //! The small decisions around the records and the report: the records' names and times, which are shown at a start,
+-//! where reports go and whether they are offered, the server's answer, the issue form's link, the box after Report.
+-//! Ported from host/hos_crash_dialog.h.
+-
+-/// The game-problem form, as the Insert menu's Bug report links it (gpu/vk/vk_bug_report.cpp kForm).
+-pub const ISSUE_FORM: &str =
+-    "https://git.magicbean.dev/MagicBeanDev/Longshot/issues/new?template=.forgejo/ISSUE_TEMPLATE/1-game-problem.yml";
+-/// The issue chooser.
+-pub const ISSUES: &str = "https://git.magicbean.dev/MagicBeanDev/Longshot/issues/new/choose";
+-/// The longest link the sign-in page's redirect keeps.
+-pub const LINK_MAX: usize = 2000;
++//! where reports go and whether they are offered, the server's answer, the page Report manually opens, the box after
++//! Report. Ported from host/hos_crash_dialog.h.
++//! (oot-remake-multiplayer's patch-v4 0025) A co-op build files nothing with Longshot: Report manually and the Insert
++//! menu's Bug report point to co-op's own page on reporting a problem ([`ISSUES`]); Longshot's prefilled game-problem
++//! form link (ISSUE_FORM, issue_url, IssueFields, url_part, LINK_MAX) is gone.
++
++/// Co-op's page on reporting a problem (patch-v4 0025; was Longshot's issue chooser): what Report manually opens and
++/// what the crash window and the Insert menu's Bug report (build_driver::bug_report) name.
++pub const ISSUES: &str =
++    "https://github.com/daurosk/oot-remake-multiplayer/blob/main/docs/setup.md#reporting-a-problem";
++/// How a report reaches co-op (that page's words): nothing is sent for the player.
++pub const SEND_YOURSELF: &str = "Nothing has been sent: send it yourself, as that page says (/bugreport on Discord \
++     with the zip that collect-logs.cmd in the kit's scripts folder makes, or a GitHub issue), and say what you were \
++     doing.";
+ 
+ /// A record's kind by its name, crash-<UTC>.txt or unclean-<UTC>.txt (maybe -<pid>-<n> before .txt): its kind
+ /// (1 crash, 2 unclean) and its UTC "YYYYMMDDTHHMMSSZ"; None for any other name.
+@@ -165,67 +169,6 @@ pub fn http_status(headers: &str) -> u16 {
+         .unwrap_or(0)
+ }
+ 
+-/// `s` as a link's part: what is not plain escaped.
+-pub fn url_part(s: &str) -> String {
+-    let mut o = String::new();
+-    for &c in s.as_bytes() {
+-        if c.is_ascii_alphanumeric() || b"-_.~".contains(&c) {
+-            o.push(c as char);
+-        } else {
+-            o.push_str(&format!("%{c:02X}"));
+-        }
+-    }
+-    o
+-}
+-
+-/// What the issue form is filled with.
+-#[derive(Clone, Debug, Default)]
+-pub struct IssueFields<'a> {
+-    /// The issue's title.
+-    pub title: &'a str,
+-    /// Longshot's version.
+-    pub version: &'a str,
+-    /// The graphics card.
+-    pub gpu: &'a str,
+-    /// The system.
+-    pub system: &'a str,
+-    /// What happened.
+-    pub what: &'a str,
+-    /// The channel.
+-    pub track: &'a str,
+-    /// Where in the game.
+-    pub where_: &'a str,
+-    /// The settings changed.
+-    pub settings: &'a str,
+-}
+-
+-/// The game-problem form with its fields filled in, each only while the whole link stays within [`LINK_MAX`]. Never
+-/// the report itself: the player pastes that.
+-pub fn issue_url(f: &IssueFields) -> String {
+-    let parts = [
+-        ("&field:version=", f.version),
+-        ("&field:track=", f.track),
+-        ("&field:kind=", "Crash, freeze or black screen"),
+-        ("&field:gpu=", f.gpu),
+-        ("&field:system=", f.system),
+-        ("&title=", f.title),
+-        ("&field:where=", f.where_),
+-        ("&field:what=", f.what),
+-        ("&field:settings=", f.settings),
+-    ];
+-    let mut out = ISSUE_FORM.to_string();
+-    for (key, value) in parts {
+-        if value.is_empty() {
+-            continue;
+-        }
+-        let part = format!("{key}{}", url_part(value));
+-        if out.len() + part.len() <= LINK_MAX {
+-            out.push_str(&part);
+-        }
+-    }
+-    out
+-}
+-
+ /// Where the report is after Report manually: on the clipboard for good, only while this program runs, or not.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub enum Copied {
+@@ -237,7 +180,7 @@ pub enum Copied {
+     WhileOpen,
+ }
+ 
+-/// The box after Report manually: whether the report is on the clipboard, whether the issue form opened, and the saved
++/// The box after Report manually: whether the report is on the clipboard, whether co-op's page opened, and the saved
+ /// report's path. Never says it was copied when it was not.
+ pub fn ready_text(copied: Copied, opened: bool, saved: Option<&str>) -> String {
+     let mut s = String::from(match (copied, saved) {
+@@ -248,9 +191,10 @@ pub fn ready_text(copied: Copied, opened: bool, saved: Option<&str>) -> String {
+         (Copied::No, None) => "The report could not be put on the clipboard, nor saved. ",
+     });
+     if opened {
+-        s.push_str("In the issue form that opened in your browser, paste it into the longshot_log.txt box, say what you were doing, and fill in the rest.");
++        // (patch-v4 0025: co-op's page opened, not Longshot's form)
++        s.push_str(&format!("Co-op's page on reporting a problem opened in your browser. {SEND_YOURSELF}"));
+     } else {
+-        s.push_str(&format!("Open {ISSUES}, choose Game problem, and paste it into the longshot_log.txt box."));
++        s.push_str(&format!("Open {ISSUES}. {SEND_YOURSELF}"));
+     }
+     if let Some(path) = saved {
+         s.push_str(&format!("\n\nIt is saved as {path}."));
+diff --git a/builder/crates/crash/src/report.rs b/builder/crates/crash/src/report.rs
+index 5f0790e8f..e1197a1eb 100644
+--- a/builder/crates/crash/src/report.rs
++++ b/builder/crates/crash/src/report.rs
+@@ -206,7 +206,11 @@ impl Shown {
+             .find_map(|l| l.strip_prefix("source="))
+             .map(|s| s.trim_end_matches('\r').split([' ', '\t']).next().unwrap_or("").to_string())
+             .unwrap_or_default();
+-        c.release = facts::release(&c.bare_version, &source, &stamp_source);
++        // (oot-remake-multiplayer's patch-v4 0025) A co-op build is never a Longshot release, whatever its version and
++        // source: facts::release would call it one when its tools carry a release's VERSION and the stamp's source=
++        // matches (build_driver::folder::version_text writes the same tree's fingerprint), so the label is forced off.
++        let _ = facts::release(&c.bare_version, &source, &stamp_source);
++        c.release = false;
+         let (rows, had_file, _) = settings_rows(&self.paths, self.settings_before.as_deref());
+         c.settings = rows.len();
+         if had_file.is_some() {
+@@ -301,9 +305,10 @@ impl Shown {
+     pub fn manual_text(&self, card: &Card, now: i64) -> String {
+         let f = &self.log.facts;
+         let mut b = format!(
+-            "Longshot crash report, made by the window Longshot shows after a crash ({} UTC). Longshot sent nothing: paste \
+-             this into the issue form, and attach the game folder's logs/longshot_log.txt if you can.\n\n### What happened\n\n",
+-            names::utc(now)
++            "Longshot crash report, made by the window Longshot shows after a crash ({} UTC). Nothing was sent: send \
++             it as the co-op kit's page on reporting a problem says ({}), with the game folder's logs/longshot_log.txt.\n\n### What happened\n\n",
++            names::utc(now),
++            names::ISSUES
+         );
+         let message = facts::message(self.verdict, self.stage, self.cause, false);
+         b.push_str(&format!("{}\nWhat went wrong: {}\n", message.split('\n').next().unwrap_or(""), self.cause.text()));
+@@ -464,43 +469,6 @@ impl Shown {
+         }
+     }
+ 
+-    /// The issue form filled in for the manual report.
+-    pub fn issue_url(&self, card: &Card) -> String {
+-        let f = &self.log.facts;
+-        let headline = facts::headline(facts::title(self.verdict), self.stage);
+-        let title = format!("Game: {headline}");
+-        let what = format!("{headline}. {} (The report from the crash window is pasted below.)", self.cause.text());
+-        let system =
+-            if !f.cpu.is_empty() && !f.os.is_empty() { format!("{}; {}", f.cpu, f.os) } else { card.system.clone() };
+-        let track = if !card.release {
+-            "Built from source"
+-        } else if card.bare_version.starts_with("nightly-") {
+-            "Nightly"
+-        } else if card.bare_version.contains("-rc.") {
+-            "Release candidate"
+-        } else {
+-            "Release"
+-        };
+-        let where_ = if !f.place.is_empty() {
+-            f.place.clone()
+-        } else if self.log.found() {
+-            TITLE_AND_INTRO.into()
+-        } else {
+-            String::new()
+-        };
+-        let gpu = if f.gpu.is_empty() { "" } else { card.gpu.as_str() };
+-        names::issue_url(&names::IssueFields {
+-            title: &title,
+-            version: &card.version,
+-            gpu,
+-            system: &system,
+-            what: &what,
+-            track,
+-            where_: &where_,
+-            settings: &card.changed_list,
+-        })
+-    }
+-
+     /// Whether Report automatically is offered now.
+     pub fn send_offered(&self) -> bool {
+         names::send_offered(
+diff --git a/builder/crates/crash/src/store.rs b/builder/crates/crash/src/store.rs
+index f55d33417..89594ff07 100644
+--- a/builder/crates/crash/src/store.rs
++++ b/builder/crates/crash/src/store.rs
+@@ -473,6 +473,9 @@ impl RunLog {
+         let mut r = RunLog { path: Some(path.to_path_buf()), from, ..RunLog::default() };
+         let mut ring = std::collections::VecDeque::with_capacity(LOG_LINES);
+         for (at, line) in log_lines(path).into_iter().flatten() {
++            if crate::coop::private(&line) {
++                continue; // (patch-v4 0025: co-op's lines stay out of the report)
++            }
+             let clean = who.redact(&line);
+             if at >= from {
+                 r.facts.line(clean.trim_end_matches(['\n', '\r']));
+@@ -506,6 +509,9 @@ impl RunLog {
+             if found && line.starts_with("[hos host] run_id: ") {
+                 break;
+             }
++            if crate::coop::private(line) {
++                continue; // (patch-v4 0025; a pre-crash line's too, coop::private)
++            }
+             // (host/hos_thread.c marks each drained line, even when the batch cannot finish)
+             let pre_crash = line.strip_prefix("[longshot pre-crash] ");
+             if pre_crash.is_none() && !found && crate::clean::starts(line) {
+@@ -528,3 +534,33 @@ impl RunLog {
+         found.then(|| (crash, tail.into()))
+     }
+ }
++
++#[cfg(test)]
++mod coop_tests {
++    use super::*;
++
++    /// (oot-remake-multiplayer's patch-v4 0025) Co-op's own lines (server address, nicknames) are in neither the
++    /// report's log lines nor its crash lines and the lines before them; the rest is.
++    #[test]
++    fn co_ops_lines_stay_out_of_the_report() {
++        let dir = std::env::temp_dir().join(format!("crash-store-coop-{}", std::process::id()));
++        let _ = fs::remove_dir_all(&dir);
++        fs::create_dir_all(&dir).unwrap();
++        let log = dir.join("longshot_log.txt");
++        fs::write(
++            &log,
++            "[hos host] longshot v4.0.0\n[hos host] coop: server 203.0.113.5:9000, nickname Ann\n\
++             [hos Main] [warn] coop voice: Ann's microphone\n[hos Main] map: Kokiri Forest\n\
++             [hos Main] CRASH: exception 0xC0000005 at 0x1\n[hos Main] error: coop: after the crash\n",
++        )
++        .unwrap();
++        let who = Who { home: "/home/ann".into(), user: "ann".into(), ..Who::default() };
++        let r = RunLog::find(Some(&log), None, &who);
++        assert!(r.found() && r.lines.len() == 3, "{:?}", r.lines);
++        assert!(r.lines.iter().all(|l| !l.contains("coop")), "{:?}", r.lines);
++        let (crash, tail) = r.crash_lines().unwrap();
++        assert_eq!(tail.len(), 2, "{tail:?}");
++        assert!(crash.iter().chain(&tail).all(|l| !l.contains("coop") && !l.contains("Ann")), "{crash:?} {tail:?}");
++        let _ = fs::remove_dir_all(&dir);
++    }
++}
+diff --git a/builder/crates/longshot-builder/src/after.rs b/builder/crates/longshot-builder/src/after.rs
+index 41b472ff2..23dae4485 100644
+--- a/builder/crates/longshot-builder/src/after.rs
++++ b/builder/crates/longshot-builder/src/after.rs
+@@ -364,7 +364,8 @@ static SENDING: Mutex<Vec<std::thread::JoinHandle<()>>> = Mutex::new(Vec::new())
+ /// `--send-build-statistics` taken out of `args`: the player's yes to statistics, which a launcher passes (off by
+ /// default).
+ pub fn take_statistics(args: &mut Vec<String>) {
+-    if take_flag_before_dashes(args, "--send-build-statistics") {
++    // (patch-v4 0025: the flag is still taken out, but a co-op build has no address to send statistics to)
++    if take_flag_before_dashes(args, "--send-build-statistics") && br::offered() {
+         STATISTICS.store(true, std::sync::atomic::Ordering::SeqCst);
+     }
+ }
+@@ -503,7 +504,7 @@ pub fn build_ended(result: &Result<(), String>, release: Option<&str>, builder:
+         });
+         SENDING.lock().unwrap_or_else(|e| e.into_inner()).push(t);
+     }
+-    if result.is_err() && output() == crate::output::Output::Json {
++    if result.is_err() && output() == crate::output::Output::Json && br::offered() {
+         let json = report(outcome, why, release, builder, false).json(&who.home, &[who.user.as_str()]);
+         build_core::report::Reporter::stdout(build_core::report::Format::Json)
+             .send(build_core::report::Event::BuildReport { report: json, address: br::ADDRESS.into() });
+@@ -548,8 +549,14 @@ pub fn error_window(text: &str) -> bool {
+         (s.out.clone(), s.log.clone())
+     };
+     let built = !out.as_os_str().is_empty();
+-    let buttons: &[&str] =
+-        if built { &["Send report", "Open the log folder", "Save diagnostics", "Close"] } else { &["Close"] };
++    // (patch-v4 0025: Send report only with a report address, which a co-op build has none of)
++    let buttons: &[&str] = if built && br::offered() {
++        &["Send report", "Open the log folder", "Save diagnostics", "Close"]
++    } else if built {
++        &["Open the log folder", "Save diagnostics", "Close"]
++    } else {
++        &["Close"]
++    };
+     let who = crash::redact::Who::here();
+     loop {
+         let hit = ui.page(&Page { title: "Longshot: the game could not be built", text, block: None, buttons });
+diff --git a/game/crates/longshot-game/src/pipeline_share.rs b/game/crates/longshot-game/src/pipeline_share.rs
+index 39a82d8fb..bf086de32 100644
+--- a/game/crates/longshot-game/src/pipeline_share.rs
++++ b/game/crates/longshot-game/src/pipeline_share.rs
+@@ -19,8 +19,9 @@ mod platform;
+ #[cfg(test)]
+ mod tests;
+ 
+-/// The issue the zip goes to.
+-pub const ISSUE_URL: &str = "https://git.magicbean.dev/MagicBeanDev/Longshot/issues/14";
++/// Where the zip goes: co-op's page on reporting a problem (patch-v4 0025; the builder's share.rs ISSUE_URL, the same).
++pub const ISSUE_URL: &str =
++    "https://github.com/daurosk/oot-remake-multiplayer/blob/main/docs/setup.md#reporting-a-problem";
+ const LIST_NAME: &str = "longshot_pipeline_states.bin";
+ const REPORT_NAME: &str = "longshot_pipeline_report.txt";
+ /// The issue's template, its lines in its order.
+diff --git a/game/mods/developer/mod.toml b/game/mods/developer/mod.toml
+index 567382bbb..7efcba4e6 100644
+--- a/game/mods/developer/mod.toml
++++ b/game/mods/developer/mod.toml
+@@ -130,6 +130,10 @@ textWhen = [
+   { text = "Save" },
+ ]
+ type = "button"
++# (oot-remake-multiplayer's patch-v4 0025) Never shown in a co-op build: it files with Longshot ("Submit your
++# pipelines"). Hidden by a rule that always holds (pipelineList is 0-3), not `hidden`, so the row stays the anchor of the
++# rows placed after it (here and in game/mods/graphics).
++hideWhen = "status.pipelineList >= 0"
+ label = "Save my pipeline list"
+ help = "Helps remove first-load stutter for everyone: saves the pipelines your play built (shader hashes and draw state, no game data) with a filled-in report as a zip in Downloads, copies the report and opens the \"Submit your pipelines\" issue. Attach the zip there and paste the report. Nothing is uploaded for you."
+ verb = "Save"
+diff --git a/gpu/vk/perf_report.cpp b/gpu/vk/perf_report.cpp
+index fe0d99f64..57b6d3964 100644
+--- a/gpu/vk/perf_report.cpp
++++ b/gpu/vk/perf_report.cpp
+@@ -393,6 +393,9 @@ void at_exit() {
+ 
+ bool perf_report_init() {
+     folder = game_dir_path();
++    // (oot-remake-multiplayer's patch-v4 0025) A co-op build measures and writes no performance statistics for Longshot,
++    // ticked or not, whatever a stamp in the folder says: nothing for a launcher to send
++    if (true) return false;
+     if (!ticked(folder)) return false;
+     {   // (what the launcher configured: the relay's address, the source fingerprint and the copies setting)
+         std::ifstream stamp_file(folder / "longshot_version.txt");
+diff --git a/tests/test_bug_report.py b/tests/test_bug_report.py
+index b7acdfea6..c84b6b53c 100644
+--- a/tests/test_bug_report.py
++++ b/tests/test_bug_report.py
+@@ -8,8 +8,8 @@ vk_replay.cpp's shot_ask does) and for the builder (MkwVkHost.builder_bug_report
+   report went without it is removed; one report at a time; the builder's refusal, or no builder, is what the menu shows;
+ - the wiring: the Gameplay tab's row and its help, the press, the picture asked of shot_ask (its own image, copied from the
+   game's frame without the menu), the host's map line the builder takes the place from, the switches the builder lists by
+-  the names longshot_env.txt takes, the issue form's fields the builder's link fills (build_driver::bug_report, whose own
+-  tests assemble a report from a canned request).
++  the names longshot_env.txt takes, co-op's page the report names and no Longshot form link (patch-v4 0025;
++  build_driver::bug_report, whose own tests assemble a report from a canned request).
+ 
+ python -I -B tests/test_bug_report.py [--cxx g++]
+ """
+@@ -168,14 +168,14 @@ def wiring():
+     for label in ("Longshot version", "Where in the game", "Graphics card and driver version", "CPU, RAM and operating system",
+                   "Changes from the defaults", "longshot_log.txt", "Screenshots or video"):
+         check("label: " + label + "\n" in form, "the issue form has no field " + label)
+-    # (every field the link fills is one of the form's, by the name Forgejo reads: field:<id>)
+-    filled = re.findall(r'&field:([a-z]+)=', report)
+-    check(sorted(filled) == ["gpu", "settings", "system", "version", "where"], "the link fills in %s" % filled)
+-    check(not re.search(r'[{}"]&(?!field:)[a-z]+=', report), "the link has a part Forgejo does not fill a field from")
+-    for field in filled:
+-        check("id: " + field + "\n" in form, "the issue form has no field id " + field)
+-    check('"https://git.magicbean.dev/MagicBeanDev/Longshot/issues/new?template=.forgejo/ISSUE_TEMPLATE/1-game-problem.yml"'
+-          in report, "the link does not open the game problem form")
++    # (oot-remake-multiplayer's patch-v4 0025: a co-op build files nothing with Longshot. The report names co-op's page
++    # on reporting a problem, the crash window's own (crash::names::ISSUES), and has no prefilled Longshot form link)
++    check("const ISSUES: &str = crash::names::ISSUES;" in report, "the Bug report does not name co-op's page")
++    check(not re.findall(r'&field:([a-z]+)=', report), "the Bug report still fills a Longshot form link")
++    check("magicbean" not in report, "the Bug report still links Longshot's issues")
++    names = (ROOT / "builder" / "crates" / "crash" / "src" / "names.rs").read_text(encoding="utf-8")
++    check(re.search(r'pub const ISSUES: &str =\s+"https://github\.com/daurosk/oot-remake-multiplayer/blob/main/docs/'
++                    r'setup\.md#reporting-a-problem";', names), "the crash window's page is not co-op's")
+     game = (ROOT / "gpu" / "vk" / "vk_bug_report.cpp").read_text(encoding="utf-8")
+     for gone in ("copy_log", "fill_here", "bug-reports", "longshot_redact", "environ"):
+         check(gone not in game, "the game still does the builder's part: " + gone)
+diff --git a/tests/test_coop_crash_report.py b/tests/test_coop_crash_report.py
+new file mode 100644
+index 000000000..0f1dc2c52
+--- /dev/null
++++ b/tests/test_coop_crash_report.py
+@@ -0,0 +1,102 @@
++"""(oot-remake-multiplayer's patch-v4 0025) A co-op build sends nothing to Longshot and files nothing with it.
++
++Checked, by reading the tree (no build):
++- no Longshot telemetry address (data-services.magicbean.dev) is left outside docs and tests;
++- assets/addresses.ini has crash_reports and perf_reports empty; the build report's ADDRESS is empty;
++- the performance statistics never start (gpu/vk/perf_report.cpp perf_report_init returns before anything);
++- the crash window, the Insert menu's Bug report and the pipeline list name co-op's page, not Longshot's issues;
++- the crash report's two log readers, the diagnostics zip and the Bug report's copied logs skip co-op's own lines
++  (crash::coop::private, whose cases are its own Rust tests);
++- the crash report's release label is forced off;
++- Save my pipeline list is never shown.
++
++python -I -B tests/test_coop_crash_report.py
++"""
++import re
++import sys
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parents[1]
++PAGE = "https://github.com/daurosk/oot-remake-multiplayer/blob/main/docs/setup.md#reporting-a-problem"
++TELEMETRY = "data-services.magicbean.dev"
++TEXT = {".rs", ".c", ".h", ".cpp", ".hpp", ".py", ".ts", ".tsx", ".js", ".toml", ".json", ".ini", ".txt", ".yml",
++        ".yaml", ".slint", ".cs", ".sh", ".ps1", ".cmd", ".lua", ".in"}
++SKIP_DIRS = {".git", "docs", "tests", "target", "node_modules", "third_party", "website"}
++
++failed = []
++
++
++def check(ok, why):
++    if not ok:
++        failed.append(why)
++
++
++def text(rel):
++    return (ROOT / rel).read_text(encoding="utf-8")
++
++
++def a_test_file(p):
++    return p.name in ("tests.rs",) or p.name.endswith("_tests.rs") or "tests" in p.parts[:-1]
++
++
++def no_telemetry():
++    for p in ROOT.rglob("*"):
++        rel = p.relative_to(ROOT)
++        if not p.is_file() or rel.parts[0] in SKIP_DIRS or p.suffix not in TEXT or a_test_file(rel):
++            continue
++        try:
++            body = p.read_text(encoding="utf-8")
++        except (UnicodeDecodeError, OSError):
++            continue
++        check(TELEMETRY not in body, "%s still names Longshot's telemetry (%s)" % (rel.as_posix(), TELEMETRY))
++
++
++def sites():
++    ini = text("assets/addresses.ini")
++    for key in ("crash_reports", "perf_reports"):
++        m = re.search(r"^%s *=(.*)$" % key, ini, re.M)
++        check(m is not None and m.group(1).strip() == "", "assets/addresses.ini's %s is not empty" % key)
++    br = text("builder/crates/crash/src/build_report.rs")
++    check('pub const ADDRESS: &str = "";' in br, "the build report still has an address")
++    check('if !address.starts_with("https://") {' in br, "a build report is posted without an https address")
++    after = text("builder/crates/longshot-builder/src/after.rs")
++    check(after.count("br::offered()") >= 3, "Send report, the statistics or the build_report event are not gated")
++    perf = text("gpu/vk/perf_report.cpp")
++    init = perf[perf.index("bool perf_report_init() {"):]
++    check(init[:init.index("if (!ticked(folder))")].count("if (true) return false;") == 1,
++          "the performance statistics can start")
++    names = text("builder/crates/crash/src/names.rs")
++    check(re.search(r'pub const ISSUES: &str =\s+"%s";' % re.escape(PAGE), names),
++          "the crash window's page is not co-op's")
++    check("ISSUE_FORM" not in names.replace("(ISSUE_FORM,", ""), "the crash window still has Longshot's form link")
++    check("(desk.open)(names::ISSUES)" in text("builder/crates/crash/src/flow.rs"),
++          "Report manually does not open co-op's page")
++    check("c.release = false;" in text("builder/crates/crash/src/report.rs"), "the release label is not forced off")
++    store = text("builder/crates/crash/src/store.rs")
++    check(store.count("crate::coop::private(") == 2, "a crash report log reader keeps co-op's lines")
++    check("crate::coop::private(" in text("builder/crates/crash/src/diag.rs"),
++          "the diagnostics zip keeps co-op's lines")
++    bug = text("builder/crates/build-driver/src/bug_report.rs")
++    check("crash::coop::private(" in bug and "const ISSUES: &str = crash::names::ISSUES;" in bug,
++          "the Bug report keeps co-op's lines or links Longshot's issues")
++    for rel in ("builder/crates/build-assets/src/share.rs", "game/crates/longshot-game/src/pipeline_share.rs"):
++        check(re.search(r'pub const ISSUE_URL: &str =\s+"%s";' % re.escape(PAGE), text(rel)),
++              "%s still points to Longshot's issue" % rel)
++    dev = text("game/mods/developer/mod.toml")
++    row = dev[dev.index('id = "save_pipeline_list"'):]
++    row = row[:row.index("[[settings]]")]
++    check('hideWhen = "status.pipelineList >= 0"' in row, "Save my pipeline list is shown")
++
++
++def main():
++    no_telemetry()
++    sites()
++    if failed:
++        for f in failed:
++            print("FAIL: " + f)
++        sys.exit(1)
++    print("PASS: nothing goes to Longshot; co-op's page; co-op's lines stay out of what leaves the PC")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tests/test_pipeline_share.py b/tests/test_pipeline_share.py
+index fd639e9ce..7b07a7e5a 100644
+--- a/tests/test_pipeline_share.py
++++ b/tests/test_pipeline_share.py
+@@ -25,7 +25,7 @@ class Share:
+         src = (ROOT / "builder" / "crates" / "build-assets" / "src" / "share.rs").read_text(encoding="utf-8")
+ 
+         def const(name):
+-            m = re.search(r"const %s: [^=]+= (.*?);\n" % name, src, re.S)
++            m = re.search(r"const %s: [^=]+=\s+(.*?);\n" % name, src, re.S)
+             assert m, "share.rs has no %s" % name
+             return m.group(1)
+         strings = lambda name: tuple(re.findall(r'"((?:[^"\\]|\\.)*)"', const(name)))
+@@ -48,7 +48,7 @@ def check_sources():
+     mine_src = (GAME / "pipeline_share.rs").read_text(encoding="utf-8")
+ 
+     def const(name):
+-        m = re.search(r"const %s: [^=]+= (.*?);\n" % name, mine_src, re.S)
++        m = re.search(r"const %s: [^=]+=\s+(.*?);\n" % name, mine_src, re.S)
+         assert m, "pipeline_share.rs has no %s" % name
+         return m.group(1)
+     strings = lambda name: tuple(re.findall(r'"((?:[^"\\]|\\.)*)"', const(name)))
+@@ -94,6 +94,11 @@ def check_sources():
+     said = [(r.get("when"), r.get("text")) for r in row.get("textWhen", [])]
+     assert said == [("status.pipelineList == 2", "Saved"), ("status.pipelineList == 3", "Not saved"), (None, "Save")], \
+         "the row's text is not Save, Saved or Not saved by its status"
++    # (oot-remake-multiplayer's patch-v4 0025: never shown in a co-op build, which files nothing with Longshot; hidden by a
++    # rule that always holds, so it stays the anchor of the rows placed after it; its link is co-op's page)
++    assert row.get("hideWhen") == "status.pipelineList >= 0" and not row.get("hidden"), \
++        "Save my pipeline list is offered in a co-op build"
++    assert "magicbean" not in share.ISSUE_URL, "the pipeline list still goes to Longshot's issue"
+     save = mine_src[mine_src.index("\nfn save() -> bool {"):]
+     assert save.index("check_list(") < save.index("let zip = zip("), "the list is zipped before it is checked"
+     assert save.index('"HOS_HEADLESS"') < save.index("platform::open("), "a run without a window would open the browser"

@@ -298,6 +298,21 @@ proto::Welcome welcome_client(Client& client, FakeServer& server,
   return w;
 }
 
+// Welcomes the client, drops it and waits for the HELLO of its next attempt
+// (only a client welcomed before retries a name taken); returns that HELLO's
+// index in server.received.
+std::size_t back_after_drop(Client& client, FakeServer& server, Events& events) {
+  welcome_client(client, server);
+  REQUIRE(wait_event(client, server, events, EventKind::welcomed));
+  const std::size_t from = server.received.size();
+  server.drop();
+  REQUIRE(pump(client, server, [&] {
+    events.drain(client);
+    return server.find<proto::Hello>(from).has_value();
+  }));
+  return *server.find<proto::Hello>(from);
+}
+
 }  // namespace
 
 TEST_CASE("client: handshake, ping, clock offset and messages") {
@@ -441,7 +456,7 @@ TEST_CASE("client: name taken is asked again, then welcomed (a crashed build's o
   Client client(config);
   Events events;
   REQUIRE(client.start());
-  REQUIRE(pump(client, server, [&] { return server.find<proto::Hello>().has_value(); }));
+  back_after_drop(client, server, events);
   server.send(proto::Refused{proto::RefuseReason::name_taken}, proto::kChannelSession);
 
   // No refusal reported: the client waits and connects again.
@@ -451,14 +466,36 @@ TEST_CASE("client: name taken is asked again, then welcomed (a crashed build's o
     return server.find<proto::Hello>(from).has_value();
   }));
   CHECK(events.count(EventKind::refused) == 0);
-  CHECK(server.connects == 2);
+  CHECK(server.connects == 3);
   CHECK(client.name_taken_retries() == 1);
 
   // This time the server lets it in.
   welcome_client(client, server, 0, from);
-  REQUIRE(wait_event(client, server, events, EventKind::welcomed));
+  REQUIRE(wait_event(client, server, events, EventKind::reconnected));
   CHECK(client.state() == State::connected);
   CHECK(events.count(EventKind::refused) == 0);
+}
+
+TEST_CASE("client: a client never welcomed reports name taken at once (the holder is someone else)") {
+  // Rows 676/685: the same name as a live player (often the host's own "Player") cost 12 s of retries before the
+  // menu's "name (2)" join; a game never let in has no old self that could hold the name.
+  FakeServer server;
+  ClientConfig config = config_for(server);
+  config.name_taken_retry_ms = 50;
+  Client client(config);
+  Events events;
+  REQUIRE(client.start());
+  REQUIRE(pump(client, server, [&] { return server.find<proto::Hello>().has_value(); }));
+  server.send(proto::Refused{proto::RefuseReason::name_taken}, proto::kChannelSession);
+  REQUIRE(wait_event(client, server, events, EventKind::refused));
+  const Event& refused = events.all[*events.find(EventKind::refused)];
+  CHECK(refused.refuse_reason == proto::RefuseReason::name_taken);
+  CHECK_FALSE(refused.reconnecting);
+  CHECK(client.state() == State::refused);
+  CHECK(client.name_taken_retries() == 0);
+  CHECK_FALSE(client.retrying_name_taken());
+  pump(client, server, [] { return false; }, 300);
+  CHECK(server.connects == 1);
 }
 
 TEST_CASE("client: a name still taken after the retry time is reported and not asked again") {
@@ -470,7 +507,7 @@ TEST_CASE("client: a name still taken after the retry time is reported and not a
   Events events;
   REQUIRE(client.start());
   // The server refuses every HELLO: someone else really has the name.
-  std::size_t answered = 0;
+  std::size_t answered = back_after_drop(client, server, events);
   REQUIRE(pump(client, server, [&] {
     while (auto at = server.find<proto::Hello>(answered)) {
       answered = *at + 1;
@@ -495,7 +532,7 @@ TEST_CASE("client: with name_taken_retry_for_ms 0 a name taken is reported at on
   Client client(config);
   Events events;
   REQUIRE(client.start());
-  REQUIRE(pump(client, server, [&] { return server.find<proto::Hello>().has_value(); }));
+  back_after_drop(client, server, events);
   server.send(proto::Refused{proto::RefuseReason::name_taken}, proto::kChannelSession);
   REQUIRE(wait_event(client, server, events, EventKind::refused));
   CHECK(client.state() == State::refused);
@@ -509,14 +546,14 @@ TEST_CASE("client: with name_taken_retry_ms 0 a name taken is reported at once, 
   Client client(config);
   Events events;
   REQUIRE(client.start());
-  REQUIRE(pump(client, server, [&] { return server.find<proto::Hello>().has_value(); }));
+  back_after_drop(client, server, events);
   server.send(proto::Refused{proto::RefuseReason::name_taken}, proto::kChannelSession);
   REQUIRE(wait_event(client, server, events, EventKind::refused));
   CHECK(client.state() == State::refused);
   CHECK(client.name_taken_retries() == 0);
   CHECK_FALSE(client.retrying_name_taken());
   pump(client, server, [] { return false; }, 200);
-  CHECK(server.connects == 1);
+  CHECK(server.connects == 2);
 }
 
 TEST_CASE("client: a name taken retry interval below 100 ms is raised to 100 ms") {
@@ -527,7 +564,7 @@ TEST_CASE("client: a name taken retry interval below 100 ms is raised to 100 ms"
   Client client(config);
   Events events;
   REQUIRE(client.start());
-  std::size_t answered = 0;
+  std::size_t answered = back_after_drop(client, server, events);
   // Refuse every HELLO for 450 ms: at 1 ms that would be hundreds of tries.
   pump(client, server, [&] {
     while (auto at = server.find<proto::Hello>(answered)) {
@@ -551,7 +588,7 @@ TEST_CASE("client: an attempt that ends another way closes the name taken window
   Client client(config);
   Events events;
   REQUIRE(client.start());
-  REQUIRE(pump(client, server, [&] { return server.find<proto::Hello>().has_value(); }));
+  back_after_drop(client, server, events);
   server.send(proto::Refused{proto::RefuseReason::name_taken}, proto::kChannelSession);
 
   // The retry connects again; this time the server drops it before answering.
@@ -844,6 +881,7 @@ TEST_CASE("client: a server that vanishes is noticed by the timeout") {
   FakeServer server;
   ClientConfig config = config_for(server);
   config.timeout_ms = 1000;
+  config.host_silence_timeout_ms = 1000;  // (connected: the host's silence limit is the one that counts)
   Client client(config);
   Events events;
   REQUIRE(client.start());
@@ -855,6 +893,25 @@ TEST_CASE("client: a server that vanishes is noticed by the timeout") {
   // The server is still there, so the client gets back in.
   welcome_client(client, server);
   REQUIRE(wait_event(client, server, events, EventKind::reconnected));
+}
+
+TEST_CASE("client: once connected, a silent server is waited for host_silence_timeout_ms, not timeout_ms") {
+  // fix-net-host-stall-guest-drop-0143: a hosting game that stands still (no load) holds its server thread with it;
+  // the guest's connected link must outlast timeout_ms and still end at the host silence limit.
+  FakeServer server;
+  ClientConfig config = config_for(server);
+  config.timeout_ms = 500;
+  config.host_silence_timeout_ms = 2500;
+  Client client(config);
+  Events events;
+  REQUIRE(client.start());
+  welcome_client(client, server);
+  REQUIRE(wait_event(client, server, events, EventKind::welcomed));
+
+  server.vanish();
+  CHECK_FALSE(wait_event(client, server, events, EventKind::disconnected, 1500));  // three times timeout_ms
+  CHECK(client.state() == State::connected);
+  REQUIRE(wait_event(client, server, events, EventKind::disconnected, 5000));
 }
 
 TEST_CASE("client: no answer to HELLO counts as a failed attempt and retries") {
@@ -1015,7 +1072,11 @@ TEST_CASE("client: every refusal reason the protocol has is named") {
   CHECK(refuse_reason_text(proto::RefuseReason::banned).starts_with("the host banned you"));
   CHECK(refuse_reason_text(proto::RefuseReason::not_let_in).starts_with("the host did not let you in"));
   CHECK(refuse_reason_text(proto::RefuseReason::wrong_coop_version).starts_with("another co-op version"));
-  CHECK(refuse_reason_text(static_cast<proto::RefuseReason>(11)) == "unknown reason");
+  CHECK(refuse_reason_text(proto::RefuseReason::host_ended) == "the host ended the session");
+  CHECK(refuse_reason_text(proto::RefuseReason::wrong_world).find("randomizer seed") != std::string_view::npos);
+  CHECK(refuse_reason_text(proto::RefuseReason::world_not_ready).find("checking its randomizer seed") !=
+        std::string_view::npos);
+  CHECK(refuse_reason_text(static_cast<proto::RefuseReason>(13)) == "unknown reason");
 }
 
 TEST_CASE("client: send_chat sends CHAT and refuses empty, long or bad text") {
@@ -1616,6 +1677,111 @@ TEST_CASE("client flags: count deltas go to the host's game, never into the tabl
   }
 }
 
+TEST_CASE("client flags: our unanswered count delta survives our becoming host") {
+  auto delta = [](std::uint32_t hash, std::int32_t change) {
+    return proto::FlagEntry{hash, 0, proto::FlagKind::count_delta,
+                            static_cast<std::uint32_t>(change)};
+  };
+  FakeServer server;
+  Client client(config_for(server));
+  Events events;
+  REQUIRE(client.start());
+  welcome_as(client, server, events, 2, {{1, "Saria"}, {3, "Zelda"}});
+  // The table as everyone has it: 3 keys (7), a heart piece count (8), a bool.
+  server.send(proto::FlagState{1, {s32_flag(7, 3), s32_flag(8, 1), bool_flag(5, false)}},
+              proto::kChannelProgress);
+  REQUIRE(wait_event(client, server, events, EventKind::flag_state));
+
+  SUBCASE("unanswered: the server's value on the clash gets it added, once") {
+    // Our game opens a key chest (3 -> 4); host 1 dies before answering.
+    CHECK(client.set_flag(delta(7, 1)));
+    REQUIRE(pump(client, server, [&] { return client.pending_flags().size() == 1; }));
+    server.send(proto::Host{2}, proto::kChannelProgress);
+    REQUIRE(wait_event(client, server, events, EventKind::host_changed));
+    REQUIRE(client.kept_deltas().size() == 1);
+    CHECK(client.pending_flags().empty());
+
+    // Our snapshot has 4; the server holds 3 and sends it back (a clash),
+    // with our bool clash too, which is not a count: unchanged.
+    std::size_t from = server.received.size();
+    CHECK(client.send_flag_snapshot(std::vector{s32_flag(7, 4), s32_flag(8, 1), bool_flag(5, true)}));
+    REQUIRE(pump(client, server, [&] { return count_received<proto::FlagSnapshot>(server, from) == 1; }));
+    from = server.received.size();
+    const std::size_t seen = events.all.size();
+    server.send(proto::FlagState{2, {s32_flag(7, 3), bool_flag(5, false)}}, proto::kChannelProgress);
+    const std::size_t at = wait_received<proto::FlagState>(client, server, from);
+    CHECK(std::get<proto::FlagState>(server.received[at].message).flags ==
+          std::vector<proto::FlagEntry>{s32_flag(7, 4)});
+    REQUIRE(wait_event(client, server, events, EventKind::flag_state));
+    CHECK(events.all[*events.find(EventKind::flag_state, seen)].flags ==
+          std::vector<proto::FlagEntry>{s32_flag(7, 4), bool_flag(5, false)});
+    CHECK(client.find_flag(7) == s32_flag(7, 4));
+    CHECK(client.find_flag(5) == bool_flag(5, false));
+    CHECK(client.kept_deltas().empty());
+
+    // A later clash on the same key is the server's value only.
+    from = server.received.size();
+    server.send(proto::FlagState{2, {s32_flag(7, 6)}}, proto::kChannelProgress);
+    REQUIRE(wait_event(client, server, events, EventKind::flag_state));
+    settle(client, server, events, 200);
+    CHECK(client.find_flag(7) == s32_flag(7, 6));
+    CHECK_FALSE(server.find<proto::FlagState>(from).has_value());
+  }
+
+  SUBCASE("answered before the host died: never counted twice") {
+    CHECK(client.set_flag(delta(8, 1)));
+    REQUIRE(pump(client, server, [&] { return client.pending_flags().size() == 1; }));
+    // Host 1 added it and stated the total before it left.
+    server.send(proto::FlagState{1, {s32_flag(8, 2)}}, proto::kChannelProgress);
+    REQUIRE(pump(client, server, [&] { return client.pending_flags().empty(); }));
+    server.send(proto::Host{2}, proto::kChannelProgress);
+    REQUIRE(wait_event(client, server, events, EventKind::host_changed));
+    CHECK(client.kept_deltas().empty());
+    CHECK(client.send_flag_snapshot(std::vector{s32_flag(7, 3), s32_flag(8, 3)}));
+    // Another player's heart piece reached the server too: its 4 wins as is.
+    const std::size_t from = server.received.size();
+    server.send(proto::FlagState{2, {s32_flag(8, 4)}}, proto::kChannelProgress);
+    REQUIRE(pump(client, server, [&] {
+      events.drain(client);
+      return client.find_flag(8) == s32_flag(8, 4);
+    }));
+    settle(client, server, events, 200);
+    CHECK_FALSE(server.find<proto::FlagState>(from).has_value());
+  }
+
+  SUBCASE("only the first snapshot after the host change carries them") {
+    CHECK(client.set_flag(delta(7, 1)));
+    REQUIRE(pump(client, server, [&] { return client.pending_flags().size() == 1; }));
+    server.send(proto::Host{2}, proto::kChannelProgress);
+    REQUIRE(wait_event(client, server, events, EventKind::host_changed));
+    CHECK(client.send_flag_snapshot(std::vector{s32_flag(7, 4)}));  // no clash: the server took 4
+    CHECK(client.kept_deltas().size() == 1);
+    CHECK(client.send_flag_snapshot(std::vector{s32_flag(7, 0)}));  // a new save's table
+    CHECK(client.kept_deltas().empty());
+    const std::size_t from = server.received.size();
+    server.send(proto::FlagState{2, {s32_flag(7, 4)}}, proto::kChannelProgress);
+    REQUIRE(pump(client, server, [&] {
+      events.drain(client);
+      return client.find_flag(7) == s32_flag(7, 4);
+    }));
+    settle(client, server, events, 200);
+    CHECK_FALSE(server.find<proto::FlagState>(from).has_value());
+  }
+
+  SUBCASE("another player becomes host: the delta is sent to it, nothing kept") {
+    CHECK(client.set_flag(delta(7, 1)));
+    REQUIRE(pump(client, server, [&] { return client.pending_flags().size() == 1; }));
+    const std::size_t from = server.received.size();
+    server.send(proto::Host{3}, proto::kChannelProgress);
+    REQUIRE(wait_event(client, server, events, EventKind::host_changed));
+    const std::size_t at = wait_received<proto::FlagSet>(client, server, from);
+    CHECK(std::get<proto::FlagSet>(server.received[at].message).flags ==
+          std::vector<proto::FlagEntry>{delta(7, 1)});
+    CHECK(client.kept_deltas().empty());
+    CHECK(client.pending_flags().size() == 1);
+  }
+}
+
 TEST_CASE("client flags: 64-bit keys are set, stored and answered like named flags") {
   constexpr std::uint64_t kBox = 0x2fa4c1d09b7e6a35ull;
   SUBCASE("as a player") {
@@ -2104,6 +2270,35 @@ TEST_CASE("client: the flag and join event kinds are named") {
   CHECK(to_string(EventKind::host_changed) == "host changed");
 }
 
+TEST_CASE("client: a new name is asked for, applied when the server says so, and the next join carries it") {
+  FakeServer server;
+  Client client(config_for(server));
+  Events events;
+  REQUIRE(client.start());
+  welcome_client(client, server);  // we are 2, Saria is 1
+  REQUIRE(wait_event(client, server, events, EventKind::welcomed));
+
+  server.send(proto::PlayerName{1, "Impa"}, proto::kChannelSession);
+  REQUIRE(wait_event(client, server, events, EventKind::player_renamed));
+  CHECK(client.find_player(1)->nickname == "Impa");
+
+  CHECK_FALSE(client.set_nickname(""));
+  REQUIRE(client.set_nickname("Sheik"));
+  CHECK(client.nickname() == "Sheik");  // every HELLO from now on
+  CHECK(client.find_player(2)->nickname == "Link");  // until the server answers
+  server.send(proto::PlayerName{2, "Sheik"}, proto::kChannelSession);
+  REQUIRE(wait_event(client, server, events, EventKind::player_renamed));
+  CHECK(client.find_player(2)->nickname == "Sheik");
+  CHECK_FALSE(events.all[*events.find(EventKind::player_renamed, events.all.size() - 1)].rename_refused);
+
+  // Refused (somebody else's name): we keep ours, and the next join asks for it.
+  REQUIRE(client.set_nickname("Impa"));
+  server.send(proto::PlayerName{2, "Sheik"}, proto::kChannelSession);
+  REQUIRE(wait_event(client, server, events, EventKind::player_renamed));
+  CHECK(events.all.back().rename_refused);
+  CHECK(client.nickname() == "Sheik");
+}
+
 TEST_CASE("client: equipment is kept per player and ours goes to each newcomer") {
   FakeServer server;
   Client client(config_for(server));
@@ -2295,7 +2490,7 @@ proto::PlayerPose big_pose() {
   for (std::uint16_t b = 0; b < 200; ++b) {
     proto::PoseBone bone;
     bone.bone = b;
-    bone.rotation = std::array<std::int16_t, 4>{1, 2, 3, static_cast<std::int16_t>(b)};
+    bone.rotation = static_cast<std::uint32_t>(b % 1023);
     bone.translation = std::array<std::int16_t, 3>{4, 5, 6};
     pose.bones.push_back(bone);
   }
@@ -2770,4 +2965,250 @@ TEST_CASE("client: dropped by the server for a backlog, the reason is backlog, a
   CHECK(events.all[*events.find(EventKind::disconnected)].drop_reason == DropReason::backlog);
   welcome_client(client, server);
   REQUIRE(wait_event(client, server, events, EventKind::reconnected));
+}
+
+// fix-net-silent-drops-0143: the server could not send it a reliable message: the reason says so, and it comes back.
+TEST_CASE("client: dropped by the server for a refused send, the reason is send_refused, and it comes back") {
+  FakeServer server;
+  Client client(config_for(server));
+  Events events;
+  REQUIRE(client.start());
+  welcome_client(client, server);
+  REQUIRE(wait_event(client, server, events, EventKind::welcomed));
+
+  server.drop(coop::net::kDisconnectSendRefused);
+  REQUIRE(wait_event(client, server, events, EventKind::disconnected));
+  CHECK(events.all[*events.find(EventKind::disconnected)].drop_reason == DropReason::send_refused);
+  welcome_client(client, server);
+  REQUIRE(wait_event(client, server, events, EventKind::reconnected));
+}
+
+// Seed gate (docs/seed-gate.md): HELLO names the game's seeds, and waits for them; REFUSED wrong_world carries the
+// host's world to the game.
+TEST_CASE("client seed gate: no connection until the seeds are known, then HELLO names them") {
+  FakeServer server;
+  ClientConfig config = config_for(server);
+  std::optional<std::vector<proto::ModEntry>> seeds;
+  int asked = 0;
+  config.seeds = [&] {
+    ++asked;
+    return seeds;
+  };
+  Client client(std::move(config));
+  Events events;
+  REQUIRE(client.start());
+  pump(client, server, [&] {
+    events.drain(client);
+    return false;
+  }, 300);
+  CHECK(server.connects == 0);
+  CHECK(asked > 1);  // asked again while it waits
+  CHECK(events.count(EventKind::connect_failed) == 0);  // (not a failed attempt)
+  CHECK(events.count(EventKind::checking_seeds) == 1);  // said once
+
+  proto::ModEntry seed{"randomizer-abc", "", {}};
+  seed.hash[0] = 5;
+  seeds = std::vector<proto::ModEntry>{seed};
+  REQUIRE(pump(client, server, [&] { return server.find<proto::Hello>().has_value(); }));
+  const auto& hello = std::get<proto::Hello>(server.received[*server.find<proto::Hello>()].message);
+  CHECK(hello.seeds == std::vector<proto::ModEntry>{seed});
+}
+
+TEST_CASE("client seed gate: REFUSED wrong_world is reported with the host's world, and not retried") {
+  FakeServer server;
+  Client client(config_for(server));
+  Events events;
+  REQUIRE(client.start());
+  REQUIRE(pump(client, server, [&] { return server.find<proto::Hello>().has_value(); }));
+  proto::JoinWorld world;
+  world.mismatch = proto::WorldMismatch::missing;
+  world.host_name = "Saria";
+  world.host_seeds = {proto::ModEntry{"randomizer-abc", "", {}}};
+  world.host_seeds[0].hash[0] = 5;
+  world.rando = {{"oot-remake-randomizer", "seed", "abc"}, {"oot-remake-randomizer", "settings", std::string(390, 'A')}};
+  server.send(proto::Refused{proto::RefuseReason::wrong_world, world}, proto::kChannelSession);
+  REQUIRE(wait_event(client, server, events, EventKind::refused));
+  const Event& refused = events.all[*events.find(EventKind::refused)];
+  CHECK(refused.refuse_reason == proto::RefuseReason::wrong_world);
+  REQUIRE(refused.world.has_value());
+  CHECK(*refused.world == world);
+  CHECK(refuse_reason_text(refused.refuse_reason).find("randomizer seed") != std::string_view::npos);
+  CHECK(client.state() == State::refused);
+  pump(client, server, [] { return false; }, 400);
+  CHECK(server.connects == 1);
+}
+
+TEST_CASE("client race mode: the host's setting stops world messages both ways, chat goes on") {
+  FakeServer server;
+  Client client(config_for(server));
+  Events events;
+  REQUIRE(client.start());
+  welcome_as(client, server, events, 2, {{1, "Saria"}});
+  CHECK_FALSE(client.race());  // a session starts shared until its host says
+
+  server.send(proto::ModSettings{1, {{"coop", "race", "on"}}}, proto::kChannelSession);
+  server.send(proto::FlagState{1, {bool_flag(7, true)}}, proto::kChannelProgress);
+  server.send(proto::Chat{1, "go"}, proto::kChannelSession);
+  REQUIRE(wait_event(client, server, events, EventKind::chat));
+  CHECK(client.race());
+  CHECK(client.flags().empty());
+  CHECK_FALSE(events.find(EventKind::flag_state).has_value());
+  CHECK(client.race_dropped() == 1);
+
+  // Ours: done for the caller, never on the wire.
+  const std::size_t from = server.received.size();
+  CHECK(client.set_flags(std::vector<proto::FlagEntry>{bool_flag(10, true)}));
+  CHECK(client.send_chat("hi"));
+  REQUIRE(pump(client, server, [&] { return server.find<proto::Chat>(from).has_value(); }));
+  CHECK_FALSE(server.find<proto::FlagSet>(from).has_value());
+  CHECK(client.race_dropped() == 2);
+}
+
+// defaults-0130: the server's kDisconnectHostEnded (HostService::stop, the host's own Leave) ends the client for good,
+// as a refusal of its own: "the host ended the session", no retry. A plain drop still comes back (test above).
+TEST_CASE("client: the host ended the session (kDisconnectHostEnded): it stops, says so, and does not join again") {
+  FakeServer server;
+  Client client(config_for(server));
+  Events events;
+  REQUIRE(client.start());
+  welcome_client(client, server);
+  REQUIRE(wait_event(client, server, events, EventKind::welcomed));
+  server.drop(coop::net::kDisconnectHostEnded);
+  REQUIRE(wait_event(client, server, events, EventKind::refused));
+  const Event& ended = events.all[*events.find(EventKind::refused)];
+  CHECK(ended.refuse_reason == proto::RefuseReason::host_ended);
+  CHECK(refuse_text(ended) == "the host ended the session");
+  CHECK(client.state() == State::refused);
+  CHECK(client.players().empty());
+  pump(client, server, [] { return false; }, 400);   // (well past the first retry delay)
+  CHECK(server.connects == 1);
+  CHECK(events.count(EventKind::disconnected) == 0);
+}
+
+// design-net-stats-line: what traffic() hands over for the 30 s line.
+namespace {
+const coop::net::KindTraffic* kind_of(const std::vector<coop::net::KindTraffic>& kinds, proto::MessageType type) {
+  for (const auto& k : kinds) {
+    if (k.type == static_cast<std::uint16_t>(type)) return &k;
+  }
+  return nullptr;
+}
+std::uint64_t plain_size(const proto::Message& message) {
+  const auto bytes = proto::encode(message);
+  REQUIRE(bytes.has_value());
+  return bytes->size();
+}
+}  // namespace
+
+TEST_CASE("client: traffic() counts sent and received by message type, plain, and clears") {
+  FakeServer server;
+  Client client(config_for(server));
+  Events events;
+  REQUIRE(client.start());
+  const std::size_t from = server.received.size();
+  welcome_client(client, server);
+  REQUIRE(wait_event(client, server, events, EventKind::welcomed));
+
+  // The join is in the first snapshot: the HELLO (sent by send_packet, not send_raw) and the WELCOME.
+  const coop::net::Traffic join = client.traffic();
+  const auto* hello = kind_of(join.sent, proto::MessageType::hello);
+  REQUIRE(hello != nullptr);
+  CHECK(hello->messages == 1);
+  CHECK(hello->bytes == server.received[*server.find<proto::Hello>(from)].raw.size());
+  REQUIRE(kind_of(join.received, proto::MessageType::welcome) != nullptr);
+  CHECK(kind_of(join.received, proto::MessageType::welcome)->messages == 1);
+  // A snapshot clears: nothing happened since.
+  const coop::net::Traffic none = client.traffic();
+  CHECK(none.sent.empty());
+  CHECK(none.received.empty());
+  CHECK(none.refused == 0);
+
+  // Three kinds out (sealed on the wire; counted plain).
+  proto::PlayerSample sample;
+  sample.time = {client.now_us(), 1};
+  sample.position = proto::Vec3{1.0f, 2.0f, 3.0f};
+  const proto::Chat chat{0, "hello"};
+  const proto::TestPayload payload{7, {1, 2, 3}};
+  REQUIRE(client.send(chat));
+  REQUIRE(client.send(sample));
+  REQUIRE(client.send(sample));
+  REQUIRE(client.send_on(payload, proto::kChannelSession));
+  CHECK_FALSE(client.send(proto::Welcome{}));  // refused before sending: not counted
+  // Three kinds in, and one refused (an unknown type: counted under type 0, and in refused).
+  const proto::Chat chat_in{1, "hey"};
+  server.send(chat_in, proto::kChannelSession);
+  server.send(chat_in, proto::kChannelSession);
+  server.send(proto::Ping{424242}, proto::kChannelSession);
+  server.send(proto::TestPayload{9, {4, 5}}, proto::kChannelSession);
+  server.send_bytes({0xff, 0xff, 0x00, 0x00}, proto::kChannelSession);
+  REQUIRE(pump(client, server, [&] {
+    return server.find<proto::TestPayload>(from).has_value() && server.find<proto::Pong>(from).has_value();
+  }));
+  pump(client, server, [] { return false; }, 100);
+  events.drain(client);
+
+  const coop::net::Traffic t = client.traffic();
+  const auto* chat_out = kind_of(t.sent, proto::MessageType::chat);
+  const auto* sample_out = kind_of(t.sent, proto::MessageType::player_sample);
+  const auto* payload_out = kind_of(t.sent, proto::MessageType::test_payload);
+  REQUIRE(chat_out != nullptr);
+  REQUIRE(sample_out != nullptr);
+  REQUIRE(payload_out != nullptr);
+  CHECK(chat_out->messages == 1);
+  CHECK(chat_out->bytes == plain_size(chat));
+  CHECK(sample_out->messages == 2);
+  CHECK(sample_out->bytes == 2 * plain_size(sample));
+  CHECK(payload_out->bytes == plain_size(payload));
+  CHECK(kind_of(t.sent, proto::MessageType::welcome) == nullptr);
+  REQUIRE(kind_of(t.sent, proto::MessageType::pong) != nullptr);  // the answer to the server's PING
+  const auto* chat_in_count = kind_of(t.received, proto::MessageType::chat);
+  REQUIRE(chat_in_count != nullptr);
+  CHECK(chat_in_count->messages == 2);
+  CHECK(chat_in_count->bytes == 2 * plain_size(chat_in));
+  REQUIRE(kind_of(t.received, proto::MessageType::ping) != nullptr);
+  REQUIRE(kind_of(t.received, proto::MessageType::test_payload) != nullptr);
+  REQUIRE(kind_of(t.received, static_cast<proto::MessageType>(0)) != nullptr);  // 0xffff: past the table
+  CHECK(kind_of(t.received, static_cast<proto::MessageType>(0))->bytes == 4);
+  CHECK(t.refused == 1);
+  // Cleared again.
+  const coop::net::Traffic after = client.traffic();
+  CHECK(kind_of(after.sent, proto::MessageType::chat) == nullptr);
+  CHECK(kind_of(after.received, proto::MessageType::chat) == nullptr);
+  CHECK(after.refused == 0);
+}
+
+TEST_CASE("traffic_line: the 3 biggest kinds each way by name, the rest as other, per second") {
+  coop::net::Traffic t;
+  // 30 s: PLAYER_POSE 330000 B = 11.0 KB/s, PLAYER_SAMPLE 1.9, NAVI_SAMPLE 0.6, CHAT 0.4 + PING 0.3 = other 0.7.
+  t.sent = {{9, 10, 12000},
+            {6, 100, 9000},
+            {10, 600, 57000},
+            {26, 600, 330000},
+            {545, 600, 18000}};
+  t.received = {{631, 1, 3000}};  // a type no name is known for
+  t.refused = 2;
+  t.skipped = 1;
+  coop::net::TrafficLineExtras e;
+  e.ms = 30'000;
+  e.round_trip_ms = 48;
+  e.waiting_bytes = 0;
+  e.queued_bytes = 512;
+  e.late = {{2, 112u}, {3, std::nullopt}};
+  CHECK(coop::net::traffic_line(t, e) ==
+        "30 s: out 14.2 KB/s (PLAYER_POSE 11.0, PLAYER_SAMPLE 1.9, NAVI_SAMPLE 0.6, other 0.7), "
+        "in 0.1 KB/s (type 631 0.1), refused 2, skipped 1, waiting 0 B, queued 512 B, round trip 48 ms, "
+        "late P2 112 ms P3 -");
+  // Nothing at all (a last line right after joining), no round trip yet, nobody else.
+  CHECK(coop::net::traffic_line({}, coop::net::TrafficLineExtras{}) ==
+        "0 s: out 0.0 KB/s, in 0.0 KB/s, refused 0, skipped 0, waiting 0 B, queued 0 B, round trip -, late -");
+}
+
+TEST_CASE("type_name: the docs' names, a number with none is \"type N\"") {
+  CHECK(proto::type_name(static_cast<std::uint16_t>(proto::MessageType::player_pose)) == "PLAYER_POSE");
+  CHECK(proto::type_name(static_cast<std::uint16_t>(proto::MessageType::hello)) == "HELLO");
+  CHECK(proto::type_name(static_cast<std::uint16_t>(proto::MessageType::player_name)) == "PLAYER_NAME");
+  CHECK(proto::type_name(static_cast<std::uint16_t>(proto::MessageType::flag_digest)) == "FLAG_DIGEST");
+  CHECK(proto::type_name(static_cast<std::uint16_t>(proto::MessageType::flag_digest_ask)) == "FLAG_DIGEST_ASK");
+  CHECK(proto::type_name(0) == "type 0");
+  CHECK(proto::type_name(65535) == "type 65535");
 }

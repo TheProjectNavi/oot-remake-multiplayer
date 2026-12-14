@@ -7,6 +7,7 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -94,7 +95,9 @@ struct Cave {
     Asker asker;
     bool present = true;
     bool sticks = true;
+    bool takes_zero = true;  // issue 194: the set-bool writes the node's value byte, 0 too (false: a 0 is not taken)
     int executes = 0;
+    int zero_executes = 0;
     int mallocs = 0;
     std::uint64_t malloc_size = 0;
     // Row 165: performers (name -> address) and the game's AS play: slot 0 then shows the name it was given, unless
@@ -151,7 +154,9 @@ struct Cave {
             } else if (call->function == kMain + ls::kExecute) {
                 ++executes;
                 const int plug = Asker::PlugOf(g.Get<std::uint32_t>(kBlock + ls::kNodeKey));
-                if (plug >= 0 && sticks) g.Put<std::uint8_t>(asker.ValueAt(plug), 1);
+                const auto value = g.Get<std::uint8_t>(kBlock + ls::kValueByte);
+                if (value == 0) ++zero_executes;
+                if (plug >= 0 && sticks && (value != 0 || takes_zero)) g.Put<std::uint8_t>(asker.ValueAt(plug), value);
             }
             call = s.Step(g, true, result, kMain, now_ms);
         }
@@ -292,6 +297,145 @@ TEST_CASE("event result: row 165: our stair plays the event's AS once, then the 
     CHECK(cave.plays.size() == 1);
 }
 
+namespace {
+// Row 335: the room graph's fixed node output our stair's Logic_Delete input reads (one byte, the node's own memory).
+constexpr std::uint64_t kLatchByte = 0x300000;
+
+// Gives `actor` (a Cave performer) a live logic with one input plug, Logic_Delete, whose value address is `byte`.
+void DeleteInput(FakeGuest& g, std::uint64_t actor, std::uint64_t byte) {
+    const std::uint64_t holder = g.Get<std::uint64_t>(actor + p::kActorLogic);  // also its controller path's first hop
+    const std::uint64_t base = actor + 0x10000;
+    g.Put<std::uint64_t>(holder + p::kLogicInner, base);
+    g.Put<std::uint64_t>(base + p::kLogicState, 5);
+    g.Put<std::uint64_t>(base + p::kLogicTable, base + 0x1000);
+    g.Put<std::uint64_t>(base + 0x1000 + p::kTableRootHolder, base + 0x2000);
+    g.Put<std::uint64_t>(base + 0x2000 + p::kRoot, base + 0x3000);
+    const std::uint64_t node = base + 0x3000;
+    g.Put<std::uint32_t>(node + p::kKey, coop::protocol::flag_hash("Logic_Delete") ^ 7u);
+    g.Put<std::uint8_t>(node + p::kType, CoopLogicSet::kInputType);
+    g.Put<std::uint64_t>(node + p::kValue, byte);
+    g.Put<std::uint8_t>(byte, 0);
+}
+
+// Runs frames from `now` (16 ms apart) until `until`.
+void RunUntil(Cave& cave, CoopEventResult::Setter& s, std::uint64_t& now, std::uint64_t until) {
+    while (now < until) cave.Frame(s, now += 16);
+}
+}  // namespace
+
+TEST_CASE("event result: row 335: once its AS is done our stair gets its room graph's own delete (the swap)") {
+    Cave cave;
+    cave.Performer(kStair, kStairActor);
+    DeleteInput(cave.g, kStairActor, kLatchByte);
+    CoopEventResult::Setter s(cave.Finder());
+    s.Visit(kDodongo);
+    REQUIRE(s.Want(kStairs, kDodongo));
+    std::uint64_t now = 1000;
+    for (int f = 0; f < 20 && !s.Applied().contains(kStairs); ++f) cave.Frame(s, now += 16);
+    REQUIRE(s.Applied().contains(kStairs));
+    const std::uint64_t shown = now;
+    // Its AS holds slot 0: no swap before kSwapAfterMs (the partner sees the stair go down first).
+    RunUntil(cave, s, now, shown + CoopEventResult::kSwapAfterMs - 100);
+    CHECK(cave.g.Get<std::uint8_t>(kLatchByte) == 0);
+    RunUntil(cave, s, now, shown + CoopEventResult::kSwapAfterMs + 100);
+    CHECK(cave.g.Get<std::uint8_t>(kLatchByte) == 1);
+    CHECK(cave.plays.size() == 1);  // no replay, no other game call
+    CHECK(cave.executes == 0);
+    CHECK(Noted(s.TakeNotes(), "its room graph's Logic_Delete source 0x300000 set 1"));
+    // The game deletes it (and makes the down stair): noted once, nothing more written.
+    cave.performers.erase(kStair);
+    cave.Frame(s, now += 16);
+    CHECK(Noted(s.TakeNotes(), "is gone after our swap: its room graph made its end actor"));
+    cave.g.Put<std::uint8_t>(kLatchByte, 0);
+    RunUntil(cave, s, now, now + 1000);
+    CHECK(cave.g.Get<std::uint8_t>(kLatchByte) == 0);
+}
+
+TEST_CASE("event result: row 335: the swap comes as soon as slot 0 leaves the AS") {
+    Cave cave;
+    cave.Performer(kStair, kStairActor);
+    DeleteInput(cave.g, kStairActor, kLatchByte);
+    CoopEventResult::Setter s(cave.Finder());
+    s.Visit(kDodongo);
+    REQUIRE(s.Want(kStairs, kDodongo));
+    std::uint64_t now = 1000;
+    for (int f = 0; f < 20 && !s.Applied().contains(kStairs); ++f) cave.Frame(s, now += 16);
+    REQUIRE(s.Applied().contains(kStairs));
+    cave.Frame(s, now += 16);
+    CHECK(cave.g.Get<std::uint8_t>(kLatchByte) == 0);
+    cave.g.Put<std::uint64_t>(kStairActor + 0x7000 + CoopPuppet::addr::kSlotName, kStairActor + 0x8000);  // "Wait"
+    cave.Frame(s, now += 16);
+    CHECK(cave.g.Get<std::uint8_t>(kLatchByte) == 1);
+}
+
+TEST_CASE("event result: row 335: no swap through a constant, without a logic, or after the room loads again") {
+    {
+        Cave cave;  // its Logic_Delete reads the game's static image (a constant): never written
+        cave.Performer(kStair, kStairActor);
+        const std::uint64_t constant = kMain + 0x4000000;
+        DeleteInput(cave.g, kStairActor, constant);
+        CoopEventResult::Setter s(cave.Finder());
+        s.Visit(kDodongo);
+        REQUIRE(s.Want(kStairs, kDodongo));
+        std::uint64_t now = 1000;
+        RunUntil(cave, s, now, now + CoopEventResult::kSwapAfterMs + 500);
+        CHECK(cave.g.Get<std::uint8_t>(constant) == 0);
+        CHECK(Noted(s.TakeNotes(), "static image"));
+    }
+    {
+        Cave cave;  // a change-marked value word (bit 1): not ours to store into
+        cave.Performer(kStair, kStairActor);
+        DeleteInput(cave.g, kStairActor, kLatchByte | 2);
+        CoopEventResult::Setter s(cave.Finder());
+        s.Visit(kDodongo);
+        REQUIRE(s.Want(kStairs, kDodongo));
+        std::uint64_t now = 1000;
+        RunUntil(cave, s, now, now + CoopEventResult::kSwapAfterMs + 500);
+        CHECK(cave.g.Get<std::uint8_t>(kLatchByte) == 0);
+        CHECK(Noted(s.TakeNotes(), "not swapped"));
+    }
+    {
+        Cave cave;  // no logic read: given up after the wait, nothing written
+        cave.Performer(kStair, kStairActor);
+        CoopEventResult::Setter s(cave.Finder());
+        s.Visit(kDodongo);
+        REQUIRE(s.Want(kStairs, kDodongo));
+        std::uint64_t now = 1000;
+        RunUntil(cave, s, now, now + CoopEventResult::kSwapAfterMs + CoopEventResult::kSwapWaitMs + 500);
+        CHECK(Noted(s.TakeNotes(), "has no Logic_Delete input we can read"));
+    }
+    {
+        Cave cave;  // the room loads again before the swap: its load makes the end state, we write nothing
+        cave.Performer(kStair, kStairActor);
+        DeleteInput(cave.g, kStairActor, kLatchByte);
+        CoopEventResult::Setter s(cave.Finder());
+        s.Visit(kDodongo);
+        REQUIRE(s.Want(kStairs, kDodongo));
+        std::uint64_t now = 1000;
+        for (int f = 0; f < 20 && !s.Applied().contains(kStairs); ++f) cave.Frame(s, now += 16);
+        s.Visit("DodongoCavernBoss");
+        s.Visit(kDodongo);
+        RunUntil(cave, s, now, now + CoopEventResult::kSwapAfterMs + 500);
+        CHECK(cave.g.Get<std::uint8_t>(kLatchByte) == 0);
+    }
+}
+
+TEST_CASE("event result: row 335: SwapByteNot") {
+    CoopLogicProbe::Plug plug;
+    plug.value = 0;
+    plug.value_word = kLatchByte;
+    CHECK(CoopEventResult::SwapByteNot(plug, kMain) == nullptr);
+    plug.value_word = kLatchByte | 2;
+    CHECK(CoopEventResult::SwapByteNot(plug, kMain) != nullptr);
+    plug.value_word = 0;
+    CHECK(CoopEventResult::SwapByteNot(plug, kMain) != nullptr);
+    plug.value_word = kMain + 0x100;
+    CHECK(CoopEventResult::SwapByteNot(plug, kMain) != nullptr);
+    plug.value_word = kLatchByte;
+    plug.value.reset();
+    CHECK(CoopEventResult::SwapByteNot(plug, kMain) != nullptr);
+}
+
 TEST_CASE("event result: row 165: a performer not at its place is skipped, one that never shows is played twice") {
     {
         Cave cave;  // no stair here (our room shows its end already)
@@ -406,6 +550,106 @@ TEST_CASE("event result: nothing is set while an event of ours runs") {
     cave.g.Put<std::uint64_t>(0x40000 + CoopLiveEvents::addr::kEventSession, 0);  // it ended
     for (int f = 0; f < 20; ++f) cave.Frame(s, now += 16);
     CHECK(s.Applied().contains(kLadder));
+}
+
+TEST_CASE("event result: issue 194: an event of ours longer than kTryMs does not end the try, its clock waits too") {
+    // A door or an item cutscene starting just after the decision: the try's 3 s ran out behind it and the timed lifts
+    // never rose here ("not set here").
+    Cave cave;
+    cave.asker.Build(cave.g);
+    cave.g.Put<std::uint64_t>(kMain + CoopLiveEvents::addr::kEventStatePtr, 0x40000);
+    CoopEventResult::Setter s(cave.Finder());
+    s.Visit(kDeku);
+    REQUIRE(s.Want(kLadder, kDeku));
+    std::uint64_t now = 1000;
+    cave.Frame(s, now += 16);  // the try begins (malloc + its first frame), no event yet
+    cave.g.Put<std::uint64_t>(0x40000 + CoopLiveEvents::addr::kEventSession, 0x50000);
+    const int before = cave.executes;
+    for (int f = 0; f < 400; ++f) cave.Frame(s, now += 16);  // 6.4 s, twice kTryMs
+    CHECK(cave.executes == before);
+    CHECK_FALSE(Noted(s.TakeNotes(), "not set here"));
+    cave.g.Put<std::uint64_t>(0x40000 + CoopLiveEvents::addr::kEventSession, 0);  // it ended
+    for (int f = 0; f < 20; ++f) cave.Frame(s, now += 16);
+    CHECK(s.Applied().contains(kLadder));
+    CHECK(Noted(s.TakeNotes(), "behind an event of ours"));
+}
+
+namespace {
+const std::string kLifts = "InsideTheDekuTree_Gimmick_RoomD_PlatformUp";
+// The room D lifts' result set once this visit (EventBool 1, our asker still here).
+void LiftsSet(Cave& cave, CoopEventResult::Setter& s, std::uint64_t& now) {
+    cave.asker.Build(cave.g);
+    s.Visit(kDeku);
+    REQUIRE(s.Want(kLifts, kDeku));
+    for (int f = 0; f < 20 && !s.Applied().contains(kLifts); ++f) cave.Frame(s, now += 16);
+    REQUIRE(s.Applied().contains(kLifts));
+    REQUIRE(cave.Value(0) == 1);
+    s.TakeNotes();
+}
+}  // namespace
+
+TEST_CASE("event result: issue 194: a later press re-pulses a result set this visit: EventBool 0 then 1") {
+    // fix-194-asker-repulse: lifts = ORPulse(asker.EventBool, AND(flag, plate)); our asker survived our set, so a later
+    // press of another player moves our lifts only through a new rising edge of EventBool.
+    Cave cave;
+    CoopEventResult::Setter s(cave.Finder());
+    CHECK_FALSE(s.Repulse(kLifts, kDeku));  // not set this visit: the first press's played flag sets it
+    std::uint64_t now = 1000;
+    LiftsSet(cave, s, now);
+    const int before = cave.executes;
+    const auto played = [](const std::string&) { return true; };  // our game has the played flag by now
+    REQUIRE(s.Repulse(kLifts, kDeku));
+    CHECK(s.Repulse(kLifts, kDeku));  // asked twice at once: one re-pulse
+    std::vector<std::uint8_t> seen;
+    for (int f = 0; f < 30; ++f) {
+        s.Visit(kDeku, played);  // never dropped for the played flag
+        cave.Frame(s, now += 16);
+        if (seen.empty() || seen.back() != cave.Value(0)) seen.push_back(cave.Value(0));
+    }
+    CHECK(seen == std::vector<std::uint8_t>{0, 1});  // a falling edge, then one rise
+    CHECK(cave.executes == before + 2);              // one set of 0, one of 1
+    CHECK(cave.zero_executes == 1);
+    const auto notes = s.TakeNotes();
+    CHECK(Noted(notes, "re-pulse for another player's later press"));
+    CHECK(Noted(notes, "re-pulse: our asker's EventBool is 0"));
+    CHECK(Noted(notes, "re-pulse: set (EventBool)"));
+    CHECK(s.Applied().contains(kLifts));
+    // The next press re-pulses again; a new visit (the room loads again) has nothing to re-pulse.
+    CHECK(s.Repulse(kLifts, kDeku));
+    for (int f = 0; f < 30; ++f) cave.Frame(s, now += 16);
+    CHECK(cave.executes == before + 4);
+    s.Visit("KokiriForest");
+    s.Visit(kDeku);
+    CHECK_FALSE(s.Repulse(kLifts, kDeku));
+}
+
+TEST_CASE("event result: issue 194: a re-pulse whose 0 or 1 is not taken ends with a probe line, the result stands") {
+    {
+        Cave cave;
+        CoopEventResult::Setter s(cave.Finder());
+        std::uint64_t now = 1000;
+        LiftsSet(cave, s, now);
+        cave.takes_zero = false;  // the set-bool of 0 does not change the plug
+        REQUIRE(s.Repulse(kLifts, kDeku));
+        for (int f = 0; f < 300; ++f) cave.Frame(s, now += 16);  // past kTryMs
+        const auto notes = s.TakeNotes();
+        CHECK(Noted(notes, "re-pulse: not done (no 0"));
+        CHECK(s.Applied().contains(kLifts));  // the first set stands, nothing given up
+        CHECK(s.Repulse(kLifts, kDeku));      // and the next press tries again
+    }
+    {
+        Cave cave;
+        CoopEventResult::Setter s(cave.Finder());
+        std::uint64_t now = 1000;
+        LiftsSet(cave, s, now);
+        REQUIRE(s.Repulse(kLifts, kDeku));
+        for (int f = 0; f < 4; ++f) cave.Frame(s, now += 16);  // the 0 is in
+        REQUIRE(cave.Value(0) == 0);
+        cave.sticks = false;  // the asker's own AI writes 0 back at once
+        for (int f = 0; f < 300; ++f) cave.Frame(s, now += 16);
+        CHECK(Noted(s.TakeNotes(), "re-pulse: not done (no 1 after the 0"));
+        CHECK(s.Applied().contains(kLifts));
+    }
 }
 
 TEST_CASE("event result: a wanted event is dropped once our game played it or we left its scene") {
@@ -761,4 +1005,52 @@ TEST_CASE("event result: row 160 (b): a kept kill's copy holds our key while kep
     CHECK_FALSE(shield.Next({0x100}, live));
     CHECK(CoopEventResult::kKeptShieldKey != 0xC0DB0D01u);  // not dbno's
     CHECK(CoopEventResult::kKeptShieldKey != 0xC0DB0D02u);  // not the PvP copies'
+}
+
+TEST_CASE("row 336: a lock-only event's set given up lands its flags as class live did (bounded fallback)") {
+    using CoopEventResult::HoldFor;
+    const std::string event = "DodongoCavern_Gimmick_DefeatLizalfos02";
+    const std::uint32_t clear = coop::protocol::flag_hash("Gimmick_DefeatEnemy_Open_DodongoCave_02");
+    const std::uint32_t played = coop::protocol::flag_hash("HavePlayedEvent." + event);
+    REQUIRE(CoopEventResult::IsLockOnly(event));
+    const auto none = [](const std::string&) { return false; };
+    // not set yet: the clear flag waits for our asker's result
+    CHECK(HoldFor("DodongoCavern", {}, none).Waits(clear));
+    // given up: the clear flag and the played flag land, as in 0.12.0 (class live)
+    const auto h = HoldFor("DodongoCavern", {}, none, nullptr, {event});
+    CHECK_FALSE(h.Waits(clear));
+    CHECK(h.Releases(clear));
+    CHECK(h.Releases(played));
+    // a class-asker event that was class asker before row 336 keeps its old floor (held until a leave or a load)
+    for (const auto& g : CoopEventResult::Guards()) {
+        const std::string e(g.event);
+        if (CoopEventResult::IsLockOnly(e)) continue;
+        CAPTURE(e);
+        const std::uint32_t f = coop::protocol::flag_hash(std::string(g.flag));
+        CHECK(HoldFor(g.scene, {}, none).Waits(f) == HoldFor(g.scene, {}, none, nullptr, {e}).Waits(f));
+    }
+}
+
+TEST_CASE("row 336: Setter::GivenUp gives a lock-only event up kLockFallbackMs after it waits, per visit") {
+    CoopEventResult::Setter s([](CoopPuppet::Guest&, std::uint64_t, std::span<const std::string_view>,
+                                 const std::array<float, 3>&, float) { return std::vector<std::uint64_t>{}; });
+    const std::string lock = "DodongoCavern_Gimmick_DefeatLizalfos02";
+    const std::string other = "DodongoCavern_Gimmick_EyeSwitch";  // class asker before row 336
+    REQUIRE_FALSE(CoopEventResult::IsLockOnly(other));
+    s.Visit("DodongoCavern");
+    const std::vector<std::string> held{lock, other};
+    CHECK(s.GivenUp(held, 1000).empty());
+    CHECK(s.GivenUp(held, 1000 + CoopEventResult::kLockFallbackMs - 1).empty());
+    const auto up = s.GivenUp(held, 1000 + CoopEventResult::kLockFallbackMs);
+    CHECK(up == std::set<std::string>{lock});
+    CHECK(s.TakeNotes().size() == 1);  // noted once
+    CHECK(s.GivenUp(held, 99999) == std::set<std::string>{lock});
+    CHECK(s.TakeNotes().empty());
+    // nothing waits (co-op idle, solo): nothing is given up, the clock never starts
+    s.Visit("FireTemple");
+    CHECK(s.GivenUp({}, 50000).empty());
+    CHECK(s.GivenUp({}, 99999).empty());
+    // a new visit starts the clock again
+    s.Visit("DodongoCavern");
+    CHECK(s.GivenUp(held, 200000).empty());
 }

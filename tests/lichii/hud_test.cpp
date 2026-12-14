@@ -164,3 +164,30 @@ TEST_CASE("layout row 141: blocks that would run into the chat are left out, roo
     CHECK(BlocksThatFit(300, h, 320, 25) == 0);    // only the '+3' line
     CHECK(BlocksThatFit(300, {}, 100, 25) == 0);
 }
+
+TEST_CASE("race-hearts-dd: another player's hearts show double defence by what they said, our flag only in co-op") {
+    using CoopHudHearts::ShowsDefence;
+    // theirs_said, race, own_flag
+    CHECK_FALSE(ShowsDefence(false, false, false));
+    CHECK(ShowsDefence(false, false, true));   // co-op: the flag is shared, ours is theirs (a 0.13.0 player too)
+    CHECK(ShowsDefence(true, false, false));
+    CHECK(ShowsDefence(true, false, true));
+    CHECK_FALSE(ShowsDefence(false, true, false));
+    CHECK_FALSE(ShowsDefence(false, true, true));  // race: our own flag says nothing about theirs
+    CHECK(ShowsDefence(true, true, false));
+    CHECK(ShowsDefence(true, true, true));
+}
+
+TEST_CASE("race-hearts-dd: what we told the others is kept while the flag cannot be read (title, load)") {
+    CoopHudHearts::DefenceSaid said;
+    CHECK_FALSE(said.Step(std::nullopt));  // the title before any save: nothing said
+    CHECK_FALSE(said.said());
+    CHECK(said.Step(true) == std::optional<bool>(true));  // the fairy: told once
+    CHECK_FALSE(said.Step(true));                         // the same again: nothing
+    CHECK_FALSE(said.Step(std::nullopt));                 // back to the title / a load: kept, no clear
+    CHECK(said.said() == std::optional<bool>(true));
+    CHECK_FALSE(said.Step(true));                         // the same save in play again: nothing
+    CHECK(said.Step(false) == std::optional<bool>(false)); // another save in play without it: cleared
+    CHECK_FALSE(said.Step(std::nullopt));
+    CHECK(said.said() == std::optional<bool>(false));
+}

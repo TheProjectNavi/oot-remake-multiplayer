@@ -2,10 +2,13 @@
 // worker thread at a time.
 #include "coop_rando.h"
 
+#include "coop_pickups.h"
+
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
+#include <cwchar>
 #include <fstream>
 #include <iterator>
 #include <sstream>
@@ -114,15 +117,19 @@ std::string Quote(const std::string& arg) {
 // coop_mod_library.cpp). A preset the installed OOTRR cannot build is not offered, so
 // its line is left out here and the table's line for it is simply unused.
 std::string PresetNames(const std::string& value) {
-    static constexpr const char* kValues[] = {"default", "easy", "open_world", "keysanity", "full_shuffle", "open", "open_fast"};
-    static constexpr const char* kNames[] = {"Default", "Easy", "Open world", "Keysanity", "Full shuffle", "Open areas", "Open areas, fast fortress"};
-    static constexpr const char* kNamesHans[] = {"默认", "简单", "开放世界", "钥匙乱序", "完全乱序", "区域全开", "区域全开（速通要塞）"};
-    static constexpr const char* kNamesHant[] = {"預設", "簡單", "開放世界", "鑰匙亂序", "完全亂序", "區域全開", "區域全開（速通要塞）"};
-    for (std::size_t i = 0; i < sizeof kValues / sizeof kValues[0]; ++i) {
+    // (nullptr: no zh name; we add no new zh strings, the loader then shows the English one)
+    static constexpr const char* kValues[] = {"default", "races", "easy", "open_world", "keysanity", "full_shuffle", "open", "open_fast", "full_open"};
+    static constexpr const char* kNames[] = {"Default", "Races (pre-release ruleset)", "Easy", "Open world", "Keysanity", "Full shuffle", "Open areas", "Open areas, fast fortress", "Full shuffle (all open)"};
+    static constexpr const char* kNamesHans[] = {"默认", nullptr, "简单", "开放世界", "钥匙乱序", "完全乱序", "区域全开", "区域全开（速通要塞）", nullptr};
+    static constexpr const char* kNamesHant[] = {"預設", nullptr, "簡單", "開放世界", "鑰匙亂序", "完全亂序", "區域全開", "區域全開（速通要塞）", nullptr};
+    static_assert(std::size(kValues) == std::size(kPresets) && std::size(kNames) == std::size(kValues) &&
+                  std::size(kNamesHans) == std::size(kValues) && std::size(kNamesHant) == std::size(kValues));
+    for (std::size_t i = 0; i < std::size(kValues); ++i) {
         if (value == kValues[i]) {
-            std::string out = "{\"value\": \"" + value + "\", \"name\": \"" + kNames[i];
-            out += "\", \"name_zh-Hans\": \"" + std::string(kNamesHans[i]);
-            out += "\", \"name_zh-Hant\": \"" + std::string(kNamesHant[i]) + "\"}";
+            std::string out = "{\"value\": \"" + value + "\", \"name\": \"" + kNames[i] + "\"";
+            if (kNamesHans[i]) out += ", \"name_zh-Hans\": \"" + std::string(kNamesHans[i]) + "\"";
+            if (kNamesHant[i]) out += ", \"name_zh-Hant\": \"" + std::string(kNamesHant[i]) + "\"";
+            out += "}";
             return out;
         }
     }
@@ -166,14 +173,15 @@ std::string ManifestText(const std::vector<std::string>& offered) {
      "help": "OOTRR's presets: only the ones the installed OOTRR can build are offered.",
      "help_zh-Hans": "OOTRR 的预设：只列出已安装的 OOTRR 能构建的那些。",
      "help_zh-Hant": "OOTRR 的預設：只列出已安裝的 OOTRR 能建置的那些。"},
-    {"key": "settings", "name": "Settings string", "type": "text", "max_length": 400, "shared": true, "restart": true,
+    {"key": "settings", "name": "Settings string", "type": "text", "max_length": )" +
+           std::to_string(kSettingsMax) + R"(, "shared": true, "restart": true,
      "name_zh-Hans": "设定字符串", "name_zh-Hant": "設定字串",
      "help": "Optional: a settings string from OOTRR's own page (OOTRR1-...), used in place of Settings. In co-op the host's is everyone's.",
      "help_zh-Hans": "可选：OOTRR 官网的设定字符串（OOTRR1-...），代替上面的设定。联机时所有人用房主的。",
      "help_zh-Hant": "選填：OOTRR 官網的設定字串（OOTRR1-...），取代上面的設定。連線時所有人用房主的。"},
     {"key": "game_folder", "name": "Game folder", "type": "text", "max_length": 260,
      "name_zh-Hans": "游戏文件夹", "name_zh-Hant": "遊戲資料夾",
-     "help": "Only for other game files (1.1.1, with Pack, Banc, Event and System). Empty: the kit's own (romfs beside the game).",
+     "help": "Only for other game files (1.1.1, with Pack, Banc, Event and System), or a .nup/.nx file. Empty: the kit's own (romfs beside the game; on Longshot 4 your profile's game file).",
      "help_zh-Hans": "只在用别的游戏文件时填（1.1.1，含 Pack、Banc、Event 和 System）。留空：用工具包自带的（游戏旁边的 romfs）。",
      "help_zh-Hant": "只在用別的遊戲檔案時填（1.1.1，含 Pack、Banc、Event 和 System）。留空：用工具包自帶的（遊戲旁邊的 romfs）。"},
     {"key": "ootrr", "name": "OOTRR program", "type": "text", "max_length": 260,
@@ -215,16 +223,24 @@ std::string SettingsName(std::string_view preset) {
     return "settings " + std::string(preset.substr(0, 16)) + (preset.size() > 16 ? "..." : "");
 }
 
+namespace {
+std::string StringHash(std::string_view settings) {
+    std::uint32_t hash = 0x811c9dc5u;  // FNV-1a
+    for (const char c : settings) hash = (hash ^ static_cast<unsigned char>(c)) * 0x01000193u;
+    char hex[9];
+    std::snprintf(hex, sizeof hex, "%08x", static_cast<unsigned>(hash));
+    return hex;
+}
+} // namespace
+
 std::string FolderFor(std::string_view seed, std::string_view preset) {
     std::string out = std::string(kSeedPrefix) + SeedWord(seed);
     if (IsSettingsString(preset)) {
-        std::uint32_t hash = 0x811c9dc5u;  // FNV-1a
-        for (const char c : preset) hash = (hash ^ static_cast<unsigned char>(c)) * 0x01000193u;
-        char hex[9];
-        std::snprintf(hex, sizeof hex, "%08x", static_cast<unsigned>(hash));
-        out += "-s" + std::string(hex);
+        out += "-s" + StringHash(preset);
     } else if (!preset.empty() && preset != "default") {
         out += "-" + std::string(preset);
+        const std::string_view own = OwnPresetString(preset);
+        if (!own.empty()) out += "-" + StringHash(own);  // a changed string is another world (FolderFor in the .h)
     }
     return out;
 }
@@ -249,14 +265,14 @@ std::vector<Built> Scan(const fs::path& mods_root) {
         const fs::path seed_file = it->path() / kSeedFile;
         if (!fs::is_regular_file(seed_file, ec)) continue;
         out.push_back({name, ReadLine(seed_file), ReadLine(it->path() / kPresetFile), ReadAll(it->path() / kTablesFile),
-                       fs::is_regular_file(it->path() / kSettingsFile, ec)});
+                       fs::is_regular_file(it->path() / kSettingsFile, ec), SeedMergedIn(mods_root, it->path())});
     }
     std::sort(out.begin(), out.end(), [](const Built& a, const Built& b) { return CoopMods::NameLess(a.name, b.name); });
     return out;
 }
 
 Plan Decide(const Want& want, const std::vector<Built>& built, const std::vector<CoopMods::Row>& rows,
-            const std::optional<std::string>& tables) {
+            const std::optional<std::string>& tables, const std::optional<std::string>& inputs) {
     Plan plan;
     const auto switch_off_all_but = [&](std::string_view keep) {
         for (const CoopMods::Row& r : rows) {
@@ -291,7 +307,8 @@ Plan Decide(const Want& want, const std::vector<Built>& built, const std::vector
                     const bool was_on = std::any_of(want.restore.begin(), want.restore.end(), same);
                     if (!was_on) plan.remember_on.push_back(row->name);
                 }
-                plan.why = "the host plays the seed " + want.keep + ", the same as yours: it stays on";
+                plan.why = (want.run_same ? "the host's game plays the seed " : "the host plays the seed ") +
+                           want.keep + ", the same as yours: it stays on";
                 if (!plan.off.empty()) plan.why += " (your other seeds are switched off for its world)";
             } else if (want.guest) {
                 plan.remember = plan.off;
@@ -344,7 +361,7 @@ Plan Decide(const Want& want, const std::vector<Built>& built, const std::vector
         plan.why = "seed " + SeedWord(want.seed) + " (" + SettingsName(preset) + ") is built now";
         return plan;
     }
-    if (tables && have->tables != *tables) {
+    if (tables && !BuiltCurrent(*have, *tables, inputs)) {
         plan.what = Plan::Do::refresh;
         plan.why = "seed " + SeedWord(want.seed) + " (" + SettingsName(preset) +
                    ") is made again for the other mods' size tables (the co-op puppets')";
@@ -361,8 +378,13 @@ Plan Decide(const Want& want, const std::vector<Built>& built, const std::vector
     }
     switch_off_all_but(plan.folder);
     // On, and the first row: its size table (which keeps the larger entry of every other mod) must win.
+    // fix-rando-players-0142: the first of the rows that are on (a queued switch-on shows on), and the order only where
+    // a move takes effect in this run (Want::can_move; Longshot 4 leaves it: the module and the kit's merge do not need
+    // the seed first, and a plan for it never settled).
     const CoopMods::Row* row = RowOf(rows, plan.folder);
-    if (row == nullptr || !row->on || rows.empty() || !CoopMods::NameSame(rows.front().name, plan.folder)) {
+    const auto first_on = std::find_if(rows.begin(), rows.end(), [](const CoopMods::Row& r) { return r.on; });
+    if (row == nullptr || !row->on ||
+        (want.can_move && (first_on == rows.end() || !CoopMods::NameSame(first_on->name, plan.folder)))) {
         plan.on.push_back(plan.folder);
     }
     if (want.guest) {
@@ -403,8 +425,16 @@ std::string SeedSettings(std::string_view text) {
     return SettingsString(text.substr(at + 1, end - at - 1));
 }
 
+bool SeedSilverRupees(std::string_view text) {
+    // {"placements": {"Bottom of the Well Basement Silver Rupee Ladders Top": "Silver Rupee (Bottom of the Well
+    // Basement)", ...}}: only shuffle_silver_rupees places the item (a location such as "Shadow Temple Early Silver
+    // Rupee Chest" is in every seed, never inside quotes right after "Silver Rupee (").
+    return text.find("\"Silver Rupee (") != std::string_view::npos;
+}
+
 bool SeedShops(std::string_view text) {
-    // {"format": "ootrr-seed", ..., "shops": {"KF Shop Item 1": {...}, ...}, ...} (OOTRR settings/seed.rs shops_json,
+    // {"format": "ootrr-seed", ..., "shops": {"KF Shop Right Side Top Left": {...}, ...}, ...} (slots named by their place
+    // on the shelf since OOTRR 0.9.0, "KF Shop Item 1" ... before; only the object is read) (OOTRR settings/seed.rs shops_json,
     // written only when a slot is placed). The first "shops" key followed by ':' and an object.
     for (auto key = text.find("\"shops\""); key != std::string_view::npos; key = text.find("\"shops\"", key + 7)) {
         auto at = text.find_first_not_of(" \t\r\n", key + 7);
@@ -415,6 +445,90 @@ bool SeedShops(std::string_view text) {
         return at != std::string_view::npos && text[at] == '"';
     }
     return false;
+}
+
+bool SeedTradeShuffle(std::string_view text) {
+    // In the first "placements" object (as SeedPlacement), a value that is an adult trade item after the Pocket Egg
+    // (OOTRR 0.9.0 open_world/trade_shuffle.rs ORDER; the egg itself is never in the pool: the Pocket Cucco stands in).
+    static constexpr std::string_view kTrade[] = {"\"Pocket Cucco\"", "\"Cojiro\"",       "\"Odd Mushroom\"", "\"Odd Potion\"",
+                                                  "\"Poachers Saw\"", "\"Broken Sword\"", "\"Prescription\"",
+                                                  "\"Eyeball Frog\"", "\"Eyedrops\"",     "\"Claim Check\""};
+    for (auto key = text.find("\"placements\""); key != std::string_view::npos;
+         key = text.find("\"placements\"", key + 12)) {
+        auto at = text.find_first_not_of(" \t\r\n", key + 12);
+        if (at == std::string_view::npos || text[at] != ':') continue;
+        at = text.find_first_not_of(" \t\r\n", at + 1);
+        if (at == std::string_view::npos || text[at] != '{') return false;
+        const auto end = text.find('}', at);  // the values are plain strings: no nested object
+        const std::string_view body = text.substr(at, end == std::string_view::npos ? std::string_view::npos : end - at);
+        for (const std::string_view item : kTrade) {
+            for (auto v = body.find(item); v != std::string_view::npos; v = body.find(item, v + item.size())) {
+                const auto colon = body.find_last_not_of(" \t\r\n", v - 1);  // v > 0: body starts with '{'
+                if (colon != std::string_view::npos && body[colon] == ':') return true;  // a value, not a key
+            }
+        }
+        return false;
+    }
+    return false;
+}
+
+bool SeedTokensOffSkulltulas(std::string_view text) {
+    // In the first "placements" object (as SeedPlacement), each value "Gold Skulltula Token" and its key before it.
+    static constexpr std::string_view kToken = "\"Gold Skulltula Token\"";
+    for (auto key = text.find("\"placements\""); key != std::string_view::npos;
+         key = text.find("\"placements\"", key + 12)) {
+        auto at = text.find_first_not_of(" \t\r\n", key + 12);
+        if (at == std::string_view::npos || text[at] != ':') continue;
+        at = text.find_first_not_of(" \t\r\n", at + 1);
+        if (at == std::string_view::npos || text[at] != '{') return false;
+        const auto end = text.find('}', at);
+        const std::string_view body = text.substr(at, end == std::string_view::npos ? std::string_view::npos : end - at);
+        for (auto v = body.find(kToken); v != std::string_view::npos; v = body.find(kToken, v + kToken.size())) {
+            const auto colon = body.find_last_not_of(" \t\r\n", v - 1);
+            if (colon == std::string_view::npos || body[colon] != ':') continue;  // a key, not a value
+            const auto close = body.find_last_not_of(" \t\r\n", colon - 1);
+            if (close == std::string_view::npos || body[close] != '"') continue;
+            const auto open = body.rfind('"', close - 1);
+            if (open == std::string_view::npos) continue;
+            const std::string_view location = body.substr(open + 1, close - open - 1);
+            // OOTRR data/locations.json kind "gs": 96 names, each with "GS " or ending in " GS" ("SFM GS").
+            if (location.find("GS ") == std::string_view::npos && !location.ends_with(" GS")) return true;
+        }
+        return false;
+    }
+    return false;
+}
+
+std::optional<std::string> SeedPlacement(std::string_view text, std::string_view location) {
+    // {"format": "ootrr-seed", ..., "placements": {"KF Midos Top Left Chest": "Bow", ...}, ...}: the first
+    // "placements" key followed by ':' and an object, then the location's key in it (names hold no quotes).
+    for (auto key = text.find("\"placements\""); key != std::string_view::npos;
+         key = text.find("\"placements\"", key + 12)) {
+        auto at = text.find_first_not_of(" \t\r\n", key + 12);
+        if (at == std::string_view::npos || text[at] != ':') continue;
+        at = text.find_first_not_of(" \t\r\n", at + 1);
+        if (at == std::string_view::npos || text[at] != '{') return std::nullopt;
+        const auto end = text.find('}', at);  // the values are plain strings: no nested object
+        const std::string_view body = text.substr(at, end == std::string_view::npos ? std::string_view::npos : end - at);
+        const std::string quoted = "\"" + std::string(location) + "\"";
+        for (auto k = body.find(quoted); k != std::string_view::npos; k = body.find(quoted, k + 1)) {
+            const auto prev = body.find_last_not_of(" \t\r\n", k - 1);  // k > 0: body starts with '{'
+            if (prev == std::string_view::npos || (body[prev] != '{' && body[prev] != ',')) continue;  // a value
+            auto v = body.find_first_not_of(" \t\r\n", k + quoted.size());
+            if (v == std::string_view::npos || body[v] != ':') continue;
+            v = body.find_first_not_of(" \t\r\n", v + 1);
+            if (v == std::string_view::npos || body[v] != '"') return std::nullopt;
+            std::string item;
+            for (std::size_t i = v + 1; i < body.size(); ++i) {
+                if (body[i] == '"') return item;
+                if (body[i] == '\\' && i + 1 < body.size()) ++i;
+                item += body[i];
+            }
+            return std::nullopt;
+        }
+        return std::nullopt;
+    }
+    return std::nullopt;
 }
 
 std::vector<std::string> BuildArgs(const fs::path& seed_file, const fs::path& game_folder, const fs::path& mods_root,
@@ -462,7 +576,10 @@ std::vector<fs::path> OtherSizeTables(const fs::path& mods_root, const std::vect
 
 int StageSizeTables(const fs::path& mods_root, const std::vector<CoopMods::Row>& rows, const fs::path& stage) {
     int count = 0;
-    for (const fs::path& table : OtherSizeTables(mods_root, rows)) {
+    std::vector<fs::path> tables = OtherSizeTables(mods_root, rows);
+    const std::vector<fs::path> merged = MergedSeedTables(mods_root, rows);  // (the kit's raised entries: kept)
+    tables.insert(tables.end(), merged.begin(), merged.end());
+    for (const fs::path& table : tables) {
         const fs::path to = stage / std::to_string(count) / "romfs" / "System" / "Resource" / table.filename();
         std::error_code cec;
         fs::create_directories(to.parent_path(), cec);
@@ -542,7 +659,7 @@ namespace {
 // names the file the stamp replaced when that was the kit's own earlier output; a merge that stopped after its stamp
 // leaves that file live and `out` naming one never written, so either line counts. Same rule as merge_tables.py
 // stamp_names. Empty path: use the file itself.
-fs::path KeptCopy(const fs::path& folder, const fs::path& live, const fs::path& kept, const fs::path& stamp) {
+fs::path KeptCopyUnder(const fs::path& mods_root, const fs::path& live, const fs::path& kept, const fs::path& stamp) {
     std::error_code ec;
     if (!fs::is_regular_file(kept, ec)) return {};
     std::ifstream in(stamp, std::ios::binary);
@@ -554,7 +671,7 @@ fs::path KeptCopy(const fs::path& folder, const fs::path& live, const fs::path& 
         lines.push_back(line);
     }
     if (lines.empty()) return {};
-    const std::string now = TablesStamp(folder.parent_path(), {live});  // "coop-tables 1\n<path> <length> <hash>\n"
+    const std::string now = TablesStamp(mods_root, {live});  // "coop-tables 1\n<path> <length> <hash>\n"
     const std::size_t at = now.find('\n');
     const std::size_t end = now.find('\n', at + 1);
     if (at == std::string::npos || end == std::string::npos) return {};
@@ -565,7 +682,156 @@ fs::path KeptCopy(const fs::path& folder, const fs::path& live, const fs::path& 
     }
     return {};
 }
+
+fs::path KeptCopy(const fs::path& folder, const fs::path& live, const fs::path& kept, const fs::path& stamp) {
+    return KeptCopyUnder(folder.parent_path(), live, kept, stamp);
+}
 }  // namespace
+
+namespace {
+// The mod's own copy of a file merge_tables.py merged other mods' rows, saved values or archive members into (kept
+// under `folder`, KeptCopy), else empty. `rel`: the file's romfs path (lower case, '/'); `rel_path`: the same as found.
+fs::path KitKeptCopy(const fs::path& folder, const fs::path& file, const fs::path& rel_path, const std::string& rel) {
+    const fs::path name = file.filename();
+    // Each only while its stamp names the file now (KeptCopy); the stamps are `<kept file>.txt`.
+    const auto per_file = [&](const fs::path& kept) {
+        fs::path stamp = kept;
+        return KeptCopy(folder, file, kept, stamp += ".txt");
+    };
+    if (rel.rfind("rsdb/", 0) == 0 && rel.find('/', 5) == std::string::npos) {
+        if (fs::path kept = per_file(folder / "_coop-rows" / name); !kept.empty()) return kept;
+    }
+    if (rel.rfind("gamedata/", 0) == 0 && rel.find('/', 9) == std::string::npos) {
+        if (fs::path kept = per_file(folder / "_coop-gamedata" / name); !kept.empty()) {
+            return kept;  // (player report 206: other mods' saved values merged in)
+        }
+    }
+    return per_file(folder / "_coop-archives" / rel_path);  // (the pack's or another mod's archive members merged in)
+}
+
+bool IsSizeTablePath(std::string_view rel) {
+    constexpr std::string_view dir = "system/resource/";
+    return rel.substr(0, dir.size()) == dir && rel.find('/', dir.size()) == std::string_view::npos;
+}
+}  // namespace
+
+namespace {
+std::string LengthHash(const fs::path& file);   // (TablesStamp's line tail)
+}  // namespace
+
+std::string SeedMergedIn(const fs::path& mods_root, const fs::path& seed_folder) {
+    const fs::path keep = seed_folder / kSizeTableKeep;
+    const fs::path stamp = keep / kSizeTableStamp;
+    std::error_code ec;
+    for (fs::directory_iterator f(seed_folder / "romfs" / "System" / "Resource", ec), end; !ec && f != end;
+         f.increment(ec)) {
+        const std::string file = CoopMods::ToUtf8(f->path().filename());
+        const std::string_view tail = ".rsizetable.zs";
+        std::error_code rec;
+        if (!f->is_regular_file(rec) || file.size() <= tail.size() ||
+            file.compare(file.size() - tail.size(), tail.size(), tail) != 0) {
+            continue;
+        }
+        if (KeptCopyUnder(mods_root, f->path(), keep / f->path().filename(), stamp).empty()) continue;
+        std::vector<std::string> lines;
+        std::istringstream text(ReadAll(stamp));
+        for (std::string line; std::getline(text, line);) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line.rfind("in ", 0) == 0) lines.push_back(line.substr(3) + "\n");
+        }
+        if (lines.empty()) return {};  // (fit_in_place: only raised, nothing merged in)
+        std::sort(lines.begin(), lines.end());
+        std::string out = "coop-tables 1\n";
+        for (const std::string& l : lines) out += l;
+        return out;  // (one stamp per seed: the table it names)
+    }
+    return {};
+}
+
+std::string MergeInputs(const fs::path& mods_root, const std::vector<fs::path>& tables) {
+    std::vector<std::string> lines;
+    for (const fs::path& table : tables) {
+        // <mod>/romfs/System/Resource/<file>: the mod's kept copy while its stamp names the table (original_table)
+        const fs::path mod = table.parent_path().parent_path().parent_path().parent_path();
+        const fs::path keep = mod / kSizeTableKeep;
+        fs::path source = KeptCopyUnder(mods_root, table, keep / table.filename(), keep / kSizeTableStamp);
+        if (source.empty()) source = table;
+        // (the table's own name, the length and hash of the copy it was read from)
+        lines.push_back(CoopMods::ToUtf8(table.lexically_relative(mods_root)) + LengthHash(source));
+    }
+    std::sort(lines.begin(), lines.end());
+    std::string out = "coop-tables 1\n";
+    for (const std::string& l : lines) out += l;
+    return out;
+}
+
+bool BuiltCurrent(const Built& built, const std::string& tables, const std::optional<std::string>& inputs) {
+    if (built.tables == tables) return true;
+    if (inputs.has_value() && built.tables == *inputs) return true;   // (stamped as the tables shipped: MergeInputs)
+    return inputs.has_value() && !built.merged_in.empty() && built.merged_in == *inputs;
+}
+
+std::vector<fs::path> MergedSeedTables(const fs::path& mods_root, const std::vector<CoopMods::Row>& rows) {
+    std::vector<fs::path> out;
+    std::error_code ec;
+    for (fs::directory_iterator d(mods_root, ec), last; !ec && d != last; d.increment(ec)) {
+        std::error_code dec;
+        if (!d->is_directory(dec)) continue;
+        const std::string name = CoopMods::ToUtf8(d->path().filename());
+        if (!IsSeedFolder(name)) continue;
+        if (const CoopMods::Row* row = RowOf(rows, name); row != nullptr && !row->on) continue;
+        const fs::path keep = d->path() / kSizeTableKeep;
+        std::error_code fec;
+        for (fs::directory_iterator f(d->path() / "romfs" / "System" / "Resource", fec), end; !fec && f != end;
+             f.increment(fec)) {
+            const std::string file = CoopMods::ToUtf8(f->path().filename());
+            const std::string_view tail = ".rsizetable.zs";
+            std::error_code rec;
+            if (!f->is_regular_file(rec) || file.size() <= tail.size() ||
+                file.compare(file.size() - tail.size(), tail.size(), tail) != 0) {
+                continue;
+            }
+            // merge_tables.py's own output (its stamp's `out`/`prev` names this file now): it holds every entry the
+            // kit's merge raised (merge_one / fit_in_place: archive members, rows, saved values, menus)
+            if (!KeptCopy(d->path(), f->path(), keep / f->path().filename(), keep / kSizeTableStamp).empty()) {
+                out.push_back(f->path());
+            }
+        }
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+bool IsCharacterSelectFolder(std::string_view name) {
+    std::string lower(name);
+    std::transform(lower.begin(), lower.end(), lower.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return lower.find("character select") != std::string::npos;
+}
+
+bool IsCharacterSelectMod(const fs::path& folder) {
+    std::error_code ec;
+    return IsCharacterSelectFolder(CoopMods::ToUtf8(folder.filename())) ||
+           fs::is_regular_file(folder / "characters.json", ec) || fs::is_regular_file(folder / "coop-charsel.txt", ec);
+}
+
+bool IsLookFile(std::string_view key) {
+    for (const std::string_view dir : {"tex/", "model/", "phive/cloth/", "sound/"}) {
+        if (key.substr(0, dir.size()) == dir) return true;
+    }
+    return false;
+}
+
+std::optional<fs::path> ShareStandIn(const fs::path& folder_in, const fs::path& file, const std::string& key) {
+    if (IsSizeTablePath(key) && key.find(".rsizetable") != std::string::npos) return std::nullopt;
+    fs::path folder = folder_in;
+    if (!folder.has_filename()) folder = folder.parent_path();  // (a trailing separator)
+    if (IsLookFile(key) && IsCharacterSelectMod(folder)) return std::nullopt;
+    const fs::path rel_path = file.lexically_relative(folder / "romfs");
+    if (rel_path.empty() || rel_path.begin()->string() == "..") return file;  // (not under its romfs)
+    if (fs::path kept = KitKeptCopy(folder, file, rel_path, key); !kept.empty()) return kept;
+    return file;
+}
 
 std::string SeedFilesHash(const fs::path& folder_in, const std::function<bool()>* stop) {
     fs::path folder = folder_in;
@@ -583,27 +849,15 @@ std::string SeedFilesHash(const fs::path& folder_in, const std::function<bool()>
                        [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
         fs::path from = it->path();
         // The kit's start rewrites these in the mod whose tables win and keeps the mod's own beside (merge_tables.py).
-        const fs::path name = it->path().filename();
-        // Each only while its stamp names the file now (KeptCopy). The size table's stamp is one for the mod, the others'
-        // are `<kept file>.txt`.
-        const auto per_file = [&](const fs::path& kept) {
-            fs::path stamp = kept;
-            return KeptCopy(folder, it->path(), kept, stamp += ".txt");
-        };
+        // The size table's stamp is one for the mod (KeptCopy).
         fs::path kept_copy;
-        if (rel.rfind("system/resource/", 0) == 0 && rel.find('/', 16) == std::string::npos &&
-            !(kept_copy = KeptCopy(folder, it->path(), folder / "_coop-size-table" / name,
-                                   folder / "_coop-size-table" / "merged.txt")).empty()) {
-            from = kept_copy;
-        } else if (rel.rfind("rsdb/", 0) == 0 && rel.find('/', 5) == std::string::npos &&
-                   !(kept_copy = per_file(folder / "_coop-rows" / name)).empty()) {
-            from = kept_copy;
-        } else if (rel.rfind("gamedata/", 0) == 0 && rel.find('/', 9) == std::string::npos &&
-                   !(kept_copy = per_file(folder / "_coop-gamedata" / name)).empty()) {
-            from = kept_copy;  // (player report 206: other mods' saved values merged in)
-        } else if (!(kept_copy = per_file(folder / "_coop-archives" / rel_path)).empty()) {
-            from = kept_copy;  // (the pack's or another mod's archive members merged in)
+        if (IsSizeTablePath(rel)) {
+            kept_copy = KeptCopy(folder, it->path(), folder / "_coop-size-table" / it->path().filename(),
+                                 folder / "_coop-size-table" / "merged.txt");
+        } else {
+            kept_copy = KitKeptCopy(folder, it->path(), rel_path, rel);
         }
+        if (!kept_copy.empty()) from = kept_copy;
         ec.clear();
         files.emplace_back(std::move(rel), std::move(from));
     }
@@ -678,7 +932,7 @@ bool MergedByKit(const fs::path& mods_root, std::string_view mod, std::string* r
     if (table.find_first_of("/\\") != std::string::npos || table == "." || table == "..") return false;
     const fs::path in_mod = folder / "romfs" / "System" / "Resource" / CoopMods::FromUtf8(table);
     const fs::path in_pack =
-        mods_root / CoopMods::FromUtf8(kPackFolder) / "romfs" / "System" / "Resource" / CoopMods::FromUtf8(table);
+        mods_root / CoopMods::FromUtf8(CoopProfileMods::PackName()) / "romfs" / "System" / "Resource" / CoopMods::FromUtf8(table);
     std::error_code ec;
     if (!fs::is_regular_file(in_mod, ec) || !fs::is_regular_file(in_pack, ec)) return false;
     if (Fnv64Hex(ReadAll(in_mod)) != table_hash || Fnv64Hex(ReadAll(in_pack)) != pack_hash) return false;
@@ -723,6 +977,15 @@ std::string WinnerOf(const std::vector<CoopMods::Row>& rows, const std::vector<s
 }
 }  // namespace
 
+bool SeedTableWins(const fs::path& mods_root, const std::vector<CoopMods::Row>& rows,
+                   const std::vector<std::string>* indexed, std::string_view seed, std::string* winner) {
+    const std::string w = WinnerOf(rows, indexed, [&](const std::string& name) {
+        return HasSizeTable(mods_root / CoopMods::FromUtf8(Slashed(name)));
+    });
+    if (winner != nullptr) *winner = Slashed(w);
+    return !w.empty() && CoopMods::NameSame(Slashed(w), seed);
+}
+
 std::optional<std::string> OutsideSizeTable(const fs::path& mods_root, const std::vector<CoopMods::Row>& rows,
                                             const std::vector<std::string>* indexed, std::string* merged, std::string* rule) {
     const std::string winner = WinnerOf(rows, indexed, [&](const std::string& name) {
@@ -733,7 +996,7 @@ std::optional<std::string> OutsideSizeTable(const fs::path& mods_root, const std
     std::error_code pec;
     const bool our_seed = IsSeedFolder(winner) &&
                           fs::is_regular_file(mods_root / CoopMods::FromUtf8(winner) / kPresetFile, pec);
-    if (winner.empty() || CoopMods::NameSame(Slashed(winner), kPackFolder) || our_seed ||
+    if (winner.empty() || CoopMods::NameSame(Slashed(winner), CoopProfileMods::PackName()) || our_seed ||
         CoopMods::NameSame(winner, kFolder)) {
         return std::nullopt;
     }
@@ -747,7 +1010,7 @@ std::optional<std::string> OutsideSizeTable(const fs::path& mods_root, const std
 std::vector<std::string> PackActorTables(const fs::path& mods_root) {
     std::vector<std::string> out;
     std::error_code ec;
-    for (fs::directory_iterator files(mods_root / CoopMods::FromUtf8(kPackFolder) / "romfs" / "RSDB", ec), last;
+    for (fs::directory_iterator files(mods_root / CoopMods::FromUtf8(CoopProfileMods::PackName()) / "romfs" / "RSDB", ec), last;
          !ec && files != last; files.increment(ec)) {
         const std::string file = CoopMods::ToUtf8(files->path().filename());
         const std::string_view tail = ".rstbl.byml.zs";
@@ -760,10 +1023,16 @@ std::vector<std::string> PackActorTables(const fs::path& mods_root) {
     return out;
 }
 
-bool RowsMergedByKit(const fs::path& mods_root, std::string_view mod, std::string_view table) {
+std::string RowsNotMergedWhy(const fs::path& mods_root, std::string_view mod, std::string_view table) {
     const fs::path folder = mods_root / CoopMods::FromUtf8(Slashed(std::string(mod)));
+    std::error_code fec;
+    if (!fs::is_regular_file(folder / kRowsFile, fec)) {
+        return std::string("no ") + kRowsFile + " from the kit's start for it";
+    }
     const std::vector<std::string> lines = LastLines(ReadAll(folder / kRowsFile), static_cast<std::size_t>(-1));
-    if (lines.empty() || lines.front() != "coop-rows 1") return false;
+    if (lines.empty() || lines.front() != "coop-rows 1") {
+        return std::string("its ") + kRowsFile + " is not one the kit's start wrote";
+    }
     for (const std::string& line : lines) {
         std::istringstream words(line);
         std::string key, name, table_hash, pack_hash;
@@ -771,28 +1040,107 @@ bool RowsMergedByKit(const fs::path& mods_root, std::string_view mod, std::strin
         if (key != "table" || name != table || table_hash.size() != 16 || pack_hash.size() != 16) continue;
         const fs::path in_mod = folder / "romfs" / "RSDB" / CoopMods::FromUtf8(name);
         const fs::path in_pack =
-            mods_root / CoopMods::FromUtf8(kPackFolder) / "romfs" / "RSDB" / CoopMods::FromUtf8(name);
+            mods_root / CoopMods::FromUtf8(CoopProfileMods::PackName()) / "romfs" / "RSDB" / CoopMods::FromUtf8(name);
         std::error_code ec;
-        if (!fs::is_regular_file(in_mod, ec) || !fs::is_regular_file(in_pack, ec)) return false;
-        return Fnv64Hex(ReadAll(in_mod)) == table_hash && Fnv64Hex(ReadAll(in_pack)) == pack_hash;
+        if (!fs::is_regular_file(in_mod, ec)) return "the mod's table is gone since the kit's merge";
+        if (!fs::is_regular_file(in_pack, ec)) return "the puppet pack's copy is gone since the kit's merge";
+        if (Fnv64Hex(ReadAll(in_mod)) != table_hash) {
+            return std::string("its ") + kRowsFile + " names other bytes of the table: it changed after the kit's merge";
+        }
+        if (Fnv64Hex(ReadAll(in_pack)) != pack_hash) {
+            return std::string("its ") + kRowsFile +
+                   " names another puppet pack's copy: the pack changed after the kit's merge (the next start merges again)";
+        }
+        return "";
     }
-    return false;
+    return std::string("its ") + kRowsFile + " has no line for this table";
+}
+
+bool RowsMergedByKit(const fs::path& mods_root, std::string_view mod, std::string_view table) {
+    return RowsNotMergedWhy(mods_root, mod, table).empty();
 }
 
 std::optional<std::pair<std::string, std::string>> OutsideActorRows(const fs::path& mods_root,
                                                                     const std::vector<CoopMods::Row>& rows,
-                                                                    const std::vector<std::string>* indexed) {
+                                                                    const std::vector<std::string>* indexed,
+                                                                    std::string* why) {
+    // (the game indexes no pack this run: off in the list, or not in it; no merge gives a table rows of a pack the game
+    // does not load, so that is the cause to say, not the mark)
+    const bool pack_indexed =
+        indexed == nullptr || std::any_of(indexed->begin(), indexed->end(), [](const std::string& n) {
+            return CoopMods::NameSame(Slashed(n), CoopProfileMods::PackName());
+        });
     for (const std::string& table : PackActorTables(mods_root)) {
         const std::string winner = WinnerOf(rows, indexed, [&](const std::string& name) {
             std::error_code ec;
             return fs::is_regular_file(
                 mods_root / CoopMods::FromUtf8(Slashed(name)) / "romfs" / "RSDB" / CoopMods::FromUtf8(table), ec);
         });
-        if (winner.empty() || CoopMods::NameSame(Slashed(winner), kPackFolder)) continue;
-        if (RowsMergedByKit(mods_root, winner, table)) continue;
+        if (winner.empty() || CoopMods::NameSame(Slashed(winner), CoopProfileMods::PackName())) continue;
+        std::string missing = RowsNotMergedWhy(mods_root, winner, table);
+        if (missing.empty()) continue;
+        if (why != nullptr) {
+            *why = pack_indexed ? std::move(missing)
+                                : "the co-op puppet pack (" + CoopProfileMods::PackName() +
+                                      ") is not in this run's mods list: off, or not listed";
+        }
         return std::make_pair(winner, table);
     }
     return std::nullopt;
+}
+
+namespace {
+// A mod folder's copy of the menus' layout archive, as found (romfs/UI/Layout2Archive/Common.Product.*.blarc.zs: the
+// number in the name is the game version's); empty when it has none.
+fs::path LayoutArchive(const fs::path& folder) {
+    std::error_code ec;
+    for (fs::directory_iterator f(folder / "romfs" / "UI" / "Layout2Archive", ec), last; !ec && f != last;
+         f.increment(ec)) {
+        std::string name = CoopMods::ToUtf8(f->path().filename());
+        for (char& c : name) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        constexpr std::string_view head = "common.product.", tail = ".blarc.zs";
+        std::error_code fec;
+        if (name.size() > head.size() + tail.size() && name.compare(0, head.size(), head) == 0 &&
+            name.compare(name.size() - tail.size(), tail.size(), tail) == 0 && f->is_regular_file(fec)) {
+            return f->path();
+        }
+    }
+    return {};
+}
+}  // namespace
+
+std::optional<std::string> OutsideLayouts(const fs::path& mods_root, const std::vector<CoopMods::Row>& rows,
+                                          const std::vector<std::string>* indexed, CharactersCode code) {
+    if (code == CharactersCode::none) return std::nullopt;
+    const auto folder_of = [&](const std::string& name) { return mods_root / CoopMods::FromUtf8(Slashed(name)); };
+    const auto own = [&](const std::string& name) {   // (the mod whose code makes the page)
+        return code == CharactersCode::pack ? CoopMods::NameSame(Slashed(name), CoopProfileMods::PackName())
+                                            : IsCharacterSelectMod(folder_of(name));
+    };
+    const std::string winner =
+        WinnerOf(rows, indexed, [&](const std::string& name) { return !LayoutArchive(folder_of(name)).empty(); });
+    if (winner.empty() || own(winner)) return std::nullopt;   // (none over the pack's or the game's own; or the page's)
+    // The page's mod has no copy among the mods the game reads: its screens are not in the game either, no page.
+    const bool there =
+        code == CharactersCode::pack
+            ? !LayoutArchive(mods_root / CoopMods::FromUtf8(CoopProfileMods::PackName())).empty()
+            : !WinnerOf(rows, indexed, [&](const std::string& name) {
+                   return own(name) && !LayoutArchive(folder_of(name)).empty();
+               }).empty();
+    if (!there) return std::nullopt;
+    const fs::path folder = folder_of(winner), file = LayoutArchive(folder);
+    const fs::path rel_path = fs::path("UI") / "Layout2Archive" / file.filename();
+    std::string rel = CoopMods::ToUtf8(rel_path);
+    std::replace(rel.begin(), rel.end(), '\\', '/');
+    for (char& c : rel) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (!KitKeptCopy(folder, file, rel_path, rel).empty()) return std::nullopt;   // (the kit merged every mod's in)
+    return winner;
+}
+
+std::string LayoutsLine(std::string_view mod) {
+    return "Co-op: the Characters page is held. The mod \"" + ShortName(mod) +
+           "\" has its own menu layouts, without the page's, so opening it would crash the game. Close the game and "
+           "start it with Start Squadala (it merges them in).";
 }
 
 namespace {
@@ -840,6 +1188,15 @@ int PutBackKeptRows(const fs::path& folder) {
     return back;
 }
 
+bool RefreshKeepsMerged(const std::vector<fs::path>& merged, const fs::path& folder, const std::vector<fs::path>& changed) {
+    if (changed.empty()) return false;
+    for (const fs::path& file : changed) {
+        const fs::path live = folder / "romfs" / "System" / "Resource" / file.filename();
+        if (std::find(merged.begin(), merged.end(), live) == merged.end()) return false;
+    }
+    return true;
+}
+
 std::string RowsLine(std::string_view mod, std::string_view table) {
     const std::string_view name = table.substr(0, std::min(table.find(".Product"), table.size()));
     return "Co-op: the mod \"" + ShortName(mod) + "\" has its own " + std::string(name) +
@@ -865,27 +1222,30 @@ std::string OutsideTellLine(std::string_view mod) {
     return line;
 }
 
+namespace {
+// " <length> <FNV-1a 64, 16 lower-case hex>\n" of a file's bytes, " unreadable\n" when it cannot be read.
+std::string LengthHash(const fs::path& file) {
+    std::ifstream in(file, std::ios::binary);
+    if (!in) return " unreadable\n";
+    std::uint64_t hash = 0xcbf29ce484222325ull, length = 0;  // FNV-1a
+    char buffer[1 << 16];
+    while (in.read(buffer, sizeof buffer) || in.gcount() > 0) {
+        for (std::streamsize i = 0; i < in.gcount(); ++i) {
+            hash = (hash ^ static_cast<unsigned char>(buffer[i])) * 0x100000001b3ull;
+        }
+        length += static_cast<std::uint64_t>(in.gcount());
+    }
+    char tail[48];
+    std::snprintf(tail, sizeof tail, " %llu %016llx\n", static_cast<unsigned long long>(length),
+                  static_cast<unsigned long long>(hash));
+    return tail;
+}
+}  // namespace
+
 std::string TablesStamp(const fs::path& mods_root, const std::vector<fs::path>& tables) {
     std::vector<std::string> lines;
     for (const fs::path& table : tables) {
-        const std::string name = CoopMods::ToUtf8(table.lexically_relative(mods_root));
-        std::ifstream in(table, std::ios::binary);
-        if (!in) {
-            lines.push_back(name + " unreadable\n");
-            continue;
-        }
-        std::uint64_t hash = 0xcbf29ce484222325ull, length = 0;  // FNV-1a
-        char buffer[1 << 16];
-        while (in.read(buffer, sizeof buffer) || in.gcount() > 0) {
-            for (std::streamsize i = 0; i < in.gcount(); ++i) {
-                hash = (hash ^ static_cast<unsigned char>(buffer[i])) * 0x100000001b3ull;
-            }
-            length += static_cast<std::uint64_t>(in.gcount());
-        }
-        char tail[48];
-        std::snprintf(tail, sizeof tail, " %llu %016llx\n", static_cast<unsigned long long>(length),
-                      static_cast<unsigned long long>(hash));
-        lines.push_back(name + tail);
+        lines.push_back(CoopMods::ToUtf8(table.lexically_relative(mods_root)) + LengthHash(table));
     }
     std::sort(lines.begin(), lines.end());
     std::string out = "coop-tables 1\n";
@@ -914,42 +1274,60 @@ const char* OotrrName() {
 #endif
 }
 
-std::optional<fs::path> FindOotrr(const std::string& setting, const fs::path& game_dir, const fs::path& mods_root) {
+std::optional<fs::path> FindOotrr(const std::string& setting, const fs::path& game_dir, const fs::path& mods_root,
+                                 const fs::path& squadala_home) {
     std::error_code ec;
     if (!setting.empty()) {
         const fs::path p = CoopMods::FromUtf8(setting);
         return fs::is_regular_file(p, ec) ? std::optional<fs::path>(p) : std::nullopt;
     }
-    for (const fs::path& p : {game_dir / "tools" / "ootrr" / OotrrName(), mods_root / kFolder / OotrrName()}) {
+    std::vector<fs::path> places{game_dir / "tools" / "ootrr" / OotrrName()};
+    if (!squadala_home.empty()) places.push_back(squadala_home / "tools" / "ootrr" / OotrrName());
+    places.push_back(mods_root / kFolder / OotrrName());
+    for (const fs::path& p : places) {
         if (fs::is_regular_file(p, ec)) return p;
     }
     return std::nullopt;
 }
 
-std::string OotrrMissingText(const fs::path& game_dir) {
+std::string OotrrMissingText(const fs::path& game_dir, const fs::path& squadala_home) {
+    const bool v4 = !squadala_home.empty();
     std::string why;
     {
-        std::ifstream in(game_dir / "tools" / kOotrrStatusFile, std::ios::binary);
+        std::ifstream in((v4 ? squadala_home : game_dir) / "tools" / kOotrrStatusFile, std::ios::binary);
         std::getline(in, why);
     }
     while (!why.empty() && (why.back() == '\r' || why.back() == '\n' || why.back() == ' ')) why.pop_back();
-    const std::string fix = "close the game and run Update.bat in the kit folder (it sets the randomizer up again), "
-                            "or start the game with \"Start Squadala.bat\"";
+    const std::string fix = v4 ? "close the game and start it with \"Start Squadala.bat\" (it sets the randomizer up "
+                                 "again)"
+                               : "close the game and run Update.bat in the kit folder (it sets the randomizer up again), "
+                                 "or start the game with \"Start Squadala.bat\"";
     if (why.rfind("failed ", 0) == 0) {
         // (the kit's own words, e.g. "failed v0.7.3: ootrr.exe was removed right after it was unpacked (an antivirus
         // took it)"; cut so a damaged file cannot flood the tab)
         return "OOTRR (the randomizer the kit brings) is missing: the kit's last setup " + why.substr(0, 300) + ". " + fix;
     }
-    return "OOTRR (the randomizer the kit brings) is not in tools/ootrr beside the game: " + fix;
+    return std::string("OOTRR (the randomizer the kit brings) is not in tools/ootrr ") +
+           (v4 ? "in Squadala's folder: " : "beside the game: ") + fix;
 }
 
-std::optional<fs::path> FindGameFolder(const std::string& setting, const fs::path& game_dir) {
+std::optional<fs::path> FindGame(const std::string& setting, const fs::path& game_dir, const fs::path& game_file) {
     const auto game_files = [](const fs::path& p) {
         std::error_code ec;
         for (const char* part : {"Pack", "System"}) {
             if (!fs::is_directory(p / part, ec)) return false;
         }
         return true;
+    };
+    const auto is_file = [](const fs::path& p) {
+        std::error_code ec;
+        return fs::is_regular_file(p, ec);
+    };
+    // A game package OOTRR reads in place (game_input::check: a folder, a .nup or a .nx).
+    const auto package = [&](const fs::path& p) {
+        std::string ext = CoopMods::ToUtf8(p.extension());
+        for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return (ext == ".nup" || ext == ".nx") && is_file(p);
     };
     std::string where = setting;
     if (where.empty()) {
@@ -959,7 +1337,12 @@ std::optional<fs::path> FindGameFolder(const std::string& setting, const fs::pat
     if (!where.empty()) {
         // Named: that folder or none (a wrong setting is said, not passed over for another folder).
         const fs::path p = CoopMods::FromUtf8(where);
-        return game_files(p) ? std::optional<fs::path>(p) : std::nullopt;
+        return game_files(p) || package(p) ? std::optional<fs::path>(p) : std::nullopt;
+    }
+    // Longshot 4: the game Longshot itself builds from (the profile's .nup) comes before any romfs near the build
+    // (review-design-v4-kit-mods-p2b B2). v3: no game file, so the order below is v3's own.
+    if (!game_file.empty()) {
+        if (is_file(game_file)) return game_file;
     }
     // The kit's own: Longshot's build unpacks the player's game beside the program (<game>\romfs).
     // (a builder's bin\ layout has the program one folder down: <game>\bin\longshot.exe, <game>\romfs)
@@ -1079,6 +1462,17 @@ std::string ChatSafe(std::string line, std::size_t max_chars) {
     return line;
 }
 
+std::string ExitText(int code, std::chrono::seconds limit) {
+    if (code == kTimedOut) {
+        const long long s = limit.count();
+        return "ran longer than " + (s % 60 == 0 ? std::to_string(s / 60) + (s == 60 ? " minute" : " minutes")
+                                                 : std::to_string(s) + " s");
+    }
+    if (code == kStopped) return "ended by the game's close";
+    if (code == -1) return "did not start";
+    return "exit " + std::to_string(code);
+}
+
 bool PresetRefused(int code, std::string_view output) {
     return code > 0 && output.find_first_not_of(" \t\r\n") != std::string_view::npos;
 }
@@ -1106,11 +1500,33 @@ std::string BuildFailureHint(std::string_view out) {
         return "your game files are not version 1.1.1 (co-op's game is update v131072): dump the game with that "
                "update and build the kit's game again (Build-Hookshot-Coop)";
     }
+    if (out.find("Silver Rupee not found in the scenes") != std::string_view::npos) return kSilverRupeesLine;
     return {};
 }
 
+std::vector<std::string> MergeEnvironment(const std::vector<std::string>& base, const std::vector<std::string>& extra,
+                                          bool fold_case) {
+    const auto name_of = [&](const std::string& e) {
+        const std::size_t eq = e.find('=', 1);  // (Windows' hidden "=C:=C:\\" entries start with '=')
+        std::string n = e.substr(0, eq == std::string::npos ? e.size() : eq);
+        if (fold_case) {
+            std::transform(n.begin(), n.end(), n.begin(), [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+        }
+        return n;
+    };
+    std::vector<std::string> names;
+    for (const std::string& e : extra) names.push_back(name_of(e));
+    std::vector<std::string> out;
+    for (const std::string& e : base) {
+        if (std::find(names.begin(), names.end(), name_of(e)) == names.end()) out.push_back(e);
+    }
+    out.insert(out.end(), extra.begin(), extra.end());
+    return out;
+}
+
 int RunProgram(const fs::path& program, const std::vector<std::string>& args, const fs::path& log_file,
-               std::chrono::milliseconds limit, const std::atomic<bool>* stop) {
+               std::chrono::milliseconds limit, const std::atomic<bool>* stop, const fs::path& stdin_file,
+               const std::vector<std::string>& env) {
 #ifdef _WIN32
     const std::wstring command_line = CommandLine(program, args);
     SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};  // the child writes into it
@@ -1119,17 +1535,53 @@ int RunProgram(const fs::path& program, const std::vector<std::string>& args, co
     if (log == INVALID_HANDLE_VALUE) {
         return -1;
     }
+    // (a request file as stdin, inheritable as the log is: a file, never a pipe, design F1)
+    HANDLE input = INVALID_HANDLE_VALUE;
+    if (!stdin_file.empty()) {
+        input = CreateFileW(stdin_file.c_str(), GENERIC_READ, FILE_SHARE_READ, &sa, OPEN_EXISTING,
+                            FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (input == INVALID_HANDLE_VALUE) {
+            CloseHandle(log);
+            return -1;
+        }
+    }
+    // (the child's own environment block: the game's copied with `env` in; the game's is never written, F3)
+    std::wstring block;
+    if (!env.empty()) {
+        const auto wide = [](const std::string& s) {
+            std::wstring w(static_cast<std::size_t>(MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0)), L'\0');
+            if (!w.empty()) MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), static_cast<int>(w.size()));
+            return w;
+        };
+        const auto narrow = [](const wchar_t* w, std::size_t n) {
+            std::string s(static_cast<std::size_t>(WideCharToMultiByte(CP_UTF8, 0, w, static_cast<int>(n), nullptr, 0, nullptr, nullptr)), '\0');
+            if (!s.empty()) WideCharToMultiByte(CP_UTF8, 0, w, static_cast<int>(n), s.data(), static_cast<int>(s.size()), nullptr, nullptr);
+            return s;
+        };
+        std::vector<std::string> base;
+        if (wchar_t* all = GetEnvironmentStringsW()) {
+            for (const wchar_t* p = all; *p != L'\0'; p += std::wcslen(p) + 1) base.push_back(narrow(p, std::wcslen(p)));
+            FreeEnvironmentStringsW(all);
+        }
+        for (const std::string& e : MergeEnvironment(base, env, true)) {
+            block += wide(e);
+            block += L'\0';
+        }
+        block += L'\0';
+    }
     STARTUPINFOW si{};
     si.cb = sizeof si;
     si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdInput = INVALID_HANDLE_VALUE;
+    si.hStdInput = input;
     si.hStdOutput = log;
     si.hStdError = log;
     PROCESS_INFORMATION pi{};
     std::wstring line = command_line;  // CreateProcessW may write into it
-    const BOOL started = CreateProcessW(nullptr, line.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr,
-                                        nullptr, &si, &pi);
+    const DWORD flags = CREATE_NO_WINDOW | (block.empty() ? 0 : CREATE_UNICODE_ENVIRONMENT);
+    const BOOL started = CreateProcessW(nullptr, line.data(), nullptr, nullptr, TRUE, flags,
+                                        block.empty() ? nullptr : block.data(), nullptr, &si, &pi);
     CloseHandle(log);
+    if (input != INVALID_HANDLE_VALUE) CloseHandle(input);
     if (!started) {
         return -1;
     }
@@ -1150,7 +1602,8 @@ int RunProgram(const fs::path& program, const std::vector<std::string>& args, co
     }
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
-    return ended ? static_cast<int>(code) : kStopped;
+    if (ended) return static_cast<int>(code);
+    return stop != nullptr && stop->load() ? kStopped : kTimedOut;
 #else
     const int log = open(log_file.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
     if (log < 0) {
@@ -1158,7 +1611,9 @@ int RunProgram(const fs::path& program, const std::vector<std::string>& args, co
     }
     posix_spawn_file_actions_t actions;
     posix_spawn_file_actions_init(&actions);
-    posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0);
+    // (a request file as stdin in place of /dev/null: a file, never a pipe, design F1)
+    const std::string input = stdin_file.empty() ? std::string("/dev/null") : stdin_file.string();
+    posix_spawn_file_actions_addopen(&actions, 0, input.c_str(), O_RDONLY, 0);
     posix_spawn_file_actions_adddup2(&actions, log, 1);
     posix_spawn_file_actions_adddup2(&actions, log, 2);
     std::string path = program.string();
@@ -1168,7 +1623,17 @@ int RunProgram(const fs::path& program, const std::vector<std::string>& args, co
     for (std::string& a : owned) argv.push_back(a.data());
     argv.push_back(nullptr);
     pid_t pid = 0;
-    const int spawned = posix_spawn(&pid, path.c_str(), &actions, nullptr, argv.data(), environ);
+    // (the child's own environment: a copy of the game's with `env` in; the game's is never written, F3)
+    std::vector<std::string> child_env;
+    std::vector<char*> envp;
+    if (!env.empty()) {
+        std::vector<std::string> base;
+        for (char** e = environ; e != nullptr && *e != nullptr; ++e) base.emplace_back(*e);
+        child_env = MergeEnvironment(base, env, false);
+        for (std::string& e : child_env) envp.push_back(e.data());
+        envp.push_back(nullptr);
+    }
+    const int spawned = posix_spawn(&pid, path.c_str(), &actions, nullptr, argv.data(), env.empty() ? environ : envp.data());
     posix_spawn_file_actions_destroy(&actions);
     close(log);
     if (spawned != 0) {
@@ -1189,7 +1654,7 @@ int RunProgram(const fs::path& program, const std::vector<std::string>& args, co
     }
     kill(pid, SIGKILL);
     waitpid(pid, &status, 0);
-    return kStopped;
+    return stop != nullptr && stop->load() ? kStopped : kTimedOut;
 #endif
 }
 
@@ -1199,9 +1664,16 @@ std::string SwitchLine(bool on) {
               : "Randomizer off: restart the game to play without it";
 }
 
+// The switch's note when the seed it wants could not be made (row 643, Discord 12-10: "restart needed randomizer on"
+// stayed while no seed was ever made): a restart does not help, the reason does.
+std::string NoSeedNote(std::string_view why) {
+    return "Randomizer on, but its seed could not be made, so a restart plays without it: " + std::string(why);
+}
+
 std::string ReadyLine(std::string_view seed) {
     return "Randomizer seed " + SeedWord(seed) +
-           " is ready: RESTART the game now and start a NEW save (until then this game plays without it)";
+           " is ready: RESET the game now (Mods tab: Reset game, or Gameplay: Restart) and start a NEW save (until then "
+           "this game plays without it)";
 }
 
 std::string RefreshLine(std::string_view seed) {
@@ -1278,6 +1750,12 @@ void Rando::Start() {
             if (WriteText(folder / CoopMods::kManifestFile, ManifestText(offered))) loader_.Refresh();
         }
     }
+    // Row 470: the control mod's row is always on, its own On setting is the switch (a row off made the host send no
+    // randomizer values, so its guests were told it plays without one). Before the first MOD_SETTINGS (StartSharing).
+    if (loader_.PinOn(kFolder) && hooks_.log) {
+        hooks_.log("randomizer: its row in the Mods tab was off: switched on (the Randomizer's own On setting is the "
+                   "switch)");
+    }
     {
         // Whether this run of the game plays a seed: one of ours was indexed at its start.
         bool on_now = false;
@@ -1295,14 +1773,64 @@ void Rando::Start() {
         }
         // The seed this run plays, built beside other size tables than now: no pack actor until it is checked.
         hand_playing_ = HandPlaying(Scan(loader_.Root()), loader_.Rows());
+        run_seed_.clear();
+        for (const CoopMods::Row& r : loader_.Rows()) {
+            if (IsSeedFolder(r.name) && r.on_now) {
+                run_seed_ = r.name;  // the first row wins: the seed this run plays
+                break;
+            }
+        }
+        {
+            // Row 237 (coop_story.h GiftShuffled): what the seed places at the story gifts' spots.
+            std::lock_guard lock(mutex_);
+            plays_seed_ = on_now || !hand_playing_.empty();
+            seed_text_ = on_now ? ReadFileText(folder / CoopMods::FromUtf8(playing + ".ootrr")) : std::string();
+        }
         if (on_now) {
             const std::string now = CurrentTables();
+            const std::string inputs = CurrentInputs();
+            // fix-rando-players-0142: the seed's coop-tables.txt only matters when its size table is the one the game
+            // reads. Another winner (the pack after it in the list): no hold and no refresh for it (it looped: the
+            // start merge rewrote the pack's table, the seed was made again, RESTART, the same at the next start).
+            // Another mod's table that wins is OutsideSizeTable's, below.
+            const std::vector<std::string> indexed_now = loader_.Indexed();
+            std::string winner;
+            bool wins = SeedTableWins(loader_.Root(), loader_.Rows(),
+                                      loader_.ExeReadsList() ? &indexed_now : nullptr, playing, &winner);
+            std::string checked = playing;   // (the seed of ours whose table the game reads)
+            if (!wins) {
+                {
+                    const std::lock_guard lock(mutex_);
+                    table_loses_ = playing;
+                }
+                // Two of our seeds on: the one that wins is checked (its table is the one the game reads).
+                std::error_code wec;
+                if (IsSeedFolder(winner) &&
+                    fs::is_regular_file(loader_.Root() / CoopMods::FromUtf8(winner) / kPresetFile, wec)) {
+                    checked = winner;
+                    wins = true;
+                }
+            }
             for (const Built& b : Scan(loader_.Root())) {
                 // (only ours: a refresh checks it; a hand-put seed's table is the kit merge's, OutsideSizeTable)
-                if (CoopMods::NameSame(b.name, playing) && !b.preset.empty() && b.tables != now) {
+                if (!CoopMods::NameSame(b.name, checked) || b.preset.empty() || b.tables == now || b.tables == inputs) {
+                    continue;
+                }
+                if (!wins) {
+                    if (hooks_.log) {
+                        hooks_.log("randomizer: " + playing + "'s size table is not the one the game reads (" +
+                                   (winner.empty() ? std::string("the puppet pack's or the game's") : winner + "'s") +
+                                   " is): no check, puppets on");
+                    }
+                } else if (BuiltCurrent(b, now, inputs)) {
+                    if (hooks_.log) {
+                        hooks_.log("randomizer: " + checked + " was built beside other size tables than now, but the "
+                                   "kit merged every one of them into its table: no refresh, puppets on");
+                    }
+                } else {
                     hold_pack_ = true;
                     if (hooks_.log) {
-                        hooks_.log("randomizer: " + playing + " was built beside other size tables than now: the "
+                        hooks_.log("randomizer: " + checked + " was built beside other size tables than now: the "
                                    "co-op puppets wait until it is checked (they could crash the game)");
                     }
                 }
@@ -1334,19 +1862,39 @@ void Rando::Start() {
         // OOTRR seed made with settings that change actors ships its own, built from the game's): the game refuses
         // every puppet create, so the others show as fairies this run and the chat says why. The kit's start merges
         // the rows in (merge_tables.py merge_rows) and marks it (kRowsFile).
+        std::string rows_why;
         if (const auto missing = OutsideActorRows(loader_.Root(), loader_.Rows(),
-                                                  loader_.ExeReadsList() ? &indexed : nullptr)) {
+                                                  loader_.ExeReadsList() ? &indexed : nullptr, &rows_why)) {
             rows_out_ = true;
             if (hooks_.log) {
+                // (fix-rando-rows-not-merged-0143: which check failed, so the next report tells the case; and what this
+                // game's start merge said of the table, or its end word: "no kit", "no python", "confined" leave no
+                // problem line of their own, and the problem report keeps only problem lines)
+                const std::string said = CoopPickups::StartMergeSaid("Actor tables:", missing->second);
                 hooks_.log("randomizer: the game reads RSDB/" + missing->second + " of the mod " + missing->first +
-                           ", without the co-op puppet pack's rows (no " + kRowsFile +
-                           " from the kit's start for it): the game would refuse every puppet; the others show as "
-                           "their fairy this run");
+                           ", without the co-op puppet pack's rows (" + rows_why + (said.empty() ? "" : "; " + said) +
+                           "): the game would refuse every puppet; the others show as their fairy this run");
             }
             const std::lock_guard lock(mutex_);
             rows_mod_ = missing->first;
             rows_table_ = missing->second;
             lines_.push_back(ChatSafe(RowsLine(rows_mod_, rows_table_), 300));
+        }
+        // Row 288: another mod's layout archive wins without the Characters page's layouts (a seed made in the game,
+        // then the game started again without the kit's start): the page is held this run and the chat says why.
+        if (const auto layouts = OutsideLayouts(loader_.Root(), loader_.Rows(),
+                                                loader_.ExeReadsList() ? &indexed : nullptr,
+                                                hooks_.characters_code ? hooks_.characters_code()
+                                                                       : CharactersCode::none)) {
+            layouts_out_ = true;
+            if (hooks_.log) {
+                hooks_.log("randomizer: the game reads the menus' layout archive (UI/Layout2Archive/Common) of the mod " +
+                           *layouts + ", without the Characters page's layouts (no _coop-archives stamp from the "
+                           "kit's start for it): opening the page would crash the game; it is held this run");
+            }
+            const std::lock_guard lock(mutex_);
+            layouts_mod_ = *layouts;
+            lines_.push_back(ChatSafe(LayoutsLine(layouts_mod_), 300));
         }
         const std::lock_guard lock(mutex_);
         on_now_ = on_said_ = on_now;
@@ -1389,6 +1937,14 @@ std::map<std::string, bool> Rando::ProbePresets(const fs::path& ootrr, const fs:
         }
         const fs::path out = stage / (std::string(p) + ".txt");
         const int code = run(ootrr, GenerateArgs(p, "PROBE", stage / (std::string(p) + ".ootrr")), out);
+        if (code == kStopped) {
+            // The game closes: nothing is written (the cache and the manifest stay as they were; the next start
+            // tries the rest), and the build that asked for it ends here (Build: no generate is started at the close).
+            fs::remove_all(stage, ec);
+            const std::lock_guard lock(mutex_);
+            stopped_ = true;
+            return {};
+        }
         if (code == 0) {
             cache.ok[p] = true;
             good.emplace_back(p);
@@ -1399,8 +1955,8 @@ std::map<std::string, bool> Rando::ProbePresets(const fs::path& ootrr, const fs:
             // Stopped, timed out, not started, or an exit with nothing said: not known, offered, tried again next start.
             good.emplace_back(p);
             if (hooks_.log) {
-                hooks_.log(std::string("randomizer: the ") + p + " preset could not be tried (exit " + std::to_string(code) +
-                           "): offered, tried again at the next start");
+                hooks_.log(std::string("randomizer: the ") + p + " preset could not be tried (" +
+                           ExitText(code, kProbeLimit) + "): offered, tried again at the next start");
             }
         }
     }
@@ -1445,6 +2001,20 @@ void Rando::TellOthers() {
     if (tell_ == line) tell_.clear();
 }
 
+void Rando::SayLayouts() {
+    const std::lock_guard lock(mutex_);
+    if (!layouts_mod_.empty()) lines_.push_back(ChatSafe(LayoutsLine(layouts_mod_), 300));
+}
+
+void Rando::SayHeld() {
+    {
+        const std::lock_guard lock(mutex_);
+        if (!rows_mod_.empty()) lines_.push_back(ChatSafe(RowsLine(rows_mod_, rows_table_), 300));
+        if (!outside_mod_.empty()) lines_.push_back(ChatSafe(OutsideLine(outside_mod_), 300));
+    }
+    RepeatRestart();  // (the restart line: the seed's table made again this run)
+}
+
 void Rando::SayOutside() {
     const std::lock_guard lock(mutex_);
     if (!rows_mod_.empty()) lines_.push_back(ChatSafe(RowsLine(rows_mod_, rows_table_), 300));
@@ -1457,7 +2027,12 @@ std::chrono::steady_clock::time_point Rando::Now() const {
     return hooks_.now ? hooks_.now() : std::chrono::steady_clock::now();
 }
 
+void Rando::RestartForHost(bool due) {
+    if (hooks_.restart_for_host) hooks_.restart_for_host(due && loader_.HostValuesSet());
+}
+
 void Rando::SayRestart(std::string line) {
+    RestartForHost(true);  // (said already too: it may be another join to the same host)
     const auto now = Now();
     {
         const std::lock_guard lock(mutex_);
@@ -1492,9 +2067,65 @@ bool Rando::Building() const {
     return building_;
 }
 
+bool Rando::Generating() const {
+    const std::lock_guard lock(mutex_);
+    return generating_;
+}
+
 std::string Rando::Status() const {
     const std::lock_guard lock(mutex_);
     return status_;
+}
+
+void Rando::Retry() {
+    const std::lock_guard lock(mutex_);
+    last_failed_.clear();
+    failed_why_.clear();
+    switch_said_.clear();
+}
+
+Rando::Outcome Rando::For(const std::string& folder) {
+    Outcome o;
+    const auto settled = [&] {  // mutex_ held: a build runs, or it ended without the folder
+        if (building_) {
+            o.building = true;
+            return true;
+        }
+        if (stopped_) {
+            o.why = "the game closes: the seed is made at its next start";
+            return true;
+        }
+        if (!last_failed_.empty() && CoopMods::NameSame(last_failed_, folder)) {
+            o.why = failed_why_.empty() ? std::string("its build failed") : failed_why_;
+            return true;
+        }
+        return false;
+    };
+    {
+        const std::lock_guard lock(mutex_);
+        if (settled()) return o;
+    }
+    const Want want = Wanted(nullptr);
+    const Plan plan = Decide(want, Scan(loader_.Root()), loader_.Rows(), TablesFor(want), CurrentInputs());
+    if (!want.on) {
+        o.why = !plan.why.empty() ? plan.why : std::string("the randomizer is switched off");
+        return o;
+    }
+    if (plan.folder.empty() || !CoopMods::NameSame(plan.folder, folder)) {
+        o.why = plan.folder.empty() ? plan.why : "the randomizer's settings ask for another seed: " + plan.folder;
+        return o;
+    }
+    if (plan.what == Plan::Do::build || plan.what == Plan::Do::refresh) {
+        Check();  // (a check that returned before its build: it starts now, or says why not)
+        const std::lock_guard lock(mutex_);
+        if (!settled()) o.why = "the randomizer did not start the build: " + status_;
+        return o;
+    }
+    const std::lock_guard lock(mutex_);
+    o.why = !switch_failed_.empty() ? switch_failed_
+            : !plan.why.empty()     ? plan.why + ": not switched on"
+                                    : folder + " is built but not switched on";
+    return o;
 }
 
 void Rando::Wait() {
@@ -1560,6 +2191,7 @@ Want Rando::Wanted(bool* seed_locked) const {
             if (IsSeedFolder(line)) want.host_on.push_back(line);
         }
     }
+    want.can_move = !loader_.V4() && loader_.ExeReadsList();   // (Loader::Move: v4 waits; no list, no order)
     want.guest = loader_.HostValuesSet();
     if (want.guest) {
         std::string hash, folder;
@@ -1580,6 +2212,15 @@ Want Rando::Wanted(bool* seed_locked) const {
                 }
             }
         }
+    }
+    // Row 470: the server admits a guest only when its run plays the host's run's seeds (join_check), so the seed this
+    // run plays is the host's, whatever the host's values say: kept on, nothing built or switched for them. A host's
+    // hand_seed naming a folder is answered as before (its hash decides `keep`).
+    if (want.guest && !run_seed_.empty() && want.host_hand.empty()) {
+        want.keep = run_seed_;
+        want.on = false;
+        want.run_same = true;
+        return want;
     }
     // A guest plays the host's world: a host whose randomizer is off or missing sends no switch, so ours is off too
     // (our own value is kept for a game alone).
@@ -1693,6 +2334,19 @@ std::string Rando::CurrentTables() const {
     return TablesStamp(loader_.Root(), OtherSizeTables(loader_.Root(), loader_.Rows()));
 }
 
+std::string Rando::CurrentInputs() const {
+    return MergeInputs(loader_.Root(), OtherSizeTables(loader_.Root(), loader_.Rows()));
+}
+
+std::optional<std::string> Rando::TablesFor(const Want& want) const {
+    if (want.on && !want.seed.empty()) {
+        const std::string folder = FolderFor(want.seed, want.preset.empty() ? "default" : want.preset);
+        const std::lock_guard lock(mutex_);
+        if (!table_loses_.empty() && CoopMods::NameSame(table_loses_, folder)) return std::nullopt;
+    }
+    return CurrentTables();
+}
+
 void Rando::Switch(const Plan& plan) {
     const fs::path host_off = loader_.Root() / kFolder / kHostOffFile;
     if (!plan.remember.empty()) {
@@ -1716,10 +2370,63 @@ void Rando::Switch(const Plan& plan) {
         std::error_code ec;
         fs::remove(host_on, ec);
     }
-    for (const std::string& name : plan.off) loader_.SetOn(name, false);
+    // AskOn, not the page's SetOn: on Longshot 4 a game the kit starts has no Squadala window to make the switch, so it
+    // is made at the next start (Loader::AskOn); the rows show it at once, so the next Check plans nothing more.
+    std::string failed, not_moved;
+    for (const std::string& name : plan.off) {
+        std::string problem;
+        if (!loader_.AskOn(name, false, &problem)) failed += (failed.empty() ? "" : "; ") + name + ": " + problem;
+    }
     for (const std::string& name : plan.on) {
-        loader_.SetOn(name, true);
-        loader_.Move(name, -100000);  // first row: its size table wins
+        std::string problem;
+        if (!loader_.AskOn(name, true, &problem)) {
+            failed += (failed.empty() ? "" : "; ") + name + ": " + problem;
+            continue;
+        }
+        // first row: its size table wins (v4: the window's; the start's merge otherwise)
+        if (std::string why; !loader_.Move(name, -100000, &why)) {
+            not_moved += (not_moved.empty() ? "" : "; ") + name + ": " + why;
+        }
+    }
+    {
+        // Said once per plan: a plan the rows cannot take in (a switch refused, a move with no window) comes back at
+        // every Check, and its lines must not (rc1: one line 352k times).
+        std::string key = plan.why + "\n" + failed;
+        for (const std::string& n : plan.on) key += "\n+" + n;
+        for (const std::string& n : plan.off) key += "\n-" + n;
+        const std::lock_guard lock(mutex_);
+        switch_failed_ = failed.empty() ? std::string() : plan.why + ": not switched (" + failed + ")";
+        if (key == switch_said_) return;
+        switch_said_ = std::move(key);
+    }
+    if (!not_moved.empty() && hooks_.log) {
+        hooks_.log("randomizer: not moved to the first row (" + not_moved + "); the list's order stays as it is");
+    }
+    if (!failed.empty()) {
+        Say(plan.why + ": not switched (" + failed + ")");
+        return;
+    }
+    // Row 359: switched back to the seed this run plays (it was indexed at the start): nothing to restart for. The
+    // "is ready" note and restart line of the seed taken back are not true any more.
+    bool back_as_started = false;
+    if (!plan.on.empty()) {
+        const std::vector<CoopMods::Row> rows = loader_.Rows();
+        back_as_started = std::all_of(plan.on.begin(), plan.on.end(), [&](const std::string& name) {
+            const CoopMods::Row* row = RowOf(rows, name);
+            return row != nullptr && row->on_now;
+        });
+        if (back_as_started) {
+            loader_.NoteChanged(kFolder, "");
+            bool due = false;
+            {
+                const std::lock_guard lock(mutex_);
+                restart_.clear();
+                due = on_said_ != on_now_;
+            }
+            RestartForHost(due);
+            Say(plan.why + ": the game plays it already");
+            return;
+        }
     }
     if (!plan.on.empty() || !plan.off.empty()) {
         Say(plan.why + ": start the game again to play it");
@@ -1746,20 +2453,43 @@ void Rando::Check() {
         const std::lock_guard lock(mutex_);
         if (!tell_.empty() && (!seed_locked || !loader_.HostValuesSet() || want.seed != tell_seed_)) tell_.clear();
     }
+    bool due = false;
+    bool want_on = want.on;
     {
         // Said once per change of the switch, in the tab until the restart and in the chat.
         const std::lock_guard lock(mutex_);
+        if (want.run_same) want_on = on_now_;
         // Back as this run started (a guest restarted on the host's seed, then joined): nothing to restart for.
-        if (want.on != on_said_) {
-            on_said_ = want.on;
+        // Row 470: a guest whose run plays the host's seed (run_same) keeps the switch as the game started.
+        if (want_on != on_said_) {
+            on_said_ = want_on;
             restart_.clear();  // a restart line said before is about the other switch
-            if (want.on != on_now_) {
-                lines_.push_back(SwitchLine(want.on));
+            // Switched on (the player's box, the seed gate's Yes, a host's switch): a seed whose build failed before in
+            // this run is tried again (row 643 / Discord 12-10: "restart needed: randomizer on" and never a seed).
+            if (want_on) {
+                last_failed_.clear();
+                failed_why_.clear();
+            }
+            if (want_on != on_now_) {
+                lines_.push_back(SwitchLine(want_on));
                 if (hooks_.log) hooks_.log("randomizer: " + lines_.back());
             }
         }
+        due = want_on != on_now_ || !restart_.empty();
     }
-    loader_.NoteChanged(std::string(kFolder) + "/switch", want.on == on_now_ ? std::string() : SwitchLine(want.on));
+    RestartForHost(due);   // (row 281)
+    {
+        std::string note = want_on == on_now_ ? std::string() : SwitchLine(want_on);
+        if (want_on && !want.seed.empty()) {
+            // Its seed failed to build in this run: the note says why, not "restart" (Build's fail says it too).
+            const std::string folder = FolderFor(want.seed, want.preset.empty() ? "default" : want.preset);
+            const std::lock_guard lock(mutex_);
+            if (!on_now_ && !last_failed_.empty() && CoopMods::NameSame(last_failed_, folder)) {
+                note = NoSeedNote(failed_why_);
+            }
+        }
+        loader_.NoteChanged(std::string(kFolder) + "/switch", note);
+    }
     {
         // A settings string that is not one (#48): said once per value; the preset is used meanwhile.
         std::string bad;
@@ -1797,7 +2527,7 @@ void Rando::Check() {
         HashLater(want.host_hand);  // its end runs Check again
         return;
     }
-    const Plan plan = Decide(want, Scan(loader_.Root()), loader_.Rows(), CurrentTables());
+    const Plan plan = Decide(want, Scan(loader_.Root()), loader_.Rows(), TablesFor(want), CurrentInputs());
     if (plan.what != Plan::Do::build && plan.what != Plan::Do::refresh) {
         Switch(plan);
         SayHand(want, !plan.on.empty());  // (a seed switched on: Switch said the restart line)
@@ -1810,10 +2540,11 @@ void Rando::Check() {
             again_ = true;
             return;
         }
-        if (plan.folder == last_failed_) {
-            return;  // said already; a change of the settings (or a restart) tries again
+        if (plan.folder == last_failed_ || stopped_) {
+            return;  // said already; a change of the settings (or a restart) tries again. (stopped_: the game closes)
         }
         building_ = true;
+        generating_ = true;   // (a build or refresh: its folder is not final from now on; Adopting)
         again_ = false;
         old = std::move(worker_);  // a worker that has ended
     }
@@ -1823,22 +2554,45 @@ void Rando::Check() {
 }
 
 void Rando::Work(Plan plan, Want want) {
+    // fix-rando-players-0142: a switch plan is carried out once. The same plan again right after it is one the rows
+    // cannot take in this run (Longshot 4: a move or a switch waits for the next start): the worker settles instead of
+    // switching again without end (Building() stayed true, the seed gate's Join page waited for ever).
+    const auto same = [](const Plan& a, const Plan& b) {
+        return a.what == b.what && a.folder == b.folder && a.on == b.on && a.off == b.off && a.why == b.why;
+    };
     for (;;) {
+        std::optional<Plan> switched;
         if (plan.what == Plan::Do::build || plan.what == Plan::Do::refresh) {
+            {
+                const std::lock_guard lock(mutex_);
+                generating_ = true;
+            }
             Build(plan, want);
+            {
+                const std::lock_guard lock(mutex_);
+                generating_ = false;
+            }
             loader_.Refresh();
         } else {
             Switch(plan);
+            switched = plan;
         }
         // What next: the settings as they are now. A change that came meanwhile set again_ (its Check saw a worker).
         for (;;) {
             want = Wanted(nullptr);
-            plan = Decide(want, Scan(loader_.Root()), loader_.Rows(), CurrentTables());
+            plan = Decide(want, Scan(loader_.Root()), loader_.Rows(), TablesFor(want), CurrentInputs());
             const std::lock_guard lock(mutex_);
+            if (stopped_) {
+                building_ = false;  // the game closes: the seed is made at the next start
+                generating_ = false;
+                return;
+            }
             const bool failed = (plan.what == Plan::Do::build || plan.what == Plan::Do::refresh) &&
                                 plan.folder == last_failed_;
-            if (!failed && plan.what != Plan::Do::nothing) {
+            const bool repeat = plan.what == Plan::Do::use && switched && same(plan, *switched);
+            if (!failed && !repeat && plan.what != Plan::Do::nothing) {
                 again_ = false;
+                generating_ = plan.what == Plan::Do::build || plan.what == Plan::Do::refresh;   // (before the build)
                 break;
             }
             if (!again_) {
@@ -1868,9 +2622,12 @@ void Rando::Build(const Plan& plan, const Want& want) {
     // are told, a fixed plain text with no path or setting value in it (a path can hold the Windows user name).
     const bool refresh = plan.what == Plan::Do::refresh;  // the seed stays: only its size table is taken
     const auto fail = [&](std::string line, std::string_view reason) {
+        std::string switch_note;  // (the seed this run would play after a restart: none)
         {
             const std::lock_guard lock(mutex_);
             last_failed_ = plan.folder;
+            failed_why_ = line;
+            if (!refresh && !on_now_) switch_note = NoSeedNote(line);
             if (refresh && !plan.for_tables) {
                 // The seed plays as it is: only its spoiler.txt / settings.txt are missing.
                 lines_.push_back(ChatSafe("Randomizer: the seed's spoiler.txt and settings.txt could not be made "
@@ -1891,12 +2648,20 @@ void Rando::Build(const Plan& plan, const Want& want) {
                 lines_.push_back(ChatSafe("Randomizer: no seed, this game plays without it: " + line));
             }
         }
+        if (!switch_note.empty()) loader_.NoteChanged(std::string(kFolder) + "/switch", switch_note);
         Say(std::move(line));
         TellOthers();
     };
-    const auto exit_text = [](int code) {
-        return code == kStopped ? std::string("stopped: it ran too long or the game closed")
-                                : "exit " + std::to_string(code);
+    const auto exit_text = [](int code) { return ExitText(code); };
+    // A run ended by the game's close (Stop): not a failure. Nothing is said in the chat, told to the others or
+    // remembered as failed; the half-made files go (the caller), and Decide builds the seed (or its refresh) again at
+    // the next start, as its folder has no finished seed (or its tables are still not current).
+    const auto closed = [&](std::string_view step) {
+        {
+            const std::lock_guard lock(mutex_);
+            stopped_ = true;
+        }
+        Say("the seed's " + std::string(step) + " was ended by the game's close: the next start makes it again");
     };
     // OOTRR's own failure (player report: the tab cut the log's path off): the tab names the file plainly, the chat has
     // its full path (once per run) and its first error lines (#16), longshot_log.txt the path and OOTRR's last lines.
@@ -1922,21 +2687,24 @@ void Rando::Build(const Plan& plan, const Want& want) {
         if (s.setting.key == "ootrr") ootrr_setting = s.value;
         if (s.setting.key == "game_folder") game_setting = s.value;
     }
-    const auto ootrr = FindOotrr(ootrr_setting, hooks_.game_dir, root);
+    const auto ootrr = FindOotrr(ootrr_setting, hooks_.game_dir, root, hooks_.squadala_home);
     if (!ootrr) {
         return fail(ootrr_setting.empty()
-                        ? OotrrMissingText(hooks_.game_dir)
+                        ? OotrrMissingText(hooks_.game_dir, hooks_.squadala_home)
                         : "OOTRR not found at \"" + ootrr_setting + "\" (the OOTRR program setting): empty it to use "
                                                                     "the kit's own",
                     "OOTRR not found");
     }
-    const auto game = FindGameFolder(game_setting, hooks_.game_dir);
+    const auto game = FindGame(game_setting, hooks_.game_dir, hooks_.game_file);
     if (!game) {
-        return fail(game_setting.empty()
-                        ? std::string("the game's files (romfs beside the game, with Pack and System) are not there: "
-                                      "build the kit's game again (Build-Hookshot-Coop)")
-                        : "no game files (Pack and System) in \"" + game_setting +
-                              "\" (the Game folder setting): empty it to use the kit's own",
+        return fail(!game_setting.empty()
+                        ? "no game files (Pack and System, or a .nup/.nx file) in \"" + game_setting +
+                              "\" (the Game folder setting): empty it to use the kit's own"
+                    : !hooks_.squadala_home.empty()
+                        ? std::string("your game file (the .nup in Squadala's profile) is not there: start the game with "
+                                      "\"Start Squadala.bat\" and drag your .nup into its window")
+                        : std::string("the game's files (romfs beside the game, with Pack and System) are not there: "
+                                      "build the kit's game again (Build-Hookshot-Coop)"),
                     "game files not found");
     }
     bool in_use = false;
@@ -1951,6 +2719,12 @@ void Rando::Build(const Plan& plan, const Want& want) {
     // is said plainly.
     if (hooks_.probe_presets) {
         const auto ok = ProbePresets(*ootrr, control);
+        bool closing = false;
+        {
+            const std::lock_guard lock(mutex_);
+            closing = stopped_;
+        }
+        if (closing) return closed("presets' try");  // (the seed is made at the next start)
         const std::string preset = want.preset.empty() ? "default" : want.preset;
         if (const auto it = ok.find(preset); it != ok.end() && !it->second && preset != "default") {
             bool hosts_preset = false;
@@ -1981,15 +2755,30 @@ void Rando::Build(const Plan& plan, const Want& want) {
     const fs::path spoiler = control / (plan.folder + ".spoiler.txt");  // kept beside the seed file (kSpoilerFile)
     fs::remove(spoiler, ec);  // (one an older run left is not this generate's)
     const int made = hooks_.run(*ootrr, GenerateArgs(want.preset, want.seed, seed_file, spoiler), log);
+    if (made == kStopped) {
+        fs::remove(seed_file, ec);
+        fs::remove(spoiler, ec);
+        return closed("generate");
+    }
     if (made != 0) {
         const std::string head = "OOTRR could not make the seed (" + exit_text(made) + ")";
         return ootrr_failed(head, head, read_log());
+    }
+    // A pasted Settings string with Silver Rupee shuffle on: OOTRR 0.8.2 makes the seed but its build fails on it
+    // (owner 11-29). Said plainly before a build that cannot work; the seed file goes, so nothing half made stays.
+    if (SeedSilverRupees(ReadAll(seed_file))) {
+        fs::remove(seed_file, ec);
+        fs::remove(spoiler, ec);
+        return fail(std::string(kSilverRupeesLine), "the host's Settings string has Silver Rupee shuffle on");
     }
     // Built in a stage beside the other mods' size tables (StageSizeTables), then moved in. ('_': Longshot never
     // loads it, if a closed game leaves it behind)
     const fs::path stage = control / "_seed-build";
     fs::remove_all(stage, ec);
-    const std::string stamp = TablesStamp(root, OtherSizeTables(root, loader_.Rows()));
+    // fix-rando-players-0142: stamped as the tables shipped (MergeInputs: a mod's kept copy while the kit's merge has
+    // one), which the start merge does not rewrite at each boot; BuiltCurrent takes it.
+    const std::string stamp = MergeInputs(root, OtherSizeTables(root, loader_.Rows()));
+    const std::vector<fs::path> merged_staged = MergedSeedTables(root, loader_.Rows());   // (StageSizeTables stages them)
     if (StageSizeTables(root, loader_.Rows(), stage) < 0) {
         fs::remove_all(stage, ec);
         return fail("could not copy the other mods' size tables into " + CoopMods::ToUtf8(stage),
@@ -2003,6 +2792,7 @@ void Rando::Build(const Plan& plan, const Want& want) {
         // Only the new size table(s) over the seed's: its other files are the same seed's (and the game may be
         // reading them now); Longshot opens the table at its start, so this one plays after a restart.
         const fs::path from = made_at / "romfs" / "System" / "Resource";
+        std::vector<fs::path> changed;
         std::error_code fec;
         for (fs::directory_iterator f(from, fec), last; !fec && f != last; f.increment(fec)) {
             const fs::path to = target / "romfs" / "System" / "Resource" / f->path().filename();
@@ -2011,13 +2801,23 @@ void Rando::Build(const Plan& plan, const Want& want) {
             fs::create_directories(to.parent_path(), cec);
             if (cec || !fs::copy_file(f->path(), to, fs::copy_options::overwrite_existing, cec)) copied = false;
             table_changed = true;
+            changed.push_back(f->path().filename());
         }
         if (!fs::is_regular_file(made_at / kSeedFile, fec)) copied = false;
         // The kit merged the pack's rows into this seed's actor tables and raised their sizes in the table just
         // replaced (merge_tables.py merge_rows, player report 144/145): their own copies go back, so the seed's files
         // agree again (the game is not left reading a merged table with too small a size); the kit's next start
         // merges them again, and a start without the kit shows the others as fairies and says why.
-        if (copied && table_changed) {
+        // seed-rows-fit (part C): unless the new table was built with this seed's merged table staged (its raised
+        // entries kept by OOTRR): then the merged files fit it and stay, and a start without the kit keeps the
+        // other players' rows too.
+        if (copied && table_changed && RefreshKeepsMerged(merged_staged, target, changed)) {
+            if (hooks_.log) {
+                hooks_.log("randomizer: " + plan.folder +
+                           ": its new size table was built with the kit's merged one (raised entries kept): the merged "
+                           "actor tables stay");
+            }
+        } else if (copied && table_changed) {
             const int back = PutBackKeptRows(target);
             if (back != 0 && hooks_.log) {
                 hooks_.log("randomizer: " + plan.folder +
@@ -2031,6 +2831,10 @@ void Rando::Build(const Plan& plan, const Want& want) {
         fs::rename(made_at, target, ec);
     }
     fs::remove_all(stage, ec);
+    if (built == kStopped) {
+        if (!refresh) fs::remove_all(target, ec);  // (a refresh keeps the seed as it was; the stage went above)
+        return closed(refresh ? "refresh" : "build");
+    }
     if (refresh && built == 0 && !copied) {
         return fail("the seed's new size table could not be copied into " + CoopMods::ToUtf8(target),
                     "the seed's size table could not be updated");
@@ -2041,7 +2845,8 @@ void Rando::Build(const Plan& plan, const Want& want) {
         const std::string hint = BuildFailureHint(output);
         const std::string head = "OOTRR could not build the seed (" + exit_text(built) + ")";
         if (hint.empty()) return ootrr_failed(head, head, output);
-        return fail(head + ": " + hint, "game files not version 1.1.1");
+        return fail(head + ": " + hint, hint == kSilverRupeesLine ? "the host's Settings string has Silver Rupee shuffle on"
+                                                                  : "game files not version 1.1.1");
     }
     WriteText(target / kPresetFile, (want.preset.empty() ? std::string("default") : want.preset) + "\n");
     WriteText(target / kTablesFile, stamp);
@@ -2079,6 +2884,31 @@ void Rando::Build(const Plan& plan, const Want& want) {
             hooks_.log("randomizer: " + plan.folder + "'s size table was right: the co-op puppets are made now");
         }
     }
+}
+
+bool Rando::PlaysSeed() const {
+    std::lock_guard lock(mutex_);
+    return plays_seed_;
+}
+
+bool Rando::SeedRead() const {
+    std::lock_guard lock(mutex_);
+    return !seed_text_.empty();
+}
+
+std::optional<std::string> Rando::PlacementAt(std::string_view location) const {
+    std::lock_guard lock(mutex_);
+    return SeedPlacement(seed_text_, location);
+}
+
+bool Rando::SeedTokensElsewhere() const {
+    std::lock_guard lock(mutex_);
+    return SeedTokensOffSkulltulas(seed_text_);
+}
+
+bool Rando::SeedShufflesTrade() const {
+    std::lock_guard lock(mutex_);
+    return SeedTradeShuffle(seed_text_);
 }
 
 }  // namespace CoopRando

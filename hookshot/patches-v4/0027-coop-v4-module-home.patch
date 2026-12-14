@@ -1,0 +1,139 @@
+coop: v4 the module's one home is <version>/squadala/ (design-longshot4-install section 3): the bridge loads hookshot_coop from two folders above the game program, whichever builds/<name>/ plays; api.game_dir names that home
+
+Base: Longshot v4.1.0 + patches-v4 0001 0002 0003 0004 0005 0006 0007 0008 0009 0010 0011 0012 0013 0014 0015 0016 0017 0018 0019 0020 0021 0022 0023 0024 0025. Apply with: git apply hookshot/patches-v4/0027-coop-v4-module-home.patch
+
+diff --git a/host/coop_bridge.c b/host/coop_bridge.c
+index d186181d0..39a332207 100644
+--- a/host/coop_bridge.c
++++ b/host/coop_bridge.c
+@@ -1,7 +1,8 @@
+ /* Co-op (oot-remake-multiplayer, GPL-3.0; its docs/hookshot.md): the bridge between the game and the co-op module, v4.
+ 
+-   At start (host/hos_main.c, once the log is open) hos_coop_boot loads hookshot_coop.dll (hookshot_coop.so) from beside
+-   the game, unless HOS_COOP is 0/off, and finds the module's exports. The sites coop.frameRare and coop.frame
++   At start (host/hos_main.c, once the log is open) hos_coop_boot loads hookshot_coop.dll (hookshot_coop.so) from the
++   module's home, <version>/squadala/ (host/hos_coop_home.h: two folders above the game program, whichever builds/<name>/
++   plays), unless HOS_COOP is 0/off, and finds the module's exports. The sites coop.frameRare and coop.frame
+    (game/sites/sites.toml: moduleCalc_'s two calls of the frame function) are the module's frame hook; the first one
+    reached hands the module the table in hos_coop_api.h (guest memory, game function calls, the log) through
+    hos_coop_start, on the game's calc thread, as the v3 bridge did at its first frame hook. coop.aiHold is the AI hold;
+@@ -9,6 +10,7 @@
+    waits for them. Without the module (no file, refused, or co-op off in its settings) every site answers at once. */
+ #include "hos.h"
+ #include "hos_coop_api.h"
++#include "hos_coop_home.h"
+ #include "control.h"          /* (co-op patch 0019: the settings, as the control bridge lists them) */
+ #include "../game/game.h"     /* (co-op patch 0019: game_control_setting_row, a cut key's whole row) */
+ #include "hos_coop_fs.h"   /* (patch-v4 0022: the host save rows of host_sym) */
+@@ -31,7 +33,6 @@ short GetAsyncKeyState(int vk);   /* (host/posix/win32_posix.c: the SDL window's
+ 
+ #ifdef _WIN32
+ #define COOP_DLL "hookshot_coop.dll"
+-#define COOP_DLL_W L"hookshot_coop.dll"
+ typedef HMODULE coop_lib;
+ #define COOP_PATH_MAX (MAX_PATH * 3)
+ #define coop_sym(m, n) ((void *)GetProcAddress((m), (n)))
+@@ -53,7 +54,7 @@ static hos_coop_stop_fn coop_stop;
+ typedef int (*coop_view_fn)(double eye[3], double target[3]);   /* (hos_coop_view.h, patches-v4 0018) */
+ static coop_view_fn coop_view;                                   /* (atomic) set once the module started */
+ static hos_coop_turn_fn coop_turn;   /* (optional, patch-v4 0024: the player camera's angles, hos_coop_camera_turn) */
+-static char game_dir[COOP_PATH_MAX];      /* (UTF-8) */
++static char game_dir[COOP_PATH_MAX];      /* (UTF-8) the module's home, <version>/squadala (api.game_dir: coop.ini, the kit's files) */
+ static char module_path[COOP_PATH_MAX];   /* (UTF-8, for the log) */
+ 
+ static int in_guest(uint64_t a, size_t n) { return n == 0 || (a + n > a && hos_mem_region(a, n)); }
+@@ -266,27 +267,29 @@ void hos_coop_boot(void) {
+     }
+     char *path = module_path;
+ #ifdef _WIN32
+-    /* Wide calls, so a game folder whose name has characters outside the ANSI code page still loads the module. */
++    /* Wide calls, so a folder whose name has characters outside the ANSI code page still loads the module. */
+     wchar_t wpath[MAX_PATH];
+     const DWORD wn = GetModuleFileNameW(NULL, wpath, MAX_PATH);
+-    wchar_t *wslash = wn && wn < MAX_PATH ? wcsrchr(wpath, L'\\') : NULL;
+-    if (!wslash || (size_t)(wslash + 1 - wpath) + sizeof COOP_DLL > MAX_PATH) goto off;
+-    *wslash = 0;
+-    if (!WideCharToMultiByte(CP_UTF8, 0, wpath, -1, game_dir, sizeof game_dir, NULL, NULL)) goto off;
+-    memcpy(wslash, L"\\" COOP_DLL_W, sizeof(L"\\" COOP_DLL_W));
++    if (!wn || wn >= MAX_PATH) goto off;
++    char exe[COOP_PATH_MAX];
++    if (!WideCharToMultiByte(CP_UTF8, 0, wpath, -1, exe, sizeof exe, NULL, NULL)) goto off;
++    const size_t home = hos_coop_home(exe, game_dir, sizeof game_dir);
++    if (!home || home + sizeof "\\" COOP_DLL > sizeof module_path) goto off;   /* (not <version>/builds/<name>/: no co-op) */
+     snprintf(path, sizeof module_path, "%s\\" COOP_DLL, game_dir);
+-    if (GetFileAttributesW(wpath) == INVALID_FILE_ATTRIBUTES) goto off;   /* (not a co-op game folder: nothing to say) */
+-    coop_lib m = LoadLibraryW(wpath);
++    if (!MultiByteToWideChar(CP_UTF8, 0, path, -1, wpath, MAX_PATH)) goto off;
++    if (GetFileAttributesW(wpath) == INVALID_FILE_ATTRIBUTES) goto off;   /* (not a co-op version folder: nothing to say) */
++    /* (altered search path: the DLLs the module needs, which the kit puts beside it, are found in its own folder, not
++       only the game's) */
++    coop_lib m = LoadLibraryExW(wpath, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
+ #else
+-    const ssize_t n = readlink("/proc/self/exe", path, sizeof module_path - 1);
++    char exe[COOP_PATH_MAX];
++    const ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
+     if (n <= 0) goto off;
+-    path[n] = 0;
+-    char *slash = strrchr(path, '/');
+-    if (!slash || (size_t)(slash + 1 - path) + sizeof COOP_DLL > sizeof module_path) goto off;
+-    *slash = 0;
+-    snprintf(game_dir, sizeof game_dir, "%s", path);
+-    memcpy(slash, "/" COOP_DLL, sizeof "/" COOP_DLL);
+-    if (access(path, F_OK) != 0) goto off;   /* (not a co-op game folder: nothing to say) */
++    exe[n] = 0;
++    const size_t home = hos_coop_home(exe, game_dir, sizeof game_dir);
++    if (!home || home + sizeof "/" COOP_DLL > sizeof module_path) goto off;   /* (not <version>/builds/<name>/: no co-op) */
++    snprintf(path, sizeof module_path, "%s/" COOP_DLL, game_dir);
++    if (access(path, F_OK) != 0) goto off;   /* (not a co-op version folder: nothing to say) */
+     coop_lib m = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+ #endif
+     if (!m) {
+diff --git a/host/hos_coop_home.h b/host/hos_coop_home.h
+new file mode 100644
+index 000000000..be2718b29
+--- /dev/null
++++ b/host/hos_coop_home.h
+@@ -0,0 +1,43 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later
++   The co-op module's one home on Longshot 4 (oot-remake-multiplayer, design-longshot4-install section 3). patches-v4
++   0027 adds this file (Longshot's host/hos_coop_home.h is the same file) and host/coop_bridge.c hos_coop_boot calls it.
++
++   The builder plays a profile's game from <version>/builds/<name>/ (docs/dev/reference/build.md "Play: the version
++   folder and the profile"): builds/default, or builds/<stamp> for a profile with accepted code mods, a NEW folder the
++   builder makes on a Mods-tab restart (profiles.md "The build: the mods stamp"). A module copied beside one game folder
++   would silently be missing in the next, so the module, coop.ini and the kit's files live in <version>/squadala/
++   (the kit's scripts/longshot-install.ps1 Install-SquadalaModule), two folders above the game program, whichever
++   game folder plays. A game not in a builds/<name>/ folder (a developer's game folder) has no home: no co-op.
++
++   Plain C, no allocation: the path in UTF-8, either separator (the one before "builds" is the one written). */
++#ifndef HOS_COOP_HOME_H
++#define HOS_COOP_HOME_H
++
++#include <stddef.h>
++#include <string.h>
++
++#define HOS_COOP_HOME_NAME "squadala"
++
++/* exe: the game program's full path. Writes "<version><sep>squadala" (NUL-terminated) into out, cap bytes; returns
++   its length, or 0 when exe is not <version>/builds/<name>/<program> or out is too small (out then holds ""). */
++static inline size_t hos_coop_home(const char *exe, char *out, size_t cap) {
++    if (cap) out[0] = 0;
++    if (!exe) return 0;
++    size_t seps[3];
++    int found = 0;
++    for (size_t n = strlen(exe); n > 0 && found < 3;) {
++        --n;
++        if (exe[n] == '/' || exe[n] == '\\') seps[found++] = n;
++    }
++    if (found < 3) return 0;
++    /* seps[0]: before the program, seps[1]: before <name>, seps[2]: before "builds" */
++    if (seps[1] - seps[2] - 1 != 6 || memcmp(exe + seps[2] + 1, "builds", 6) != 0) return 0;
++    if (seps[0] - seps[1] - 1 == 0 || seps[2] == 0) return 0;
++    const size_t len = seps[2] + 1 + sizeof HOS_COOP_HOME_NAME - 1;
++    if (len + 1 > cap) return 0;
++    memcpy(out, exe, seps[2] + 1);
++    memcpy(out + seps[2] + 1, HOS_COOP_HOME_NAME, sizeof HOS_COOP_HOME_NAME);
++    return len;
++}
++
++#endif

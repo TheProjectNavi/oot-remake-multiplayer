@@ -16,6 +16,7 @@
 
 #include <enet/enet.h>
 
+#include "coop/net/enet_late_round.hpp"
 #include "coop/net/path_mark.hpp"
 #include "session.hpp"
 #include "test_delay.hpp"
@@ -102,11 +103,29 @@ class EnetServer {
   };
   Queues queues() const;
 
+  // Messages ENet would not take (enet_peer_send refused them: a peer that is going already, a packet over its
+  // limits, no memory), by message type (fix-net-silent-drops-0143). Before, each was gone without a word. A refused
+  // reliable message to a connected player leaves a hole in what it holds: that player is dropped
+  // (net::kDisconnectSendRefused) so its rejoin brings the whole state; an unreliable one is only counted (the next
+  // one replaces it).
+  struct RefusedSends {
+    std::uint64_t reliable = 0;
+    std::uint64_t unreliable = 0;
+    std::uint64_t drops = 0;  // players dropped for one
+    std::map<std::uint16_t, std::uint64_t> by_type;
+  };
+  const RefusedSends& refused_sends() const { return refused_; }
+  // TEST ONLY: every message of this type the server sends is refused as ENet would refuse it (0: none).
+  void test_refuse_type(std::uint16_t type) { test_refuse_type_ = type; }
+
   // Sealed packets that did not open (wrong key, changed, replayed) and
   // plain ones on an encrypted connection: dropped unread.
   std::uint64_t unsealed_drops() const { return unsealed_drops_; }
   // Connections whose traffic is encrypted now.
   std::size_t encrypted_connections() const { return ciphers_.size(); }
+  // The host ends the session on purpose (HostService::stop): every connection still in is closed with
+  // net::kDisconnectHostEnded, so its game stops and says so instead of trying again (defaults-0130). How many.
+  std::size_t end_session();
 
   // TEST ONLY (ServerOptions::test_delay): packets held right now.
   std::size_t held_packets() const { return held_.size(); }
@@ -123,11 +142,16 @@ class EnetServer {
   // Opens (on an encrypted connection) and gives a player's packet to the session.
   void receive_now(ConnectionId id, std::uint8_t channel, std::span<const std::uint8_t> bytes);
   // Hands `bytes` (sealed already when the connection is) to ENet.
-  void send_now(ENetPeer* peer, std::uint8_t channel, const std::vector<std::uint8_t>& bytes);
+  void send_now(ENetPeer* peer, std::uint8_t channel, std::uint16_t type, const std::vector<std::uint8_t>& bytes);
+  // Counts a message ENet refused; a reliable one to a connected player marks it for drop_refused.
+  void refused_send(ENetPeer* peer, std::uint16_t type, std::size_t bytes, bool reliable);
+  // Drops the players refused_send marked (after the actions at hand, never in the middle of them).
+  void drop_refused();
   // TEST ONLY: the held packets whose time has come, in time order.
   void release_held();
 
   ServerOptions options_;
+  coop::net::LateRound late_round_;  // service(): a late round reads before ENet judges (fix-net-stall-drop-0143)
   Session session_;
   ENetHost* host_ = nullptr;
   std::map<ConnectionId, ENetPeer*> peers_;
@@ -142,6 +166,9 @@ class EnetServer {
   std::map<ConnectionId, LinkSeen> links_;
   std::uint64_t unreliable_skipped_ = 0;
   std::uint64_t backlog_drops_ = 0;
+  RefusedSends refused_;
+  std::vector<std::pair<ConnectionId, std::string>> refused_drop_;  // who drop_refused drops, and the drop line's why
+  std::uint16_t test_refuse_type_ = 0;
   ConnectionId next_id_ = 1;
   std::uint64_t mended_bytes_ = 0;
   std::uint64_t small_path_drops_ = 0;
@@ -164,6 +191,7 @@ class EnetServer {
     std::uint8_t channel = 0;
     std::vector<std::uint8_t> bytes;  // receive: plain; send: as for the wire
     std::string link;                 // leave: the drop line's link
+    std::uint16_t type = 0;           // send: its message type (refused_send)
   };
   static std::uint64_t in_lane(ConnectionId id) { return std::uint64_t{id} * 2; }
   static std::uint64_t out_lane(ConnectionId id) { return std::uint64_t{id} * 2 + 1; }

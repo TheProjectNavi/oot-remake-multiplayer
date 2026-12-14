@@ -117,6 +117,10 @@ struct Local {
     // death is asked as the boss's own death setting only once our copy does not (player report #105).
     // (Navi) Also read by the late death: a boss another player beat, alive in our game when we come later.
     std::optional<bool> boss_alive;
+    // Row 361: whether our game has made the room's boss (CoopObjects::LastBossAlive of CoopBoss::AppearBodies:
+    // true while one is there with life left; nothing when unread). Nobody is moved in where
+    // CoopBoss::MayMoveIn says no: that move skips the door's appear event, the only maker of the boss.
+    std::optional<bool> boss_made;
 };
 
 // One of our game's own event requests since the last tick.
@@ -170,6 +174,9 @@ public:
     static constexpr std::uint64_t kSkipForUs = 6'000'000;
     static constexpr std::uint64_t kMoveEveryUs = 3'000'000;
     static constexpr unsigned kMoveTries = 3;
+    // fix-boss-entry-giveup-0143: a move that worked (read in the room after it) starts the tries over, at most this
+    // many times a fight (a game that keeps putting us back out is no loop).
+    static constexpr unsigned kMoveRounds = 3;
     static constexpr std::int32_t kContainer = 4;  // one heart container: 4 quarter hearts
     // Another's death while our copy lives: how long the setting waits for our released copy to read dead before
     // the death flow alone. A fault guard, not the usual path: the released copy is given its whole life on the next
@@ -197,10 +204,19 @@ public:
     // any event running in our game (last Tick). Otherwise nothing of ours will run it: CoopBossBeaten::Apply gives
     // the boss's beaten set in its area then. Present thread (the inbox under its lock).
     bool DeathMayRun(std::uint8_t boss) const;
+    // U14: the same, as the hold's name for the log (nullptr: nothing of ours will run it).
+    const char* DeathHold(std::uint8_t boss) const;
     // enemies-dying-01111: whether `boss`'s death has begun (outro or done) and we are in its area (Here: its room's
     // dungeon scene, or elsewhere, as in the boss rush's DodongoStage, the starter's scene near the starter). Its
     // copy in our game is no copy any more then (SetDyingBosses).
     bool DeathBegunHere(std::uint8_t boss, const Local& local) const;
+    // bsc-scenes-ledger: whether our game ran the intro / death event of boss index `boss` in this fight (a new
+    // intro starts a new fight). Present thread.
+    bool IntroRan(std::uint8_t boss) const { return boss < fights_.size() && fights_[boss].intro_ran; }
+    bool OutroRan(std::uint8_t boss) const { return boss < fights_.size() && fights_[boss].outro_ran; }
+    // design-unstuck-row-0143: the boss room of a fight in its intro or fight phase (ours or a partner's) whose room is
+    // in that scene, or null. Present thread.
+    const CoopBoss::Room* FightRoomIn(std::string_view scene) const;
 
 private:
     struct Fight {
@@ -213,6 +229,7 @@ private:
         std::uint64_t asked_at = 0;  // we asked our game for its event (0: not)
         bool chatted = false;
         unsigned moves = 0;
+        unsigned move_rounds = 0;  // fix-boss-entry-giveup-0143: times the tries started over (kMoveRounds)
         std::uint64_t moved_at = 0;
         bool claimed = false;      // we sent our heart claim (or our pickup was seen)
         std::int32_t base = 0;     // our maximum when the boss's death was heard or started (0: unread)
@@ -225,6 +242,8 @@ private:
         unsigned late_tries = 0;     // (Navi) the late death asked so many times
         std::uint64_t late_at = 0;
         bool late_gave_up = false;
+        bool unmade_said = false;           // row 361: the no-move line was logged (once per fight)
+        bool intro_ran = false, outro_ran = false;  // bsc-scenes-ledger: our game ran its intro / death event
     };
     struct Playing {
         std::uint8_t boss = 0;

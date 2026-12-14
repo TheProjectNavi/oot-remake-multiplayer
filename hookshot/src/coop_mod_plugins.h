@@ -12,6 +12,7 @@
 // one is skipped for the mods).
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <filesystem>
@@ -20,7 +21,6 @@
 #include <mutex>
 #include <optional>
 #include <string>
-#include <utility>
 #include <vector>
 
 #include "coop_mod_api.h"
@@ -50,19 +50,29 @@ struct Game {
     std::function<bool()> reload_save_list;
     std::function<bool(void* ctx, std::uint64_t screen, const std::string& name)> play_sound;
     std::function<std::uint64_t()> now_ms;  // a steady clock (the input hold's end)
-    // (API v4, Navi) Who is in the session, and the mods' shared values (co-op's MOD_DATA, lichii/hook/coop_mod_data.h).
-    struct Players {
-        bool in_session = false;
-        std::uint8_t me = 0;
-        std::uint8_t host = 0;
-        std::vector<std::pair<std::uint8_t, std::string>> players;   // number and nickname, lowest number first
-    };
-    std::function<Players()> players;
-    // Our value for mod and key ({} clears it); false when not taken (the store's limits).
-    std::function<bool(const std::string& mod_id, const std::string& key, std::vector<std::uint8_t> value)> share;
-    // A player's value for mod and key (our own when `player` is our number); nothing when there is none.
+    // (API v4) The data channel (lichii/hook/coop_mod_data.h): sets this game's value (empty: clear; "" when kept,
+    // else why not in plain English), reads a value (player 0: ours), who is in the session, our number, and the
+    // others' changes since the last call. Unset: the calls answer as alone (data_set keeps nothing: refused).
+    std::function<std::string(const std::string& mod_id, const std::string& key, const std::vector<std::uint8_t>&)>
+        data_set;
     std::function<std::optional<std::vector<std::uint8_t>>(std::uint8_t player, const std::string& mod_id,
-                                                           const std::string& key)> shared;
+                                                           const std::string& key)>
+        data_get;
+    struct PlayerInfo {
+        std::uint8_t number = 0;
+        bool self = false;
+        std::string name;
+    };
+    std::function<std::vector<PlayerInfo>()> players;
+    std::function<std::uint8_t()> my_number;
+    std::function<std::uint8_t()> host_number;   // (Navi, version 6)
+    struct DataChange {
+        std::uint8_t player = 0;
+        std::string mod_id;
+        std::string key;
+        std::vector<std::uint8_t> value;
+    };
+    std::function<std::vector<DataChange>()> take_data;
 };
 
 // (API v2) One menu screen's update, as the runtime read it.
@@ -75,6 +85,32 @@ struct ScreenUpdate {
     std::uint64_t buttons = 0;    // player 1's buttons before any hold
     bool focused_ready = false;   // the focused button takes a choice now
 };
+
+// (API v5) One mod's label (label_set), as Host::Labels hands it over.
+struct Label {
+    std::size_t mod = 0;          // the mod's place in the load order
+    std::string mod_id;
+    std::uint32_t slot = 0;       // 0 .. COOP_MOD_LABEL_SLOTS - 1
+    std::string text;             // as the mod gave it (at most COOP_MOD_LABEL_MAX_BYTES; cleaned where it is shown)
+    std::uint32_t rgb = 0xFFFFFF;
+    std::array<float, 3> at{};    // the world point under the text's bottom centre
+};
+// (API v5) A label taken away since the last Host::Labels, and why ("cleared", "mod off", "scene change", ...).
+struct LabelGone {
+    std::size_t mod = 0;
+    std::string mod_id;
+    std::uint32_t slot = 0;
+    std::string why;
+};
+struct LabelSnapshot {
+    std::vector<Label> labels;    // load order, then slot
+    std::vector<LabelGone> gone;
+    bool empty() const { return labels.empty() && gone.empty(); }
+};
+// (API v5) label_set's check of a text: "" when kept, else why not. Its bytes are checked as CoopNativeTags::Clean
+// keeps them (every byte below 0x20 and DEL dropped; anything else stays, a bad UTF-8 sequence as '?'): empty after
+// that is refused.
+std::string LabelTextProblem(const char* text);
 
 // A hold ends when the menu screen it was set on has not updated for this long.
 inline constexpr std::uint64_t kHoldLapseMs = 500;
@@ -110,17 +146,26 @@ public:
     // (API v2) A menu screen updates: each mod's on_screen, with the calls only it may make. Skipped when another
     // thread is in one.
     void Screen(const ScreenUpdate& update);
+
+    // (API v6, Navi) The menu tabs of the mods running now (their names, in load order), a tab's page, a press on it.
+    // Each call into a mod is guarded as the others: a mod that crashes in one is switched off.
+    std::vector<std::string> MenuTabs() const;
+    bool MenuPage(std::size_t tab, CoopModMenuPage* out);
+    bool MenuInput(std::size_t tab, int event, int arg, int arg2);
     // (API v2) The buttons the mods hold from the game now (COOP_MOD_HOLD_ALL: the sticks too), 0 none. A hold whose mod
     // is off, or whose screen (the one it was set on) has not updated for kHoldLapseMs, ends here (with a line).
     std::uint64_t HeldButtons();
 
     // The ids of the mods running now, in load order.
     std::vector<std::string> Running() const;
-    // (API v5, Navi) The menu tabs of the mods running now (their names, in load order), a tab's page, a press on it.
-    // Each call into a mod is guarded as the others: a mod that crashes in one is switched off.
-    std::vector<std::string> MenuTabs() const;
-    bool MenuPage(std::size_t tab, CoopModMenuPage* out);
-    bool MenuInput(std::size_t tab, int event, int arg, int arg2);
+
+    // (API v5) The labels of the mods running now, and those taken away since the last call (a mod switched off
+    // after a crash: its labels are erased here, "mod off"). Any thread.
+    LabelSnapshot Labels();
+    // (API v5) Every label of every mod dropped (a scene change, the title), with why.
+    void DropLabels(const std::string& why);
+    // (API v5) One label dropped (phase 2: its actor is gone).
+    void DropLabel(std::size_t mod, std::uint32_t slot, const std::string& why);
 
     struct Slot;  // one loaded mod (coop_mod_plugins.cpp)
 
@@ -136,6 +181,8 @@ private:
     std::atomic<bool> started_{false};
     std::atomic<bool> stopped_{false};
     std::mutex screen_mutex_;                    // one screen update at a time
+    std::mutex labels_mutex_;                    // (API v5) every slot's labels and the gone list
+    std::vector<LabelGone> labels_gone_;         // (labels_mutex_)
 };
 
 // Runs fn(arg); false when it crashed (an access violation or an exception leaving it). Without structured

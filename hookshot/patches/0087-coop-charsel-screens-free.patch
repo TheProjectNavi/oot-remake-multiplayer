@@ -1,0 +1,195 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: coop-fetch <coop-fetch@localhost>
+Date: Thu, 10 Dec 2026 06:30:00 +0000
+Subject: [PATCH] Co-op Character Select screens free: his closed menu let go
+ before another screen is made
+
+oot-remake-multiplayer's crash-0140-13 (a crash at an in-game Load):
+StaticScreenHeap (29244 KB) is shared by every screen, and a screen with
+no HeapInitialSize is made on demand with all of the heap's largest free
+block. Character Select's CharacterMenu_00 (2991 KB) and
+CharacterCustomize_00 (597 KB) stay made after his page is closed (his
+graphs unload them for Opening, Opened and Closing, not for Closed). With
+them kept, the in-game Load made SystemLoadList_00 (1722 KB) in a 10.7 KB
+block, a layout array came back null and the game wrote to guest 0x98.
+
+nx2/coop_charsel_screens_free.py: Lifter.unless (patch 0023) at
+main+0x9c1688 in the screens' make main+0x9c1670 (before its lock): when
+the screen asked for is not one of his, each of his two screens that is
+made and closed (state u8 +0x1a6 0, pending s8 +0x1a5 not above 0, the
+test of SeqSelectorScreenOpenCloseState main+0x33036a0) is unloaded
+through the game's own unload main+0xe44720(maker, hash, 0); neither when
+either is up. The registers are put back and the replaced mov x19, x0
+runs. One log line the first time, then one each 64th. Build e0f3ccfa
+only, words checked. Called from nx2/coop_hooks.py install().
+---
+ nx2/coop_charsel_screens_free.py | 143 ++++++++++++++++++++++++++++++
+ nx2/coop_hooks.py                |   2 +
+ 2 files changed, 145 insertions(+)
+ create mode 100644 nx2/coop_charsel_screens_free.py
+
+diff --git a/nx2/coop_charsel_screens_free.py b/nx2/coop_charsel_screens_free.py
+new file mode 100644
+index 0000000..1111111
+--- /dev/null
++++ b/nx2/coop_charsel_screens_free.py
+@@ -0,0 +1,143 @@
++"""Co-op's guard that frees Character Select's closed menu screens before the game makes another screen
++(oot-remake-multiplayer's patch 0087, its docs/hookshot.md "Character Select's screens freed"; crash-0140-13, the
++crash at an in-game Load).
++
++StaticScreenHeap (29244 KB, the parent of every screen heap) is shared by every screen. A screen with no
++HeapInitialSize is made on demand with ALL of the heap's largest free block, then shrunk to what its build used
++(main+0x9c00b0: size 0 -> [parent+0x90], the largest block). Character Select's Characters page makes CharacterMenu_00
++(2991 KB with his own Common.bntx) and CharacterCustomize_00 (597 KB), and his graphs never unload them once his page is
++closed (his exits' SeqSelectorScreenOpenCloseState run SeqExecuteCloseAndUnloadScreen for Opening, Opened and Closing,
++nothing for Closed). With them kept, the in-game Load (pause menu, System, Load) made SystemLoadList_00 (1722 KB) in a
++10.7 KB block: the layout build's 0x2c0-byte array came back null and the game wrote to guest 0x98 (crash-0140-13,
++ModuleSystemWorker4). The same family as rows 500 and 516 to 518 (0079: LoadingFade_00).
++
++Every on-demand make comes to main+0x9c1670 (the screens' make: maker, name hash, w2): from the load nodes
++(SeqOneShotLoadScreen, main+0x9c15c0) and through main+0x3bc7230 (ldr x0,[x0,#0xf0]; b main+0x9c1670). The guard (a
++Lifter.unless row, patch 0023's) at main+0x9c1688 (mov x19, x0: after the prologue, before the maker's lock is taken at
++main+0x9c1698): when the screen asked for is not one of Character Select's, each of his two screens that is made and
++closed is unloaded first through the game's own unload, main+0xe44720(maker, hash, 0), as SeqOneShotUnloadScreen
++(main+0xe446f0) and main+0x3bc7240 call it (w2 0). Then the replaced mov runs. So his menu's room is the game's again
++for every screen it makes on demand (Load, Save, Options, the map, game over, the title).
++
++- Found: the table [maker+8] (u32 count at +8, the screens at [+0x10] + 8 * index), the lookup [[table+0x48]]+0x50 (the
++  name hash -> index, -1 for none; main+0x9c15c0 asks it the same way, without the lock). An index at or past the count
++  is no screen.
++- Closed: SeqSelectorScreenOpenCloseState's test (main+0x33036a0): state u8 [screen+0x1a6] 0 and the pending s8
++  [screen+0x1a5] not above 0. Opening (state 1, or a pending open), Opened (2) and Closing (3) are not closed.
++- Both or none: when either of his screens is made and not closed (his page is up: the Characters page or the
++  customize page, which goes back to the other), neither is unloaded. His load nodes test the slot first and make the
++  screen again when he next opens it (main+0x9c1624), as after his own unloads.
++- The registers the calls may change (x0 to x18, x30) are put back; x19 to x28 and sp are the callees' to keep;
++  NZCV and the vector registers carry nothing at the site (the next instructions set what they use).
++
++One log line the first time a screen is freed, then one each 64th time (a few a run).
++
++The words are checked and the build id; another game version leaves the guard out.
++"""
++
++MAIN = 0x80020000
++BUILD_ID = "e0f3ccfaf50065ae4ea01eb5aeb13b1a45da3348"
++MAKE = 0x9c1670           # the screens' make (maker, name hash, w2)
++SITE = 0x9c1688           # mov x19, x0: the prologue done, the lock not taken yet
++UNLOAD = 0xe44720         # the screens' unload (maker, name hash, w2)
++SCREENS = ("CharacterMenu_00", "CharacterCustomize_00")
++SCREEN_HASHES = (0x0B98B9E5, 0xCCDEBFEA)   # MurmurHash3 x86_32(name, seed 0): the game's screen name hash
++TABLE = 0x8               # maker -> the screens' table
++LOOKUP = 0x48             # table -> the name lookup object
++LOOKUP_SLOT = 0x50        # its vtable slot: hash -> index
++COUNT, ARRAY = 0x8, 0x10  # table: u32 count, the screens' array
++STATE, PENDING = 0x1a6, 0x1a5   # screen: u8 open state (0 closed), s8 pending
++WORDS = ((0x9c1670, 0xD503237F),   # pacibsp: the make's entry
++         (0x9c1674, 0xA9BC7BFD),   # stp x29, x30, [sp, #-0x40]!
++         (0x9c1684, 0x910003FD),   # mov x29, sp
++         (0x9c1688, 0xAA0003F3),   # mov x19, x0: the maker (the instruction the guard replaces, done in its C)
++         (0x9c168c, 0x91008000),   # add x0, x0, #0x20: the maker's lock
++         (0x9c1690, 0x2A0203F6),   # mov w22, w2
++         (0x9c1694, 0xAA0103F7),   # mov x23, x1: the name hash
++         (0x9c1698, 0x94CA0372),   # bl main+0x3c42460: lock
++         (0xe44720, 0xD503237F),   # pacibsp: the unload's entry
++         (0xe44734, 0xAA0003F3),   # mov x19, x0: the maker
++         (0xe44740, 0xAA0103F5),   # mov x21, x1: the name hash
++         (0x3303718, 0x7100050A),  # cmp w8, #1: the selector's state test (w8 = u8 [screen+0x1a6])
++         (0x3303720, 0x39C69529))  # ldrsb w9, [x9, #0x1a5]: the pending byte
++COND = " && ".join("(uint32_t)c->x[1] != 0x%08xu" % h for h in SCREEN_HASHES)
++
++
++def text():
++    """The guard's C (see the notes): his closed screens unloaded, the registers put back, then the replaced mov."""
++    hashes = ", ".join("0x%08xu" % h for h in SCREEN_HASHES)
++    return (
++        "{ extern void hos_log(const char *fmt, ...); static volatile long freed; "
++        "static const uint32_t names[%d] = { %s }; uint64_t keep[19], scr[%d], lr0 = c->x[30]; "
++        "uint64_t maker = c->x[0], table = maker ? recomp_load64(c, maker + 0x%xULL) : 0; int i, open = 0; "
++        "for (i = 0; i < 19; i++) keep[i] = c->x[i]; "
++        "for (i = 0; i < %d; i++) { scr[i] = 0; if (!table) continue; "
++        "uint64_t look = recomp_load64(c, table + 0x%xULL); if (!look) continue; "
++        "c->x[0] = look; c->x[1] = names[i]; c->x[30] = 0x%xULL; a64_icall(c, recomp_load64(c, recomp_load64(c, look) + 0x%xULL)); "
++        "uint32_t at = (uint32_t)c->x[0]; if (at >= recomp_load32(c, table + 0x%xULL)) continue; "
++        "scr[i] = recomp_load64(c, recomp_load64(c, table + 0x%xULL) + 8ULL * at); "
++        "if (scr[i] && (recomp_load8(c, scr[i] + 0x%xULL) != 0 || (int8_t)recomp_load8(c, scr[i] + 0x%xULL) > 0)) open = 1; } "
++        "if (!open) for (i = 0; i < %d; i++) { if (!scr[i]) continue; "
++        "c->x[0] = maker; c->x[1] = names[i]; c->x[2] = 0; c->x[30] = 0x%xULL; a64_icall(c, 0x%xULL); "
++        "if ((freed++ & 63) == 0) { hos_log(\"coop: screens: %%s freed before another screen is made: Character \"\n"
++        "\"Select's closed menu let go (%%ld so far; nx2/coop_charsel_screens_free.py)\", i ? \"%s\" : \"%s\", "
++        "(long)freed); } } "
++        "for (i = 0; i < 19; i++) c->x[i] = keep[i]; c->x[30] = lr0; "
++        "c->x[19] = c->x[0]; }   /* mov x19, x0 (nx2/coop_charsel_screens_free.py) */"
++    ) % (len(SCREENS), hashes, len(SCREENS), TABLE, len(SCREENS), LOOKUP, MAIN + SITE, LOOKUP_SLOT, COUNT, ARRAY,
++         STATE, PENDING, len(SCREENS), MAIN + SITE, MAIN + UNLOAD, SCREENS[1], SCREENS[0])
++
++
++def murmur3_32(data, seed=0):
++    """MurmurHash3 x86_32, as the game's main+0x1739e0 hashes a screen's name."""
++    c1, c2 = 0xCC9E2D51, 0x1B873593
++    h = seed
++    n = len(data)
++    for i in range(0, n - n % 4, 4):
++        k = int.from_bytes(data[i:i + 4], "little")
++        k = (k * c1) & 0xFFFFFFFF
++        k = ((k << 15) | (k >> 17)) & 0xFFFFFFFF
++        h ^= (k * c2) & 0xFFFFFFFF
++        h = ((h << 13) | (h >> 19)) & 0xFFFFFFFF
++        h = (h * 5 + 0xE6546B64) & 0xFFFFFFFF
++    tail = data[n - n % 4:]
++    k = 0
++    for i in reversed(range(len(tail))):
++        k = (k << 8) | tail[i]
++    if tail:
++        k = (k * c1) & 0xFFFFFFFF
++        k = ((k << 15) | (k >> 17)) & 0xFFFFFFFF
++        h ^= (k * c2) & 0xFFFFFFFF
++    h ^= n
++    h ^= h >> 16
++    h = (h * 0x85EBCA6B) & 0xFFFFFFFF
++    h ^= h >> 13
++    h = (h * 0xC2B2AE35) & 0xFFFFFFFF
++    return h ^ (h >> 16)
++
++
++def install(lifter, img, build_id):
++    """The guard into lifter.unless (patch 0023); nothing when the build or a word differs. Returns 1 when it went in."""
++    if build_id != BUILD_ID:
++        print("co-op Character Select screens free: build %s is not %s: left out" % (build_id or "?", BUILD_ID))
++        return 0
++    if tuple(murmur3_32(n.encode()) for n in SCREENS) != SCREEN_HASHES:
++        print("co-op Character Select screens free: the name hashes do not match: left out")
++        return 0
++    for off, want in WORDS:
++        try:
++            have = img.word(MAIN + off)
++        except Exception:
++            have = None
++        if have != want:
++            print("co-op Character Select screens free: main+%#x holds %s, not %08x: left out" % (
++                off, "?" if have is None else "%08x" % have, want))
++            return 0
++    pc = MAIN + SITE
++    if pc in lifter.unless:
++        print("co-op Character Select screens free: main+%#x is guarded already: left out" % SITE)
++        return 0
++    lifter.unless[pc] = (COND, text())
++    print("co-op Character Select screens free: at main+%#x (%s unloaded when closed, before another screen is made)"
++          % (SITE, " and ".join(SCREENS)))
++    return 1
+diff --git a/nx2/coop_hooks.py b/nx2/coop_hooks.py
+index 0cd6765..0cd6766 100644
+--- a/nx2/coop_hooks.py
++++ b/nx2/coop_hooks.py
+@@ -76,6 +76,8 @@ def install(lifter, img, build_id):
+     coop_heap_null_guard.install(lifter, img, build_id)
+     import coop_loading_fade_keep   # (patch 0079: the loading screen made once and never unloaded)
+     coop_loading_fade_keep.install(lifter, img, build_id)
++    import coop_charsel_screens_free   # (patch 0087: Character Select's closed menu let go before another screen is made)
++    coop_charsel_screens_free.install(lifter, img, build_id)
+     import coop_cmdbuf_slot_guard   # (patch 0077: a draw job ends its own command buffer on the slot it started with)
+     coop_cmdbuf_slot_guard.install(lifter, img, build_id)
+     import coop_platform_lift   # (patch 0003: looping platforms' pause counters)
+-- 
+2.45.0.windows.1
+

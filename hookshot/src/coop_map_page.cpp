@@ -21,8 +21,16 @@
 #include <fmt/format.h>
 
 #include "common/logging.h"
+#include "coop_host_sym.h"
+#include "coop_hook.h"        // CurrentMapView: the places in the shake line
 #include "coop_hud_layout.h"
+#include "coop_map_shake.h"   // row 521 phase 1
+#include "coop_native_ui.h"   // SceneLoading: no screen's layout called into while a scene loads
+#include "coop_hookshot.h"    // GameBoolNow: the minimap probe
 #include "coop_pause_files.h"
+#include "coop_pause_world.h"  // Take: the minimap probe's held holds
+#include "coop_mapin_fallback.h"    // the minimap MapIn fallback's gate (fix-minimap-save-0140)
+#include "coop_pause_world_mode.h"  // InForce: the minimap MapIn fallback (fix-owner8-minimap-6)
 #include "coop_runtime.h"
 #include "coop_screen_panes.h"
 
@@ -45,13 +53,8 @@ using MenuStateFn = int (*)(HosCoopMenuState*);
 
 // One of patch 0018's exports, by name in the exe: dllexport on Windows; on Linux the exe's link exports it by name
 // (patch 0001, as 0008's and 0015's) and dlsym finds it. Nothing in a Longshot without it.
-void* FindExport(const char* name) {
-#ifdef _WIN32
-    return reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(nullptr), name));
-#else
-    return dlsym(RTLD_DEFAULT, name);
-#endif
-}
+// On Longshot v4 the bridge's HosCoopApi.host_sym answers first (coop_host_sym.h, design-longshot4-p4 R1).
+void* FindExport(const char* name) { return CoopHostSym::Find(name); }
 
 MenuStateFn FindMenuState() {
     static const MenuStateFn fn = [] {
@@ -196,6 +199,46 @@ void Probe(const Menu& menu) {
     was = now, was_screen = s;
 }
 
+// Row 521 phase 1 (design-fix-521 section 4, coop_map_shake.h): every frame the HUD screen's map index, variant,
+// name and floor (read only, no call); a value that comes back within 30 frames is a shake, said at most once per 10 s
+// with our Link's and the other players' places. Floor flips with one name: the game's dungeon room (1d); name flips:
+// the Location manager (1c). On by default (one line at most every 10 s, only while it shakes).
+void Shake(const Menu& menu, std::uint64_t now_ms) {
+    static CoopMapShake::Detector detector;
+    static std::uint64_t was_screen = 0;
+    const std::uint64_t s = menu.hud_screen;
+    if (s != was_screen) detector.Reset(), was_screen = s;
+    if (s == 0 || !menu.HudRuns()) return;  // (only a HUD screen that runs: never a freed one, GitHub #340)
+    std::int32_t index = 0, variant = 0, floor = 0, length = 0;
+    std::uint64_t name_at = 0;
+    if (!CoopRuntime::Read(s + CoopMapShake::kHudMapIndex, &index, sizeof index) ||
+        !CoopRuntime::Read(s + CoopMapShake::kHudVariant, &variant, sizeof variant) ||
+        !CoopRuntime::Read(s + CoopMapShake::kHudFloor, &floor, sizeof floor) ||
+        !CoopRuntime::Read(s + CoopMapShake::kHudName, &name_at, sizeof name_at) ||
+        !CoopRuntime::Read(s + CoopMapShake::kHudName + 8, &length, sizeof length)) {
+        return;
+    }
+    std::array<char, CoopMapShake::kNameMax + 1> name{};
+    const std::size_t n = length > 0 ? (std::min)(static_cast<std::size_t>(length), CoopMapShake::kNameMax) : 0;
+    if (name_at != 0 && n > 0 && !CoopRuntime::Read(name_at, name.data(), n)) return;
+    const auto shake = detector.Push(CoopMapShake::MakeSample(std::string_view(name.data()), index, variant, floor), now_ms);
+    if (!shake) return;
+    std::string places;
+    CoopHook::MapView view;
+    if (CoopHook::CurrentMapView(view)) {
+        places = fmt::format("; our Link ({:.1f},{:.1f},{:.1f})", view.self[0], view.self[1], view.self[2]);
+        for (const auto& o : view.others) {
+            places += fmt::format("; P{} body ({:.1f},{:.1f},{:.1f}){}", o.number, o.position[0], o.position[1],
+                                  o.position[2], o.scene && *o.scene != view.scene ? " in " + *o.scene : std::string());
+        }
+    }
+    const auto& a = shake->a;
+    const auto& b = shake->b;
+    LOG_INFO(Core, "coop: map: shake: the HUD map {}/{}/{}/floor {} <-> {}/{}/{}/floor {}, {} flips in {} frames{}",
+             a.Name(), a.index, a.variant, a.floor, b.Name(), b.index, b.variant, b.floor, shake->flips,
+             CoopMapShake::kWindow, places);
+}
+
 }  // namespace
 
 std::optional<Menu> MenuState() {
@@ -295,7 +338,8 @@ void SearchStatus(void* ctx, const HosCoopApi* api, const Menu& menu) {
         ForgetStatus();   // (another screen made at its address: its panes are not the ones found)
         LOG_INFO(Core, "coop: hud: the player status screen {:#x} has another layout now: forgotten", had);
     }
-    if (g_status_screen.load() != 0 || menu.hud_screen == 0 || menu.screen_count == 0) {
+    // (the HUD's layout is read only while the HUD runs: issue 340)
+    if (g_status_screen.load() != 0 || !menu.HudRuns() || menu.screen_count == 0) {
         return;
     }
     const std::uint64_t hud_layout = Read64(menu.hud_screen + kScreenLayout);
@@ -378,35 +422,281 @@ std::optional<double> GameHudBottom() {
     return hold.Update(now);
 }
 
+namespace {
+// fix-owner8-minimap-6, fix-minimap-save-0140: on co-op with "World never pauses", a Continue load never shows the
+// HUD minimap: N_InOut_00 stays at its own alpha 0 because the game never plays the minimap's MapIn (UIMapMenuScreen
+// +0x2b0). The game plays it only with main+0x33dea80 from main+0x3287c20 once main+0x328a760 has armed it (not done
+// on those loads) and while no event runs (coop_mapin_fallback.h; fix-minimap-dodongo-0140: that routine is not the
+// HUD's and is no longer called, see MapInFallback). Fallback: once per load, when N_InOut_00's own
+// alpha (+0x74) has stayed 0 for 3 s while the HUD runs with no menu, the minimap was found and no event runs, the
+// pane's own alpha is set to 1 and, a second later, the parent chain is logged. Only while "World never pauses" is in force (a session): solo, co-op
+// idle and the option off never come here. Once N_InOut_00 is above 0 in a load (the game played MapIn itself)
+// nothing is done until the next load.
+// The game's event session: an event runs while [[main + 0x4e94840] + 0x68] is set (coop_pause_tab_module.cpp
+// EventNow). main+0x3287c20 plays the armed MapIn only while it is null; so does the fallback.
+constexpr std::uint64_t kEventManagerPtr = 0x4e94840, kEventSessionOff = 0x68;
+constexpr std::uint64_t kPaneOwnAlpha = 0x74;       // a pane's own alpha (float; the minimap probe's "own")
+constexpr const char* kInOutPane = "N_InOut_00";
+struct MapInFallbackState {
+    CoopMapInFallback::Gate gate;   // this load: when the fallback's play is asked (once)
+    std::uint64_t check_at = 0;     // ms: the fallback's look a second later (0: none due)
+    std::uint64_t inout = 0, inout_from = 0;   // N_InOut_00 and the HUD screen it was found in
+    std::uint64_t stale_since = 0;  // fix-minimap-load-0141: ms N_InOut_00 own > 0 but drawn 0 (no event/menu)
+    bool repaired = false;          // the repair was asked this load (once)
+    bool page_said = false;         // the Map page's alphas were logged this load (once)
+};
+MapInFallbackState g_mapin;   // (Frame's thread only)
+// fix-minimap-load-0141 (NOT PROVEN 1 of the report, a log line): the HUD screen of the load before and whether the
+// title was up since the last play (a title Continue) or only a scene load (an in-game save load, a warp, a death).
+std::uint64_t g_mapin_prev_hud = 0;   // (Frame's thread only)
+bool g_mapin_title_seen = false, g_mapin_via_title = false;
+CoopMapInFallback::Handoff g_mapin_handoff;   // fix-crash-dodongo-0140: Frame asks, the HUD screen's update plays
+
+// fix-owner8-minimap-8 (0.14.1, read-only): an old save kept the minimap hidden with N_InOut_00 forced to 1 while a
+// new game showed it (owner 12-10), so another of N_MiniMap_00's parents holds it (fix-owner8-minimap-3: N_MiniMap_00 <
+// N_InChallenge_00 (InChallenge +0x330) < N_MenuIn_00 (MenuIn +0x2b8) < N_EventEndIn_00 (EventEndIn +0x348) <
+// N_InOut_00 (MapIn +0x2b0); FadeMiniMap +0x340). One line: each pane's own alpha, alpha with parents, hidden bit.
+constexpr std::uint64_t kChainAlphaWithParents = 0x78, kChainFlags = 0xa8;
+void LogMiniChain(void* ctx, const HosCoopApi* api, const Menu& menu) {
+    static constexpr const char* kChain[] = {"N_InOut_00", "N_EventEndIn_00", "N_MenuIn_00", "N_InChallenge_00",
+                                             "N_MiniMap_00"};
+    const std::uint64_t layout = menu.hud_screen != 0 ? Read64(menu.hud_screen + kScreenLayout) : 0;
+    if (layout == 0) return;
+    std::string line;
+    for (const char* name : kChain) {
+        const std::uint64_t p = FindPane(ctx, api, layout, name);
+        float own = -1.0f, with = -1.0f;
+        std::uint8_t flags = 0;
+        if (p != 0) {
+            CoopRuntime::Read(p + kPaneOwnAlpha, &own, sizeof own);
+            CoopRuntime::Read(p + kChainAlphaWithParents, &with, sizeof with);
+            CoopRuntime::Read(p + kChainFlags, &flags, sizeof flags);
+        }
+        line += fmt::format(" {} {:.2f}/{:.2f}{}", name, own, with, p == 0 ? " (not found)" : (flags & 1) ? "" : " h");
+    }
+    LOG_INFO(Core, "coop: map: minimap MapIn fallback: chain (own/with parents, h hidden):{}", line);
+}
+
+std::uint64_t EventSession() {
+    const std::uint64_t events = Read64(CoopRuntime::MainBase() + kEventManagerPtr);
+    return events != 0 ? Read64(events + kEventSessionOff) : 0;
+}
+
+// fix-minimap-load-0141 (NOT PROVEN 2 of the report, a log line): the black pause Map page. Its panes are in the HUD
+// screen's layout after N_InOut_00 (owner 0140-15 probe #2: N_InOut_00 own 1 drawn 0 after the raw write, and every
+// pane after it, P_MapBase_00 and N_LocalMapContents_00 too, own 1 drawn 0). When the Map page opens, once a load,
+// while in force: own/drawn alpha and the dirty word (pane+0, its bit 5 the alpha's) of those three.
+void LogMapPage(void* ctx, const HosCoopApi* api, const Menu& menu) {
+    auto& s = g_mapin;
+    if (s.page_said || !menu.map_page || !CoopPauseWorldMode::InForce() || menu.hud_screen == 0 || !menu.HudRuns() ||
+        Read64(menu.hud_screen) != CoopRuntime::MainBase() + kHudVtable) {
+        return;
+    }
+    s.page_said = true;
+    const std::uint64_t layout = Read64(menu.hud_screen + kScreenLayout);
+    if (layout == 0) return;
+    std::string line;
+    for (const char* name : {kInOutPane, "P_MapBase_00", "N_LocalMapContents_00"}) {
+        const std::uint64_t p = FindPane(ctx, api, layout, name);
+        float own = -1.0f, drawn = -1.0f;
+        std::uint32_t dirty = 0;
+        if (p != 0) {
+            CoopRuntime::Read(p + kPaneOwnAlpha, &own, sizeof own);
+            CoopRuntime::Read(p + kChainAlphaWithParents, &drawn, sizeof drawn);
+            CoopRuntime::Read(p, &dirty, sizeof dirty);
+        }
+        line += p == 0 ? fmt::format(" {} (not found)", name)
+                       : fmt::format(" {} {:.2f}/{:.2f} dirty {:#x}", name, own, drawn, dirty);
+    }
+    LOG_INFO(Core, "coop: map: the Map page opened (HUD screen {:#x}, fallback gate {} this load): own/drawn:{}",
+             menu.hud_screen, s.gate.Done() ? "looked" : "not yet", line);
+}
+
+void MapInFallback(void* ctx, const HosCoopApi* api, const Menu& menu, std::uint64_t now) {
+    auto& s = g_mapin;
+    if (s.check_at != 0 && now >= s.check_at) {   // (the look after the play; the same pane, same HUD screen)
+        s.check_at = 0;
+        float own = -1.0f, drawn = -1.0f;
+        std::uint32_t dirty[2] = {};
+        if (s.inout != 0 && s.inout_from == menu.hud_screen) {
+            CoopRuntime::Read(s.inout + kPaneOwnAlpha, &own, sizeof own);
+            CoopRuntime::Read(s.inout + kChainAlphaWithParents, &drawn, sizeof drawn);
+            CoopRuntime::Read(s.inout, dirty, sizeof dirty);
+        }
+        LOG_INFO(Core, "coop: map: minimap fallback: a second later N_InOut_00 own {:.2f} drawn {:.2f} (dirty word "
+                       "{:#x}, enable {:#x}; fix-minimap-load-0141)", own, drawn, dirty[0], dirty[1]);
+        LogMiniChain(ctx, api, menu);
+    }
+    // fix-minimap-load-0141: own above 0 but never drawn (+0x78 at 0) for 3 s with no event, menu or Map page: a raw
+    // write (an older dll swapped mid-session) left it so. Once a load: the game's setter 0 then 1 (the first marks it
+    // dirty) on the HUD's update. Only while in force, on the same HUD screen of the HUD's class. It never shows a
+    // minimap the game has not shown: own above 0 is the game's (or that old write's) own choice.
+    if (!s.repaired && CoopPauseWorldMode::InForce() && s.inout != 0 && s.inout_from == menu.hud_screen &&
+        !menu.menu_open && !menu.map_page && menu.HudRuns() &&
+        Read64(menu.hud_screen) == CoopRuntime::MainBase() + kHudVtable) {
+        float own = -1.0f, drawn = -1.0f;
+        const bool stale = CoopRuntime::Read(s.inout + kPaneOwnAlpha, &own, sizeof own) &&
+                           CoopRuntime::Read(s.inout + kChainAlphaWithParents, &drawn, sizeof drawn) &&
+                           std::isfinite(own) && std::isfinite(drawn) && own > 0.0f && drawn <= 0.0f &&
+                           EventSession() == 0;
+        if (!stale) {
+            s.stale_since = 0;
+        } else if (s.stale_since == 0) {
+            s.stale_since = now;
+        } else if (now - s.stale_since >= CoopMapInFallback::kWaitMs) {
+            s.repaired = true;
+            g_mapin_handoff.Ask(menu.hud_screen, now, s.inout);
+            LOG_INFO(Core, "coop: map: minimap fallback: N_InOut_00 {:#x} own {:.2f} but drawn 0 for {} ms: the game's "
+                           "setter main+0x2d8ac0 asked 0 then 1 on the HUD's update (fix-minimap-load-0141 repair)",
+                     s.inout, own, now - s.stale_since);
+        }
+    }
+    LogMapPage(ctx, api, menu);
+    if (s.gate.Done() || !CoopPauseWorldMode::InForce()) return;
+    CoopMapInFallback::Input in;
+    in.in_force = true;
+    in.now = now;
+    in.hud_up = !menu.menu_open && !menu.map_page && menu.HudRuns() && PaneNow(g_mini_root, menu) != 0;
+    // review CHANGE 1: the game runs main+0x33dea80 only on a UIMapMenuScreen (main+0x3287c20 casts first); patch 0018
+    // knows the HUD by its address alone, so another class made there (#340) is never looked in nor called.
+    in.hud_class = in.hud_up && Read64(menu.hud_screen) == CoopRuntime::MainBase() + kHudVtable;
+    if (in.hud_up && in.hud_class && s.inout_from != menu.hud_screen) {
+        const std::uint64_t layout = Read64(menu.hud_screen + kScreenLayout);
+        s.inout = layout != 0 ? FindPane(ctx, api, layout, kInOutPane) : 0;
+        s.inout_from = menu.hud_screen;
+        s.gate.Restart();
+    }
+    float own = -1.0f;
+    in.readable = in.hud_up && s.inout != 0 && CoopRuntime::Read(s.inout + kPaneOwnAlpha, &own, sizeof own) &&
+                  std::isfinite(own);
+    in.own = own;
+    const std::uint64_t session = in.readable && own <= 0.0f ? EventSession() : 0;
+    in.event_runs = session != 0;
+    const std::uint64_t zero_since = s.gate.ZeroSince();
+    if (s.gate.Step(in) != CoopMapInFallback::Act::play) return;
+    // fix-minimap-dodongo-0140: no game routine is called here any more. main+0x33dea80 is not the HUD's: its object
+    // keeps floats at +0x2e0/+0x2e4, while the HUD screen keeps an anim pointer at +0x2e0. Run on the HUD it wrote MapIn's
+    // frame count (6.0f, 0x40c00000) over that pointer's high half; the HUD's dungeon map set-up (mode 2: main+0x33e222c
+    // -> main+0xb28380 -> main+0xf70d60) then used it and both owner games crashed in Dodongo's Cavern (owner 0140-14,
+    // guest x0 0x40c000008cfd4630, x20 the HUD screen).
+    // fix-minimap-load-0141: nothing is forced any more. The fallback never showed the minimap (its raw +0x74 write was
+    // never drawn) and it swallowed the game's own later MapIn: after a Dodongo's Cavern reload, the game shows no
+    // minimap until its entrance cutscene (owner 12-10: "no minimap for the dodongo cavern save until you walk forward
+    // and get the cutscene"), the fallback wrote 1 before it, and the cutscene's MapIn then found "no change" and never
+    // marked the pane dirty (no minimap, black pause Map page). A load where the game has no minimap yet looks the same
+    // as one it never shows, so the game is left to show it: N_InOut_00 is not touched here, only logged.
+    s.check_at = now + CoopMapInFallback::kLookMs;
+    LOG_INFO(Core, "coop: map: minimap fallback: N_InOut_00 {:#x} at own alpha 0 for {} ms after the load (HUD screen "
+                   "{:#x}), no event running for 1 s: left as the game has it (no minimap before an entrance "
+                   "cutscene; nothing forced, fix-minimap-load-0141)",
+             s.inout, now - zero_since, menu.hud_screen);
+    // (NOT PROVEN 1: why the game played no MapIn: is the HUD screen made again on this load, and the load kind)
+    LOG_INFO(Core, "coop: map: minimap fallback: load kind {}, HUD screen {:#x}, the last load's {:#x}: made again {}",
+             g_mapin_via_title ? "title (Continue / file select)" : "in play (save load, warp, death, scene change)",
+             menu.hud_screen, g_mapin_prev_hud,
+             g_mapin_prev_hud == 0 ? "unknown (first load)" : g_mapin_prev_hud != menu.hud_screen ? "yes" : "no");
+}
+}  // namespace
+
+// fix-crash-dodongo-0140: every game screen's update, on that screen's own thread (patch 0030's screen hook).
+// fix-minimap-load-0141: the repair of a never-drawn N_InOut_00 runs here, in the HUD's update, through the game's own
+// setter main+0x2d8ac0 (coop_mapin_fallback.h kOwnAlphaSetter): it marks the pane dirty so the layout draws it. Never
+// main+0x33dea80 (fix-minimap-dodongo-0140: another class's routine, it broke the HUD's anim pointer).
+void HudUpdate(void* ctx, const HosCoopApi* api, std::uint64_t screen) {
+    if (!g_mapin_handoff.Pending()) return;
+    if (!g_mapin_handoff.Take(screen, NowMs())) return;
+    const std::uint64_t pane = g_mapin_handoff.Pane();
+    if (ctx == nullptr || !CanCall(api) || pane == 0 || Read64(screen) != CoopRuntime::MainBase() + kHudVtable) {
+        LOG_INFO(Core, "coop: map: minimap fallback: the ask of screen {:#x} dropped (not the HUD's class or no call)",
+                 screen);
+        return;
+    }
+    float own = -1.0f, drawn = -1.0f;
+    std::uint32_t before = 0, after = 0;
+    if (!CoopRuntime::Read(pane + kPaneOwnAlpha, &own, sizeof own) ||
+        !CoopRuntime::Read(pane + kChainAlphaWithParents, &drawn, sizeof drawn) ||
+        !CoopRuntime::Read(pane, &before, sizeof before)) {
+        return;
+    }
+    const auto plan = CoopMapInFallback::PlanFor(own, drawn);
+    for (int i = 0; i < plan.n; ++i) {
+        HosCoopCall k{};
+        k.function = CoopRuntime::MainBase() + CoopMapInFallback::kOwnAlphaSetter;
+        k.x[0] = pane;
+        k.s0 = plan.alpha[i];
+        std::uint64_t r = 0;
+        api->call(ctx, &k, &r);
+    }
+    CoopRuntime::Read(pane, &after, sizeof after);
+    LOG_INFO(Core, "coop: map: minimap fallback: repair on the HUD's update: N_InOut_00 {:#x} own {:.2f} drawn {:.2f}: "
+                   "{} setter call(s), dirty word {:#x} -> {:#x}", pane, own, drawn, plan.n, before, after);
+}
+
 void Frame(void* ctx, const HosCoopApi* api) {
     if (ctx == nullptr || !CanCall(api)) {
         return;
     }
+    // party-hud-crash-c126: while no play scene runs (CoopNativeUi::PlayUiDown: the game's Sequence_IsLoadingBanc, or
+    // the title's menu up, both set at the frame site before this) no FindPane into any screen (Search, SearchStatus,
+    // the anew walk), and every pane found before is forgotten, so nothing reads one; after it each screen is a new one
+    // (trackers reset). Nothing of the maps shows at the title or during a load.
+    // party-hud-crash-c126-6: the title reached from play (the pause menu's Title Screen) has no scene load, and patch
+    // 0018 keeps handing out the HUD and panel screens it last saw (forgotten only when their tracker slot is reused):
+    // freed there, their layout word changed, the anew walk took that for a new screen and SearchMinimap called the
+    // game's FindPane into a freed layout (both games crashed at the title). So the title counts too, and a screen is
+    // looked in only while it runs (patch 0018's running screens / HUD ran time): a freed screen never runs.
+    static bool load_said = false;   // (Frame's thread: said once per load or title)
+    if (CoopNativeUi::PlayUiDown()) {
+        for (Found* f : {&g_field, &g_dungeon, &g_mini_dungeon, &g_mini_field, &g_mini_window, &g_mini_field_window,
+                         &g_mini_root}) {
+            f->pane = 0, f->from = 0;
+        }
+        g_searched_hud = 0, g_searched_panel = 0;
+        g_hud_at = {}, g_panel_at = {};
+        ForgetStatus();
+        g_status_panes = CoopScreen::ScreenPanes{};
+        if (g_mapin.inout_from != 0) g_mapin_prev_hud = g_mapin.inout_from;   // fix-minimap-load-0141 (a log)
+        if (!CoopNativeUi::SceneLoading()) g_mapin_title_seen = true;
+        g_mapin = MapInFallbackState{};   // fix-owner8-minimap-6: looked at again after the load
+        g_mapin_handoff.Drop();           // fix-crash-dodongo-0140: an ask of the screen before the load is dropped
+        if (!load_said) {
+            LOG_INFO(Core, "coop: map: {}: the panes found are forgotten, looked for again after it",
+                     CoopNativeUi::SceneLoading() ? "a scene loads" : "the title is up");
+        }
+        load_said = true;
+        return;
+    }
+    if (load_said) g_mapin_via_title = g_mapin_title_seen, g_mapin_title_seen = false;   // fix-minimap-load-0141
+    load_said = false;
     const auto menu = MenuState();
     if (!menu) {
         return;
     }
     Probe(*menu);
+    Shake(*menu, NowMs());  // row 521 phase 1
     SearchStatus(ctx, api, *menu);  // (row 141: the game's own HUD, for the player list's top)
     if (g_refresh_pending && menu->hud_refreshes != g_refresh_asked_at) {  // rows 63/76: the asked refresh has run
         g_refresh_pending = false;
         LOG_INFO(Core, "coop: map refresh: run at the HUD screen's update; its copy now {}", HudCopy(menu->hud_screen));
     }
     const std::uint64_t now = NowMs();
-    const auto anew = [&](CoopScreen::ScreenInstance& at, std::uint64_t screen) {
-        return screen != 0 && at.Next(screen, Read64(screen + kScreenLayout), true, now);
-    };
-    if (anew(g_hud_at, menu->hud_screen)) {
+    // (only a screen that runs now and still is that class is called into: the HUD screen ran in the last 100 ms, the
+    // panel's is one of the running screens; a gap while it does not run makes its next run a new one, looked in again.
+    // GitHub #340: patch 0018 knows a screen by its address alone, so another screen made at a freed HUD's address ran
+    // as 'the HUD' and FindPane was handed what is not a map layout)
+    const std::uint64_t main = CoopRuntime::MainBase();
+    if (HudSearchDue(g_hud_at, *menu, main, now, Read64)) {
         const std::uint64_t old = g_searched_hud.exchange(menu->hud_screen);
         Forget(g_field, old), Forget(g_dungeon, old);
         for (Found* f : {&g_mini_dungeon, &g_mini_field, &g_mini_window, &g_mini_field_window, &g_mini_root}) Forget(*f, old);
         Search(ctx, api, menu->hud_screen, "HUD");
     }
-    if (anew(g_panel_at, menu->panel_screen)) {
+    if (PanelSearchDue(g_panel_at, *menu, main, now, Read64)) {
         const std::uint64_t old = g_searched_panel.exchange(menu->panel_screen);
         Forget(g_field, old), Forget(g_dungeon, old);
         Search(ctx, api, menu->panel_screen, "panel's");
     }
+    MapInFallback(ctx, api, *menu, now);   // fix-owner8-minimap-6
 }
 
 std::optional<Picture> Shown(bool dungeon) {
@@ -502,9 +792,72 @@ void Diagnose(const Menu& menu, bool dungeon, bool placed) {
     busy = false;
 }
 
+
+// Owner8 minimap probe (fix-owner8-minimap-2): the minimap stays "not placed" on v4 (its root's own alpha 1, its alpha
+// with its parents' 0 all session). Every pane of the root's layout as the game left it, named: own alpha (+0x74),
+// alpha with parents (+0x78), shown bit (+0xa8 bit 0) and translation (+0x4c/+0x50); the layout's panes and names as
+// Longshot v4.1.0's widescreen mod reads them (game/mods/widescreen/src/layout.rs: pane +0x18 its layout, layout +0x100
+// the panes (0xb0 each), +0x13c their count, +0xf8 the resource, resource +0x20 the names). Which pane holds alpha 0
+// (own 0: the one the game fades) or whether no pane has its alpha with parents' set (the layout not calculated) tells
+// the cause. Logged at the first "not placed" and once more 2000 calls later (does anything change); a read only.
+constexpr std::uint64_t kProbeLayoutOfPane = 0x18, kProbeLayoutPanes = 0x100, kProbeLayoutCount = 0x13c,
+                        kProbeLayoutRes = 0xf8, kProbeResNames = 0x20, kProbePaneSize = 0xb0, kProbeMapIsMini = 0x2350;
+// MapIconDeactivateByAreaActor (Longshot game-core layout/travel.rs MAP_ICON_DEACTIVATE): the live map-hiding Bool.
+constexpr std::uint32_t kProbeMapIconHidden = 0x9a4dd779;
+void ProbeTree(const Menu& menu, std::uint64_t root) {
+    static std::atomic<int> calls{0};
+    const int n = calls.fetch_add(1);
+    if (n != 0 && n != 2000) return;
+    const std::uint64_t layout = Read64(root + kProbeLayoutOfPane);
+    const std::uint64_t panes = layout != 0 ? Read64(layout + kProbeLayoutPanes) : 0;
+    std::uint32_t count = 0;
+    if (layout != 0) CoopRuntime::Read(layout + kProbeLayoutCount, &count, sizeof count);
+    count &= 0xffffu;
+    const std::uint64_t res = layout != 0 ? Read64(layout + kProbeLayoutRes) : 0;
+    const std::uint64_t names = res != 0 ? Read64(res + kProbeResNames) : 0;
+    std::uint8_t mini = 0xff;
+    if (menu.hud_screen != 0) CoopRuntime::Read(menu.hud_screen + kProbeMapIsMini, &mini, sizeof mini);
+    LOG_INFO(Core, "coop: map: minimap probe #{}: root {:#x} layout {:#x} panes {:#x} count {} names {:#x}, hud screen "
+                   "{:#x} +0x2350 (IsMiniMap) {}",
+             n == 0 ? 1 : 2, root, layout, panes, count, names, menu.hud_screen, mini);
+    {   // fix-owner8-minimap-3 (design-owner8-minimap plan step 1): the live map-hiding Bool and the holds held now
+        const auto holds = CoopPauseWorld::Take(
+            [](std::uint64_t a, void* out, std::size_t size) { return CoopRuntime::Read(a, out, size); },
+            CoopRuntime::MainBase());
+        std::string held;
+        for (const auto& h : holds.held) held += fmt::format(" {:#x}x{}", h.key, h.count);
+        LOG_INFO(Core, "coop: map: minimap probe #{}: MapIconDeactivateByAreaActor (live) {}, holds held:{}",
+                 n == 0 ? 1 : 2, CoopHookshot::GameBoolNow(kProbeMapIconHidden),
+                 !holds.ok ? " (not read: " + holds.why + ")" : held.empty() ? std::string(" none") : held);
+    }
+    if (panes == 0 || count == 0 || count > 2000) return;
+    std::string line;
+    int in_line = 0, lit = 0;
+    for (std::uint32_t i = 0; i < count; ++i) {
+        const std::uint64_t p = panes + kProbePaneSize * i;
+        float own = -1.0f, all = -1.0f, xy[2] = {};
+        std::uint32_t flags = 0;
+        CoopRuntime::Read(p + 0x74, &own, sizeof own);
+        CoopRuntime::Read(p + 0x78, &all, sizeof all);
+        CoopRuntime::Read(p + 0x4c, xy, sizeof xy);
+        CoopRuntime::Read(p + 0xa8, &flags, sizeof flags);
+        char name[33] = {};
+        const std::uint64_t s = names != 0 ? Read64(names + 8 * i) : 0;
+        if (s != 0) CoopRuntime::Read(s, name, 32);
+        lit += all > 0.0f ? 1 : 0;
+        line += fmt::format(" {}{}={:.2f}/{:.2f}{}@{:.0f},{:.0f}", p == root ? "*" : "", name[0] != 0 ? name : "?", own, all,
+                            (flags & 1u) != 0 ? "" : "h", xy[0], xy[1]);
+        if (++in_line == 16 || i + 1 == count) {
+            LOG_INFO(Core, "coop: map: minimap probe #{} panes{}", n == 0 ? 1 : 2, line);
+            line.clear(), in_line = 0;
+        }
+    }
+    LOG_INFO(Core, "coop: map: minimap probe #{}: {} of {} panes with alpha with parents above 0 (own/with parents, h hidden)",
+             n == 0 ? 1 : 2, lit, count);
+}
 }  // namespace
 
-std::optional<map::MinimapPanes> Minimap(bool dungeon) {
+std::optional<map::MinimapPanes> Minimap(bool dungeon, bool diagnose) {
     const auto menu = MenuState();
     if (!menu || menu->hud_screen == 0) {
         return std::nullopt;
@@ -520,8 +873,9 @@ std::optional<map::MinimapPanes> Minimap(bool dungeon) {
     }
     const bool placed = picture && window && map::pane_usable(*picture) && map::pane_usable(*window) && alpha > 0.0f &&
                         picture->alpha > 0.0f && window->alpha > 0.0f;  // (the frame alone over no picture: none)
-    Diagnose(*menu, dungeon, placed);
+    if (diagnose) Diagnose(*menu, dungeon, placed);
     if (!placed) {
+        if (diagnose && root != 0) ProbeTree(*menu, root);
         return std::nullopt;
     }
     map::MinimapPanes mm;

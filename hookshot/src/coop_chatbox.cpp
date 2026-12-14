@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "coop_chatbox.h"
 
+#include <algorithm>
+
 namespace CoopChatBox {
 namespace {
 
@@ -75,15 +77,34 @@ std::optional<std::uint32_t> ParseOpenKey(std::string_view text) {
 
 bool Box::Key(std::uint32_t vk, bool repeat) {
     if (!open_) {
-        if (open_key_ != 0 && vk == open_key_ && !repeat) {
+        if (open_key_ != 0 && vk == open_key_ && !repeat && !hidden_) {
             open_ = true;
             failed_ = false;
             skip_open_char_ = vk < 0x70;  // a letter or a digit types itself too; F keys type nothing
             wait_release_ = false;
             text_.clear();
+            peer_ = 0;     // (T opens on All, at the newest)
+            scroll_ = 0;
             return true;
         }
         return false;
+    }
+    if (channels_ && vk == kKeyTab) {
+        skip_open_char_ = false;
+        if (!repeat) {   // (the next player by number after the one now, else All: round)
+            std::uint8_t next = 0;
+            for (const std::uint8_t t : targets_) {
+                if (t > peer_ && (next == 0 || t < next)) next = t;
+            }
+            peer_ = next;
+            failed_ = false;
+        }
+        return true;
+    }
+    if (channels_ && (vk == kKeyUp || vk == kKeyDown)) {
+        skip_open_char_ = false;
+        scroll_ = vk == kKeyUp ? scroll_ + 1 : std::max(0, scroll_ - 1);   // (phase 4 holds it to the history's top)
+        return true;
     }
     skip_open_char_ = false;
     if (vk == kKeyEscape) {
@@ -137,9 +158,10 @@ std::optional<std::string> Box::TakeSend() {
 
 void Box::Sent(bool ok) {
     if (ok) {
+        scroll_ = 0;   // (a send jumps to the newest)
         Close();
     } else {
-        failed_ = true;  // not connected, or text the protocol refuses: stays open
+        failed_ = true;  // not connected, or text the protocol refuses: stays open (CoopHook::SendTypedChat says why)
     }
 }
 
@@ -151,6 +173,13 @@ bool Box::KeysTaken(bool return_or_escape_down) {
         wait_release_ = false;
     }
     return wait_release_;
+}
+
+bool Box::SetHidden(bool hidden) {
+    hidden_ = hidden;
+    if (!hidden || !open_) return false;
+    Close();
+    return true;
 }
 
 void Box::Close() {

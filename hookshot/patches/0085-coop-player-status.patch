@@ -1,0 +1,237 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: coop-fetch <coop-fetch@localhost>
+Date: Wed, 9 Dec 2026 20:00:00 +0000
+Subject: [PATCH] Co-op player status: another player's Player never writes our
+ PlayerStatus
+
+oot-remake-multiplayer's root fix for fix-owner6-nayru-4 (P1 kept a Nayru's
+Love crystal P2 had cast): GameData PlayerStatus (0x060890b0) has one copy
+per game, and every real Player (our Link, each native copy of another
+player, each local co-op seat's Link) runs the game's own Player code.
+After patches 0078/0080 these writes were still made for every Player:
+NayruTime (0xd59b0d24) in the Player update, Nayru start/stop and Player
+make; 0x56390f26 and 0xf1b4a5cc in the Player component's frame step;
+0xf1b4a5cc = 0 in Player make; the one-shot request 0x53ce72f8 read and
+cleared in the Player update; and 0x239a10a3 through the PlayerStatus
+handle kept at +0x3bc0 of a game-wide object (main+0x2e6f890).
+nx2/coop_player_status.py puts Lifter.unless (patch 0023) on the 11
+movk words that make those member hashes, right before each accessor
+call, in main e0f3ccfa: for a Player whose actor ([part+0x18]) patch 0078
+calls another player's, the hash register gets 0, which every accessor
+does nothing for (setters write nothing, getters give 0); else the movk
+runs as shipped. Words and build id checked, all or none.
+---
+ nx2/coop_hooks.py         |   2 +
+ nx2/coop_player_status.py | 187 ++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 189 insertions(+)
+ create mode 100644 nx2/coop_player_status.py
+
+diff --git a/nx2/coop_hooks.py b/nx2/coop_hooks.py
+index 503ef662..dc401164 100644
+--- a/nx2/coop_hooks.py
++++ b/nx2/coop_hooks.py
+@@ -95,6 +95,8 @@ def install(lifter, img, build_id):
+     coop_player_pos.install(lifter, img, build_id)
+     import coop_player_slot   # (patch 0080: only our Link writes PlayerStatus.CurrentDir and the saved place)
+     coop_player_slot.install(lifter, img, build_id)
++    import coop_player_status   # (patch 0085: another player's Player never writes our PlayerStatus)
++    coop_player_status.install(lifter, img, build_id)
+     import coop_gauge_lift   # (patch 0074: the heart gauge takes an enemy form's life in instead of Link's)
+     coop_gauge_lift.install(lifter, img, build_id)
+     return len(FRAME_SITES) + 1
+diff --git a/nx2/coop_player_status.py b/nx2/coop_player_status.py
+new file mode 100644
+index 00000000..05a604ef
+--- /dev/null
++++ b/nx2/coop_player_status.py
+@@ -0,0 +1,187 @@
++"""Co-op: another player's Player never writes (or takes) our PlayerStatus (oot-remake-multiplayer's patch 0085, the root
++of fix-owner6-nayru-4: P1 kept a Nayru's Love crystal that P2 had cast).
++
++GameData's PlayerStatus (struct key Murmur3 0x060890b0) has one copy per game. Every real Player in our game runs the
++game's own Player code: our Link, every native copy of another player (CoopNative_<Age>..., docs/native-player.md; its
++PvP and character twins, spares, look donors) and every local co-op seat's Link (Player_<Age>, listed by the module).
++Patches 0078 and 0080 kept CurrentPos, CurrentDir and the saved place to our Link. These Player functions write (or read
++and clear) more PlayerStatus members with no "is this the viewer's Link" test, so the last Player to run wins:
++
++  S1  main+0x2e767f8  the Player update main+0x2e73160 (x19 = the part)   set f32  NayruTime (0xd59b0d24), each frame
++                      while the part's timer runs: another player's spell lands on our Link
++  S2  main+0x2e78008  Nayru start main+0x2e77f90 (x19 = the part)         set f32  NayruTime = NayruLoveTime * 60
++  S3  main+0x2e780b8  Nayru stop main+0x2e78050 (x19 = the part)          set f32  NayruTime = 0
++  S4  main+0x2e72038  Player make main+0x2e70950 (vtable 0x4b4c278;       get f32  NayruTime into a made Player's timer
++                      x20 = the part)
++  S5  main+0x6083b0   the frame step main+0x6080c0 (x19 = the component)  set bool 0x56390f26, each frame
++  S6  main+0x60855c   the frame step                                      set f32  0xf1b4a5cc, decayed toward 0
++  S7  main+0x608754   the frame step (its water branch)                   set f32  0xf1b4a5cc, a depth ratio
++  S8  main+0x2e739e0  the Player update                                   get bool 0x53ce72f8, a one-shot request
++  S9  main+0x2e76a04  the Player update (S8's true path)                  set bool 0x53ce72f8 = 0, the request taken
++  S10 main+0x2e72298  Player make                                         set f32  0xf1b4a5cc = 0
++  S11 main+0x2e6fa40  a Player part step main+0x2e6f890 (reached through  set bool 0x239a10a3 (through the PlayerStatus
++                      its vtable; x19 = the part)                                  handle at +0x3bc0 of the object at
++                                                                                   [main+0x4c7e0d0], which main+0x13f914
++                                                                                   makes with the key 0x060890b0)
++
++Each site is the `movk` that makes the member hash's high half right before the accessor call; nothing between the movk
++and the bl writes the hash register (w2 or w3). The guard (a64_lift.py Lifter.unless, patch 0023): for a Player whose
++actor ([part + 0x18]) is another player's, the hash register gets 0; else it gets the movk's own value. Every accessor
++does nothing for member hash 0: the f32 setter main+0x44c5d0 (`cbz w2` main+0x44c5f0 -> the tail call main+0x374a750,
++whose `cbz w2` returns 0; the flag path's core main+0x374a9c0 the same), the bool setter main+0x608a10 (`cbz w3`
++main+0x608a30 -> main+0x3744f00, `cbz w3` returns 0; flag path main+0x3745190), the bool getter main+0x179f70 (`cbz w3`
++-> main+0x37438c0 returns 0; flag path main+0x3743b30) and the f32 getter main+0x607f70 (`cbz w3` -> main+0x37496e0
++returns 0; flag path main+0x37499b0). So a copy's tick writes no NayruTime, its start and stop set only its own part's
++timer, a made copy gets 0 (its out slot [x29-4] is set to 0 at main+0x2e71f90 on the way to S4: fmaxnm(0, 0)), it does
++not act on or clear our request (S8's out byte [sp+0x14] is set to 0 at main+0x2e739d8; w0 = 0 skips at main+0x2e739e8;
++S9 sits only on S8's true path, guarded too), and it writes neither 0x56390f26, 0xf1b4a5cc nor 0x239a10a3. The hash
++register is an argument register: the accessor is free to change it, so nothing after the bl reads it.
++
++The actor is read from the part register the function keeps the part in (x19 or x20: set once from x0 in the prologue
++and only restored in the epilogue), not from x21: in the Player update x21 is reloaded many times. Another player's:
++patch 0078's test: an actor named Coop... ([actor+0x260]), or whose component table ([actor+0x270]) the module lists (patch
++0053's hos_coop_native_copy, or a seat's Link, patch 0078's hos_coop_seat_link). Our Link, puppets and every other actor
++run as shipped; solo and co-op idle have one Player, which never matches. Without the module only the name test is made.
++
++The words and the build id are checked, all or none; a site another patch already guards is left out on its own.
++"""
++
++MAIN = 0x80020000
++BUILD_ID = "e0f3ccfaf50065ae4ea01eb5aeb13b1a45da3348"
++NULL_BELOW = 0x100000    # (as nx2/coop_null_guards.py: the guest's first MB is unmapped)
++
++# (name, the movk's main offset, the member hash, the hash register, the part register, the member's name in the log)
++SITES = (("S1", 0x2e767f8, 0xd59b0d24, 2, 19, "NayruTime(0xd59b0d24)"),
++         ("S2", 0x2e78008, 0xd59b0d24, 2, 19, "NayruTime(0xd59b0d24)"),
++         ("S3", 0x2e780b8, 0xd59b0d24, 2, 19, "NayruTime(0xd59b0d24)"),
++         ("S4", 0x2e72038, 0xd59b0d24, 3, 20, "NayruTime(0xd59b0d24)"),
++         ("S5", 0x6083b0, 0x56390f26, 3, 19, "0x56390f26"),
++         ("S6", 0x60855c, 0xf1b4a5cc, 2, 19, "0xf1b4a5cc"),
++         ("S7", 0x608754, 0xf1b4a5cc, 2, 19, "0xf1b4a5cc"),
++         ("S8", 0x2e739e0, 0x53ce72f8, 3, 19, "0x53ce72f8"),
++         ("S9", 0x2e76a04, 0x53ce72f8, 3, 19, "0x53ce72f8"),
++         ("S10", 0x2e72298, 0xf1b4a5cc, 2, 20, "0xf1b4a5cc"),
++         ("S11", 0x2e6fa40, 0x239a10a3, 3, 19, "0x239a10a3"))
++
++WORDS = ((0x2e73194, 0xaa0003f3),   # mov x19, x0: the Player update's part (S1, S8, S9)
++         (0x2e77fac, 0xaa0003f3),   # mov x19, x0: Nayru start's part (S2)
++         (0x2e78070, 0xaa0003f3),   # mov x19, x0: Nayru stop's part (S3)
++         (0x2e7098c, 0xaa0003f4),   # mov x20, x0: Player make's part (S4, S10)
++         (0x6080f0, 0xaa0003f3),    # mov x19, x0: the frame step's component (S5-S7)
++         (0x2e6f8b4, 0xaa0003f3),   # mov x19, x0: main+0x2e6f890's part (S11)
++         (0x2e767f4, 0x910063e1),   # add x1, sp, #0x18
++         (0x2e767f8, 0x72bab362),   # movk w2, #0xd59b, lsl #16: S1
++         (0x2e767fc, 0x97575775),   # bl main+0x44c5d0: the f32 setter
++         (0x2e78004, 0x1e270101),   # fmov s1, w8
++         (0x2e78008, 0x72bab362),   # movk w2, #0xd59b, lsl #16: S2
++         (0x2e78010, 0x97575170),   # bl main+0x44c5d0 (fmul between: no w2)
++         (0x2e780b4, 0xaa1403e0),   # mov x0, x20
++         (0x2e780b8, 0x72bab362),   # movk w2, #0xd59b, lsl #16: S3
++         (0x2e780bc, 0x97575145),   # bl main+0x44c5d0
++         (0x2e72034, 0x910103e2),   # add x2, sp, #0x40
++         (0x2e72038, 0x72bab363),   # movk w3, #0xd59b, lsl #16: S4
++         (0x2e7203c, 0x975e57cd),   # bl main+0x607f70: the f32 getter
++         (0x6083ac, 0xaa1403e0),    # mov x0, x20
++         (0x6083b0, 0x72aac723),    # movk w3, #0x5639, lsl #16: S5
++         (0x6083b4, 0x94000197),    # bl main+0x608a10: the bool setter
++         (0x608558, 0xaa1403e0),    # mov x0, x20
++         (0x60855c, 0x72be3682),    # movk w2, #0xf1b4, lsl #16: S6
++         (0x608560, 0x97f9101c),    # bl main+0x44c5d0
++         (0x608750, 0xaa1403e0),    # mov x0, x20
++         (0x608754, 0x72be3682),    # movk w2, #0xf1b4, lsl #16: S7
++         (0x60876c, 0x97f90f99),    # bl main+0x44c5d0 (fcmp/fcsel/fmul between: no w2)
++         (0x2e739dc, 0xaa1603e0),   # mov x0, x22
++         (0x2e739e0, 0x72aa79c3),   # movk w3, #0x53ce, lsl #16: S8
++         (0x2e739e4, 0x974c1963),   # bl main+0x179f70: the bool getter
++         (0x2e76a00, 0x2a1f03e1),   # mov w1, wzr
++         (0x2e76a04, 0x72aa79c3),   # movk w3, #0x53ce, lsl #16: S9
++         (0x2e76a08, 0x975e4802),   # bl main+0x608a10
++         (0x2e72294, 0x910103e1),   # add x1, sp, #0x40
++         (0x2e72298, 0x72be3682),   # movk w2, #0xf1b4, lsl #16: S10
++         (0x2e7229c, 0x975768cd),   # bl main+0x44c5d0
++         (0x2e6fa3c, 0xf940c108),   # ldr x8, [x8, #0x180]
++         (0x2e6fa40, 0x72a47343),   # movk w3, #0x239a, lsl #16: S11
++         (0x2e6fa50, 0x975e63f0),   # bl main+0x608a10 (ldr x0, mov w8, add x2 between: no w3)
++         (0x44c5f0, 0x34000942),    # cbz w2, main+0x44c718 (the f32 setter)
++         (0x44c72c, 0x14cbf809),    # b main+0x374a750: its tail call
++         (0x374a758, 0x2a1f03e8),   # mov w8, wzr
++         (0x374a75c, 0x34000422),   # cbz w2, main+0x374a7e0
++         (0x374a7e0, 0x2a0803e0),   # mov w0, w8
++         (0x374a7e4, 0xd65f03c0),   # ret: returns 0, nothing stored
++         (0x374a9c8, 0x2a1f03e8),   # mov w8, wzr (the flag path's core main+0x374a9c0)
++         (0x374a9cc, 0x34000422),   # cbz w2, main+0x374aa50
++         (0x374aa50, 0x2a0803e0),   # mov w0, w8 (then ret)
++         (0x608a30, 0x34000943),    # cbz w3, main+0x608b58 (the bool setter)
++         (0x608b70, 0x14c4f0e4),    # b main+0x3744f00: its tail call
++         (0x3744f08, 0x2a1f03e8),   # mov w8, wzr
++         (0x3744f0c, 0x340003e3),   # cbz w3, main+0x3744f88
++         (0x3744f88, 0x2a0803e0),   # mov w0, w8 (then ret)
++         (0x3745198, 0x2a1f03e8),   # mov w8, wzr (the flag path's core main+0x3745190)
++         (0x374519c, 0x340003e3),   # cbz w3, main+0x3745218
++         (0x3745218, 0x2a0803e0),   # mov w0, w8 (then ret)
++         (0x179f90, 0x340006e3),    # cbz w3, main+0x17a06c (the bool getter)
++         (0x17a080, 0x14d72610),    # b main+0x37438c0: its tail call
++         (0x37438c8, 0x2a1f03e8),   # mov w8, wzr
++         (0x37438cc, 0x340003a3),   # cbz w3, main+0x3743940
++         (0x3743940, 0x2a0803e0),   # mov w0, w8 (then ret)
++         (0x3743b38, 0x2a1f03e8),   # mov w8, wzr (the flag path's core main+0x3743b30)
++         (0x3743b3c, 0x340003a3),   # cbz w3, main+0x3743bb0
++         (0x3743bb0, 0x2a0803e0),   # mov w0, w8 (then ret)
++         (0x607f90, 0x340007c3),    # cbz w3, main+0x608088 (the f32 getter)
++         (0x60809c, 0x14c50591),    # b main+0x37496e0: its tail call
++         (0x37496e8, 0x2a1f03e8),   # mov w8, wzr
++         (0x37496ec, 0x340003a3),   # cbz w3, main+0x3749760
++         (0x3749760, 0x2a0803e0),   # mov w0, w8 (then ret)
++         (0x37499b8, 0x2a1f03e8),   # mov w8, wzr (the flag path's core main+0x37499b0)
++         (0x37499bc, 0x340003a3),   # cbz w3, main+0x3749a30
++         (0x3749a30, 0x2a0803e0),   # mov w0, w8 (then ret)
++         (0x2e71f90, 0xb81fc3bf),   # stur wzr, [x29, #-4]: S4's out slot is 0 before the call
++         (0x2e739d8, 0x390053ff),   # strb wzr, [sp, #0x14]: S8's out byte is 0 before the call
++         (0x2e739e8, 0x36000060))   # tbz w0, #0, main+0x2e739f4: w0 = 0 skips the request
++
++
++def text(hash_, h, p, member):
++    """(condition, C instead) for Lifter.unless at one site: w<h> = 0 for another player's Player (its actor is
++    [x<p> + 0x18]), else the movk as shipped"""
++    return ("c->x[%d] >= 0x%xULL" % (p, NULL_BELOW),
++            "{ extern int hos_coop_native_copy(uint64_t table); extern int hos_coop_seat_link(uint64_t table); "
++            "const uint64_t coop_a = *(uint64_t *)A64_PTR(c->x[%d] + 0x18); "
++            "const uint64_t coop_n = coop_a >= 0x%xULL ? *(uint64_t *)A64_PTR(coop_a + 0x260) : 0; "
++            "const unsigned char *coop_s = coop_n >= 0x%xULL ? (const unsigned char *)A64_PTR(coop_n) : 0; "
++            "const uint64_t coop_t = coop_a >= 0x%xULL ? *(uint64_t *)A64_PTR(coop_a + 0x270) : 0; "
++            "const int coop_named = coop_s && coop_s[0] == 'C' && coop_s[1] == 'o' && coop_s[2] == 'o' && "
++            "coop_s[3] == 'p'; "
++            "if (coop_named || (coop_t >= 0x%xULL && (hos_coop_native_copy(coop_t) || hos_coop_seat_link(coop_t)))) { "
++            "extern void hos_log(const char *fmt, ...); static volatile long said; "
++            "if (said++ < 4) hos_log(\"coop: player status: actor %%#llx (%%s) is another player's: PlayerStatus.%s \"\n"
++            "\"stays our Link's (nx2/coop_player_status.py)\", (unsigned long long)coop_a, "
++            "coop_named ? \"ours by name\" : \"listed\"); "
++            "c->x[%d] = 0; } "
++            "else c->x[%d] = (uint64_t)(((uint32_t)c->x[%d] & 0xffffu) | 0x%08xu); }"
++            % (p, NULL_BELOW, NULL_BELOW, NULL_BELOW, NULL_BELOW, member, h, h, h, hash_ & 0xffff0000))
++
++
++def install(lifter, img, build_id):
++    """The guards into lifter.unless; none when the build or a word differs; a site already guarded is left out alone.
++    Returns how many went in."""
++    if build_id != BUILD_ID:
++        print("co-op player status: build %s is not %s: left out" % (build_id or "?", BUILD_ID))
++        return 0
++    for off, want in WORDS:
++        try:
++            have = img.word(MAIN + off)
++        except Exception:
++            have = None
++        if have != want:
++            print("co-op player status: main+%#x is not the code it was made for: left out" % off)
++            return 0
++    n = 0
++    for name, site, hash_, h, p, member in SITES:
++        if MAIN + site in lifter.unless:
++            print("co-op player status: %s main+%#x has a guard already: left out" % (name, site))
++            continue
++        lifter.unless[MAIN + site] = text(hash_, h, p, member)
++        n += 1
++    print("co-op player status: %d sites: only our Link writes PlayerStatus NayruTime, 0x56390f26, 0xf1b4a5cc, "
++          "0x53ce72f8 and 0x239a10a3" % n)
++    return n
+-- 
+2.56.0.windows.4
+

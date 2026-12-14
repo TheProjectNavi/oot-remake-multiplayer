@@ -178,6 +178,28 @@ class StoryRequestsTest(unittest.TestCase):
         s = sr.Setting("Dm_ForestTemple_0005", "", "StarterPos", "TwistCorridorEvent")
         self.assertEqual(sr.classify("Dm_ForestTemple_0005_X", s, set(), [turn])[0], "room")
 
+    def test_scene_story_names(self):
+        # U11 (reports 531/532): the escape's cutscenes are each game's own: one placed in the scene (the rubble's
+        # Dm_InsideGanonCastle_0190), one a placed setting goes on to (EscapeComplete -&gt; 0170); not one elsewhere.
+        settings = sr.event_settings([
+            setting("Dm_InsideGanonCastle_0190", "Dm_InsideGanonCastle_0190"),
+            setting("Dm_InsideGanonCastle_0170", "Dm_InsideGanonCastle_0170"),
+            setting("Dm_InsideGanonCastle_0040", "Dm_InsideGanonCastle_0040"),
+            setting("EscapeFromCrumblingGanonCastle_EscapeComplete", "EscapeFromCrumblingGanonCastle", "Complete")])
+        story = {"Dm_InsideGanonCastle_0190", "Dm_InsideGanonCastle_0170", "Dm_InsideGanonCastle_0040"}
+        runs = {"EscapeFromCrumblingGanonCastle": [
+            ("EventSystemActor", "EventTransition", {"EventName": "Dm_InsideGanonCastle_0170"})]}
+        placed = {"CrumblingGanonCastle": {"Dm_InsideGanonCastle_0190", "EscapeFromCrumblingGanonCastle_EscapeComplete",
+                                           "CrumblingGanonCastle_StartPos"}}
+        got = sr.scene_story(story, settings, lambda flow, entry: runs.get(flow, []), placed)
+        self.assertEqual([n for n, _ in got], ["Dm_InsideGanonCastle_0170", "Dm_InsideGanonCastle_0190"])
+        self.assertIn("CrumblingGanonCastle", got[0][1])
+        # A setting of such a flow under another name is "own" in the table too.
+        settings["Dm_InsideGanonCastle_0190_X"] = sr.Setting("Dm_InsideGanonCastle_0190", "", "StarterPos", "X")
+        rows = sr.table(settings, story, set(), scene_own=dict(got))
+        self.assertEqual([(r[0], r[2]) for r in rows], [("Dm_InsideGanonCastle_0190_X", "own")])
+        self.assertEqual(sorted(sr.strings_of({"a": ["b", {"c": 1}], "d": "e"})), ["a", "b", "c", "d", "e"])
+
     def test_gimmick_names_from_the_hook(self):
         dungeon = '{0xfd1a276a, false, "HavePlayedEvent.StoneOfWater_ElevatedFloor"}, {1, true, "Other.Flag"},'
         places = '{"Dm_FireTemple_0029", "FireTemple", -46.9f, 186.5f, -22.4f},'

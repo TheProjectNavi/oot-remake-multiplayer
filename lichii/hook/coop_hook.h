@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 
+#include "coop_chat.h"
 #include "coop_settings.h"
 
 namespace Core {
@@ -30,6 +31,10 @@ void OnFrame(Core::System& system);
 // the program closes (after emulation has stopped).
 void Shutdown();
 
+// This game's co-op release, as its HELLO names it (coop_release of its build id: "v0.12.0"); "" when it names none.
+// Seed gate (docs/seed-gate.md): compared with the host's in a refusal's words.
+std::string OwnRelease();
+
 // Hookshot's menu (hookshot/src/coop_host_menu.h): starts co-op with these
 // settings, not coop.ini's. False when co-op runs already, after Shutdown,
 // for a code mod, or when the client could not start. Start() before it
@@ -51,6 +56,22 @@ void SetColor(std::optional<std::uint32_t> color);
 // the new one when it reconnects to its server. Any thread; nothing with co-op
 // off.
 void SetJoinPassword(const std::string& password);
+
+// The player saved a new nickname: the running client tells the session (PLAYER_NAME) and joins with it from now
+// on, however co-op was started. Any thread; nothing with co-op off (the next start reads coop.ini).
+void SetName(const std::string& name);
+
+// The game is held now (the play-test bridge's hold, hookshot/src/coop_playtest.h): no frame runs, so the network
+// thread sends our last sample again each keep-alive time (coop::host::Session::set_held), and the others keep a
+// still puppet of us instead of fading us out. Any thread, lock-free; nothing with co-op off.
+void SetHeld(bool held);
+
+// Row 341: our chat box is open with text in it (coop::protocol::status::typing): the others show a typing mark over
+// us. Any thread, lock-free; nothing with co-op off.
+void SetTyping(bool typing);
+// design-form-buttons-0143 R6: SetTyping's last value (the box open WITH text; an open empty box is not typing): the
+// forms button is not armed meanwhile. Any thread, lock-free.
+bool Typing();
 
 // What the co-op window shows: one line of text each. Empty when co-op is
 // off. Any thread.
@@ -81,6 +102,20 @@ struct Markers {
 // The markers for the last frame, or nothing when the game's camera is not
 // known (the panel is then all there is). Any thread.
 std::optional<Markers> CurrentMarkers();
+// tags-jitter-0121: CurrentMarkers placed again now, on the caller's thread, by the camera of the frame the game is
+// building (CoopCamera::Now: the renderer's last finished frame moved onto the game's own view of this frame), for
+// what is drawn into that frame (the name tags on the game's balloons, the overlay's tags and edge arrows). The last
+// frame's markers as they are when the game gave no view. Any thread.
+std::optional<Markers> MarkersNow();
+// (mod API v5: the mods' labels, hookshot coop_mod_labels.h) World points placed now by the camera of the frame the
+// game builds (CoopCamera::Now), with MarkersNow's math (coop::overlay::place): each {x, y, depth} in the pixels of
+// width x height (y down), or nothing when behind the camera or not finite. Nothing at all when there is no fresh
+// camera (CoopCamera::Fresh with its own reader: a menu, a load). Needs no session. The game's calc thread.
+struct PlacedPoints {
+    float width = 0.0f, height = 0.0f;
+    std::vector<std::optional<std::array<float, 3>>> points;
+};
+std::optional<PlacedPoints> PlaceNow(const std::vector<std::array<float, 3>>& points);
 
 // The players on the game's maps (coop/overlay/map_icons.hpp, docs/overlay.md
 // "Players on the map"): our Link and the others as the last frame had them.
@@ -111,14 +146,37 @@ bool CurrentMapView(MapView& out);
 // is refused (empty, too long, control characters); then nothing is added.
 // The server does not echo chat, so a sent line is added here as "you: ...".
 bool SendChat(const std::string& text);
+// A line the player typed (the chat box, the co-op window): SendChat, and when it is not sent a notice in the chat
+// says why (CoopChat::NotSentLine: not connected, still joining, reconnecting, co-op off, the line refused) and the
+// log names it. With no session the notice still shows (ChatLines). False when not sent.
+bool SendTypedChat(const std::string& text);
+// A notice line in this game's chat only (nothing sent): the session's chat, or with no session the solo lines the chat
+// box shows (as SendTypedChat's "not sent" notice). Any thread.
+void LocalNotice(std::string line);
+// A private line (WHISPER, protocol 26) to player `number`, typed by the player: shown here as "you -> Saria: ..."
+// (CoopChat::Channel::whisper), and in that player's game only. Not sent: a notice says why, as SendTypedChat's
+// (not connected, the rate, nobody with that number, ourselves or a seat of our own game). The chat line "/w <player>
+// <text>" and "/r <text>" (reply to the last who wrote to us) come here through SendChat. False when not sent.
+bool SendWhisper(std::uint8_t number, const std::string& text);
+// Who may get a private line now, by number: every other player of the room but this game's seats. Any thread.
+std::vector<std::uint8_t> WhisperTargets();
+// The last player whose private line reached us (/r), 0 when none this session.
+std::uint8_t LastWhisperer();
 // The last chat lines and room notices (coop_chat.h), oldest first; text and
 // when it came.
 struct ChatLine {
     std::string text;
     bool notice = false;  // "Saria joined", "connection lost", not chat
     std::uint64_t age_ms = 0;
+    CoopChat::Channel channel = CoopChat::Channel::all;  // everyone, or a private line
+    std::uint8_t sender = 0;  // who wrote it (colour by this number, not by the text); 0 for a notice
+    std::uint8_t peer = 0;    // a private line: whom it is for (our number, a seat of ours, or whom we wrote to)
 };
 std::vector<ChatLine> ChatLines();
+// The session's chat and notices so far (at most CoopChat::kHistory, oldest
+// first; none when no session: a new session starts with none). Row 282: the
+// - menu's Players view lists them.
+std::vector<ChatLine> ChatHistory();
 // Everyone in the room, this player first, then by number.
 struct PlayerRow {
     std::uint8_t number = 0;
@@ -127,6 +185,7 @@ struct PlayerRow {
     std::string state;                  // connected, reconnecting, quiet, ...
     std::optional<std::uint32_t> ms;    // self: round trip; others: sample delay
     std::optional<std::string> scene;
+    std::optional<std::uint8_t> status;  // others: PLAYER_STATUS bits as last received (protocol::status)
 };
 std::vector<PlayerRow> PlayerList();
 

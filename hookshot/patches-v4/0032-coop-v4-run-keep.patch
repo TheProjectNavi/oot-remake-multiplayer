@@ -1,0 +1,706 @@
+coop: v4 run settings kept over Longshot's own restart (LONGSHOT_KEEP + LONGSHOT_KEEP_BASE) and the window's place (HOS_COOP_WINDOW_RECT)
+
+Base: Longshot v4.1.0 (73526462e) + patches-v4 0001-0031. Apply with: git apply hookshot/patches-v4/0032-coop-v4-run-keep.patch
+
+fix-v4-restart-runset (design-local-display-361 r2 row R1, issue #361 + owner item 4). Longshot's builder starts the game
+again by itself ("Restart now" after an Output resolution change) without LONGSHOT_SET (build-driver play.rs ONE_OFF_VARS),
+so a local co-op game came back without the launcher's run values (output_res of its part of the screen, windowed, frame
+cap, Field of view, Skip title off) and in no particular place. Now:
+- run_set.rs env(): LONGSHOT_KEEP, LONGSHOT_SET's form, an environment switch the builder keeps. Each entry holds while the
+  options file's saved value of its setting is LONGSHOT_KEEP_BASE's (the launcher's copy of the file's value at its start,
+  TOML as the file writes it, compared by the setting's declaration through settings_file::decode; empty = no line), so a
+  change the player made in the game is theirs after the restart (said in the log). One map, read once: settings_now's
+  overrides and run_set::get (runtime.rs arm_title_skip, the services' setting_switch) both read it.
+- settings_now.rs / api OptionsFile::locked_by_run: a row LONGSHOT_KEEP alone sets (or LONGSHOT_SET at a held kept entry's
+  own value) is open in the menu, so the player can change it; still the run's value, never written, set_by_run for the
+  host's C (hos_mem.c, nn_applet.c) as before.
+- host/display.c + hos_coop_rect.h: HOS_COOP_WINDOW_RECT=x,y,w,h, the window's outer rect in physical pixels: made at
+  that place (its monitor's DPI step), then set to the rect after the DPI step, over HOS_WINDOW_SIZE.
+- settings_file.rs: a device with no line of its own (fullscreen_monitor, output_device; Schema::device) takes its run
+  entry as its id and name lines (0 = Auto: empty), where it set nothing before; run_set::kept holds it by its id line
+  (no line and an empty one both Auto), which the launcher's base copies.
+- switches.def rows; longshot-builder framegen_set_for_run counts LONGSHOT_KEEP as LONGSHOT_SET. Rebuilds the game.
+
+diff --git a/builder/crates/longshot-builder/src/play.rs b/builder/crates/longshot-builder/src/play.rs
+index 6d3388e55..2795df76b 100644
+--- a/builder/crates/longshot-builder/src/play.rs
++++ b/builder/crates/longshot-builder/src/play.rs
+@@ -753,8 +753,8 @@ pub fn confirm(c: &modhook::Confirmation) -> bool {
+ }
+ 
+ /// Whether the game `cmd` starts has frame generation set for this run alone, so that the settings file's rows are not
+-/// what it ran with: `RX_VK_FRAMEGEN=0` or `LONGSHOT_SET` in its environment, `--set` or a `--settings` file among its
+-/// arguments. Known from what the builder starts, whenever the game then stops.
++/// what it ran with: `RX_VK_FRAMEGEN=0`, `LONGSHOT_SET` or `LONGSHOT_KEEP` (co-op, patch-v4 0032) in its
++/// environment, `--set` or a `--settings` file among its arguments. Known from what the builder starts, whenever the game then stops.
+ fn framegen_set_for_run(cmd: &std::process::Command) -> bool {
+     // (the entries read as the game reads them)
+     let sets = |v: &str| {
+@@ -765,6 +765,7 @@ fn framegen_set_for_run(cmd: &std::process::Command) -> bool {
+     let env = build_core::game_env::effective(cmd).into_iter().any(|(name, value)| {
+         (build_core::game_env::same_name(&name, "RX_VK_FRAMEGEN") && value.trim() == "0")
+             || (build_core::game_env::same_name(&name, "LONGSHOT_SET") && sets(&value))
++            || (build_core::game_env::same_name(&name, "LONGSHOT_KEEP") && sets(&value))
+     });
+     if env {
+         return true;
+diff --git a/game/crates/api/src/settings/options.rs b/game/crates/api/src/settings/options.rs
+index b5bf1b08b..fe1cac769 100644
+--- a/game/crates/api/src/settings/options.rs
++++ b/game/crates/api/src/settings/options.rs
+@@ -29,6 +29,11 @@ pub trait OptionsFile: Send + Sync {
+     fn set_by_run(&self, _key: &str) -> bool {
+         false
+     }
++    /// Whether `key`'s row is locked for the run ([`SET_BY_RUN`]): one the run sets, but not one a launcher's
++    /// `LONGSHOT_KEEP` alone sets (co-op, patch-v4 0032: the player may change it, and their change is kept).
++    fn locked_by_run(&self, key: &str) -> bool {
++        self.set_by_run(key)
++    }
+ }
+ 
+ /// Why a row the run sets is locked.
+diff --git a/game/crates/api/src/settings/service.rs b/game/crates/api/src/settings/service.rs
+index 45967d283..2ad608547 100644
+--- a/game/crates/api/src/settings/service.rs
++++ b/game/crates/api/src/settings/service.rs
+@@ -844,7 +844,7 @@ impl Settings {
+         // (a setting the run sets over the file: shown locked, the player's value kept for the next start)
+         for d in decls {
+             let line = d.native.codec.binding_line(&d.key).unwrap_or_else(|| d.key.to_string());
+-            if d.store == Store::Options && self.options.set_by_run(&line) {
++            if d.store == Store::Options && self.options.locked_by_run(&line) {
+                 let _ = self.set_locked(id, &d.key, Some(super::options::SET_BY_RUN));
+             }
+         }
+diff --git a/game/crates/longshot-game/src/run_set.rs b/game/crates/longshot-game/src/run_set.rs
+index 4db7b0008..c697bdc63 100644
+--- a/game/crates/longshot-game/src/run_set.rs
++++ b/game/crates/longshot-game/src/run_set.rs
+@@ -6,29 +6,145 @@
+ //! (`api::settings::Settings`'s run value). One the setting does not take is said in the log and the player's value used;
+ //! a malformed entry is said once and left out. Replaces the switches that each set one setting
+ //! (`HOS_GAME_CHEATS`, `HOS_GAME_PROTECT_HEARTS`, `HOS_SKIP_OPENING`, `HOS_DISCORD_APP_ID`).
++//!
++//! (co-op, patch-v4 0032) `LONGSHOT_KEEP`: entries in the same form that outlive Longshot's own restart (the builder
++//! starts the game again without `LONGSHOT_SET` and `LONGSHOT_SAFE_START` alone, build-driver play.rs `ONE_OFF_VARS`).
++//! Each holds while the options file's saved value of its setting is the one `LONGSHOT_KEEP_BASE` names for it
++//! (the value the launcher copied from the file when it started the game, as the file writes it: `"1920x1080"`, `true`,
++//! a choice's `"name"`; an entry `<mod id>:<key>=` with no value for
++//! a setting the file had no line of), compared by the setting's declaration: a player who changed the setting in the
++//! game (saved to the file) gets their own value after "Restart now", and the entry is said and left out. An entry without a
++//! base entry holds as `LONGSHOT_SET`'s. The rows a kept entry alone sets are not locked in the menu
++//! (`crate::settings_now`), so that change can be made; never written either. A `LONGSHOT_SET` entry at a held kept
++//! entry's own value is the kept one's (its row open too): a launcher gives both, so a game without this patch still
++//! has its run values for the first start.
+ 
+ use std::collections::BTreeMap;
+ use std::sync::OnceLock;
+ 
+ /// The switch's name.
+ pub const SWITCH: &str = "LONGSHOT_SET";
++/// The switch of the run settings that outlive Longshot's own restart (co-op, patch-v4 0032).
++pub const KEEP: &str = "LONGSHOT_KEEP";
++/// The values of `LONGSHOT_KEEP`'s settings in the options file when the launcher started the game.
++pub const KEEP_BASE: &str = "LONGSHOT_KEEP_BASE";
+ 
+ /// The entries of a `LONGSHOT_SET` value ([`api::settings::run_entries`]: the builder reads them by the same rule).
+ pub use api::settings::run_entries::parse;
+ 
+-/// The run's settings from the environment, read once (each said in the log): `LONGSHOT_SET`'s entries over the
+-/// switches' ([`switches`]).
++/// Run entries by (mod id, key).
++type Entries = BTreeMap<(String, String), String>;
++
++/// The environment's three layers, read once (each entry said in the log): the switches', `LONGSHOT_KEEP`'s that hold
++/// ([`kept`]), `LONGSHOT_SET`'s.
++fn layers() -> &'static (Entries, Entries, Entries) {
++    static LAYERS: OnceLock<(Entries, Entries, Entries)> = OnceLock::new();
++    LAYERS.get_or_init(|| {
++        let switched = switches(host_sys::paths::switch);
++        let keep = host_sys::paths::switch(KEEP).map(|text| {
++            let base = host_sys::paths::switch(KEEP_BASE).unwrap_or_default();
++            let saved = saved_lines();
++            let schema = crate::settings_file::Schema::native();
++            let (held, left) = kept(&said(KEEP, parse(&text)), &parse(&base).0, &schema, |l| saved.get(l).cloned());
++            for why in left {
++                host_sys::log::info(&format!("{KEEP}: {why}"));
++            }
++            held
++        });
++        let set = host_sys::paths::switch(SWITCH).map(|text| said(SWITCH, parse(&text)));
++        (switched, keep.unwrap_or_default(), set.unwrap_or_default())
++    })
++}
++
++/// The run's settings from the environment, read once (each said in the log): `LONGSHOT_SET`'s entries over
++/// `LONGSHOT_KEEP`'s that hold ([`kept`]), over the switches' ([`switches`]).
+ #[must_use]
+ pub fn env() -> BTreeMap<(String, String), String> {
+-    static SET: OnceLock<BTreeMap<(String, String), String>> = OnceLock::new();
+-    SET.get_or_init(|| {
+-        let mut all = switches(host_sys::paths::switch);
+-        if let Some(text) = host_sys::paths::switch(SWITCH) {
+-            all.extend(said(SWITCH, parse(&text)));
++    let (switched, keep, set) = layers();
++    let mut all = switched.clone();
++    all.extend(keep.clone());
++    all.extend(set.clone());
++    all
++}
++
++/// [`env`] without `LONGSHOT_KEEP`'s entries, and without a `LONGSHOT_SET` entry at a held kept entry's own value
++/// (the kept one's): what locks a row in the menu (`crate::settings_now`).
++#[must_use]
++pub fn env_without_keep() -> BTreeMap<(String, String), String> {
++    let (switched, keep, set) = layers();
++    without_keep(switched, keep, set)
++}
++
++fn without_keep(switched: &Entries, keep: &Entries, set: &Entries) -> Entries {
++    let mut all = switched.clone();
++    all.extend(set.iter().filter(|(k, v)| keep.get(*k) != Some(*v)).map(|(k, v)| (k.clone(), v.clone())));
++    all
++}
++
++/// The options file's lines as the previous run saved them (`settings.toml`, read as the game reads it; a line a
++/// Quality preset fills in is none of the file's), before this run writes anything: empty when there is none.
++fn saved_lines() -> BTreeMap<String, String> {
++    let Some(text) = host_sys::paths::options_file().and_then(|p| std::fs::read_to_string(p).ok()) else {
++        return BTreeMap::new();
++    };
++    let Ok(read) = crate::settings_file::read(&text, &crate::settings_file::Schema::native()) else {
++        return BTreeMap::new();
++    };
++    read.doc
++        .keys()
++        .into_iter()
++        .filter(|k| !read.from_preset.iter().any(|p| p == k))
++        .filter_map(|k| Some((k.to_owned(), read.doc.value_text(k)?.to_owned())))
++        .collect()
++}
++
++/// `LONGSHOT_KEEP`'s entries (`keep`) that hold, and why each other one is left out: an entry holds while the file's
++/// saved line of its setting (`saved`: the line's text, `None` for no line) is the one `base` names (its value as
++/// the file holds it, TOML, read as the file's are and compared by the setting's declaration: the file's `true` is
++/// the line's `1`, a choice's name its number; an empty value: no line). An entry with no base entry, or for a setting the file does not keep (a
++/// script mod's), holds; so does one whose base is no value of its setting (said: the launcher's mistake, not the
++/// player's change).
++#[must_use]
++pub fn kept(
++    keep: &Entries,
++    base: &Entries,
++    schema: &crate::settings_file::Schema,
++    saved: impl Fn(&str) -> Option<String>,
++) -> (Entries, Vec<String>) {
++    let mut held = BTreeMap::new();
++    let mut left = Vec::new();
++    for ((id, key), value) in keep {
++        // (a device with no line of its own, fullscreen_monitor: by its id line, no line and an empty one both Auto)
++        let device = schema.device(id, key).is_some();
++        let holds = match (base.get(&(id.clone(), key.clone())), schema.value_line(id, key)) {
++            (Some(was), Some(line)) => {
++                let now = saved(line).filter(|n| !(device && n.trim().is_empty()));
++                let mut bad = Vec::new();
++                let base_line = if was.trim().is_empty() {
++                    Some(None)
++                } else {
++                    crate::settings_file::file_value_line(schema, id, key, was, &mut bad)
++                        .map(|w| Some(w).filter(|w| !(device && w.trim().is_empty())))
++                };
++                match base_line {
++                    Some(None) => now.is_none(),
++                    Some(Some(w)) => now.is_some_and(|n| crate::settings_now::same_text(line, &w, &n)),
++                    None => {
++                        let why = bad.join("; ");
++                        left.push(format!("{id}'s {key}: its base \"{was}\" is no value of it ({why}): kept"));
++                        true
++                    }
++                }
++            }
++            _ => true,
++        };
++        if holds {
++            held.insert((id.clone(), key.clone()), value.clone());
++        } else {
++            left.push(format!("{id}'s {key}={value} left out: the player changed it in the game (theirs now)"));
+         }
+-        all
+-    })
+-    .clone()
++    }
++    (held, left)
+ }
+ 
+ /// The settings the environment's switches set (a system mod's setting's `"switch"`, `gpu/vk/switches.def`'s
+@@ -173,6 +289,152 @@ mod tests {
+         assert_eq!(set.len(), 3);
+     }
+ 
++    #[test]
++    fn a_kept_entry_holds_until_the_player_changes_its_setting() {
++        let schema = crate::settings_file::Schema::native();
++        let (keep, bad) = parse(
++            "system/graphics:output_res=960x1080,system/graphics:fullscreen=0,system/fov:field_of_view=100,\
++             system/graphics:frame_rate_cap=0,someone/script:x=1",
++        );
++        assert!(bad.is_empty(), "{bad:?}");
++        // (the launcher's copy of the file's values: output_res and fullscreen saved, the others no line)
++        let (base, _) = parse(
++            "system/graphics:output_res=\"2560x1440\",system/graphics:fullscreen=true,system/fov:field_of_view=,\
++             system/graphics:frame_rate_cap=",
++        );
++        // (the first start, and a restart with nothing changed: every entry holds)
++        let file = |k: &str| match k {
++            "output_res" => Some("2560x1440".to_owned()),
++            "fullscreen" => Some("1".to_owned()),
++            _ => None,
++        };
++        let (held, left) = kept(&keep, &base, &schema, file);
++        assert_eq!(held, keep, "{left:?}");
++        assert!(left.is_empty(), "{left:?}");
++        // (the player chose another Output resolution and a Field of view in the game, saved, then Restart now: those
++        // two are theirs, the rest still the launcher's)
++        let changed = |k: &str| match k {
++            "output_res" => Some("1920x1080".to_owned()),
++            "fullscreen" => Some("1".to_owned()),
++            "field_of_view" => Some("110".to_owned()),
++            _ => None,
++        };
++        let (held, left) = kept(&keep, &base, &schema, changed);
++        assert!(!held.contains_key(&("system/graphics".into(), "output_res".into())), "{held:?}");
++        assert!(!held.contains_key(&("system/fov".into(), "field_of_view".into())), "{held:?}");
++        assert_eq!(held.get(&("system/graphics".into(), "fullscreen".into())).map(String::as_str), Some("0"));
++        assert_eq!(held.get(&("system/graphics".into(), "frame_rate_cap".into())).map(String::as_str), Some("0"));
++        let script = held.get(&("someone/script".into(), "x".into()));
++        assert_eq!(script.map(String::as_str), Some("1"), "a setting the file does not keep: holds");
++        assert_eq!(left.len(), 2, "{left:?}");
++        assert!(left.iter().all(|w| w.contains("changed it in the game")), "{left:?}");
++        // (a line the player's change took away: no longer the base's)
++        let (held, _) = kept(&keep, &base, &schema, |k| (k == "fullscreen").then(|| "1".to_owned()));
++        assert!(!held.contains_key(&("system/graphics".into(), "output_res".into())));
++        // (no base at all: every entry holds, as LONGSHOT_SET's)
++        assert_eq!(kept(&keep, &BTreeMap::new(), &schema, changed).0, keep);
++    }
++
++    #[test]
++    fn a_kept_entrys_base_is_compared_by_its_settings_declaration() {
++        let schema = crate::settings_file::Schema::native();
++        let (keep, _) = parse("system/graphics:fullscreen=0,system/graphics:output_res=960x1080");
++        // (a toggle's true is the line's 1; a size is the same size in either form, quoted as the file writes it or not)
++        let (base, _) = parse("system/graphics:fullscreen=true,system/graphics:output_res=2560x1440");
++        let file = |k: &str| match k {
++            "fullscreen" => Some("1".to_owned()),
++            "output_res" => Some("2560 x 1440".to_owned()),
++            _ => None,
++        };
++        let (held, left) = kept(&keep, &base, &schema, file);
++        assert_eq!(held, keep, "{left:?}");
++        // (a base that is no value of its setting: said, and the entry holds)
++        let (base, _) = parse("system/graphics:fullscreen=sideways");
++        let (held, left) = kept(&keep, &base, &schema, |_| Some("1".to_owned()));
++        assert!(held.contains_key(&("system/graphics".into(), "fullscreen".into())));
++        assert!(left.iter().any(|w| w.contains("no value of it")), "{left:?}");
++    }
++
++    #[test]
++    fn a_set_entry_at_a_kept_entrys_value_is_the_kept_ones() {
++        let (keep, _) = parse("system/graphics:output_res=960x1080,system/skip-title:skip_title_screen=0");
++        let (set, _) = parse("system/graphics:output_res=960x1080,system/skip-title:skip_title_screen=1,a/b:c=1");
++        let plain = without_keep(&BTreeMap::new(), &keep, &set);
++        assert!(!plain.contains_key(&("system/graphics".into(), "output_res".into())), "the kept one's: {plain:?}");
++        let title = plain.get(&("system/skip-title".into(), "skip_title_screen".into()));
++        assert_eq!(title.map(String::as_str), Some("1"), "another value: the run's own");
++        assert!(plain.contains_key(&("a/b".into(), "c".into())));
++    }
++
++    #[test]
++    fn a_kept_device_sets_its_id_line_and_holds_by_it() {
++        // (co-op, patch-v4 0032 review: fullscreen_monitor and output_device have no line of their own; their entry
++        // set nothing, so a restart came back on the profile's saved monitor)
++        let schema = crate::settings_file::Schema::native();
++        let (keep, bad) = parse("system/graphics:fullscreen_monitor=0,system/audio:output_device=0");
++        assert!(bad.is_empty(), "{bad:?}");
++        let mut bad = Vec::new();
++        let lines = crate::settings_file::overrides(&schema, &BTreeMap::new(), &[], &keep, &mut bad);
++        assert!(bad.is_empty(), "{bad:?}");
++        for l in ["fullscreen_monitor_id", "fullscreen_monitor_name", "audio_output_device_id", "audio_output_device_name"] {
++            assert!(lines.iter().any(|(k, t)| k == l && t.is_empty()), "{l}: {lines:?}");
++        }
++        // (another monitor than Auto is this PC's to choose: said, no line)
++        let (other, _) = parse("system/graphics:fullscreen_monitor=2");
++        let mut bad = Vec::new();
++        assert!(crate::settings_file::overrides(&schema, &BTreeMap::new(), &[], &other, &mut bad).is_empty());
++        assert_eq!(bad.len(), 1, "{bad:?}");
++        // (held by the id line: the launcher's base is the file's fullscreen_monitor_id; no line and "" both Auto)
++        let (one, _) = parse("system/graphics:fullscreen_monitor=0");
++        let holds = |base: &str, saved: Option<&str>| {
++            let (base, _) = parse(base);
++            let (held, _) = kept(&one, &base, &schema, |l| {
++                assert_eq!(l, "fullscreen_monitor_id");
++                saved.map(str::to_owned)
++            });
++            !held.is_empty()
++        };
++        assert!(holds("system/graphics:fullscreen_monitor=\"DISPLAY2\"", Some("DISPLAY2")));
++        assert!(!holds("system/graphics:fullscreen_monitor=\"DISPLAY2\"", Some("DISPLAY1")), "the player's monitor");
++        assert!(holds("system/graphics:fullscreen_monitor=", Some("")));
++        assert!(holds("system/graphics:fullscreen_monitor=\"\"", None));
++        assert!(!holds("system/graphics:fullscreen_monitor=", Some("DISPLAY1")), "the player's monitor");
++    }
++
++    #[test]
++    fn a_kept_settings_saved_line_is_never_moved_by_an_older_files_migration() {
++        // (a kept entry holds while the file's line is the base: a line options_store::migrate rewrote between the
++        // first start and the restart would read as the player's change. None of the launcher's kept settings is one)
++        use crate::options_store::{self, OptionsDoc};
++        // (line, its text, its setting: fullscreen_monitor is kept in its id line, settings_file::Schema::device)
++        let kept_lines = [
++            ("output_res", "960x1080", "output_res"),
++            ("fullscreen", "0", "fullscreen"),
++            ("fullscreen_mode", "1", "fullscreen_mode"),
++            ("fullscreen_monitor_id", "", "fullscreen_monitor"),
++            ("field_of_view", "100", "field_of_view"),
++            ("frame_rate_cap", "0", "frame_rate_cap"),
++            ("mouse_camera", "2", "mouse_camera"),
++        ];
++        let decls: Vec<_> =
++            crate::registry::NATIVE_MODS.iter().flat_map(|m| m.manifest().settings.iter().cloned()).collect();
++        for version in ["", "options_version=1\n", "options_version=5\n", "options_version=8\n"] {
++            let mut text = version.to_owned();
++            for (k, v, _) in kept_lines {
++                text.push_str(&format!("{k}={v}\n"));
++            }
++            let doc = OptionsDoc::parse(&text);
++            let before = options_store::read_values(&doc, &decls);
++            let mut after = before.clone();
++            options_store::migrate(&doc, &mut after, Some(16.0 / 9.0));
++            for (_, _, k) in kept_lines {
++                assert!(before.contains_key(k), "{k}: {before:?}");
++                assert_eq!(before.get(k), after.get(k), "{k} moved by migrate ({version:?})");
++            }
++            assert!(before.contains_key("output_res") && before.contains_key("fullscreen"), "{before:?}");
++        }
++    }
++
+     #[test]
+     fn a_malformed_entry_is_said_and_left_out() {
+         let (set, bad) =
+diff --git a/game/crates/longshot-game/src/settings_file.rs b/game/crates/longshot-game/src/settings_file.rs
+index 3fe3e2886..b094b55b2 100644
+--- a/game/crates/longshot-game/src/settings_file.rs
++++ b/game/crates/longshot-game/src/settings_file.rs
+@@ -74,6 +74,9 @@ pub struct Owner {
+ #[derive(Debug, Clone, Default)]
+ pub struct Schema {
+     by_line: BTreeMap<String, Owner>,
++    /// The devices with no line of their own (a Monitor's, an output Device's), by (mod id, key): their id's line and
++    /// their name's (co-op, patch-v4 0032: a run entry of one sets these, [`one_value`]).
++    devices: BTreeMap<(String, String), (&'static str, Option<&'static str>)>,
+     /// A setting's lines before (its declaration's `renamedFrom`), by (mod id, old line): its line now.
+     renamed: BTreeMap<(String, String), String>,
+ }
+@@ -93,6 +96,7 @@ impl Schema {
+     pub fn of(decls: impl IntoIterator<Item = (String, SettingDecl)>) -> Self {
+         let mut by_line = BTreeMap::new();
+         let mut renamed = BTreeMap::new();
++        let mut devices = BTreeMap::new();
+         for (mod_id, d) in decls {
+             if d.store != Store::Options || matches!(d.native.codec, Codec::View | Codec::OutputText) {
+                 continue;
+@@ -101,6 +105,9 @@ impl Schema {
+                 for k in std::iter::once(id_key).chain(name_key) {
+                     by_line.insert(k.to_owned(), Owner { mod_id: mod_id.clone(), decl: None });
+                 }
++                if !d.native.codec.has_line() {
++                    devices.insert((mod_id.clone(), d.key.to_string()), (id_key, name_key));
++                }
+             }
+             if d.native.codec == Codec::Language {
+                 // (the game's language, `game_language=<code>` (#2794): a line of its mod's, the code as it is)
+@@ -116,7 +123,20 @@ impl Schema {
+                 by_line.insert(line, Owner { mod_id, decl: Some(d) });
+             }
+         }
+-        Self { by_line, renamed }
++        Self { by_line, renamed, devices }
++    }
++
++    /// Mod `mod_id`'s setting `key` when it is a device with no line of its own (`fullscreen_monitor`,
++    /// `output_device`): the lines its id and its name are kept in. (co-op, patch-v4 0032)
++    #[must_use]
++    pub fn device(&self, mod_id: &str, key: &str) -> Option<(&'static str, Option<&'static str>)> {
++        self.devices.get(&(mod_id.to_owned(), key.to_owned())).copied()
++    }
++
++    /// The line mod `mod_id`'s setting `key` is saved in: its own, a device's its id's. (co-op, patch-v4 0032)
++    #[must_use]
++    pub fn value_line(&self, mod_id: &str, key: &str) -> Option<&str> {
++        self.find(mod_id, key).map(|(l, _)| l).or_else(|| self.device(mod_id, key).map(|(id, _)| id))
+     }
+ 
+     /// The owner of `line`, `None` for a line no mod declares.
+@@ -482,7 +502,7 @@ pub fn overrides(
+         }
+     };
+     for ((id, key), value) in cli {
+-        if let Some((l, t)) = one_value(schema, id, key, value, bad) {
++        for (l, t) in one_value(schema, id, key, value, bad) {
+             put(&mut out, &l, t);
+         }
+     }
+@@ -504,16 +524,64 @@ pub fn overrides(
+         }
+     }
+     for ((id, key), value) in env {
+-        if let Some((l, t)) = one_value(schema, id, key, value, bad) {
++        for (l, t) in one_value(schema, id, key, value, bad) {
+             put(&mut out, &l, t);
+         }
+     }
+     out
+ }
+ 
++/// Mod `id`'s setting `key` at `text`, a value written as this file holds it (TOML: `"1920x1080"`, `true`, a
++/// choice's `"name"`, a number; a bare word that is no TOML is read as a text), as its line's text, read as [`read`]
++/// reads the file's: `None` when it is none the file keeps or `text` is none of its values (said in `bad`).
++/// (co-op, patch-v4 0032: `crate::run_set::kept`'s base, what the launcher copied from the file.)
++#[must_use]
++pub fn file_value_line(schema: &Schema, id: &str, key: &str, text: &str, bad: &mut Vec<String>) -> Option<String> {
++    let text = text.trim();
++    let v = format!("v = {text}")
++        .parse::<Table>()
++        .ok()
++        .and_then(|t| t.get("v").cloned())
++        .unwrap_or_else(|| Value::String(text.to_owned()));
++    if schema.device(id, key).is_some() {
++        // (a device's: its id line's text, as the file keeps it, a text)
++        return Some(match v {
++            Value::String(s) => s,
++            other => other.to_string(),
++        });
++    }
++    let (_, Owner { decl: Some(d), .. }) = schema.find(id, key)? else { return None };
++    match decode(d, &v) {
++        Ok(t) => Some(t),
++        Err(why) => {
++            bad.push(format!("{id}:{key}={text}: {why}"));
++            None
++        }
++    }
++}
++
++/// Mod `id`'s setting `key` at `value` as its lines: its own line ([`one_line`]), or a device's id and name lines
++/// (co-op, patch-v4 0032: `fullscreen_monitor` and `output_device` have no line of their own, so their run entry set
++/// nothing before). A device's run value is 0 (Auto, Default) alone: a device is this PC's, chosen in the game; another
++/// is said in `bad`.
++fn one_value(schema: &Schema, id: &str, key: &str, value: &str, bad: &mut Vec<String>) -> Vec<(String, String)> {
++    let Some((id_line, name_line)) = schema.device(id, key) else {
++        return one_line(schema, id, key, value, bad).into_iter().collect();
++    };
++    let v = value.trim().trim_matches('"');
++    if v.is_empty() || v == "0" || v.eq_ignore_ascii_case("auto") || v.eq_ignore_ascii_case("default") {
++        std::iter::once(id_line).chain(name_line).map(|l| (l.to_owned(), String::new())).collect()
++    } else {
++        bad.push(format!(
++            "{id}:{key}={value}: a device's run value is 0 alone (Auto: the device is this PC's, chosen in the game)"
++        ));
++        Vec::new()
++    }
++}
++
+ /// Mod `id`'s setting `key` at `value` as its line, `None` when it is none the file keeps (a script mod's: the
+ /// service's) or `value` is none of its values (said in `bad`).
+-fn one_value(schema: &Schema, id: &str, key: &str, value: &str, bad: &mut Vec<String>) -> Option<(String, String)> {
++fn one_line(schema: &Schema, id: &str, key: &str, value: &str, bad: &mut Vec<String>) -> Option<(String, String)> {
+     let (line, Owner { decl: Some(d), .. }) = schema.find(id, key)? else { return None };
+     let value = value.trim();
+     let v = value.parse::<i64>().map_or_else(
+diff --git a/game/crates/longshot-game/src/settings_now.rs b/game/crates/longshot-game/src/settings_now.rs
+index b61b26315..38db1ee3e 100644
+--- a/game/crates/longshot-game/src/settings_now.rs
++++ b/game/crates/longshot-game/src/settings_now.rs
+@@ -998,6 +998,12 @@ impl OptionsFile for DocOptions {
+         lock(&self.overrides).contains_key(key)
+     }
+ 
++    fn locked_by_run(&self, key: &str) -> bool {
++        // (co-op, patch-v4 0032: a row LONGSHOT_KEEP alone sets is open: the player's change takes the run's layer off
++        // and is saved, and the kept entry is left out at the next start, crate::run_set::kept)
++        self.set_by_run(key) && !KEPT_LINES.get().is_some_and(|k| k.contains(key))
++    }
++
+     fn set_line(&self, key: &str, text: &str) {
+         if self.put(key, text) {
+             self.rules_after(key);
+@@ -1049,7 +1055,7 @@ fn held_text(d: &SettingDecl, text: &str) -> Option<String> {
+ }
+ 
+ /// Whether two texts of `key`'s line hold the same value (`output_res`'s sizes by their numbers).
+-fn same_text(key: &str, a: &str, b: &str) -> bool {
++pub(crate) fn same_text(key: &str, a: &str, b: &str) -> bool {
+     a == b || (key == "output_res" && options_store::parse_size(a) == options_store::parse_size(b))
+ }
+ 
+@@ -1126,6 +1132,14 @@ static BEFORE_WRITE: Mutex<Option<BeforeWrite>> = Mutex::new(None);
+ 
+ /// The game's options file for the run, once [`open`] made it.
+ static DOC: OnceLock<Arc<DocOptions>> = OnceLock::new();
++/// The lines `LONGSHOT_KEEP` alone sets this run (co-op, patch-v4 0032): their rows are not locked.
++static KEPT_LINES: OnceLock<std::collections::BTreeSet<String>> = OnceLock::new();
++
++/// The lines of `all` (the run's settings over the file) that `plain` (the same without `LONGSHOT_KEEP`) has not at
++/// that value: the ones the kept entries alone set.
++fn kept_only(all: &[(String, String)], plain: &[(String, String)]) -> std::collections::BTreeSet<String> {
++    all.iter().filter(|o| !plain.contains(o)).map(|(l, _)| l.clone()).collect()
++}
+ 
+ /// Opens the options file as the game's own and makes its first snapshot, the start's. Once, at `game_init`, before
+ /// the settings service starts and before the renderer loads (the host hands it the snapshot then); later calls give
+@@ -1139,6 +1153,17 @@ pub fn open() -> Arc<DocOptions> {
+         for b in &bad {
+             host_sys::log::warn(&format!("game: a setting for this run left out: {b}"));
+         }
++        let without_keep = crate::run_set::env_without_keep();
++        let plain = settings_file::overrides(&schema, &cli, &files, &without_keep, &mut Vec::new());
++        let kept = kept_only(&overrides, &plain);
++        if !kept.is_empty() {
++            host_sys::log::info(&format!(
++                "game: settings this run from LONGSHOT_KEEP (kept over Longshot's own restart, rows open, a change \
++                 in the game is the player's at the next start): {}",
++                kept.iter().map(String::as_str).collect::<Vec<_>>().join(", ")
++            ));
++        }
++        let _ = KEPT_LINES.set(kept);
+         let doc = DocOptions::open(
+             host_sys::paths::options_file(),
+             options_store::area_decls(),
+@@ -2194,6 +2219,23 @@ fog_sky_scattering_percent = 150
+         assert!(has_line(&d, "output_res=3840x2160"));
+     }
+ 
++    #[test]
++    fn a_row_kept_alone_is_open_and_one_the_run_sets_is_locked() {
++        // (co-op, patch-v4 0032: LONGSHOT_KEEP's output_res and LONGSHOT_SET's game_speed; fullscreen both at 0)
++        let all = vec![
++            ("output_res".to_owned(), "960x1080".to_owned()),
++            ("game_speed".to_owned(), "0".to_owned()),
++            ("fullscreen".to_owned(), "0".to_owned()),
++        ];
++        let plain = vec![("game_speed".to_owned(), "0".to_owned()), ("fullscreen".to_owned(), "0".to_owned())];
++        let kept = kept_only(&all, &plain);
++        assert_eq!(kept.into_iter().collect::<Vec<_>>(), vec!["output_res".to_owned()]);
++        // (LONGSHOT_SET's other value over a kept one: the run's, locked)
++        let plain = vec![("output_res".to_owned(), "1280x720".to_owned())];
++        let all = vec![("output_res".to_owned(), "1280x720".to_owned())];
++        assert!(kept_only(&all, &plain).is_empty());
++    }
++
+     #[test]
+     fn a_split_screen_windows_run_output_res_reaches_its_line() {
+         // (co-op, patch-v4 0029: the local co-op kit's LONGSHOT_SET system/graphics:output_res=960x1080, a half of a
+diff --git a/gpu/vk/switches.def b/gpu/vk/switches.def
+index 629b59c0b..9606aba64 100644
+--- a/gpu/vk/switches.def
++++ b/gpu/vk/switches.def
+@@ -39,6 +39,7 @@ SW(HOS_CONTROL, diag, string, "off: no control bridge", "Starts the control brid
+ SW(HOS_CONTROL_EVAL, diag, bool, "off: the control bridge's mod_eval is refused", "=1 (with dev mode, --mod-dev, which Longshot.exe mod run passes) lets the control bridge's mod_eval run code in a folder mod's own runtime, with its grants and budgets: not a system mod's, nor one granted a permission of the unsafe tier (game/crates/longshot-game/src/control_mods.rs, docs/dev/reference/control-bridge.md). Environment only: longshot_env.txt cannot set it.")
+ SW(HOS_CONTROL_MEM, diag, enum, "off: the control bridge cannot read or write guest memory", "ro or rw lets control bridge clients read (or read and write) the game's memory.")
+ SW(HOS_CONTROL_PEER_SID, diag, string, "unset: the control pipe is this user's alone", "Lets one more Windows account (by SID) connect to the control bridge's pipe, the builder's (build_core::control).")
++SW(HOS_COOP_WINDOW_RECT, player, string, "unset: the window opens where Windows puts it", "<x>,<y>,<w>,<h> (co-op, patch-v4 0032, set by Squadala's local co-op launcher): the window's outer rect in physical pixels, made there and set to it after the DPI step, over HOS_WINDOW_SIZE; an environment switch, so the window comes back in its place after Longshot's own restart.")
+ SW(HOS_CRASH_MINIDUMP, diag, bool, "off: no minidump", "=1 has a worker made at startup write a Windows minidump when the game crashes.")
+ SW(HOS_CRASH_TEST, diag, string, "off", "Crashes the game on purpose (=start, or after <seconds>) to see its crash record and the builder's crash window.")
+ SW(HOS_CV_SIGNAL_ALWAYS, kill, bool, "off: a signal with no waiter returns at once", "SignalConditionVariable always takes its lock and wakes, as before.")
+@@ -274,6 +275,8 @@ SW(LONGSHOT_DEV_MODS, diag, string, "unset: only the profile's mods", "Set by lo
+ SW(LONGSHOT_DRIVER_ENV_SET, diag, string, "not set", "Set by the game itself before it restarts, naming the driver variable it took out; not for a run to set.")
+ SW(LONGSHOT_FILES_FD, diag, string, "not set: not confined by the builder", "Set by the builder: the confined game's end of its files connection (Linux); the builder opens the player's files Landlock refuses the game. Never from longshot_env.txt, not for a run to set.")
+ SW(LONGSHOT_GAME_MODULE, player, string, "unset: the game linked into the executable, else game.so / game.dll beside it", "=<path>: the game module (game.so, game.dll: the lifted game linked apart from the runtime) the runtime loads first thing at its start (host/game_module.c), set by the builder's play from its store. A module of another module or lift ABI, a missing file or one without ls_game_module ends the start with a sentence. Environment only.")
++SW(LONGSHOT_KEEP, player, string, "nothing kept", "<mod id>:<key>=<value>[,...] (co-op, patch-v4 0032, set by Squadala's launcher): LONGSHOT_SET's entries that outlive Longshot's own restart (the builder drops LONGSHOT_SET alone); each holds while the options file's saved value is LONGSHOT_KEEP_BASE's, so a change made in the game is the player's at the next start; its rows are not locked; never written.")
++SW(LONGSHOT_KEEP_BASE, player, string, "no base: every LONGSHOT_KEEP entry holds", "<mod id>:<key>=<value>[,...] (co-op, patch-v4 0032): each LONGSHOT_KEEP setting's value in the options file when the launcher started the game, as the file writes it (\"1920x1080\", true, a choice's \"name\"); an empty value: no line.")
+ SW(LONGSHOT_LAUNCHER_STARTUP, diag, bool, "off: no startup events", "=1 (the builder sets it for the launcher) writes the game's startup events (game_ready) on stdout as JSON lines, beside the build's: host/launcher_startup.h.")
+ SW(LONGSHOT_MOD_STORE, player, string, "unset: a profile's mods from sources are not read", "Set by longshot-builder play: the builder's mod store (<cache>/mods, docs/dev/reference/mod-store.md). The loader reads a profile's pinned mods from sources through their records there (game/crates/api/src/store_disk.rs), and the sandbox reads its blobs/ and versions/, never anything else of the cache. Environment only.")
+ SW(LONGSHOT_NFC_DIR, player, string, "Windows: %LOCALAPPDATA%\\Longshot\\nfc; Linux: $XDG_DATA_HOME/longshot/nfc (~/.local/share/longshot/nfc)", "The folder of NFC tag files the Insert menu's NFC tab lists, instead of the user's own.")
+diff --git a/host/display.c b/host/display.c
+index d8ec16e17..385abf184 100644
+--- a/host/display.c
++++ b/host/display.c
+@@ -5,6 +5,7 @@
+    HOS_HEADLESS=1: no window (scripted runs; the renderer draws offscreen). Closing the window ends the run.
+    HOS_WINDOW_NOACTIVATE=1: the window opens behind the one in front (test runs do not take the keyboard).
+    HOS_WINDOW_SIZE=<w>x<h>: the client area (default 1280x720 at 96 dpi). F11 or Alt+Enter: fullscreen.
++   HOS_COOP_WINDOW_RECT=<x>,<y>,<w>,<h>: the window's outer rect in physical pixels, over HOS_WINDOW_SIZE (co-op).
+    Mouse: a click in the window captures the mouse (hidden, kept in the window), Esc or leaving the window releases
+    it (nn_hid.c reads its motion). While the Insert menu is open the mouse is free (the cursor shown, for the menu's
+    clicks: hos_mouse_pointer) and the game gets none of it; the capture it had comes back when the menu closes. The same
+@@ -27,6 +28,7 @@ void rx_close_asked(void);   /* host/rx_backend.c */
+ #include "launcher_startup.h"
+ #include "fullscreen_monitor.h"
+ #include "fullscreen_style.h"
++#include "hos_coop_rect.h"   /* (co-op, patch-v4 0032: HOS_COOP_WINDOW_RECT, the window's place over a restart) */
+ #ifndef LONGSHOT_ENV_H   /* (env_on: the switches' one rule) */
+ #include "../gpu/vk/compat/longshot_env.h"
+ #endif
+@@ -1187,8 +1189,14 @@ static DWORD WINAPI display_main(void *p) {
+     }
+     RECT r = {0, 0, win_w, win_h};
+     AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
+-    hwnd = CreateWindowA("Longshot", HOS_GAME_TITLE, WS_OVERLAPPEDWINDOW, CW_USEDEFAULT,
+-                         CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, NULL, NULL, wc.hInstance, NULL);
++    /* (co-op, patch-v4 0032: a local co-op window made at its place, so it is made on its monitor and the DPI step below
++       is that monitor's; then set to the rect itself after that step) */
++    int coop_x = 0, coop_y = 0, coop_w = 0, coop_h = 0;
++    const int coop_rect = hos_coop_window_rect(getenv("HOS_COOP_WINDOW_RECT"), &coop_x, &coop_y, &coop_w, &coop_h);
++    if (getenv("HOS_COOP_WINDOW_RECT") && !coop_rect)
++        hos_log("display: HOS_COOP_WINDOW_RECT=%s is no x,y,w,h (w and h 64 to 32767): left out", getenv("HOS_COOP_WINDOW_RECT"));
++    hwnd = CreateWindowA("Longshot", HOS_GAME_TITLE, WS_OVERLAPPEDWINDOW, coop_rect ? coop_x : CW_USEDEFAULT,
++                         coop_rect ? coop_y : CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, NULL, NULL, wc.hInstance, NULL);
+     if (!hwnd) display_start_failed("CreateWindowA");
+     set_window_icons(hwnd, window_dpi(hwnd));
+     if (window_dpi(hwnd) != 96) {
+@@ -1197,6 +1205,19 @@ static DWORD WINAPI display_main(void *p) {
+         AdjustWindowRect(&s, WS_OVERLAPPEDWINDOW, FALSE);
+         SetWindowPos(hwnd, NULL, 0, 0, s.right - s.left, s.bottom - s.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+     }
++    if (coop_rect) {
++        /* (after the DPI step, over HOS_WINDOW_SIZE: the rect is physical pixels already. Placed once more when the first
++           crossed onto a monitor of another scale, whose WM_DPICHANGED took Windows' suggested size instead) */
++        RECT got = {0, 0, 0, 0};
++        for (int i = 0; i < 2; ++i) {
++            SetWindowPos(hwnd, NULL, coop_x, coop_y, coop_w, coop_h, SWP_NOZORDER | SWP_NOACTIVATE);
++            if (GetWindowRect(hwnd, &got) && got.left == coop_x && got.top == coop_y && got.right - got.left == coop_w &&
++                got.bottom - got.top == coop_h)
++                break;
++        }
++        hos_log("display: HOS_COOP_WINDOW_RECT: the window at %d,%d %dx%d (asked %d,%d %dx%d)", (int)got.left, (int)got.top,
++                (int)(got.right - got.left), (int)(got.bottom - got.top), coop_x, coop_y, coop_w, coop_h);
++    }
+     {   /* the game's own name for the window (host/hos_paths.h hos_game_title), as Unicode: the class is an ANSI one */
+         wchar_t title[256];
+         if (MultiByteToWideChar(CP_UTF8, 0, hos_game_title(HOS_GAME_TITLE), -1, title, 256))
+diff --git a/host/hos_coop_rect.h b/host/hos_coop_rect.h
+new file mode 100644
+index 000000000..a6aafef5e
+--- /dev/null
++++ b/host/hos_coop_rect.h
+@@ -0,0 +1,21 @@
++/* (co-op, patch-v4 0032) HOS_COOP_WINDOW_RECT=<x>,<y>,<w>,<h>: the game window's place on the desktop, its outer rect in
++   physical pixels, as the local co-op launcher placed it (Squadala's kit, Set-KitLocalWindowPlace). An environment switch,
++   so it outlives Longshot's own restart (the builder starts the game again with the same environment, without
++   LONGSHOT_SET alone) and the window comes back in its place; full screen on that window's monitor follows from it
++   (fullscreen_monitor Auto). Read by host/display.c at the window's creation. Kept apart so a test compiles it alone. */
++#ifndef HOS_COOP_RECT_H
++#define HOS_COOP_RECT_H
++
++#include <stdio.h>
++
++/* 1 with the rect when `text` is four whole numbers "x,y,w,h" (spaces allowed), w and h at least 64 and at most 32767;
++   0 (nothing written) for none, a malformed one or a size out of range: the window then opens where Windows puts it. */
++static inline int hos_coop_window_rect(const char *text, int *x, int *y, int *w, int *h) {
++    int a = 0, b = 0, c = 0, d = 0, used = 0;
++    if (!text || sscanf(text, " %d , %d , %d , %d %n", &a, &b, &c, &d, &used) != 4 || text[used] != '\0') return 0;
++    if (c < 64 || d < 64 || c > 32767 || d > 32767 || a < -32768 || b < -32768 || a > 32767 || b > 32767) return 0;
++    *x = a, *y = b, *w = c, *h = d;
++    return 1;
++}
++
++#endif

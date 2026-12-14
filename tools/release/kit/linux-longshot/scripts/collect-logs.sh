@@ -17,33 +17,76 @@ pick() {  # pick FROM TO
     if [[ -f $1 ]]; then
         mkdir -p "$stage/$(dirname "$2")"
         echo "  $2 ($(du -h -- "$1" 2>/dev/null | cut -f1))"
-        cp -- "$1" "$stage/$2" && found=$((found + 1))
+        cp -p -- "$1" "$stage/$2" && found=$((found + 1))   # (-p: its time, for thin_game_logs' newest first)
     else
         echo "Missing: ${1#"$KIT"/}"
     fi
 }
 game_logs=0
-# The game's log: in data/game, else beside a longshot running now (a game started from elsewhere), and any a player
-# copied into data/logs (what to do when none is found, at the end).
-log_dirs=("$GAME")
+# On Longshot 4 the game is Squadala's: its folder of the last good build, its coop.ini beside our module.
+sq_game= coop_ini=$GAME/coop.ini
+if [[ -f $KIT/scripts/squadala-builders.json ]]; then
+    sq_game=$(squadala_game_dir) || sq_game=
+    sq_version=$(squadala_install_get version_dir) && [[ -n $sq_version ]] && coop_ini=$sq_version/squadala/coop.ini
+fi
+# Every game folder: Squadala's, data/game, and that of a game running now (one started from elsewhere), each once. A
+# player's copies in data/logs are taken below (what to do when none is found, at the end).
+game_dirs=(${sq_game:+"$sq_game"} "$GAME")
 for p in /proc/[0-9]*; do
     e=$(readlink "$p/exe" 2>/dev/null) || continue
-    [[ ${e##*/} == longshot ]] && log_dirs+=("${e%/*}")
+    [[ ${e##*/} == longshot || ${e##*/} == longshot-game ]] && game_dirs+=("${e%/*}")
 done
-for d in "${log_dirs[@]}"; do
-    # (Longshot rc.4 writes its log into logs/ there, older games beside the program)
-    for f in "$d"/longshot_log*.txt; do [[ -f $f ]] && pick "$f" "game/${f##*/}" && game_logs=$((game_logs + 1)); done
-    for f in "$d"/logs/longshot_log*.txt; do [[ -f $f ]] && pick "$f" "game/logs/${f##*/}" && game_logs=$((game_logs + 1)); done
-    ((game_logs)) && break
+# The first folder with anything goes in as game/, each further one as game/other-2/, ...: the same names do not
+# overwrite each other. Logs: beside the program (older games), logs/ (rc.4 on) or diagnostics/logs/ (Longshot 4).
+# Also its crash records (Longshot's bug-reports/pending: crash-, unclean- and report-<UTC>.txt), our stuck records
+# (bug-reports/coop-stuck) and the shaders the driver crashed on (cache/longshot_driver_faults.txt): the same as the
+# Windows kit's (kit-paths.ps1 Get-KitGameCrashFiles; player report fabosteo 12-01: an earlier crash's record was not in the zip)
+seen_dirs=$'\n' folders=0
+for d in "${game_dirs[@]}"; do
+    real=$(readlink -f "$d" 2>/dev/null) || real=$d
+    [[ $seen_dirs != *$'\n'"$real"$'\n'* ]] || continue
+    seen_dirs+=$real$'\n'
+    to=game
+    ((folders)) && to=game/other-$((folders + 1))
+    before=$found
+    for f in "$d"/longshot_log*.txt; do [[ -f $f ]] && pick "$f" "$to/${f##*/}" && game_logs=$((game_logs + 1)); done
+    for f in "$d"/logs/longshot_log*.txt "$d"/diagnostics/logs/longshot_log*.txt; do
+        [[ -f $f ]] && pick "$f" "$to/logs/${f##*/}" && game_logs=$((game_logs + 1))
+    done
+    for f in "$d"/diagnostics/bug-reports/pending/*-*.txt "$d"/diagnostics/bug-reports/coop-stuck/stuck-*.txt \
+             "$d"/bug-reports/pending/crash-*.txt "$d"/bug-reports/pending/unclean-*.txt "$d"/bug-reports/pending/report-*.txt \
+             "$d"/bug-reports/coop-stuck/stuck-*.txt "$d"/cache/longshot_driver_faults.txt; do
+        [[ -f $f ]] && pick "$f" "$to/${f#"$d"/}"
+    done
+    if ((found > before)); then folders=$((folders + 1)); fi
 done
-for f in "$LOGS"/longshot_log*.txt; do [[ -f $f ]] && pick "$f" "game/copied/${f##*/}" && game_logs=$((game_logs + 1)); done
-pick "$GAME/coop.ini" game/coop.ini
-for f in "$LOGS"/*.log; do [[ -f $f ]] && pick "$f" "logs/${f##*/}"; done
+# The kit's log folder and, across the layout change (kit-layout.sh), the other one: the top's data/logs of a clean
+# kit not tidied yet, or "Squadala files/data/logs" of an old-layout kit (back from a clean one); the other's go under old/.
+other_logs=$KIT/Squadala\ files/data/logs
+[[ ${KIT##*/} == 'Squadala files' ]] && other_logs=$(dirname "$KIT")/data/logs
+for d in "$LOGS" "$other_logs"; do
+    sub=
+    [[ $d == "$LOGS" ]] || { [[ -d $d ]] || continue; sub=old/; }
+    for f in "$d"/longshot_log*.txt; do [[ -f $f ]] && pick "$f" "game/copied/$sub${f##*/}" && game_logs=$((game_logs + 1)); done
+    # (row 433: the game's own lines when started by start-squadala.sh, with or without a terminal: Longshot writes no
+    # longshot_log.txt then, its output goes to game-output.log, so that is a game log too)
+    for f in "$d"/*.log; do
+        [[ -f $f ]] && pick "$f" "logs/$sub${f##*/}" && [[ ${f##*/} == game-output*.log && -s $f ]] && game_logs=$((game_logs + 1))
+    done
+done
+pick "$coop_ini" game/coop.ini
 pick "$KIT/VERSION.txt" VERSION.txt
 pick "$DATA/coop-options.ini" coop-options.ini
 pick "$GAME/mods/contents/0400486024DEC000/coop-puppet/coop_puppet.json" game/coop_puppet.json
 # OOTRR's output when a randomizer seed failed (masked below like every file)
 [[ -f $GAME/mods/oot-remake-randomizer/last-build.txt ]] && pick "$GAME/mods/oot-remake-randomizer/last-build.txt" game/last-build.txt
+[[ -f $GAME/tools/ootrr-setup.txt ]] && pick "$GAME/tools/ootrr-setup.txt" game/ootrr-setup.txt
+# (Longshot 4: OOTRR in Squadala's home, the seeds in its profile; longshot-install.sh squadala_rando_step)
+if [[ -f $KIT/scripts/squadala-builders.json ]]; then
+    sq_top=$(squadala_home)
+    [[ -f $sq_top/tools/ootrr-setup.txt ]] && pick "$sq_top/tools/ootrr-setup.txt" squadala/ootrr-setup.txt
+    [[ -f $sq_top/profile/mods/oot-remake-randomizer/last-build.txt ]] && pick "$sq_top/profile/mods/oot-remake-randomizer/last-build.txt" squadala/last-build.txt
+fi
 {
     echo "pc: $host"
     echo "collected: $(date '+%Y-%m-%d %H:%M:%S %z')"
@@ -125,11 +168,60 @@ FNR == 1 { if (outfile != "") close(outfile); outfile = FILENAME ".masked" }
     t = words(t, pc, "<pc>")
     print t > outfile
 }'
+# Player report (Discord 2026-12-09, fix-discord-u16): the game logs' copies are thinned and share one budget, as the
+# Windows kit's are (log-mask.ps1 Compress-KitGameLog, collect-logs.ps1), so the zip fits a /bugreport upload. Longshot's
+# renderer statistics (vk:, vi:, nvn:, vcores: lines every few seconds, most of a long log) keep their first 3 lines each
+# (numbers aside) and one in 30 after; all of the last 3000 lines stay. Then the newest log first gets up to 20 MB (a run
+# before it, .1 to .4, 6 MB), each at least 1 MB, all of them 48 MB: its start and its end. The files on the PC keep it all.
+# fix-collect-logs-budget: each copy takes from the budget what it kept (thinned, then cut to its cap), not its whole cap.
+# OOT_COOP_LOG_UNIT (tests only): the bytes of one "MB" here, so a small log can run over a small budget.
+thin_game_logs() {  # thin_game_logs DIR
+    local f lines left cap size head unit=1048576
+    [[ ${OOT_COOP_LOG_UNIT:-} =~ ^[1-9][0-9]{0,9}$ ]] && unit=$OOT_COOP_LOG_UNIT
+    local budget=$((48 * unit))
+    while IFS= read -r f; do
+        lines=$(wc -l < "$f")
+        left=$(LC_ALL=C awk -v tail_from=$((lines - 3000)) -v keep=3 -v every=30 -v out="$f.thin" '
+            NR <= tail_from && /^\[hos [^]]+\] (vk|vi|nvn|vcores): / {
+                s = $0; gsub(/0x[0-9a-fA-F]+|[0-9]+(\.[0-9]+)?/, "#", s)
+                if (++seen[s] > keep && seen[s] % every) { left++; next }
+            }
+            { print > out }
+            END { close(out); print left + 0 }' "$f") || { rm -f "$f.thin"; continue; }
+        {
+            if ((left > 0)); then
+                echo "collect-logs: $left lines of the emulator's repeated statistics (vk:, vi:, nvn:, vcores:) left out of this copy: the first 3 of each and one in 30 after, and all of the last 3000 lines. The file on the PC has them all."
+            fi
+            cat -- "$f.thin" 2>/dev/null
+        } > "$f.new" && mv -f -- "$f.new" "$f"
+        rm -f -- "$f.thin"
+        case ${f##*/} in *.[0-9].txt | *.[0-9].log) cap=$((6 * unit)) ;; *) cap=$((20 * unit)) ;; esac
+        ((cap > budget)) && cap=$budget
+        ((cap < unit)) && cap=$unit
+        size=$(wc -c < "$f")
+        budget=$((budget - (size < cap ? size : cap)))
+        if ((size > cap)); then
+            head=$((cap / 8))
+            ((head > 2097152)) && head=2097152
+            LC_ALL=C awk -v total="$size" -v first="$head" -v last="$((cap - head))" '
+                { n = length($0) + 1; b += n }
+                b <= first { print; next }
+                total - b + n <= last {
+                    if (!m) { printf "collect-logs: ... %.1f MB of the middle of this log left out of this copy (the zip has its start and its end; the file on the PC has it all) ...\n", cut / 1048576; m = 1 }
+                    print; next
+                }
+                { cut += n }' "$f" > "$f.cut" && mv -f -- "$f.cut" "$f"
+        fi
+    done < <(find "$1" -type f \( -name 'longshot_log*.txt' -o -name 'game-output*.log' \) -printf '%T@ %p\n' | sort -rn | cut -d' ' -f2-)
+}
+thin_game_logs "$stage"
 echo 'Masking addresses and names in the copies, then packing them...'
 find "$stage" -type f ! -path '*/crash_dumps/*' | while IFS= read -r f; do
     { awk -v user="$(id -un 2>/dev/null)" -v pc="$host" "$mask_awk" "$f" && mv -f "$f.masked" "$f"; } || rm -f "$f" "$f.masked"   # never an unmasked file in the zip
 done
 # A zip: python3 (the system's, else the one the first start set up), else zip, else bsdtar. None of them: a .tar.gz.
+# Each zip holds the files only, named with '/' and without './' or folder entries, as the Windows kit's (log-mask.ps1
+# Write-LogZip; fix-log-mask-zip: zip -r . wrote folder entries and bsdtar -C . wrote './' names).
 py=$(command -v python3 || true)
 [[ -n $py ]] || py=$DATA/builder/image/usr/python/bin/python3
 if [[ -x $py ]]; then
@@ -144,9 +236,9 @@ with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
             z.write(p, os.path.relpath(p, root))
 ZIP
 elif command -v zip >/dev/null 2>&1; then
-    (cd "$stage" && zip -qr "$out" .)
+    (cd "$stage" && zip -qrD "$out" .)
 elif command -v bsdtar >/dev/null 2>&1; then
-    bsdtar -a -cf "$out" -C "$stage" .
+    (cd "$stage" && find . -type f | sed 's|^\./||' | bsdtar -a -cf "$out" -n -T -)
 else
     out=${out%.zip}.tar.gz
     tar -czf "$out" -C "$stage" .
@@ -159,7 +251,8 @@ if ((game_logs == 0)); then
     # (as in the zip: the user name masked)
     u=$(id -un 2>/dev/null)
     {
-        echo "The game's log (longshot_log.txt) is not in this file: none in $GAME or $GAME/logs."
+        echo "The game's log (longshot_log.txt) is not in this file: none in $GAME or $GAME/logs, no game-output.log in $LOGS."
+        echo '  Started from a terminal with an older kit? The game printed its log there only: copy that text into a file and send it.'
     if [[ -x $GAME/longshot ]]; then
         echo '  Start the game once (it writes the log when it starts), close it, then run this again (bash start-squadala.sh --logs).'
     else

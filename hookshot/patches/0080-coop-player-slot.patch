@@ -1,0 +1,175 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: coop-fetch <coop-fetch@localhost>
+Date: Sat, 5 Dec 2026 20:00:00 +0000
+Subject: [PATCH] Co-op player slot: only our Link writes
+ PlayerStatus.CurrentDir and the saved place
+
+oot-remake-multiplayer's row 521 (with two players the map jittered, "it
+seems to want to show the map from both players positions"): patch 0078
+made only our Link write PlayerStatus.CurrentPos in the Player
+component's frame step main+0x6080c0; the same step still wrote, for
+every Player, PlayerStatus.CurrentDir (bl main+0x608850 at main+0x608288)
+and the place and facing it keeps in the game's system 12
+(main+0x60828c-0x608358: the Player's place +0x18a4 / +0x18ac and facing
++0x18c4 into the object's +0x17c / +0x178, which main+0x32766a8 writes
+into PlayerStatus.SavePos). nx2/coop_player_slot.py puts Lifter.unless
+(patch 0023) on main+0x60827c (the movk of CurrentDir's member hash: w3
+gets 0, the setter writes nothing, as 0078) and on main+0x6082c4 (the
+load of the system list, the one way into the block: x8 gets 0, cbz
+goes past it) of main e0f3ccfa, for an actor patch 0078 calls another
+player's (named Coop..., or a listed copy or seat Link); our Link and
+every other Player run as shipped. Words and build id checked.
+---
+ nx2/coop_hooks.py       |   2 +
+ nx2/coop_player_slot.py | 126 ++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 128 insertions(+)
+ create mode 100644 nx2/coop_player_slot.py
+
+diff --git a/nx2/coop_hooks.py b/nx2/coop_hooks.py
+index bd2f039f..3afb6acb 100644
+--- a/nx2/coop_hooks.py
++++ b/nx2/coop_hooks.py
+@@ -91,6 +91,8 @@ def install(lifter, img, build_id):
+     coop_copy_guide.install(lifter, img, build_id)
+     import coop_player_pos   # (patch 0078: only our Link writes PlayerStatus.CurrentPos)
+     coop_player_pos.install(lifter, img, build_id)
++    import coop_player_slot   # (patch 0080: only our Link writes PlayerStatus.CurrentDir and the saved place)
++    coop_player_slot.install(lifter, img, build_id)
+     import coop_gauge_lift   # (patch 0074: the heart gauge takes an enemy form's life in instead of Link's)
+     coop_gauge_lift.install(lifter, img, build_id)
+     return len(FRAME_SITES) + 1
+diff --git a/nx2/coop_player_slot.py b/nx2/coop_player_slot.py
+new file mode 100644
+index 00000000..4ba1395f
+--- /dev/null
++++ b/nx2/coop_player_slot.py
+@@ -0,0 +1,126 @@
++"""Co-op: only our Link writes the game's other one-player slots in the Player's frame step (oot-remake-multiplayer's
++patch 0080, row 521: with two players the map jittered, "it seems to want to show the map from both players positions").
++
++Patch 0078 (nx2/coop_player_pos.py) made only our Link write PlayerStatus.CurrentPos in the Player component's frame
++step main+0x6080c0. The same step writes two more game-wide values for every Player, so another player's real Player in
++our game (a native copy, CoopNative_<Age>..., docs/native-player.md; its PvP twin, a spare, a look donor) or a local
++co-op seat's Link still puts its own there; the last Player to update in a frame wins:
++
++- PlayerStatus.CurrentDir (member 0xadf50650, Murmur3 "CurrentDir", struct 0x060890b0): the actor's facing (a column of
++  its matrix, main+0x608258-0x608268), with the struct setter main+0x608850, bl at main+0x608288. The guard is on
++  main+0x60827c (`movk w3, #0xadf5, lsl #16`, the last word of the member hash): w3 gets 0, and the setter writes
++  nothing for member hash 0 (the same path patch 0078 proved: `cbz w3` main+0x608870 -> main+0x6089c8 -> the tail call
++  main+0x37527d0, whose `cbz w3` returns 0; with the flag byte set main+0x3752a70 returns 0). Nothing reads x0-x3 after
++  the bl before writing them (main+0x60828c-0x6082a8 load x8, x24, x25 and w0; main+0x6082ac is a call).
++- The place and facing the game keeps in one game-wide object: main+0x60828c-0x608358 takes system 12 of the game's
++  list ([[0x4c7e178]+0x1f0], +0x58, +0x60; casts it with the type 0x4c7e150) and stores the Player's place (+0x18a4,
++  +0x18ac: a copy of the actor's place +0x31c made at main+0x60a540-0x60a558 and main+0x60ad14-0x60ad28) at its +0x17c,
++  the facing (+0x18c4, from main+0xa43910 at main+0x60aca0) at +0x178, 1 at +0x188 and two of the Player's flags at
++  +0x189 / +0x18a (then clears them on the Player). That object writes these into PlayerStatus.SavePos (0x796246ea,
++  Murmur3 "SavePos") and the float 0x3be1e51e at main+0x32766a8-0x32766d0. The guard is on main+0x6082c4
++  (`ldr x8, [x24, #0x1f0]`, the one way into the block: main+0x6082b8 b.eq and the fall-through from main+0x6082c0):
++  x8 gets 0, so `cbz x8` (main+0x6082c8) goes to main+0x60835c, where the step goes on as shipped. Another player's
++  Player then keeps its two flags set (+0x18b0, bit 11 of +0x30); this block is their only reader found in main.
++
++Another player's: as patch 0078 (the same test): an actor (x21, [x0+0x18] at main+0x6080e8, kept to main+0x6083cc)
++whose name ([actor+0x260]) starts with "Coop", or whose component table ([actor+0x270], non-zero there: main+0x6080f8)
++the module lists: a remote copy (patch 0053's hos_coop_native_copy) or a local co-op seat's Link (hos_coop_seat_link,
++patch 0078). Our Link, puppets and every other actor run as shipped; solo and co-op idle have one Player, which never
++matches. Without the module only the name test is made.
++
++The words are checked and the build id; another game version, or a site another patch guards, leaves both out.
++"""
++
++MAIN = 0x80020000
++BUILD_ID = "e0f3ccfaf50065ae4ea01eb5aeb13b1a45da3348"
++NULL_BELOW = 0x100000    # (as nx2/coop_null_guards.py: the guest's first MB is unmapped)
++DIR_SITE = 0x60827c      # movk w3, #0xadf5, lsl #16: CurrentDir's member hash, high half
++DIR_HASH = 0xadf50650    # Murmur3 "CurrentDir" (PlayerStatus member)
++SLOT_SITE = 0x6082c4     # ldr x8, [x24, #0x1f0]: the game's system list, the one way into the place block
++WORDS = ((0x6080e8, 0xf9400c15),   # ldr x21, [x0, #0x18]: the actor
++         (0x6080f4, 0xf9413aa8),   # ldr x8, [x21, #0x270]: its component table
++         (0x6080f8, 0xb4001cc8),   # cbz x8, main+0x608490: none -> out
++         (0x608224, 0x9400018b),   # bl main+0x608850: patch 0078's CurrentPos write (x21 not written before here)
++         (0x60826c, 0x5280ca03),   # mov w3, #0x650
++         (0x608270, 0x910083e1),   # add x1, sp, #0x20: the facing
++         (0x608274, 0x910023e2),   # add x2, sp, #8: the struct (PlayerStatus)
++         (0x608278, 0xaa1403e0),   # mov x0, x20: the GameData manager
++         (0x60827c, 0x72b5bea3),   # movk w3, #0xadf5, lsl #16: DIR_SITE
++         (0x608280, 0x2d0407e0),   # stp s0, s1, [sp, #0x20]
++         (0x608284, 0xbd002be2),   # str s2, [sp, #0x28]
++         (0x608288, 0x94000172),   # bl main+0x608850: the struct setter
++         (0x60828c, 0xd00233a8),   # adrp x8, ...: x0-x3 not read
++         (0x6082b8, 0x54000060),   # b.eq main+0x6082c4
++         (0x6082c0, 0x372804e8),   # tbnz w8, #5, main+0x60835c
++         (0x6082c4, 0xf940fb08),   # ldr x8, [x24, #0x1f0]: SLOT_SITE
++         (0x6082c8, 0xb40004a8),   # cbz x8, main+0x60835c: none -> past the block
++         (0x6082cc, 0xb9405109),   # ldr w9, [x8, #0x50]: the list's count
++         (0x608320, 0x3906200b),   # strb w11, [x0, #0x188]: the block's stores (in it)
++         (0x608358, 0xb9003268),   # str w8, [x19, #0x30]: the block's last word
++         (0x60835c, 0x39793ae8),   # ldrb w8, [x23, #0xe4e]: after the block, as shipped
++         (0x608724, 0x17fffef4),   # b main+0x6082f4: the type's first-use path goes back into the block, not before it
++         (0x608870, 0x34000ac3),   # cbz w3, main+0x6089c8 (in the setter)
++         (0x6089c8, 0x9110a000),   # add x0, x0, #0x428
++         (0x6089dc, 0x14c5277d),   # b main+0x37527d0: the tail call
++         (0x37527dc, 0x340003e3),  # cbz w3, main+0x3752858: returns 0
++         (0x3752a7c, 0x340003e3))  # cbz w3, main+0x3752af8: returns 0 (the flag's path, main+0x608998)
++
++
++def other_test():
++    """C declarations that end with coop_other (1: the actor in x21 is another player's), as patch 0078's test"""
++    return ("extern int hos_coop_native_copy(uint64_t table); extern int hos_coop_seat_link(uint64_t table); "
++            "extern void hos_log(const char *fmt, ...); "
++            "const uint64_t coop_n = *(uint64_t *)A64_PTR(c->x[21] + 0x260); "
++            "const unsigned char *coop_s = coop_n >= 0x%xULL ? (const unsigned char *)A64_PTR(coop_n) : 0; "
++            "const uint64_t coop_t = *(uint64_t *)A64_PTR(c->x[21] + 0x270); "
++            "const int coop_named = coop_s && coop_s[0] == 'C' && coop_s[1] == 'o' && coop_s[2] == 'o' && "
++            "coop_s[3] == 'p'; "
++            "const int coop_other = coop_named || (coop_t >= 0x%xULL && (hos_coop_native_copy(coop_t) || "
++            "hos_coop_seat_link(coop_t))); " % (NULL_BELOW, NULL_BELOW))
++
++
++def said(what):
++    return ("static volatile long said; "
++            "if (said++ < 4) hos_log(\"coop: player slot: actor %%#llx (%%s) is another player's: %s stays our "
++            "Link's (nx2/coop_player_slot.py)\", (unsigned long long)c->x[21], coop_named ? \"ours by name\" : "
++            "\"listed\"); " % what)
++
++
++def dir_text():
++    """(condition, C instead) for Lifter.unless at DIR_SITE: w3 = 0 for another player's Player, else the movk"""
++    return ("c->x[21] >= 0x%xULL" % NULL_BELOW,
++            "{ " + other_test() + "if (coop_other) { " + said("PlayerStatus.CurrentDir") + "c->x[3] = 0; } "
++            "else c->x[3] = (uint64_t)(((uint32_t)c->x[3] & 0xffffu) | 0x%08xu); }" % (DIR_HASH & 0xffff0000))
++
++
++def slot_text():
++    """(condition, C instead) for Lifter.unless at SLOT_SITE: x8 = 0 (past the block) for another player's Player, else
++    the load as shipped"""
++    return ("c->x[21] >= 0x%xULL" % NULL_BELOW,
++            "{ " + other_test() + "if (coop_other) { " + said("the saved place") + "c->x[8] = 0; } "
++            "else c->x[8] = *(uint64_t *)A64_PTR(c->x[24] + 0x1f0); }")
++
++
++def install(lifter, img, build_id):
++    """Both guards into lifter.unless; neither when the build or a word differs or a site is guarded. Returns how many
++    went in (2 or 0)."""
++    if build_id != BUILD_ID:
++        print("co-op player slot: build %s is not %s: left out" % (build_id or "?", BUILD_ID))
++        return 0
++    for off, want in WORDS:
++        try:
++            have = img.word(MAIN + off)
++        except Exception:
++            have = None
++        if have != want:
++            print("co-op player slot: main+%#x is not the code it was made for: left out" % off)
++            return 0
++    for site in (DIR_SITE, SLOT_SITE):
++        if MAIN + site in lifter.unless:
++            print("co-op player slot: main+%#x has a guard already: left out" % site)
++            return 0
++    lifter.unless[MAIN + DIR_SITE] = dir_text()
++    lifter.unless[MAIN + SLOT_SITE] = slot_text()
++    print("co-op player slot: only our Link writes PlayerStatus.CurrentDir (main+%#x) and the saved place (main+%#x)"
++          % (DIR_SITE, SLOT_SITE))
++    return 2
+-- 
+2.56.0.windows.4
+

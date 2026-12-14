@@ -1,0 +1,33 @@
+#:schema https://longshot.magicbean.dev/schemas/mod.schema.json
+# The Squadala window: co-op's tabs (Multiplayer, Mods) drawn in a window of their own on Longshot v4, for the co-op
+# module (hookshot_coop), which says every row and rule over a local endpoint (docs/hookshot.md "The Squadala window",
+# design-longshot4-ui). A system mod of our build: tools/squadala_ui_mod.py copies this folder into the patched v4 tree
+# as game/mods/squadala, so the game and the fork builder embed it (ipc is for system mods only, ipc.md).
+id = "system/squadala"
+name = "Squadala"
+author = "daurosk"
+version = "0.1.0"
+license = "GPL-3.0-or-later"
+api = "0.1"
+runtime = "js"
+entry = "src/main.tsx"
+permissions = ["ipc", "ui.window", "input.read", "settings.host", "mods.host"]
+requires = ["input.action"]
+# One endpoint per game process: the module's pid in two 16-bit parts (coop_ui_ipc_codec.h EndpointName).
+ipc = [
+  "pipe:squadala-ui-{0-65535}-{0-65535}",
+  "unix:$XDG_RUNTIME_DIR/squadala-ui-{0-65535}-{0-65535}",
+  "unix:$TMPDIR/squadala-ui-{0-65535}-{0-65535}",
+  "unix:/tmp/squadala-ui-{0-65535}-{0-65535}",
+]
+system = { enabled = "always", required = false }
+
+[game]
+builds = ["*"]
+
+[[settings]]
+id = "open"
+type = "keybind"
+label = "Open Squadala"
+default = "F2"
+help = "Opens the Squadala window (Host, Join, co-op settings); pressed again while it has the focus, it closes it."

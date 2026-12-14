@@ -1,8 +1,11 @@
-"""Tests for autogen_flags.py (the unnamed room bools of the dungeons). Synthetic data only.
+"""Tests for autogen_flags.py (the unnamed room bools). Synthetic data, and the real romfs when
+COOP_TEST_ROMFS names it (read only; skipped without it).
 
     python tools/puppet_pack/tests/test_autogen_flags.py
 """
 import os
+import re
+import struct
 import sys
 import unittest
 
@@ -58,10 +61,65 @@ class AutogenFlagsTest(unittest.TestCase):
         stone = node(af.NODE, ins=[("IsWrite", 0, 0)])
         self.assertEqual(af.kind_of([pillar, stone], stone, "GossipStoneWithFairySpirit_d931")[0], "player")
 
-    def test_only_dungeons_are_scanned_by_default(self):
-        self.assertIn("FireTemple", af.DUNGEONS)
+    def test_every_scene_is_scanned_by_default(self):
+        # Phase 2 of design-flag-census-0142: the overworld's bools (Gerudo Fortress) too.
+        import inspect
+        self.assertIsNone(inspect.signature(af.autogen_flags).parameters["scenes"].default)
         self.assertNotIn("GerudoFortress", af.DUNGEONS)
         self.assertEqual(len(af.DUNGEONS), 13)
+
+    def test_a_gerudo_shutter_is_room_state_and_a_gossip_fairy_is_not(self):
+        orr = node("OperateOR", outs=("False", "True"))
+        shutter = node(af.NODE, ins=[("IsWrite", 0, 1)])
+        self.assertEqual(af.kind_of([orr, shutter], shutter, "GerudoFortress_SwitchShutterSet_61bb")[0], "room")
+        self.assertEqual(af.kind_of([orr, shutter], shutter, "GossipStoneWithFairySpirit_d931")[0], "player")
+
+    def test_save_bools_reads_only_the_bool_table(self):
+        def save(entries):
+            body = b"".join(struct.pack("<II", a, b) for a, b in entries)
+            pool = 0x20 + len(body)
+            return struct.pack("<III", af.SAVE_MAGIC, 0, pool).ljust(0x20, b"\0") + body
+        data = save([(0, 0), (0x11, 1), (0x22, 0), (0, 1), (0, 2), (0x33, 7)] + [(0, t) for t in range(3, 0x21)] + [(0, 0)])
+        self.assertEqual(af.save_bools(data), {0x11, 0x22})
+        with self.assertRaises(ValueError):
+            af.save_bools(b"nope" * 10)
+
+    def test_a_scene_with_a_name_no_save_has_is_left_out_whole(self):
+        rows = [(1, "A", "g", "w", "room", "n1"), (2, "A", "g", "w", "room", "n2"), (3, "B", "g", "w", "room", "n3")]
+        kept, left = af.checked(rows, [{1, 3}, {1, 2, 3}])
+        self.assertEqual([r[0] for r in kept], [3])
+        self.assertEqual(left, {"A": (1, 2)})
+        kept, left = af.checked(rows, [{1, 2, 3}])
+        self.assertEqual(len(kept), 3)
+        self.assertEqual(left, {})
+
+
+GAME = os.environ.get("COOP_TEST_ROMFS", "")
+TABLE = os.path.join(os.path.dirname(__file__), "..", "..", "..", "lichii", "hook", "coop_dungeon.cpp")
+
+
+@unittest.skipUnless(GAME and os.path.isdir(os.path.join(GAME, "Banc")), "COOP_TEST_ROMFS: the game's romfs (read only)")
+class OnTheDumpTest(unittest.TestCase):
+    def test_the_table_is_what_the_tool_makes(self):
+        rows = af.autogen_flags(GAME)
+        with open(TABLE, encoding="utf-8") as f:
+            src = f.read()
+        body = src[src.index("constexpr std::array kAutogenFlags"):]
+        body = body[:body.index("});")]
+        table = {(int(h, 16), scene) for h, scene in re.findall(r'\{(0x[0-9a-f]{8}), "(\w+)"', body)}
+        self.assertEqual(table, {(r[0], r[1]) for r in rows if r[4] == "room"})
+        # Every row is classed, and the classes are the ones the table's comment names.
+        kinds = {}
+        for r in rows:
+            kinds[(r[1] in af.DUNGEONS, r[4])] = kinds.get((r[1] in af.DUNGEONS, r[4]), 0) + 1
+        self.assertEqual(kinds, {(True, "room"): 47, (True, "player"): 15, (False, "room"): 12, (False, "player"): 80})
+        # Overworld: shared = the Gerudo Fortress switch shutters only; own = the gossip stones' fairies only.
+        for r in rows:
+            if r[1] not in af.DUNGEONS:
+                shutter = r[1] == "GerudoFortress" and r[2].startswith("GerudoFortress_SwitchShutterSet")
+                self.assertEqual(r[4] == "room", shutter, r)
+                if not shutter:
+                    self.assertTrue(r[2].startswith("GossipStoneWithFairySpirit"), r)
 
 
 if __name__ == "__main__":

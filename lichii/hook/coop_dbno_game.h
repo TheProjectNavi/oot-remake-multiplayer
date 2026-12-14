@@ -56,6 +56,9 @@ std::uint64_t OurLifeComponent();
 // is Player_Adult (no crawl animations: Body::DownVerb), and our Link itself
 // (the adult's lying pose, Body::kLyingPose; 0: none). Any thread.
 void SetOurComponents(std::uint64_t bsa, std::uint64_t emitter, bool adult, std::uint64_t actor = 0);
+// Our Link's BSA as the objects walk last set it (0: none seen). Any thread. Unlike Body::OurBsa it needs no
+// connection (the crawl's copy is set only by the DBNO frame).
+std::uint64_t OurBsaNow();
 
 // The Life step hook (any game thread): the sum to take off `component`,
 // whose life is `life`, when the frame's own sum is `sum`. Our Link's goes
@@ -84,6 +87,8 @@ struct View {
     float progress = 0.0f;     // 0 to 1; the ring
     bool holding = false;      // reviving: A is held
     bool elsewhere = false;    // spectating: the one watched is where our camera cannot follow (another scene or room)
+    bool can_give_up = false;  // downed (row 330): a teammate is up and nobody revives us: holding A gives up
+    float give_up = 0.0f;      // downed: how far that hold is, 0 to 1
 };
 
 // What to draw now; nothing when there is nothing. Any thread.
@@ -92,6 +97,9 @@ std::optional<View> Shown();
 // Any thread: `number`'s DBNO state now (ours from the last frame, the others' from their DBNO_STATE); up when not
 // known or DBNO is off. Row 160: a downed, spectating or out owner cannot play a room event (CoopEventResult).
 State StateOfPlayer(std::uint8_t number);
+// Any thread: our own DBNO state from the last frame (StateOfPlayer of our number); up with no session (solo), before
+// the first frame, or with DBNO off. design-fix-496 F1 (row 497): the forms read "downed" here (no session there).
+State OurState();
 
 // --- Spectating ---
 

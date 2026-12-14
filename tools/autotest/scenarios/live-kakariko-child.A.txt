@@ -1,0 +1,26 @@
+# live-kakariko-child A (boot for live.py start): the save as a child in Kakariko at the well, past the title (the hs scenarios' Kakariko boot).
+#! noload
+#! start coop: test warp done
+#! switches LICHII_COOP_CHEATS=1
+#! timeout 900
+mark start
+warp KakarikoVillage_Child Kakariko_WellSide
+wait 1200
+mark title
+press A
+wait 180
+press A
+wait 180
+press A
+wait 300
+press A
+# smoke-b-in-load: the save load is checked, not assumed (rc17e/rc17f: B's 4 presses left it on the Load confirm):
+# A every 2 s until this game's 'coop: save: the game starts loading a save' line, else SETUP-FAIL (90 s).
+loadsave 5400
+wait 600
+mark a-in
+# smoke-pause-b-0130: after 'mark title' the host's title presses wait for B's own save load (hookshot.py header_after),
+# so the host's save and flag reset never reach B on its title / file select (rc17s smoke: B then loaded slot_03 and
+# smoke-pause-B FAILED). 7200 ticks (120 s): B's 4 presses (~14 s) + its loadsave (at most 90 s) + slack. The REGEX is
+# hookshot.py SAVE_LOAD_LINE's. (Kept at the end: the warp stays on line 7, which tests cite.)
+#! after title B 7200 coop: save: the game (starts loading a save|loaded a save)

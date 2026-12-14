@@ -71,6 +71,9 @@ struct Seen {
     std::optional<bool> on;
     bool armed = true;
     bool load_on = true;
+    // Issue 194: an asker of the line's events (SwitchPlug::asks) is in our room now; nullopt not read (no load guard,
+    // or no asks). Seen once this visit and gone later: our asker was deleted (its event's flow), the load latch opens.
+    std::optional<bool> asker_here;
 };
 
 // A plug to set this frame (another player's switch is on, ours is not).
@@ -79,6 +82,18 @@ struct Hold {
     std::uint32_t key = 0;
     bool operator==(const Hold&) const = default;
 };
+
+// Issue 194 (fix-194-asker-repulse): another player's new press of a line whose asker is still in our room (not armed:
+// a hold would make it ask = a replay). The caller asks CoopEventResult::Setter::Repulse for each: if our game set that
+// event's result this visit and our asker survived it, its outputs go 0 then 1, so the room's ORPulse moves the lifts
+// again for this press (result only). `by`: the presser's player number.
+struct Repulse {
+    std::string scene;
+    std::string event;
+    std::uint8_t by = 0;
+    bool operator==(const Repulse&) const = default;
+};
+inline constexpr std::size_t kMaxRepulses = 8;  // kept for the caller at most (oldest dropped)
 
 class Sharer {
 public:
@@ -95,6 +110,10 @@ public:
     std::vector<Hold> Tick(const std::string& scene, const std::vector<Seen>& seen, bool others_here,
                            std::uint8_t self, std::uint64_t now_ms, std::vector<coop::protocol::SwitchState>& send,
                            std::vector<std::string>& notes, const std::set<std::uint8_t>& away = {});
+
+    // Any thread: the re-pulses Tick queued since the last call (only while SetsPlugs(true): the share sets plugs).
+    std::vector<Repulse> TakeRepulses();
+    void SetsPlugs(bool on);
 
     void Clear();
 
@@ -118,6 +137,9 @@ private:
         // a pause menu stops the walks mid-visit, and a later sight there is no load.
         std::optional<bool> load_on;
         std::uint64_t load_address = 0;  // the switch actor of that sight
+        bool asker_seen = false;         // issue 194: our asker was in the room at a walk since that sight
+        bool told_gone = false;          // issue 194: "our asker is gone" logged
+        bool remote_was_on = false;      // issue 194: another player's press was on at the last walk (a new one rises)
         std::uint64_t seen_tick = 0;     // the last Tick that saw this line
         std::uint64_t held_since_ms = 0;  // for the log: how long we held it, how long our press lasted
         std::uint64_t pressed_since_ms = 0;
@@ -128,6 +150,8 @@ private:
     std::string scene_;
     std::uint64_t tick_ = 0;
     std::map<const CoopRoomObjects::SwitchPlug*, State> states_;
+    std::vector<Repulse> repulses_;
+    bool sets_plugs_ = true;
 };
 
 // The svc caller (CoopCallers contract, as CoopLiftRide::Rider): each frame the game's set-bool on each held plug

@@ -130,7 +130,7 @@ class AgainstTheCode(unittest.TestCase):
     def test_bosses_match_coop_boss_scenes(self):
         text = read("coop_boss_scenes.cpp")
         for room, name, death, boss_in, boss_out in bb.BOSSES:
-            m = re.search(r'\{"' + re.escape(name) + r'", "(\w+)", "(\w+)", (-?\d+), \{[^}]*\},\s*\{"(\w+)"', text)
+            m = re.search(r'\{"' + re.escape(name) + r'", "(\w+)", "(\w+)", (-?\d+),\s*\{[^}]*\},\s*\{"(\w+)"', text)
             self.assertIsNotNone(m, name)
             self.assertEqual(m.groups(), (boss_in, boss_out, str(room if room < 8 else -1), death), name)
         self.assertEqual([b[0] for b in bb.BOSSES], list(range(10)))  # BOSS_SCENE's boss index, kBosses' order

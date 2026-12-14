@@ -2,10 +2,18 @@
 #include "coop_problem_ask.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <fstream>
 #include <iterator>
 #include <sstream>
 #include <system_error>
+#include <utility>
+
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace CoopProblemAsk {
 namespace {
@@ -115,10 +123,32 @@ std::string AskedAfter(std::span<const std::string> pending) {
     return out;
 }
 
-std::vector<std::string> PendingNames(const std::filesystem::path& game_folder) {
+std::filesystem::path ReportsFolder(const std::filesystem::path& program_folder, const std::filesystem::path& v3_folder) {
+    std::error_code ec;
+    if (!program_folder.empty() && std::filesystem::is_regular_file(program_folder / "data" / "image.bin", ec)) {
+        return program_folder / "diagnostics" / "bug-reports";   // (v4: build.md "the game folder", layout.rs arrange)
+    }
+    return v3_folder / "bug-reports";
+}
+
+std::filesystem::path ProgramFolder() {
+#ifdef _WIN32
+    wchar_t path[MAX_PATH];
+    const DWORD n = GetModuleFileNameW(nullptr, path, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) return {};
+    return std::filesystem::path(std::wstring(path, n)).parent_path();
+#else
+    char path[4096];
+    const ssize_t n = readlink("/proc/self/exe", path, sizeof path - 1);
+    if (n <= 0) return {};
+    return std::filesystem::path(std::string(path, static_cast<std::size_t>(n))).parent_path();
+#endif
+}
+
+std::vector<std::string> PendingNames(const std::filesystem::path& reports) {
     std::vector<std::string> names;
     std::error_code ec;
-    for (std::filesystem::directory_iterator it(game_folder / "bug-reports" / "pending", ec), end; !ec && it != end;
+    for (std::filesystem::directory_iterator it(reports / "pending", ec), end; !ec && it != end;
          it.increment(ec)) {
         if (!it->is_regular_file(ec)) continue;
         const auto u8 = it->path().filename().u8string();   // (std::string or std::u8string: the bytes either way)
@@ -141,18 +171,18 @@ std::string ReadSmall(const std::filesystem::path& path) {
 
 }  // namespace
 
-std::string ReadAsked(const std::filesystem::path& game_folder) {
-    return ReadSmall(game_folder / "bug-reports" / "coop-asked.txt");
+std::string ReadAsked(const std::filesystem::path& reports) {
+    return ReadSmall(reports / "coop-asked.txt");
 }
 
-std::string ReadSent(const std::filesystem::path& game_folder) {
-    return ReadSmall(game_folder / "bug-reports" / "coop-sent.txt");
+std::string ReadSent(const std::filesystem::path& reports) {
+    return ReadSmall(reports / "coop-sent.txt");
 }
 
-std::vector<std::string> StuckNames(const std::filesystem::path& game_folder) {
+std::vector<std::string> StuckNames(const std::filesystem::path& reports) {
     std::vector<std::string> names;
     std::error_code ec;
-    for (std::filesystem::directory_iterator it(game_folder / "bug-reports" / "coop-stuck", ec), end; !ec && it != end;
+    for (std::filesystem::directory_iterator it(reports / "coop-stuck", ec), end; !ec && it != end;
          it.increment(ec)) {
         if (!it->is_regular_file(ec)) continue;
         const auto u8 = it->path().filename().u8string();
@@ -163,25 +193,60 @@ std::vector<std::string> StuckNames(const std::filesystem::path& game_folder) {
     return names;
 }
 
-bool WriteStuck(const std::filesystem::path& game_folder, const std::string& name, const std::string& text) {
+bool WriteStuck(const std::filesystem::path& reports, const std::string& name, const std::string& text,
+                std::string* why) {
     std::error_code ec;
-    const std::filesystem::path dir = game_folder / "bug-reports" / "coop-stuck";
+    const std::filesystem::path dir = reports / "coop-stuck";
+    const auto say = [why](std::string w) {
+        if (why) *why = std::move(w);
+        return false;
+    };
+    if (reports.empty()) return say("no bug-reports folder known");
     std::filesystem::create_directories(dir, ec);
+    if (ec) return say("its folder could not be made: " + ec.message());
+    errno = 0;
     std::ofstream out(dir / name, std::ios::binary | std::ios::trunc);
+    if (!out) {
+        return say("it could not be opened: " +
+                   (errno != 0 ? std::error_code(errno, std::generic_category()).message() : std::string("no reason given")));
+    }
+    out << text;
+    if (!out.flush()) return say("it could not be written (a full disk?)");
+    return true;
+}
+
+bool RemoveStuck(const std::filesystem::path& reports, const std::string& name) {
+    std::error_code ec;
+    std::filesystem::remove(reports / "coop-stuck" / name, ec);
+    return !ec;
+}
+
+bool StuckRecord::Write(const std::filesystem::path& reports, std::string name, const std::string& text) {
+    reports_ = reports, name_ = std::move(name);   // (kept even when the write failed: Take then finds nothing)
+    why_.clear();
+    return WriteStuck(reports_, name_, text, &why_);
+}
+
+bool StuckRecord::Append(const std::string& text) {
+    if (name_.empty()) return false;
+    std::error_code ec;
+    if (!std::filesystem::exists(reports_ / "coop-stuck" / name_, ec)) return false;   // (not written, or taken)
+    std::ofstream out(reports_ / "coop-stuck" / name_, std::ios::binary | std::ios::app);
     if (!out) return false;
     out << text;
     return static_cast<bool>(out.flush());
 }
 
-bool RemoveStuck(const std::filesystem::path& game_folder, const std::string& name) {
-    std::error_code ec;
-    std::filesystem::remove(game_folder / "bug-reports" / "coop-stuck" / name, ec);
-    return !ec;
+bool StuckRecord::Take() {
+    if (name_.empty()) return true;
+    const bool gone = RemoveStuck(reports_, name_);
+    reports_.clear(), name_.clear();
+    return gone;
 }
 
-bool WriteAsked(const std::filesystem::path& game_folder, const std::string& text) {
+bool WriteAsked(const std::filesystem::path& reports, const std::string& text) {
     std::error_code ec;
-    const std::filesystem::path dir = game_folder / "bug-reports";
+    const std::filesystem::path& dir = reports;
     std::filesystem::create_directories(dir, ec);
     const std::filesystem::path path = dir / "coop-asked.txt", part = dir / "coop-asked.txt.part";
     {

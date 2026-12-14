@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // F6: the player list in the game's own UI (ui-audit-01112 B5, A #84's plan). A press of F6 in play opens the game's
-// - menu on co-op's Multiplayer tab, Players view (coop_pause_tab.h View::kPlayers: everyone, in the game's own
+// - menu on co-op's Lobby tab, Players page (coop_lobby_tab.h: everyone, in the game's own
 // panes), instead of drawing a list over the picture. Co-op drives the game's own buttons for it, as the hop to the
 // Characters tab does (CharactersHop): a Minus press opens the - menu, R or L taps move the strip to our first tab
 // (Multiplayer, right of the game's Map), then the Players view shows.

@@ -4,21 +4,28 @@
 // in coop-mods.list as patch 0011's host/mods.c reads them, the settings, the
 // hashes, and the Mods tab's Loader in a temporary mods folder.
 #include <doctest/doctest.h>
+#include "coop_test_paths.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <memory>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
+#include "coop/protocol/mod_world.hpp"
 #include "mod_temp.h"
 #include "coop_mod_api.h"
 #include "coop_mod_json.h"
 #include "coop_mod_library.h"
+#include "coop_enemy_forms.h"
+#include "coop_forms_switch.h"
 #include "coop_mods.h"
+#include "hos_coop_binding.h"
 #include "hos_coop_mods.h"
 
 namespace fs = std::filesystem;
@@ -192,6 +199,89 @@ TEST_CASE("mods: mod.json is read strictly and says why it is refused") {
     }
 }
 
+TEST_CASE("mods: a randomizer seed's mod.json is read, its id is the folder's (row 519)") {
+    // OOTRR 0.9 writes this mod.json into every seed (lane2-A mods/randomizer-Q97QWUMD, ls-owner0140 lane1-A).
+    // Its "<namespace>/" id was refused ("mod.json: "id" must be ... a-z", player log 513 :334-339), so the whole
+    // manifest was dropped (version "0" shown) and the Mods tab showed the seed with a problem.
+    std::string why;
+    const auto seed = ParseManifest(R"({
+  "id": "local/randomizer-jqt2yxct",
+  "name": "randomizer-JQT2YXCT",
+  "version": "0.9.0",
+  "details": "OOTRR randomizer seed JQT2YXCT, built with OOTRR 0.9.0."
+})", "randomizer-JQT2YXCT", &why);
+    REQUIRE(seed);
+    CHECK(seed->id == "randomizer-jqt2yxct");
+    CHECK(seed->name == "randomizer-JQT2YXCT");
+    CHECK(seed->version == "0.9.0");
+    CHECK(seed->share == Share::Everyone);
+    CHECK(seed->code.empty());
+    CHECK_FALSE(seed->file_select);
+    // Upper case in the id (the design's reading of the same refusal) is read as lower case.
+    const auto upper = ParseManifest(R"({"id": "randomizer-JZ8LS6WM", "version": "0.9.0"})", "randomizer-JZ8LS6WM", &why);
+    REQUIRE(upper);
+    CHECK(upper->id == "randomizer-jz8ls6wm");
+    // A preset seed: OOTRR's id says "full-open", the folder "full_open"; the seed gate matches the id to the
+    // folder name (coop_seed_gate.cpp), so the folder's id is kept.
+    const auto preset = ParseManifest(R"({"id": "local/randomizer-q9xqvnjr-full-open-e0f7040b", "version": "0.9.0"})",
+                                      "randomizer-Q9XQVNJR-full_open-e0f7040b", &why);
+    REQUIRE(preset);
+    CHECK(preset->id == "randomizer-q9xqvnjr-full_open-e0f7040b");
+    CHECK(coop::protocol::is_seed_id(preset->id));
+    // Any mod: "<namespace>/<id>" gives <id>, A-Z as a-z; what is left must still be a valid id.
+    const auto spaced = ParseManifest(R"({"id": "Someone/Cool.Mod"})", "folder", &why);
+    REQUIRE(spaced);
+    CHECK(spaced->id == "cool.mod");
+    for (const char* bad : {R"({"id": "local/"})", R"({"id": "a/Bad Id"})", R"({"id": "x/-y"})"}) {
+        INFO(bad);
+        CHECK_FALSE(ParseManifest(bad, "f", &why));
+    }
+
+    // In a mods folder: the seed row has no problem and keeps the seed id.
+    TempMods t("coop-mods-seed-json-test");
+    t.Json("randomizer-JQT2YXCT", R"({"id": "local/randomizer-jqt2yxct", "name": "randomizer-JQT2YXCT", "version": "0.9.0"})");
+    const auto mods = Scan(t.root);
+    REQUIRE(mods.size() == 1);
+    CHECK(mods[0].problem.empty());
+    CHECK(mods[0].manifest.id == "randomizer-jqt2yxct");
+    CHECK(mods[0].manifest.version == "0.9.0");
+}
+
+TEST_CASE("mods: an OOTRR 0.9.1 seed's mod.toml gives Longshot's row id and the version (no mod.json)") {
+    // OOTRR 0.9.1 mod_out.rs write_mod_toml: id from mod_id (lower case), plain version, the description escaped.
+    const std::string toml =
+        "id = \"local/randomizer-jqt2yxct\"\nname = \"randomizer-JQT2YXCT\"\nversion = \"0.9.1\"\n"
+        "description = \"OOTRR randomizer seed JQT2YXCT, built with OOTRR 0.9.1. Ensure that this mod is "
+        "\\\"last\\\".\"\n";
+    const TomlManifest m = ReadTomlManifest(toml);
+    CHECK(m.id == "local/randomizer-jqt2yxct");
+    CHECK(m.name == "randomizer-JQT2YXCT");
+    CHECK(m.version == "0.9.1");
+    CHECK(TomlIdOk(m.id));
+    // (keys after a [table] are not top level; the first key stands; a literal string; CRLF)
+    const TomlManifest t = ReadTomlManifest("id = 'me/a-mod'\r\nid = \"me/b\"\r\n[settings]\nversion = \"9\"\n");
+    CHECK(t.id == "me/a-mod");
+    CHECK(t.version.empty());
+    for (const char* bad : {"", "local/", "/x", "local/Randomizer-AB", "a/b/c", "local/a b"}) {
+        INFO(bad);
+        CHECK_FALSE(TomlIdOk(bad));
+    }
+
+    TempMods t2("coop-mods-seed-toml-test");
+    t2.Romfs("randomizer-JQT2YXCT");
+    Put(t2.root / "randomizer-JQT2YXCT" / kTomlManifestFile, toml);
+    t2.Romfs("plain");
+    const auto mods = Scan(t2.root);
+    REQUIRE(mods.size() == 2);
+    CHECK(mods[1].name == "randomizer-JQT2YXCT");
+    CHECK(mods[1].problem.empty());
+    CHECK_FALSE(mods[1].has_manifest);
+    CHECK(mods[1].toml_id == "local/randomizer-jqt2yxct");
+    CHECK(mods[1].manifest.id == "randomizer-jqt2yxct");   // (co-op's id: the folder's, as for a 0.9.0 seed)
+    CHECK(mods[1].manifest.version == "0.9.1");
+    CHECK(mods[0].toml_id.empty());
+}
+
 TEST_CASE("mods: a text's length is counted in characters, not in bytes") {
     // One Chinese character is three bytes in UTF-8, so a limit of 64 characters
     // has to let 64 of them through: counted in bytes it turns away a translation
@@ -308,7 +398,7 @@ TEST_CASE("mods: a code mod written for interface 1 to 5 loads, one for 6 waits 
     }
     for (const auto& m : Scan(t.root)) {
         INFO(m.name);
-        if (m.name == "api6") {   // (Navi's co-op serves 5: a mod's menu tab)
+        if (m.name == "api6") {
             CHECK(m.code.empty());
             CHECK(m.problem == "its code needs a newer co-op (plugin interface 6, this one has 5)");
         } else {
@@ -425,6 +515,90 @@ TEST_CASE("mods: a \"default off\" list leaves out every mod it does not name (O
 TEST_CASE("mods: hos_coop_mods.h is the same file in the module and in patch 0011") {
     const std::string patch = Slurp(kRepo / "hookshot" / "patches" / "0011-coop-mods.patch");
     CHECK(NewFile(patch, "host/hos_coop_mods.h") == Slurp(kRepo / "hookshot" / "src" / "hos_coop_mods.h"));
+}
+
+TEST_CASE("mods: the kit's merge runs at a restart or a start without the kit (hos_coop_mods_start_merge, report 288)") {
+    const auto run = hos_coop_mods_start_merge;
+    // The switch: 1 on, 0 off, not set (or empty): the default.
+    const int def = HOS_COOP_MODS_START_MERGE_DEFAULT ? HOS_COOP_MODS_MERGE_DIRECT : HOS_COOP_MODS_MERGE_NO;
+    CHECK(run(nullptr, nullptr, nullptr, 0) == def);
+    CHECK(run("", nullptr, nullptr, 0) == def);
+    CHECK(run("0", nullptr, "1", 0) == HOS_COOP_MODS_MERGE_NO);
+    // Row 345: on by default. The kit sets no switch, so Longshot's Restart now after a seed was made in the Mods tab
+    // (the marker inherited, the restart variable set) must merge, or the seed's menu archives win without co-op's
+    // title rows, Characters tab and pause tabs.
+    CHECK(HOS_COOP_MODS_START_MERGE_DEFAULT == 1);
+    CHECK(run(nullptr, "1", "1", 0) == HOS_COOP_MODS_MERGE_RESTART);
+    CHECK(run(nullptr, "1", nullptr, 0) == HOS_COOP_MODS_MERGE_NO);   // (the kit's own start merged already)
+    // A start without the kit's marker (longshot.exe by hand, Nucleus Co-op): merged.
+    CHECK(run("1", nullptr, nullptr, 0) == HOS_COOP_MODS_MERGE_DIRECT);
+    CHECK(run("1", "", nullptr, 0) == HOS_COOP_MODS_MERGE_DIRECT);
+    CHECK(run("1", "0", nullptr, 0) == HOS_COOP_MODS_MERGE_DIRECT);
+    // The kit's start, the lanes and the autotest (they merged themselves and set the marker): nothing changes.
+    CHECK(run("1", "1", nullptr, 0) == HOS_COOP_MODS_MERGE_NO);
+    CHECK(run("1", "1", "", 0) == HOS_COOP_MODS_MERGE_NO);
+    CHECK(run("1", "1", "0", 0) == HOS_COOP_MODS_MERGE_NO);
+    // The Insert menu's Restart now: the marker is inherited from the kit's start, the merge is not.
+    CHECK(run("1", "1", "1", 0) == HOS_COOP_MODS_MERGE_RESTART);
+    CHECK(run("1", nullptr, "1", 0) == HOS_COOP_MODS_MERGE_RESTART);
+    // The Original game (a "default off" list): the kit merges nothing for it, nor does the game.
+    CHECK(run("1", "1", "1", 1) == HOS_COOP_MODS_MERGE_NO);
+    CHECK(run("1", nullptr, nullptr, 1) == HOS_COOP_MODS_MERGE_NO);
+
+    // The folders above the game's, where the kit is looked for.
+    char out[64];
+    REQUIRE(hos_coop_mods_up("/kit/data/game/bin/", 0, out, sizeof out));
+    CHECK(std::string(out) == "/kit/data/game/bin");
+    REQUIRE(hos_coop_mods_up("/kit/data/game/bin/", 2, out, sizeof out));
+    CHECK(std::string(out) == "/kit/data");
+    REQUIRE(hos_coop_mods_up("C:\\kit\\hookshot\\game\\bin\\", 3, out, sizeof out));
+    CHECK(std::string(out) == "C:\\kit");
+    REQUIRE(hos_coop_mods_up("C:\\kit\\hookshot/game", 1, out, sizeof out));
+    CHECK(std::string(out) == "C:\\kit\\hookshot");
+    REQUIRE(hos_coop_mods_up("C:\\kit", 1, out, sizeof out));        // (the drive)
+    CHECK(std::string(out) == "C:");
+    CHECK_FALSE(hos_coop_mods_up("C:\\kit", 2, out, sizeof out));    // (nothing above it)
+    CHECK_FALSE(hos_coop_mods_up("/kit", 1, out, sizeof out));       // (only the root)
+    CHECK_FALSE(hos_coop_mods_up("game", 1, out, sizeof out));
+    CHECK_FALSE(hos_coop_mods_up("", 0, out, sizeof out));
+    char tiny[8];
+    CHECK_FALSE(hos_coop_mods_up("/kit/data", 0, tiny, sizeof tiny));   // (does not fit)
+
+    // The merge's files, by the kit's own layout only.
+    char path[96];
+#ifdef _WIN32
+    REQUIRE(hos_coop_mods_kit_file("C:\\kit", HOS_COOP_MODS_KIT_TOOL, path, sizeof path));
+    CHECK(std::string(path) == "C:\\kit\\tools\\puppet_pack\\merge_tables.py");
+    REQUIRE(hos_coop_mods_kit_file("C:\\kit", HOS_COOP_MODS_KIT_PYTHON, path, sizeof path));
+    CHECK(std::string(path) == "C:\\kit\\hookshot\\tools\\python\\python.exe");
+    CHECK_FALSE(hos_coop_mods_kit_file("C:\\kit", HOS_COOP_MODS_KIT_PYTHON_SYSTEM, path, sizeof path));   // (the kit's only)
+    // Longshot 4: `kit` is the module home, the Python Squadala home's (design-v4-kit-mods P2)
+    REQUIRE(hos_coop_mods_kit_file("C:\\sq\\longshot-4.0.0\\squadala", HOS_COOP_MODS_KIT_PYTHON_HOME, path, sizeof path));
+    CHECK(std::string(path) == "C:\\sq\\longshot-4.0.0\\squadala\\..\\..\\python\\python.exe");
+#else
+    REQUIRE(hos_coop_mods_kit_file("/kit/data", HOS_COOP_MODS_KIT_TOOL, path, sizeof path));
+    CHECK(std::string(path) == "/kit/data/tools/puppet_pack/merge_tables.py");
+    REQUIRE(hos_coop_mods_kit_file("/kit/data", HOS_COOP_MODS_KIT_PYTHON, path, sizeof path));
+    CHECK(std::string(path) == "/kit/data/builder/image/usr/python/bin/python3");
+    REQUIRE(hos_coop_mods_kit_file("/kit/data", HOS_COOP_MODS_KIT_PYTHON_SYSTEM, path, sizeof path));
+    CHECK(std::string(path) == "/usr/bin/python3");
+    REQUIRE(hos_coop_mods_kit_file("/sq/longshot-4.0.0/squadala", HOS_COOP_MODS_KIT_PYTHON_HOME, path, sizeof path));
+    CHECK(std::string(path) == "/sq/longshot-4.0.0/squadala/../../python/bin/python3");
+#endif
+    CHECK_FALSE(hos_coop_mods_kit_file("", HOS_COOP_MODS_KIT_TOOL, path, sizeof path));
+    CHECK_FALSE(hos_coop_mods_kit_file("/kit/data", 9, path, sizeof path));
+    char small[24];
+    CHECK_FALSE(hos_coop_mods_kit_file("/kit/data", HOS_COOP_MODS_KIT_TOOL, small, sizeof small));   // (does not fit)
+
+    // Patch 0011 holds the three places: the game started again is told so, and the merge runs before the index.
+    const std::string patch = Slurp(kRepo / "hookshot" / "patches" / "0011-coop-mods.patch");
+    CHECK(patch.find("SetEnvironmentVariableW(L\"" HOS_COOP_MODS_RESTART_ENV "\", L\"1\")") != std::string::npos);
+    CHECK(patch.find("static char again[] = \"" HOS_COOP_MODS_RESTART_ENV "=1\"") != std::string::npos);
+    const auto merge = patch.find("+    coop_start_merge(game_dir);");
+    REQUIRE(merge != std::string::npos);
+    CHECK(patch.find("+    coop_mods_rank(root_dir);") < merge);   // (after the list: its "default off")
+    CHECK(patch.find(" --in-game --mods ") != std::string::npos);
+    CHECK(patch.find("\"--in-game\"") != std::string::npos);
 }
 
 TEST_CASE("mods: a code mod is used as the game was built for it (hos_coop_mods_built, hos_coop_mods_as_built)") {
@@ -658,7 +832,6 @@ TEST_CASE("mods: the Loader switches, moves and says when a restart is needed") 
     CHECK(rows[0].name == "c");   // the last by name wins first
     CHECK(rows[0].on_now);
     CHECK(rows[1].title == "Bee");
-    CHECK(rows[1].can_move);
 
     std::string problem;
     REQUIRE(loader.SetOn("a", false, &problem));
@@ -736,6 +909,94 @@ TEST_CASE("mods: an applied file from another process is an earlier run's") {
     CHECK_FALSE(loader.ExeReadsList());
 }
 
+TEST_CASE("mods: an applied file from another game that runs now is this run's (local co-op, row 486)") {
+    // Local co-op games share one mods folder (junctions), so the host started last overwrites coop-mods.applied.
+    TempMods t("coop-mods-sibling-test");
+    t.Romfs("a");
+    t.Romfs("b");
+    constexpr unsigned long kOther = 57812;
+    {
+        char line[400];
+        std::string text;
+        hos_coop_mods_applied_head(line, sizeof line, kOther);
+        text += line;
+        hos_coop_mods_applied_row(line, sizeof line, "a", 1);
+        text += line;
+        hos_coop_mods_applied_row(line, sizeof line, "b", -1);   // switched off in the Mods tab
+        text += line;
+        Put(t.root / HOS_COOP_MODS_APPLIED_FILE, text);
+    }
+    SUBCASE("the other game runs: its list is ours") {
+        std::vector<std::string> log;
+        std::vector<unsigned long> asked;
+        Loader loader(t.root, {[&](const std::string& l) { log.push_back(l); }, 24716,
+                               [&](unsigned long pid) { asked.push_back(pid); return pid == kOther; }, nullptr});
+        loader.Start();
+        CHECK(loader.ExeReadsList());
+        CHECK(loader.Indexed() == std::vector<std::string>{"a"});
+        CHECK(std::find(asked.begin(), asked.end(), kOther) != asked.end());
+        REQUIRE(log.size() >= 2);
+        CHECK(log[0] == "2 mods in " + ToUtf8(t.root));   // no "does not read the Mods tab's list" tail
+        CHECK(log[1] == "coop-mods.applied is from another game on this PC that runs now (process 57812, the same mods "
+                        "folder): its list is this game's too");
+        for (const Row& r : loader.Rows()) {
+            CAPTURE(r.name);
+            CHECK(r.on_now == (r.name == "a"));
+            CHECK(r.can_switch);
+            CHECK(r.note.find("built before the mod loader") == std::string::npos);
+        }
+        std::string problem;
+        CHECK(loader.SetOn("a", false, &problem));
+    }
+    SUBCASE("the other game is gone: an earlier run's file, as before") {
+        std::vector<std::string> log;
+        Loader loader(t.root, {[&](const std::string& l) { log.push_back(l); }, 24716,
+                               [](unsigned long) { return false; }, nullptr});
+        loader.Start();
+        CHECK_FALSE(loader.ExeReadsList());
+        REQUIRE_FALSE(log.empty());
+        CHECK(log[0].find("does not read the Mods tab's list") != std::string::npos);
+        for (const std::string& l : log) CHECK(l.find("another game on this PC") == std::string::npos);
+        std::string problem;
+        CHECK_FALSE(loader.SetOn("a", false, &problem));
+        CHECK(problem.find("build the game again") != std::string::npos);
+        const auto rows = loader.Rows();
+        const auto b = std::find_if(rows.begin(), rows.end(), [](const Row& r) { return r.name == "b"; });
+        REQUIRE(b != rows.end());
+        CHECK(b->on_now);   // every folder the game sees counts as on
+        CHECK_FALSE(b->can_switch);
+    }
+}
+
+TEST_CASE("mods: coop-mods.applied is read again while another game's host writes it") {
+    TempMods t("coop-mods-applied-retry-test");
+    const fs::path file = t.root / HOS_COOP_MODS_APPLIED_FILE;
+    // The waits between reads are counted, not timed (a stopwatch here measures the test machine, not the retries).
+    std::vector<std::chrono::milliseconds> waits;
+    const auto count = [&](std::chrono::milliseconds ms) { waits.push_back(ms); };
+    SUBCASE("no file: no wait") {
+        CHECK_FALSE(LoadApplied(t.root, count).valid);
+        CHECK(waits.empty());
+    }
+    SUBCASE("empty at first (the instant of CREATE_ALWAYS), whole a moment later") {
+        Put(file, "");
+        const Applied a = LoadApplied(t.root, [&](std::chrono::milliseconds ms) {
+            count(ms);
+            char line[100];   // (the other host's write ends during the first wait)
+            hos_coop_mods_applied_head(line, sizeof line, 31337);
+            Put(file, line);
+        });
+        CHECK(a.valid);
+        CHECK(a.pid == 31337);
+        CHECK(waits == std::vector<std::chrono::milliseconds>{std::chrono::milliseconds(50)});
+    }
+    SUBCASE("never valid: gives up after the retries, not valid") {
+        Put(file, "not an applied file\n");
+        CHECK_FALSE(LoadApplied(t.root, count).valid);
+        CHECK(waits == std::vector<std::chrono::milliseconds>(10, std::chrono::milliseconds(50)));   // (10 retries, 50 ms apart)
+    }
+}
+
 TEST_CASE("mods: in co-op the host's value of a shared setting is shown locked and heard by the mod") {
     TempMods t("coop-mods-host-values-test");
     t.Json("rando", R"({"id": "rando", "settings": [
@@ -780,4 +1041,301 @@ TEST_CASE("mods: in co-op the host's value of a shared setting is shown locked a
     Loader third(t.root, {nullptr, 3, nullptr, nullptr});
     third.Start();
     CHECK(third.Value("rando", "seed") == "HOST2");
+}
+
+TEST_CASE("mods: the Enemy forms control mod: off by default, the host's in co-op, no restart (forms-default-off-0140)") {
+    std::string problem;
+    const auto m = ParseManifest(CoopFormsSwitch::ManifestText(), CoopFormsSwitch::kId, &problem);
+    REQUIRE_MESSAGE(m.has_value(), problem);
+    CHECK(m->id == CoopFormsSwitch::kId);
+    CHECK(m->name == "Enemy forms");
+    // forms-off-default-0140 (owner 12-10): off by default and labelled experimental in the Mods tab
+    CHECK(m->description.rfind("Experimental.", 0) == 0);
+    CHECK(m->share == Share::Everyone);   // (its shared value is sent only for an everyone mod: Loader::SharedValues)
+    REQUIRE(m->settings.size() == 3);
+    CHECK(m->settings[0].key == CoopFormsSwitch::kKey);
+    CHECK(m->settings[0].type == SettingType::Toggle);
+    CHECK(m->settings[0].initial == "0");  // off by default: every old profile too (none ever saved a value)
+    CHECK(m->settings[0].shared);
+    CHECK(m->settings[0].help.rfind("Experimental.", 0) == 0);
+    CHECK_FALSE(m->settings[0].restart);   // live: CoopEnemyForms::SetTabSwitch at each change
+    // design-form-buttons-0143: the player's own Forms button: a choice, never shared, the left stick by default
+    CHECK(m->settings[1].key == CoopFormsSwitch::kButtonKey);
+    CHECK(m->settings[1].name == "Forms button");
+    CHECK(m->settings[1].type == SettingType::Choice);
+    CHECK_FALSE(m->settings[1].shared);
+    CHECK_FALSE(m->settings[1].restart);
+    CHECK(m->settings[1].initial == "stick_l");
+    REQUIRE(m->settings[1].choices.size() == 2);
+    CHECK(m->settings[1].choices[0].first == "stick_l");
+    CHECK(m->settings[1].choices[1].first == "stick_r");
+    CHECK(m->settings[1].choices[1].second == "Right stick (hold)");
+    // design-form-kill-gate-on-0143: "Unlock forms", By kills / All open, shared, live, By kills by default (phase 3)
+    CHECK(m->settings[2].key == CoopFormsSwitch::kUnlockKey);
+    CHECK(m->settings[2].name == "Unlock forms");
+    CHECK(m->settings[2].type == SettingType::Choice);
+    REQUIRE(m->settings[2].choices.size() == 2);
+    CHECK(m->settings[2].choices[0] == std::pair<std::string, std::string>{"kills", "By kills"});
+    CHECK(m->settings[2].choices[1] == std::pair<std::string, std::string>{"all", "All open"});
+    CHECK(m->settings[2].initial == "kills");
+    CHECK(m->settings[2].shared);
+    CHECK_FALSE(m->settings[2].restart);
+    CHECK(CoopFormsSwitch::AllOpen("all"));
+    CHECK_FALSE(CoopFormsSwitch::AllOpen("kills"));
+    CHECK_FALSE(CoopFormsSwitch::AllOpen(""));
+
+    TempMods t("coop-mods-forms-switch-test");
+    t.Json(CoopFormsSwitch::kId, CoopFormsSwitch::ManifestText());
+    Loader loader(t.root, {nullptr, 1, nullptr, nullptr});
+    loader.Start();
+    loader.KeepOwn(CoopFormsSwitch::kId, CoopFormsSwitch::kKey);  // (as CoopFormsSwitch::Start does)
+    loader.KeepOwn(CoopFormsSwitch::kId, CoopFormsSwitch::kUnlockKey);
+    CHECK_FALSE(CoopFormsSwitch::On(loader.Value(CoopFormsSwitch::kId, CoopFormsSwitch::kKey)));
+    CHECK(loader.SharedValues() == std::vector<SharedValue>{{CoopFormsSwitch::kId, CoopFormsSwitch::kKey, "0"},
+                                                            {CoopFormsSwitch::kId, CoopFormsSwitch::kUnlockKey, "kills"}});
+    std::vector<std::string> heard;
+    loader.OnSetting([&](const std::string& id, const std::string& k, const std::string& v) {
+        heard.push_back(id + "." + k + "=" + v);
+    });
+    // The host turned it on: the guest's game hears it at once, locked on its page; no restart.
+    loader.SetHostValues(std::vector<SharedValue>{{CoopFormsSwitch::kId, CoopFormsSwitch::kKey, "1"}});
+    CHECK(heard == std::vector<std::string>{std::string(CoopFormsSwitch::kId) + ".on=1"});
+    CHECK(CoopFormsSwitch::On(loader.Value(CoopFormsSwitch::kId, CoopFormsSwitch::kKey)));
+    CHECK(loader.Settings(CoopFormsSwitch::kId)[0].locked);
+    CHECK_FALSE(loader.Set(CoopFormsSwitch::kId, CoopFormsSwitch::kKey, "0", &problem));
+    // design-form-buttons-0143: the Forms button is the guest's own: never locked, never sent, set and heard at once
+    // (its own value is never sent: SharedValues above holds only "on", with both settings in the manifest)
+    CHECK(loader.Value(CoopFormsSwitch::kId, CoopFormsSwitch::kButtonKey) == "stick_l");
+    CHECK_FALSE(loader.Settings(CoopFormsSwitch::kId)[1].locked);
+    heard.clear();
+    CHECK(loader.Set(CoopFormsSwitch::kId, CoopFormsSwitch::kButtonKey, "stick_r", &problem));
+    CHECK(heard == std::vector<std::string>{std::string(CoopFormsSwitch::kId) + ".button=stick_r"});
+    CHECK(loader.Value(CoopFormsSwitch::kId, CoopFormsSwitch::kButtonKey) == "stick_r");
+    CHECK(loader.Set(CoopFormsSwitch::kId, CoopFormsSwitch::kButtonKey, "stick_l", &problem));
+    heard.clear();
+    CHECK_FALSE(loader.RestartNeeded().needed);
+    // Alone again: the player's own value (off) counts at once and is heard; the host's on was never saved as theirs
+    // (KeepOwn, called by CoopFormsSwitch::Start), so the next start is off too (forms-default-off-0140 r2).
+    heard.clear();
+    loader.SetHostValues(std::nullopt);
+    CHECK(heard == std::vector<std::string>{std::string(CoopFormsSwitch::kId) + ".on=0"});
+    CHECK_FALSE(CoopFormsSwitch::On(loader.Value(CoopFormsSwitch::kId, CoopFormsSwitch::kKey)));
+    CHECK_FALSE(loader.Settings(CoopFormsSwitch::kId)[0].locked);
+    {
+        Loader next(t.root, {nullptr, 2, nullptr, nullptr});
+        next.Start();
+        CHECK_FALSE(CoopFormsSwitch::On(next.Value(CoopFormsSwitch::kId, CoopFormsSwitch::kKey)));
+    }
+    // The player's own on stays theirs: a host with it off turns it off only while in that game.
+    heard.clear();
+    CHECK(loader.Set(CoopFormsSwitch::kId, CoopFormsSwitch::kKey, "1"));
+    CHECK(heard == std::vector<std::string>{std::string(CoopFormsSwitch::kId) + ".on=1"});
+    loader.SetHostValues(std::vector<SharedValue>{{CoopFormsSwitch::kId, CoopFormsSwitch::kKey, "0"}});
+    CHECK_FALSE(CoopFormsSwitch::On(loader.Value(CoopFormsSwitch::kId, CoopFormsSwitch::kKey)));
+    loader.SetHostValues(std::nullopt);
+    CHECK(CoopFormsSwitch::On(loader.Value(CoopFormsSwitch::kId, CoopFormsSwitch::kKey)));
+    CHECK_FALSE(loader.RestartNeeded().needed);
+}
+
+TEST_CASE("mods: Enemy forms' Unlock forms: heard live, the host's locks it, KeepOwn gives the own back (kill-gate p1)") {
+    std::string problem;
+    TempMods t("coop-mods-forms-unlock-test");
+    t.Json(CoopFormsSwitch::kId, CoopFormsSwitch::ManifestText());
+    Loader loader(t.root, {nullptr, 1, nullptr, nullptr});
+    loader.Start();
+    loader.KeepOwn(CoopFormsSwitch::kId, CoopFormsSwitch::kKey);
+    loader.KeepOwn(CoopFormsSwitch::kId, CoopFormsSwitch::kUnlockKey);
+    CHECK(loader.Value(CoopFormsSwitch::kId, CoopFormsSwitch::kUnlockKey) == "kills");
+    CHECK(loader.Set(CoopFormsSwitch::kId, CoopFormsSwitch::kUnlockKey, "all", &problem));
+    std::vector<std::string> heard;
+    loader.OnSetting([&](const std::string& id, const std::string& k, const std::string& v) {
+        heard.push_back(id + "." + k + "=" + v);
+    });
+    CHECK(loader.Set(CoopFormsSwitch::kId, CoopFormsSwitch::kUnlockKey, "kills", &problem));
+    CHECK(heard == std::vector<std::string>{std::string(CoopFormsSwitch::kId) + ".unlock=kills"});
+    CHECK_FALSE(loader.RestartNeeded().needed);
+    heard.clear();
+    loader.SetHostValues(std::vector<SharedValue>{{CoopFormsSwitch::kId, CoopFormsSwitch::kUnlockKey, "all"}});
+    CHECK(heard == std::vector<std::string>{std::string(CoopFormsSwitch::kId) + ".unlock=all"});
+    CHECK(loader.Settings(CoopFormsSwitch::kId)[2].locked);
+    CHECK_FALSE(loader.Set(CoopFormsSwitch::kId, CoopFormsSwitch::kUnlockKey, "kills", &problem));
+    heard.clear();
+    loader.SetHostValues(std::nullopt);
+    CHECK(heard == std::vector<std::string>{std::string(CoopFormsSwitch::kId) + ".unlock=kills"});
+    {
+        Loader next(t.root, {nullptr, 2, nullptr, nullptr});
+        next.Start();
+        CHECK(next.Value(CoopFormsSwitch::kId, CoopFormsSwitch::kUnlockKey) == "kills");   // (the own value, saved)
+    }
+}
+
+TEST_CASE("mods: Unlock forms defaults to By kills, a player who had Enemy forms on keeps All open, once (kill-gate p3)") {
+    using CoopFormsSwitch::KeepAllOpen;
+    // the pure rule: only the player's own saved values, only with no "unlock" saved and "on" saved as "1"
+    CHECK(KeepAllOpen(std::nullopt, std::string("1")));
+    CHECK_FALSE(KeepAllOpen(std::nullopt, std::string("0")));
+    CHECK_FALSE(KeepAllOpen(std::nullopt, std::nullopt));
+    CHECK_FALSE(KeepAllOpen(std::string("kills"), std::string("1")));
+    CHECK_FALSE(KeepAllOpen(std::string("all"), std::string("1")));
+    const auto start = [](TempMods& t, unsigned long n) {
+        auto loader = std::make_unique<Loader>(t.root, Loader::Hooks{nullptr, n, nullptr, nullptr});
+        loader->Start();
+        auto lines = std::make_shared<std::vector<std::string>>();
+        CoopFormsSwitch::Start(*loader, [lines](const std::string& l) { lines->push_back(l); });
+        return std::make_pair(std::move(loader), lines);
+    };
+    const auto unlock = [](const Loader& l) { return l.Value(CoopFormsSwitch::kId, CoopFormsSwitch::kUnlockKey); };
+    {   // a fresh player: By kills
+        TempMods t("coop-mods-forms-p3-fresh");
+        auto [loader, lines] = start(t, 1);
+        CHECK(unlock(*loader) == "kills");
+        CHECK_FALSE(loader->Saved(CoopFormsSwitch::kId, CoopFormsSwitch::kUnlockKey).has_value());   // (nothing written)
+        CHECK_FALSE(CoopEnemyForms::AllOpenTab());
+    }
+    {   // a 0.14.x player with the forms on: All open, written once; a later By kills of theirs stays
+        TempMods t("coop-mods-forms-p3-had-on");
+        {
+            auto [loader, lines] = start(t, 1);
+            CHECK(loader->Set(CoopFormsSwitch::kId, CoopFormsSwitch::kKey, "1"));
+        }
+        // (the next start after the update: "unlock" never saved, "on" saved 1)
+        {
+            auto [loader, lines] = start(t, 2);
+            CHECK(unlock(*loader) == "all");
+            CHECK(loader->Saved(CoopFormsSwitch::kId, CoopFormsSwitch::kUnlockKey) == std::optional<std::string>("all"));
+            CHECK(CoopEnemyForms::AllOpenTab());
+            CHECK(std::any_of(lines->begin(), lines->end(),
+                              [](const std::string& l) { return l.find("stays All open") != std::string::npos; }));
+            CHECK(loader->Set(CoopFormsSwitch::kId, CoopFormsSwitch::kUnlockKey, "kills"));
+        }
+        {
+            auto [loader, lines] = start(t, 3);
+            CHECK(unlock(*loader) == "kills");   // (saved: the move ran once only)
+            CHECK(std::none_of(lines->begin(), lines->end(),
+                               [](const std::string& l) { return l.find("stays All open") != std::string::npos; }));
+            CHECK_FALSE(CoopEnemyForms::AllOpenTab());
+        }
+    }
+    {   // a player whose forms are off (or were never on): By kills, nothing written
+        TempMods t("coop-mods-forms-p3-off");
+        {
+            auto [loader, lines] = start(t, 1);
+            CHECK(loader->Set(CoopFormsSwitch::kId, CoopFormsSwitch::kKey, "1"));
+            CHECK(loader->Set(CoopFormsSwitch::kId, CoopFormsSwitch::kKey, "0"));
+        }
+        auto [loader, lines] = start(t, 2);
+        CHECK(unlock(*loader) == "kills");
+        CHECK_FALSE(loader->Saved(CoopFormsSwitch::kId, CoopFormsSwitch::kUnlockKey).has_value());
+    }
+    {   // a guest whose host has the forms on: the host's values never trigger the move (Saved is the player's own)
+        TempMods t("coop-mods-forms-p3-guest");
+        auto [loader, lines] = start(t, 1);
+        loader->SetHostValues(std::vector<SharedValue>{{CoopFormsSwitch::kId, CoopFormsSwitch::kKey, "1"}});
+        CHECK_FALSE(loader->Saved(CoopFormsSwitch::kId, CoopFormsSwitch::kKey).has_value());
+        CHECK_FALSE(KeepAllOpen(loader->Saved(CoopFormsSwitch::kId, CoopFormsSwitch::kUnlockKey),
+                                loader->Saved(CoopFormsSwitch::kId, CoopFormsSwitch::kKey)));
+        loader->SetHostValues(std::nullopt);
+    }
+    CoopEnemyForms::SetAllOpen(false);
+}
+
+TEST_CASE("mods: a pinned mod's row is always on (the randomizer's control mod, row 470)") {
+    TempMods t("coop-mods-pin-test");
+    t.Json("ctl", R"({"id": "ctl", "settings": [{"key": "on", "type": "toggle", "shared": true}]})");
+    {
+        Loader loader(t.root, {nullptr, 1, nullptr, nullptr});
+        loader.Start();
+        REQUIRE(loader.SetOn("ctl", false));  // the player switched its row off in an older kit
+        CHECK(loader.SharedValues().empty());  // (what made the host send no randomizer values)
+    }
+    Loader loader(t.root, {nullptr, 2, nullptr, nullptr});
+    loader.Start();
+    CHECK(loader.Current().IsOff("ctl"));
+    CHECK(loader.PinOn("ctl"));         // its row was off: switched on
+    CHECK_FALSE(loader.PinOn("ctl"));   // (said once: on now)
+    CHECK_FALSE(loader.Current().IsOff("ctl"));
+    const auto rows = loader.Rows();
+    REQUIRE(rows.size() == 1);
+    CHECK(rows[0].on);
+    CHECK_FALSE(rows[0].can_switch);
+    CHECK(rows[0].note == "Always on: use its own On setting.");
+    CHECK(loader.SharedValues() == std::vector<SharedValue>{{"ctl", "on", "0"}});
+    std::string problem;
+    CHECK_FALSE(loader.SetOn("ctl", false, &problem));
+    CHECK(problem == "Always on: use its own On setting.");
+    CHECK(loader.SetOn("ctl", true));
+    CHECK_FALSE(loader.Current().IsOff("ctl"));
+    REQUIRE(loader.Settings("ctl").size() == 1);  // its own On setting still set as before
+    CHECK(loader.Set("ctl", "on", "1"));
+
+    Loader again(t.root, {nullptr, 3, nullptr, nullptr});  // saved: the next start reads it on
+    again.Start();
+    CHECK_FALSE(again.Current().IsOff("ctl"));
+    CHECK_FALSE(again.PinOn("ctl"));  // nothing to save, nothing to say
+}
+
+TEST_CASE("mods: Forms button help names the game's controls, an older game keeps the fixed help (form-buttons p4)") {
+    using CoopFormsSwitch::Binds;
+    using CoopFormsSwitch::ButtonHelp;
+    // an older exe (no hos_coop_binding): no controls, no live help: the manifest's fixed help stays
+    CHECK(!CoopFormsSwitch::ReadBinds(nullptr));
+    CHECK(ButtonHelp(std::nullopt, 'V').empty());
+    // in this test program the game's export is absent (CoopHostSym finds nothing): the fixed help
+    CHECK(CoopFormsSwitch::ButtonHelpNow().empty());
+
+    // Longshot's defaults, Sprint off: left stick Ctrl, right stick C, the pad's own presses (not named)
+    Binds d;
+    d.ls_pad[0] = 7, d.rs_pad[0] = 8, d.ls_key[0] = 0x11, d.rs_key[0] = 'C', d.b_key[0] = 0x10;
+    std::string h = ButtonHelp(d, 'V');
+    CHECK(h == "Hold it half a second to pick a form. Keys: left stick Ctrl, right stick C.");
+
+    // Sprint on with the pad's left stick press: says so, and the stick's own control having no pad input is not named
+    Binds s = d;
+    s.sprint_on = true, s.sprint_pad[0] = 7, s.ls_pad[0] = -1;
+    h = ButtonHelp(s, 'V');
+    CHECK(h.find("Longshot's Sprint has the pad's left stick press: pick Right stick.") != std::string::npos);
+    CHECK(h.find("Pad: left stick") == std::string::npos);
+    // Sprint's row off but its input still on L3: no Sprint line (the stick is the game's again)
+    s.sprint_on = false;
+    CHECK(ButtonHelp(s, 'V').find("Sprint") == std::string::npos);
+
+    // a player who moved the sticks' presses: the pad inputs are named
+    Binds m = d;
+    m.ls_pad[0] = 15, m.rs_pad[0] = 8, m.rs_pad[1] = 10, m.ls_key[1] = 'Q';
+    h = ButtonHelp(m, 'V');
+    CHECK(h.find("Keys: left stick Ctrl or Q, right stick C.") != std::string::npos);
+    CHECK(h.find("Pad: left stick left trigger.") != std::string::npos);
+    CHECK(h.find("Pad: right stick right stick press or right bumper.") != std::string::npos);
+
+    // Sprint's layout moved B to V, the push-to-talk key: a warning; not with another talk key, not with voice off
+    Binds v = d;
+    v.sprint_auto = 2, v.b_key[0] = 'V';
+    CHECK(ButtonHelp(v, 'V').find("Warning: Sprint moved B to V, the push-to-talk key") != std::string::npos);
+    CHECK(ButtonHelp(v, 'T').find("Warning") == std::string::npos);
+    CHECK(ButtonHelp(v, 0).find("Warning") == std::string::npos);
+    v.sprint_auto = 0;   // (B on V by the player's own choice: not Sprint's move)
+    CHECK(ButtonHelp(v, 'V').find("Warning") == std::string::npos);
+
+    // a fake game: ReadBinds asks each control through the export
+    static int calls = 0;
+    const auto fake = [](int set, int button, int slot) -> int {
+        ++calls;
+        if (set == HOS_COOP_BIND_SPRINT_ON) return 1;
+        if (set == HOS_COOP_BIND_SPRINT_AUTO) return 0;
+        if (set == HOS_COOP_BIND_PAD) return button == HOS_COOP_BIND_SPRINT && slot == 0 ? 7 : button == HOS_COOP_BIND_SW_RS && slot == 0 ? 8 : -1;
+        return button == HOS_COOP_BIND_SW_LS && slot == 0 ? 0x11 : button == HOS_COOP_BIND_SW_RS && slot == 0 ? 'C' : 0;
+    };
+    const auto read = CoopFormsSwitch::ReadBinds(+fake);
+    REQUIRE(read);
+    CHECK(calls == 14);
+    CHECK(read->sprint_on);
+    CHECK(read->ls_pad[0] == -1);
+    CHECK(ButtonHelp(read, 'V') == "Hold it half a second to pick a form. Longshot's Sprint has the pad's left stick press: pick "
+                                   "Right stick. Keys: left stick Ctrl, right stick C.");
+    // names
+    CHECK(CoopFormsSwitch::KeyText(0xA2) == "Left Ctrl");
+    CHECK(CoopFormsSwitch::KeyText(0x70) == "F1");
+    CHECK(CoopFormsSwitch::KeyText(0xFF) == "key 0xFF");
+    CHECK(CoopFormsSwitch::PadText(8) == "right stick press");
+    CHECK(CoopFormsSwitch::PadText(99).empty());
 }

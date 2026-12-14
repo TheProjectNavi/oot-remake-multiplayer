@@ -2,6 +2,7 @@
 // place names. See coop_hud.h and docs/overlay.md, "The look".
 
 #include "coop_hud.h"
+#include "coop_enemy_forms_game.h"  // design-form-damage D1: PLAYER_LIFE carries the form's own life while formed
 
 #include <algorithm>
 #include <array>
@@ -15,12 +16,15 @@
 #include <variant>
 
 #include "common/fs/path_util.h"
+#include "coop_pack_dir.h"
 #include "common/logging.h"
 #include "coop/host/session.hpp"
 #include "coop/net/client.hpp"
 #include "coop/protocol/messages.hpp"
 #include "coop_every.h"
+#include "coop_hud_hearts.h"
 #include "coop_hud_places.h"
+#include "coop_mod_data.h"
 #include "coop_objects.h"
 
 namespace CoopHud {
@@ -65,12 +69,14 @@ std::optional<std::filesystem::path> FindFolder(std::string& why) {
         return std::nullopt;
     }
     std::error_code ec;
-    const auto title = Common::FS::GetEdenPath(Common::FS::EdenPath::LoadDir) / "0400486024DEC000";
+    const auto title = CoopPackDir::ModsDir();
     // The default mod name first, then any other mod folder.
     if (HasLook(title / "coop-puppet" / "coop_hud")) {
         return title / "coop-puppet" / "coop_hud";
     }
-    for (const auto& mod : std::filesystem::directory_iterator(title, ec)) {
+    // ++ with an error_code: a folder gone or denied mid-scan ends the scan instead of throwing.
+    for (std::filesystem::directory_iterator it(title, ec), end; !ec && it != end; it.increment(ec)) {
+        const auto& mod = *it;
         if (HasLook(mod.path() / "coop_hud")) {
             return mod.path() / "coop_hud";
         }
@@ -133,6 +139,24 @@ void OnEvent(const coop::net::Event& event) {
     }
 }
 
+void SetOwnDefence(std::optional<bool> flag) {
+    static std::mutex mutex;
+    static CoopHudHearts::DefenceSaid said;
+    std::lock_guard lock(mutex);
+    const auto say = said.Step(flag);
+    if (!say) return;
+    static constexpr std::uint8_t kOn[] = {1};
+    const auto result = *say ? CoopModData::Set(CoopModData::kCoopModId, CoopModData::kDefenceKey, kOn)
+                             : CoopModData::Set(CoopModData::kCoopModId, CoopModData::kDefenceKey, {});
+    LOG_INFO(Core, "coop: hud: our double defence {} told to the others ({})", *say ? "on" : "off",
+             CoopModData::Words(result));
+}
+
+bool PlayerDefence(std::uint8_t player) {
+    const auto value = CoopModData::Get(player, CoopModData::kCoopModId, CoopModData::kDefenceKey);
+    return value && !value->empty();
+}
+
 void Frame(coop::host::Session* session) {
     if (session == nullptr) {
         g_sent.reset();
@@ -146,7 +170,12 @@ void Frame(coop::host::Session* session) {
         return static_cast<std::uint16_t>(
             std::clamp<std::int32_t>(v, 0, coop::protocol::kMaxLifeQuarters));
     };
-    const Life now{clamp(own->life), clamp(own->max)};
+    Life now{clamp(own->life), clamp(own->max)};
+    if (const auto form = CoopEnemyFormsGame::OurFormLifePair(); form && form->life > 0) {
+        // design-form-damage D1: formed, the others' HUD shows the form's own life and max; never 0 (a dead form's
+        // death plays with our Link's pair, then his lethal loss sends 0 as any death).
+        now = Life{clamp(form->life), clamp(form->max)};
+    }
     const std::uint64_t t = CoopEvery::NowUs();
     const bool resend = g_resend.load();
     const bool changed = !g_sent || *g_sent != now;

@@ -5,8 +5,11 @@
 #include "coop_mod_screens.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <set>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 
@@ -56,14 +59,17 @@ struct Host::Slot {
     std::vector<Callback<coop_mod_key_fn>> key;
     std::vector<Callback<coop_mod_setting_fn>> setting;
     std::vector<std::pair<std::uint32_t, Callback<coop_mod_hook_fn>>> hook;
-    std::vector<Callback<coop_mod_screen_fn>> screen;  // (API v2)
-    struct Menu {   // (API v5) its menu tab
+    struct Menu {   // (API v6, Navi) its menu tab
         std::string name;
         coop_mod_menu_page_fn page = nullptr;
         coop_mod_menu_input_fn input = nullptr;
         void* user = nullptr;
     };
     std::vector<Menu> menu;
+    std::vector<Callback<coop_mod_screen_fn>> screen;  // (API v2)
+    std::vector<Callback<coop_mod_data_fn>> data;      // (API v4)
+    std::mutex said_mutex;                             // (API v4) the data_set refusals logged, once each
+    std::set<std::string> said;
     bool file_select = false;                          // (its mod.json's "file_select")
     std::atomic<std::uint64_t> hold{0};                // (API v2) the buttons it holds from the game
     // (API v2) The screen the hold was set on (object and kind) and when that screen last updated: the hold ends when
@@ -73,6 +79,11 @@ struct Host::Slot {
     std::atomic<std::uint64_t> hold_seen_ms{0};
     std::atomic<bool> said_outside{false};             // (API v2) a v2 call outside on_screen was logged
     std::atomic<bool> said_bad_sound{false};           // (API v2) a play_sound with a bad name was logged
+    // (API v5) Its labels, under the host's labels_mutex_ (one lock for every mod: Labels' snapshot is whole).
+    std::size_t index = 0;                             // its place in the load order
+    std::mutex* labels_mutex = nullptr;
+    std::vector<LabelGone>* labels_gone = nullptr;     // the host's list of labels taken away since the last Labels
+    std::array<std::optional<Label>, COOP_MOD_LABEL_SLOTS> labels;
 
     static Slot* Of(const CoopModApi* self) {
         return self == nullptr ? nullptr : reinterpret_cast<const Table*>(self)->slot;
@@ -96,6 +107,9 @@ namespace {
 
 using Slot = Host::Slot;
 static_assert(std::is_standard_layout_v<Slot::Table>);
+// Review fix 1 (design-mod-balloon-text-api): the loader refuses a too-new mod by its own kApiVersion, so it must be
+// the table's version.
+static_assert(CoopMods::kApiVersion == static_cast<int>(COOP_MOD_API_VERSION));
 
 // (API v2) The screen update this thread is in, and the mod being called: the v2 calls work only for that mod.
 thread_local const ScreenUpdate* t_update = nullptr;
@@ -167,6 +181,7 @@ void RunScreen(void* p) {
     c->fn(c->user, c->screen);
 }
 
+// (API v6, Navi) a menu tab's page and presses, guarded as the other calls
 struct MenuPageCall {
     coop_mod_menu_page_fn fn;
     void* user;
@@ -262,104 +277,6 @@ int ApiSetting(const CoopModApi* self, const char* key, char* out, std::size_t c
     return -1;
 }
 
-// ---- (API v4, Navi) players and shared values ----
-
-bool ShareKey(const char* key) {
-    if (key == nullptr) {
-        return false;
-    }
-    const std::size_t n = std::strlen(key);
-    if (n == 0 || n > COOP_MOD_SHARE_KEY_MAX) {
-        return false;
-    }
-    for (std::size_t i = 0; i < n; ++i) {
-        const char c = key[i];
-        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_')) {
-            return false;
-        }
-    }
-    return true;
-}
-
-int ApiPlayers(const CoopModApi* self, CoopModPlayers* out) {
-    Slot* s = Slot::Of(self);
-    if (s == nullptr || out == nullptr || out->size < sizeof(CoopModPlayers)) {
-        return 0;
-    }
-    const std::uint32_t size = out->size;
-    std::memset(out, 0, sizeof(CoopModPlayers));
-    out->size = size;
-    if (!s->game->players) {
-        return 1;   // (a runtime without sessions: alone)
-    }
-    const Game::Players p = s->game->players();
-    if (!p.in_session || p.me == 0) {
-        return 1;
-    }
-    out->in_session = 1;
-    out->me = p.me;
-    out->host = p.host;
-    for (const auto& player : p.players) {
-        if (out->count >= COOP_MOD_MAX_PLAYERS) {
-            break;
-        }
-        out->numbers[out->count++] = player.first;
-    }
-    return 1;
-}
-
-int ApiPlayerName(const CoopModApi* self, std::uint8_t player, char* out, std::size_t cap) {
-    Slot* s = Slot::Of(self);
-    if (s == nullptr || !s->game->players) {
-        return -1;
-    }
-    const Game::Players p = s->game->players();
-    if (!p.in_session) {
-        return -1;
-    }
-    for (const auto& entry : p.players) {
-        if (entry.first == player) {
-            const std::string& name = entry.second;
-            if (out != nullptr && cap > 0) {
-                const std::size_t n = name.size() < cap - 1 ? name.size() : cap - 1;
-                std::memcpy(out, name.data(), n);
-                out[n] = 0;
-            }
-            return static_cast<int>(name.size());
-        }
-    }
-    return -1;
-}
-
-int ApiShare(const CoopModApi* self, const char* key, const void* value, std::size_t size) {
-    Slot* s = Slot::Of(self);
-    if (s == nullptr || !s->on || !s->game->share || !ShareKey(key) || size > COOP_MOD_SHARE_VALUE_MAX ||
-        (size > 0 && value == nullptr)) {
-        return 0;
-    }
-    if (s->id == "coop") {
-        return 0;   // (co-op's own values, the skin: never a mod's)
-    }
-    const auto* bytes = static_cast<const std::uint8_t*>(value);
-    std::vector<std::uint8_t> v(bytes, bytes + size);
-    return s->game->share(s->id, key, std::move(v)) ? 1 : 0;
-}
-
-int ApiShared(const CoopModApi* self, std::uint8_t player, const char* key, void* out, std::size_t cap) {
-    Slot* s = Slot::Of(self);
-    if (s == nullptr || !s->game->shared || !ShareKey(key)) {
-        return -1;
-    }
-    const auto value = s->game->shared(player, s->id, key);
-    if (!value) {
-        return -1;
-    }
-    if (out != nullptr && cap > 0) {
-        std::memcpy(out, value->data(), value->size() < cap ? value->size() : cap);
-    }
-    return static_cast<int>(value->size());
-}
-
 // Registration: only inside the mod's own coop_mod_start.
 Slot* Registering(const CoopModApi* self, const void* fn, const char* what) {
     Slot* s = Slot::Of(self);
@@ -402,12 +319,7 @@ int ApiHook(const CoopModApi* self, std::uint32_t hook, coop_mod_hook_fn fn, voi
     return 1;
 }
 
-int ApiOnScreen(const CoopModApi* self, coop_mod_screen_fn fn, void* user) {
-    Slot* s = Registering(self, reinterpret_cast<const void*>(fn), "screen");
-    return s != nullptr ? (s->screen.push_back({fn, user}), 1) : 0;
-}
-
-// (API v5, Navi) A tab of the mod's own: a name of 1 to 24 printable characters, both calls, one a mod.
+// (API v6, Navi) A tab of the mod's own: a name of 1 to 24 printable characters, both calls, one a mod.
 int ApiOnMenu(const CoopModApi* self, const char* tab_name, coop_mod_menu_page_fn page, coop_mod_menu_input_fn input,
               void* user) {
     Slot* s = Registering(self, reinterpret_cast<const void*>(page), "menu");
@@ -424,6 +336,11 @@ int ApiOnMenu(const CoopModApi* self, const char* tab_name, coop_mod_menu_page_f
     }
     s->menu.push_back({name, page, input, user});
     return 1;
+}
+
+int ApiOnScreen(const CoopModApi* self, coop_mod_screen_fn fn, void* user) {
+    Slot* s = Registering(self, reinterpret_cast<const void*>(fn), "screen");
+    return s != nullptr ? (s->screen.push_back({fn, user}), 1) : 0;
 }
 
 // (API v2) The mod inside its own on_screen call, or nullptr (logged once per mod).
@@ -512,9 +429,204 @@ void ApiRestartNeeded(const CoopModApi* self, const char* reason) {
     }
 }
 
+// ---- (API v4) the data channel ----
+
+// Co-op's own values go under this id; a mod that calls itself so gets no data channel.
+constexpr std::string_view kCoopId = "coop";
+
+struct DataCall {
+    coop_mod_data_fn fn;
+    void* user;
+    std::uint8_t player;
+    const char* key;
+    const void* value;
+    std::size_t len;
+};
+void RunData(void* p) {
+    auto* c = static_cast<DataCall*>(p);
+    c->fn(c->user, c->player, c->key, c->value, c->len);
+}
+
+int DataSet(Slot* s, const char* key, const void* value, std::size_t len) {
+    if (s == nullptr || key == nullptr || (value == nullptr && len != 0)) {
+        return 0;
+    }
+    std::string problem;
+    if (s->id == kCoopId) {
+        problem = "the mod id \"coop\" is co-op's own";
+    } else if (len > COOP_MOD_DATA_MAX_BYTES) {
+        problem = "longer than 64 bytes";
+    } else if (!s->game->data_set) {
+        problem = "this runtime has no data channel";
+    } else {
+        const auto* bytes = static_cast<const std::uint8_t*>(value);
+        problem = s->game->data_set(s->id, key, std::vector<std::uint8_t>(bytes, bytes + len));
+    }
+    if (problem.empty()) {
+        return 1;
+    }
+    bool first = false;
+    {
+        std::lock_guard lock(s->said_mutex);
+        first = s->said.insert(problem).second;
+    }
+    if (first) {
+        s->Say(std::string("data_set(\"") + key + "\") refused: " + problem + " (said once)");
+    }
+    return 0;
+}
+
+std::optional<std::vector<std::uint8_t>> DataGet(Slot* s, std::uint8_t player, const char* key) {
+    if (s == nullptr || key == nullptr || s->id == kCoopId || !s->game->data_get) {
+        return std::nullopt;
+    }
+    return s->game->data_get(player, s->id, key);
+}
+
+int ApiDataSet(const CoopModApi* self, const char* key, const void* value, std::size_t len) {
+    return DataSet(Slot::Of(self), key, value, len);
+}
+
+int ApiDataGet(const CoopModApi* self, std::uint8_t player, const char* key, void* out, std::size_t cap) {
+    const auto value = DataGet(Slot::Of(self), player, key);
+    if (!value) {
+        return -1;
+    }
+    if (out != nullptr && cap > 0 && !value->empty()) {
+        std::memcpy(out, value->data(), value->size() < cap ? value->size() : cap);
+    }
+    return static_cast<int>(value->size());
+}
+
+int ApiOnData(const CoopModApi* self, coop_mod_data_fn fn, void* user) {
+    Slot* s = Registering(self, reinterpret_cast<const void*>(fn), "data");
+    return s != nullptr ? (s->data.push_back({fn, user}), 1) : 0;
+}
+
+int ApiPlayers(const CoopModApi* self, CoopModPlayer* out, int cap) {
+    Slot* s = Slot::Of(self);
+    if (s == nullptr || !s->game->players) {
+        return 0;
+    }
+    const auto players = s->game->players();
+    for (int i = 0; out != nullptr && i < cap && i < static_cast<int>(players.size()); ++i) {
+        const auto& p = players[static_cast<std::size_t>(i)];
+        CoopModPlayer& o = out[i];
+        o = CoopModPlayer{};
+        o.number = p.number;
+        o.self = p.self ? 1 : 0;
+        const std::size_t n = p.name.size() < sizeof o.name - 1 ? p.name.size() : sizeof o.name - 1;
+        std::memcpy(o.name, p.name.data(), n);
+        o.name[n] = 0;
+    }
+    return static_cast<int>(players.size());
+}
+
+int ApiHostNumber(const CoopModApi* self) {
+    Slot* s = Slot::Of(self);
+    return s != nullptr && s->game->host_number ? s->game->host_number() : 0;
+}
+
+int ApiMyNumber(const CoopModApi* self) {
+    Slot* s = Slot::Of(self);
+    return s != nullptr && s->game->my_number ? s->game->my_number() : 0;
+}
+
+int ApiDataSetText(const CoopModApi* self, const char* key, const char* text) {
+    if (text == nullptr) {
+        return 0;
+    }
+    return DataSet(Slot::Of(self), key, text, std::strlen(text));
+}
+
+// (API v5) A refusal of label_set / label_clear, logged once per reason (as data_set's).
+void LabelRefused(Slot* s, const std::string& problem) {
+    bool first = false;
+    {
+        std::lock_guard lock(s->said_mutex);
+        first = s->said.insert("label: " + problem).second;
+    }
+    if (first) {
+        s->Say("label_set refused: " + problem + " (said once)");
+    }
+}
+
+int ApiLabelSet(const CoopModApi* self, std::uint32_t slot, const char* text, std::uint32_t rgb, float x, float y,
+                float z) {
+    Slot* s = Slot::Of(self);
+    if (s == nullptr || !s->on || s->labels_mutex == nullptr) {
+        return 0;
+    }
+    std::string problem;
+    if (slot >= COOP_MOD_LABEL_SLOTS) {
+        problem = "a slot is 0 to 7";
+    } else if (problem = LabelTextProblem(text); problem.empty() &&
+               (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z))) {
+        problem = "the point is not finite";
+    }
+    if (!problem.empty()) {
+        LabelRefused(s, problem);
+        return 0;
+    }
+    Label l;
+    l.mod = s->index;
+    l.mod_id = s->id;
+    l.slot = slot;
+    l.text = text;
+    l.rgb = rgb & 0xFFFFFFu;
+    l.at = {x, y, z};
+    std::lock_guard lock(*s->labels_mutex);
+    s->labels[slot] = std::move(l);
+    return 1;
+}
+
+int ApiLabelClear(const CoopModApi* self, std::uint32_t slot) {
+    Slot* s = Slot::Of(self);
+    if (s == nullptr || s->labels_mutex == nullptr || slot >= COOP_MOD_LABEL_SLOTS) {
+        return 0;
+    }
+    std::lock_guard lock(*s->labels_mutex);
+    if (!s->labels[slot]) {
+        return 0;
+    }
+    s->labels[slot].reset();
+    s->labels_gone->push_back({s->index, s->id, slot, "cleared"});
+    return 1;
+}
+
+int ApiDataGetText(const CoopModApi* self, std::uint8_t player, const char* key, char* out, std::size_t cap) {
+    const auto value = DataGet(Slot::Of(self), player, key);
+    if (!value) {
+        if (out != nullptr && cap > 0) out[0] = 0;
+        return -1;
+    }
+    if (out != nullptr && cap > 0) {
+        const std::size_t n = value->size() < cap - 1 ? value->size() : cap - 1;
+        if (n > 0) std::memcpy(out, value->data(), n);
+        out[n] = 0;
+    }
+    return static_cast<int>(value->size());
+}
+
 }  // namespace
 
 // ---- the system's libraries ----
+
+std::string LabelTextProblem(const char* text) {
+    if (text == nullptr) {
+        return "no text";
+    }
+    std::size_t n = 0;
+    bool kept = false;
+    for (; text[n] != '\0' && n <= COOP_MOD_LABEL_MAX_BYTES; ++n) {
+        const auto b = static_cast<unsigned char>(text[n]);
+        kept = kept || (b >= 0x20 && b != 0x7F);
+    }
+    if (n > COOP_MOD_LABEL_MAX_BYTES) {
+        return "longer than 48 bytes";
+    }
+    return kept ? std::string() : std::string("the text is empty");
+}
 
 Library SystemLibrary() {
     Library lib;
@@ -597,6 +709,9 @@ void Host::Start() {
         s->id = m.manifest.id;
         s->file_select = m.manifest.file_select;
         s->folder = CoopMods::ToUtf8(m.folder);
+        s->index = slots_.size();
+        s->labels_mutex = &labels_mutex_;
+        s->labels_gone = &labels_gone_;
         // From before its library opens to the end of its start: a crash the guard cannot catch (a stack overflow,
         // a fast fail, its own thread) or a hang leaves coop-mods.starting behind, and the next start skips it.
         loader_.CodeStarting(m.name);
@@ -659,11 +774,17 @@ bool Host::Begin(Slot& s, const CoopMods::Mod& m) {
     api.reload_save_list = ApiReloadSaveList;
     api.hold_input = ApiHoldInput;
     api.play_sound = ApiPlaySound;
+    api.data_set = ApiDataSet;
+    api.data_get = ApiDataGet;
+    api.on_data = ApiOnData;
     api.players = ApiPlayers;
-    api.player_name = ApiPlayerName;
-    api.share = ApiShare;
-    api.shared = ApiShared;
-    api.on_menu = ApiOnMenu;
+    api.my_number = ApiMyNumber;
+    api.host_number = ApiHostNumber;   // (Navi)
+    api.data_set_text = ApiDataSetText;
+    api.data_get_text = ApiDataGetText;
+    api.label_set = ApiLabelSet;
+    api.label_clear = ApiLabelClear;
+    api.on_menu = ApiOnMenu;   // (v6, Navi)
 
     s.starting = true;
     s.on = true;
@@ -680,6 +801,7 @@ bool Host::Begin(Slot& s, const CoopMods::Mod& m) {
         s.setting.clear();
         s.hook.clear();
         s.screen.clear();
+        s.data.clear();
         s.menu.clear();
         s.stop = nullptr;
         s.Say(problem);
@@ -688,7 +810,7 @@ bool Host::Begin(Slot& s, const CoopMods::Mod& m) {
     }
     s.Say("started (" +
           std::to_string(s.frame.size() + s.overlay.size() + s.key.size() + s.setting.size() + s.hook.size() +
-                         s.screen.size()) +
+                         s.screen.size() + s.data.size()) +
           " callbacks)");
     loader_.NoteCode(m.name, "");
     return true;
@@ -697,6 +819,13 @@ bool Host::Begin(Slot& s, const CoopMods::Mod& m) {
 void Host::Stop() {
     if (!started_ || stopped_.exchange(true)) {
         return;
+    }
+    {   // (API v5) no label outlives its mod
+        std::lock_guard lock(labels_mutex_);
+        for (auto& s : slots_) {
+            for (auto& l : s->labels) l.reset();
+        }
+        labels_gone_.clear();
     }
     for (auto it = slots_.rbegin(); it != slots_.rend(); ++it) {
         Slot& s = **it;
@@ -712,6 +841,26 @@ void Host::Stop() {
 void Host::Frame() {
     if (!started_ || stopped_) {
         return;
+    }
+    // (API v4) The others' changed values, each to the mod of its id.
+    if (game_.take_data) {
+        for (const Game::DataChange& change : game_.take_data()) {
+            for (auto& s : slots_) {
+                if (s->id != change.mod_id) {
+                    continue;
+                }
+                for (const auto& cb : s->data) {
+                    if (!s->on) {
+                        break;
+                    }
+                    DataCall c{cb.fn, cb.user, change.player, change.key.c_str(),
+                               change.value.empty() ? nullptr : change.value.data(), change.value.size()};
+                    if (!Guarded(RunData, &c)) {
+                        s->Crashed("data callback");
+                    }
+                }
+            }
+        }
     }
     for (auto& s : slots_) {
         for (const auto& cb : s->frame) {
@@ -837,6 +986,70 @@ bool Host::FileSelectRuns() const {
     return false;
 }
 
+// (API v6, Navi) the menu tabs of the mods on now, in load order; a tab's page; a press on it
+std::vector<std::string> Host::MenuTabs() const {
+    std::vector<std::string> out;
+    if (!started_ || stopped_) {
+        return out;
+    }
+    for (const auto& s : slots_) {
+        if (!s->on) continue;
+        for (const auto& m : s->menu) out.push_back(m.name);
+    }
+    return out;
+}
+
+namespace {
+// The n-th menu tab of the mods on now (as MenuTabs lists them): its slot and entry, or nothing.
+template <class Slots>
+std::pair<Host::Slot*, const Host::Slot::Menu*> MenuAt(Slots& slots, std::size_t tab) {
+    std::size_t i = 0;
+    for (auto& s : slots) {
+        if (!s->on) continue;
+        for (const auto& m : s->menu) {
+            if (i++ == tab) return {s.get(), &m};
+        }
+    }
+    return {nullptr, nullptr};
+}
+}  // namespace
+
+bool Host::MenuPage(std::size_t tab, CoopModMenuPage* out) {
+    if (!started_ || stopped_ || out == nullptr) {
+        return false;
+    }
+    const auto [s, m] = MenuAt(slots_, tab);
+    if (s == nullptr) {
+        return false;
+    }
+    const std::uint32_t size = out->size;
+    *out = CoopModMenuPage{};
+    out->size = size;
+    out->selected = -1;
+    MenuPageCall c{m->page, m->user, out, 0};
+    if (!Guarded(RunMenuPage, &c)) {
+        s->Crashed("menu page");
+        return false;
+    }
+    return c.result == 1 && out->rows_n >= 0 && (out->rows_n == 0 || out->rows != nullptr);
+}
+
+bool Host::MenuInput(std::size_t tab, int event, int arg, int arg2) {
+    if (!started_ || stopped_) {
+        return false;
+    }
+    const auto [s, m] = MenuAt(slots_, tab);
+    if (s == nullptr) {
+        return false;
+    }
+    MenuInputCall c{m->input, m->user, event, arg, arg2, 0};
+    if (!Guarded(RunMenuInput, &c)) {
+        s->Crashed("menu input");
+        return false;
+    }
+    return c.result == 1;
+}
+
 void Host::Screen(const ScreenUpdate& update) {
     if (!started_ || stopped_) {
         return;
@@ -889,72 +1102,6 @@ void Host::Screen(const ScreenUpdate& update) {
     t_update = nullptr;
 }
 
-std::vector<std::string> Host::MenuTabs() const {
-    std::vector<std::string> out;
-    if (!started_ || stopped_) {
-        return out;
-    }
-    for (const auto& s : slots_) {
-        if (!s->on) continue;
-        for (const auto& m : s->menu) out.push_back(m.name);
-    }
-    return out;
-}
-
-namespace {
-// The n-th menu tab of the mods on now (as MenuTabs lists them): its slot and entry, or nothing.
-template <class Slots>
-std::pair<Slot*, const Slot::Menu*> MenuAt(Slots& slots, std::size_t tab) {
-    std::size_t i = 0;
-    for (auto& s : slots) {
-        if (!s->on) continue;
-        for (const auto& m : s->menu) {
-            if (i++ == tab) return {s.get(), &m};
-        }
-    }
-    return {nullptr, nullptr};
-}
-}  // namespace
-
-bool Host::MenuPage(std::size_t tab, CoopModMenuPage* out) {
-    if (!started_ || stopped_ || out == nullptr) {
-        return false;
-    }
-    const auto [s, m] = MenuAt(slots_, tab);
-    if (s == nullptr) {
-        return false;
-    }
-    const std::uint32_t size = out->size;
-    *out = CoopModMenuPage{};
-    out->size = size;
-    out->selected = -1;
-    MenuPageCall c{m->page, m->user, out, 0};
-    if (!Guarded(RunMenuPage, &c)) {
-        s->Crashed("menu page");
-        return false;
-    }
-    if (c.result != 1 || out->rows_n < 0 || (out->rows_n > 0 && out->rows == nullptr)) {
-        return false;
-    }
-    return true;
-}
-
-bool Host::MenuInput(std::size_t tab, int event, int arg, int arg2) {
-    if (!started_ || stopped_) {
-        return false;
-    }
-    const auto [s, m] = MenuAt(slots_, tab);
-    if (s == nullptr) {
-        return false;
-    }
-    MenuInputCall c{m->input, m->user, event, arg, arg2, 0};
-    if (!Guarded(RunMenuInput, &c)) {
-        s->Crashed("menu input");
-        return false;
-    }
-    return c.result == 1;
-}
-
 std::uint64_t Host::HeldButtons() {
     if (!started_) {
         return 0;
@@ -980,6 +1127,52 @@ std::uint64_t Host::HeldButtons() {
         held |= mine;
     }
     return held;
+}
+
+LabelSnapshot Host::Labels() {
+    LabelSnapshot out;
+    if (!started_) {
+        return out;
+    }
+    std::lock_guard lock(labels_mutex_);
+    for (auto& s : slots_) {
+        const bool on = s->on && !stopped_;
+        for (auto& l : s->labels) {
+            if (!l) {
+                continue;
+            }
+            if (on) {
+                out.labels.push_back(*l);
+            } else {   // (a crash switched it off: its labels go at once, and the log says so)
+                labels_gone_.push_back({s->index, s->id, l->slot, "mod off"});
+                l.reset();
+            }
+        }
+    }
+    out.gone = std::move(labels_gone_);
+    labels_gone_.clear();
+    return out;
+}
+
+void Host::DropLabels(const std::string& why) {
+    std::lock_guard lock(labels_mutex_);
+    for (auto& s : slots_) {
+        for (auto& l : s->labels) {
+            if (l) {
+                labels_gone_.push_back({s->index, s->id, l->slot, why});
+                l.reset();
+            }
+        }
+    }
+}
+
+void Host::DropLabel(std::size_t mod, std::uint32_t slot, const std::string& why) {
+    std::lock_guard lock(labels_mutex_);
+    if (mod >= slots_.size() || slot >= COOP_MOD_LABEL_SLOTS || !slots_[mod]->labels[slot]) {
+        return;
+    }
+    slots_[mod]->labels[slot].reset();
+    labels_gone_.push_back({mod, slots_[mod]->id, slot, why});
 }
 
 std::vector<std::string> Host::Running() const {

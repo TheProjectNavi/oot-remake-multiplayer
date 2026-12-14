@@ -1,0 +1,245 @@
+#!/usr/bin/env python3
+"""Selftests of tools/dev/pytools.py and its list tools/dev/pytools.json (dev-speed-3).
+
+The coverage test reads build.yml's python-tools job line by line (no YAML module in CI's install) and proves every
+python / powershell command it runs is a step of the list, with the same OS and file conditions: the list and the
+workflow name the same tests, so green locally is green in CI. Standard library only."""
+import contextlib
+import io
+import os
+import re
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.dirname(HERE))
+import pytools  # noqa: E402
+
+BUILD_YML = os.path.join(pytools.ROOT, ".github", "workflows", "build.yml")
+
+
+def python_tools_steps(text):
+    """[(name, if, [command lines])] of the python-tools job."""
+    lines = text.splitlines()
+    start = lines.index("  python-tools:")
+    end = next(k for k in range(start + 1, len(lines)) if re.match(r"^  [a-z][a-z0-9-]*:$", lines[k]))
+    steps, cur, k = [], None, start
+    while k < end:
+        line = lines[k]
+        m = re.match(r"^      - (?:name: (.*)|uses: .*|run: (.*))$", line)
+        if m:
+            cur = [m.group(1) or "", None, [m.group(2)] if m.group(2) else []]
+            steps.append(cur)
+        elif cur is not None:
+            m = re.match(r"^        if: (.*)$", line)
+            if m:
+                cur[1] = m.group(1)
+            elif line == "        run: |":
+                k += 1
+                while k < end and lines[k].startswith("          "):
+                    cur[2].append(lines[k].strip())
+                    k += 1
+                continue
+            else:
+                m = re.match(r"^        run: (.*)$", line)
+                if m:
+                    cur[2].append(m.group(1))
+        k += 1
+    return steps
+
+
+def test_commands(steps):
+    """(command, os, if_exists) for every python/powershell line; pip install and shell set-up are not tests."""
+    out = []
+    for name, cond, runs in steps:
+        os_name = {"runner.os == 'Linux'": "linux", "runner.os == 'Windows'": "windows"}.get(cond)
+        m = re.match(r"^hashFiles\('([^']+)'\) != ''$", cond or "")
+        for r in runs:
+            r = r.split("  #", 1)[0].strip()
+            if not re.match(r"^(python|powershell) ", r) or r.startswith("python -m pip install"):
+                continue
+            out.append((r, os_name, m.group(1) if m else None))
+    return out
+
+
+class Coverage(unittest.TestCase):
+    def setUp(self):
+        with open(BUILD_YML, encoding="utf-8") as f:
+            self.cmds = test_commands(python_tools_steps(f.read()))
+        self.data = pytools.load()
+        self.by_run = {" ".join(s["run"]): s for s in self.data["steps"]}
+
+    def test_reads_the_job(self):
+        self.assertGreater(len(self.cmds), 100)
+
+    def test_every_workflow_command_is_listed(self):
+        missing = [c for c, _, _ in self.cmds if c not in self.by_run]
+        self.assertEqual(missing, [], "build.yml python-tools runs these, tools/dev/pytools.json does not")
+
+    def test_conditions_match(self):
+        for c, os_name, if_exists in self.cmds:
+            s = self.by_run.get(c)
+            if s:
+                self.assertEqual(s.get("os"), os_name, c)
+                self.assertEqual(s.get("if_exists"), if_exists, c)
+
+    def test_no_duplicates_and_known_areas(self):
+        runs = [" ".join(s["run"]) for s in self.data["steps"]]
+        self.assertEqual(len(runs), len(set(runs)))
+        for s in self.data["steps"]:
+            self.assertIn(s["area"], self.data["areas"], s["run"])
+
+    def test_listed_files_exist(self):
+        for s in self.data["steps"]:
+            for a in s["run"]:
+                if a.startswith("tools/") and "*" not in a and not s.get("if_exists"):
+                    self.assertTrue(os.path.isfile(os.path.join(pytools.ROOT, a)), a)
+
+    def test_xdist_steps_are_plain_unittest_files(self):
+        for s in self.data["steps"]:
+            if not s.get("xdist"):
+                continue
+            self.assertEqual((s["run"][0], s["run"][2:]), ("python", ["-v"]), s["run"])
+            with open(os.path.join(pytools.ROOT, s["run"][1]), encoding="utf-8") as f:
+                text = f.read()
+            self.assertNotIn("load_tests", text, s["run"][1])
+            self.assertEqual(pytools.argv_of(s)[1:4], ["-m", "pytest", s["run"][1]])
+
+    def test_xdist_cap_from_gate(self):
+        # tools/dev/gate.ps1 sets COOP_XDIST_MAX (machine slots, 0143): a step never runs more xdist workers than that
+        s = {"run": ["python", "tools/x.py", "-v"], "xdist": 8}
+        old = os.environ.pop("COOP_XDIST_MAX", None)
+        try:
+            self.assertEqual(pytools.argv_of(s)[-3], "8")
+            os.environ["COOP_XDIST_MAX"] = "3"
+            self.assertEqual(pytools.argv_of(s)[-3], "3")
+            os.environ["COOP_XDIST_MAX"] = "16"
+            self.assertEqual(pytools.argv_of(s)[-3], "8")
+            os.environ["COOP_XDIST_MAX"] = "junk"
+            self.assertEqual(pytools.argv_of(s)[-3], "8")
+        finally:
+            os.environ.pop("COOP_XDIST_MAX", None)
+            if old is not None:
+                os.environ["COOP_XDIST_MAX"] = old
+
+    def test_slow_step_has_its_own_timeout(self):
+        # the in-game selftests need more than the default 1200 s when run beside the other steps (gate TIMEOUT 12-10)
+        t = [s.get("timeout", 0) for s in self.data["steps"] if "test_ingame_*.py" in " ".join(s["run"])]
+        self.assertTrue(t and min(t) >= 3000, t)
+
+    def test_scenario_writer_and_reader_share_a_lock(self):
+        locks = {s["run"][1]: s.get("lock") for s in self.data["steps"] if len(s["run"]) > 1}
+        self.assertIsNotNone(locks["tools/autotest/tests/test_ocarina_notes.py"])
+        self.assertEqual(locks["tools/autotest/tests/test_ocarina_notes.py"], locks["tools/autotest/tests/test_hookshot.py"])
+
+    def test_file_is_written_the_way_dumps_writes_it(self):
+        with open(pytools.LIST, encoding="utf-8") as f:
+            self.assertEqual(f.read(), pytools.dumps(self.data))
+
+    def test_only_this_selftest_is_extra(self):
+        listed = {c for c, _, _ in self.cmds}
+        extra = [r for r in self.by_run if r not in listed]
+        self.assertEqual(extra, ["python tools/dev/tests/pytools_selftest.py -v"])
+
+
+class Selection(unittest.TestCase):
+    DATA = {"full": ["tools/dev/**", "tools/*.py"],
+            "areas": {"a": ["tools/a/**", "lichii/hook/**"], "b": ["tools/b/**"], "all": ["**"]},
+            "steps": [{"area": "a", "run": ["a1"], "cost": 5}, {"area": "b", "run": ["b1"], "cost": 1},
+                      {"area": "b", "run": ["b2"], "cost": 9, "os": "windows"}, {"area": "all", "run": ["c"]}]}
+
+    def names(self, steps):
+        return [s["run"][0] for s in steps]
+
+    def test_glob(self):
+        g = pytools.glob_re
+        self.assertTrue(g("tools/a/**").match("tools/a/x/y.py"))
+        self.assertFalse(g("tools/*.py").match("tools/a/x.py"))
+        self.assertTrue(g("tools/*.py").match("tools/check_content.py"))
+        self.assertTrue(g("**/x.py").match("x.py"))
+
+    def test_changed_picks_areas(self):
+        st = self.DATA["steps"]
+        self.assertEqual(self.names(pytools.select_changed(self.DATA, st, ["tools/b/q.py"])), ["b1", "b2", "c"])
+        self.assertEqual(self.names(pytools.select_changed(self.DATA, st, ["lichii/hook/h.cpp"])), ["a1", "c"])
+
+    def test_changed_full_and_unknown(self):
+        st = self.DATA["steps"]
+        self.assertEqual(len(pytools.select_changed(self.DATA, st, ["tools/dev/pytools.json"])), 4)
+        no_all = dict(self.DATA, areas={"a": ["tools/a/**"]})
+        self.assertEqual(len(pytools.select_changed(no_all, [st[0]], ["somewhere/new.py"])), 1)
+
+    def test_os_filter(self):
+        self.assertEqual(self.names(pytools.for_os(self.DATA["steps"], "linux")), ["a1", "b1", "c"])
+
+    def test_shards_cover_once_and_balance(self):
+        st = [{"run": [str(k)], "cost": c} for k, c in enumerate([50, 40, 30, 20, 10, 5, 5, 1])]
+        parts = [pytools.shard(st, i, 3) for i in (1, 2, 3)]
+        flat = sorted(s["run"][0] for p in parts for s in p)
+        self.assertEqual(flat, sorted(s["run"][0] for s in st))
+        loads = [sum(s["cost"] for s in p) for p in parts]
+        self.assertLessEqual(max(loads) - min(loads), 50)
+        self.assertEqual(parts, [pytools.shard(st, i, 3) for i in (1, 2, 3)])
+        with self.assertRaises(ValueError):
+            pytools.shard(st, 4, 3)
+
+    def test_real_list_shards_cover(self):
+        st = pytools.load()["steps"]
+        got = sorted(" ".join(s["run"]) for i in (1, 2, 3, 4) for s in pytools.shard(st, i, 4))
+        self.assertEqual(got, sorted(" ".join(s["run"]) for s in st))
+
+
+class AutoJobs(unittest.TestCase):
+    def jobs(self, gb, cpus=32, cap=None):
+        return pytools.auto_jobs(None if gb is None else (gb, "free commit"), cpus, cap)[0]
+
+    def test_one_job_per_3_gb(self):
+        self.assertEqual([self.jobs(g) for g in (0.4, 2.9, 3.0, 8.9, 9.0, 30.0)], [1, 1, 1, 2, 3, 10])
+
+    def test_max_is_half_the_threads_and_the_cap(self):
+        self.assertEqual(self.jobs(500.0), 16)
+        self.assertEqual(self.jobs(500.0, cpus=1), 1)
+        self.assertEqual(self.jobs(500.0, cap="8"), 8)
+        self.assertEqual(self.jobs(6.0, cap="8"), 2)
+        self.assertEqual(self.jobs(500.0, cap="junk"), 16)
+
+    def test_unknown_memory(self):
+        self.assertEqual(self.jobs(None), 16)
+
+    def test_workers_shrink_with_the_jobs(self):
+        def limited(jobs, **env):
+            pytools.limit_workers(jobs, env, 32)
+            return int(env["COOP_XDIST_MAX"]), int(env["PYTEST_XDIST_AUTO_NUM_WORKERS"])
+        self.assertEqual(limited(1), (2, 2))
+        self.assertEqual(limited(5), (5, 5))
+        self.assertEqual(limited(16), (16, 16))
+        self.assertEqual(limited(16, COOP_XDIST_MAX="8", PYTEST_XDIST_AUTO_NUM_WORKERS="8"), (8, 8))
+        self.assertEqual(limited(3, COOP_XDIST_MAX="8", PYTEST_XDIST_AUTO_NUM_WORKERS="junk"), (3, 3))
+
+    def test_explicit_jobs_limits_the_workers_too(self):
+        seen = []
+
+        def fake(step, timeout):
+            seen.append((os.environ.get("COOP_XDIST_MAX"), os.environ.get("PYTEST_XDIST_AUTO_NUM_WORKERS")))
+            return step, "PASS", 0.0, ""
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ), mock.patch.object(
+                pytools, "run_step", fake), contextlib.redirect_stdout(io.StringIO()):
+            os.environ.pop("COOP_XDIST_MAX", None)
+            os.environ.pop("PYTEST_XDIST_AUTO_NUM_WORKERS", None)
+            pytools.main(["--jobs", "2", "--only", "pytools_selftest", "--times", os.path.join(tmp, "t.json")])
+        self.assertEqual(set(seen), {("2", "2")})
+
+    def test_why_names_the_numbers(self):
+        self.assertEqual(pytools.auto_jobs((12.34, "free commit"), 32)[1],
+                         "auto: 12.3 GB free commit, 1 job per 3 GB, max 16")
+
+    def test_reads_this_machine(self):
+        memory = pytools.free_memory_gb()
+        if sys.platform in ("win32", "linux"):
+            self.assertGreater(memory[0], 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

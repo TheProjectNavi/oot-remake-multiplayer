@@ -54,6 +54,34 @@ std::uint64_t KeyOf(std::uint64_t placement_hash, float duration_frames, std::ui
     return h == 0 ? 1 : h;
 }
 
+const CounterClass* ClassOf(std::uint64_t vtable_offset) {
+    for (const CounterClass& c : kCounterClasses) {
+        if (c.vtable == vtable_offset) {
+            return &c;
+        }
+    }
+    return nullptr;
+}
+
+bool IsCounterVtable(std::uint64_t vtable_offset) {
+    const CounterClass* c = ClassOf(vtable_offset);
+    return c != nullptr && c->lined_up;
+}
+
+float KeyLength(const CounterClass* c, float duration_frames) {
+    return c != nullptr && c->by_plug ? 0.0f : duration_frames;
+}
+
+std::string ProbeLine(const char* class_name, const std::string& actor, std::uint64_t hash, float length, float left,
+                      const std::array<float, 3>& at, float home_m) {
+    char text[320];
+    std::snprintf(text, sizeof text, "%s node of %s %016llx: length %.1f, left %.1f, at %.2f %.2f %.2f, home %.2f%s",
+                  class_name, actor.c_str(), static_cast<unsigned long long>(hash), static_cast<double>(length),
+                  static_cast<double>(left), static_cast<double>(at[0]), static_cast<double>(at[1]),
+                  static_cast<double>(at[2]), static_cast<double>(home_m), home_m < 0.0f ? " no placement" : "");
+    return text;
+}
+
 bool IsPlatformOwner(std::string_view name) {
     return name.starts_with("Obj_");  // not enemies, NPCs, items or Link (Hot Onion)
 }

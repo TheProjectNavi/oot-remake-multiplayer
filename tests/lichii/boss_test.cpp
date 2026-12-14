@@ -31,12 +31,19 @@ Local At(const char* scene, Vec p, bool event = false, std::uint8_t self = 1) {
     l.position = p;
     l.event = event;
     l.self = self;
+    l.boss_made = true;  // our game has made the boss (row 361's gate on the pull has its own cases)
     return l;
 }
 
 // A place in the Forest Temple outside the boss room (its entrance).
 constexpr Vec kForestEntrance{0.0f, 101.5f, 78.4f};
 
+// Player 2 at the Forest Temple's entrance, not movable (swimming, in a menu: Local::movable false).
+Local Held() {
+    Local l = At("ForestTemple", kForestEntrance, false, 2);
+    l.movable = false;
+    return l;
+}
 std::vector<proto::BossState> States(const Actions& a) {
     std::vector<proto::BossState> out;
     for (const auto& m : a.send) {
@@ -236,10 +243,11 @@ TEST_CASE("boss: the heartbeat says how far we are, so a late joiner moves in on
 }
 
 TEST_CASE("boss: another player in the boss room pulls us in, five tries at most") {
+    // (Our Link never movable here, as one swimming all along: one round only; the next rounds have their own case.)
     Sync s;
-    s.Tick(At("ForestTemple", kForestEntrance, false, 2), 1 * kS);
+    s.Tick(Held(), 1 * kS);
     s.Receive(From(1, Forest(), proto::BossState::intro_end));
-    auto a = s.Tick(At("ForestTemple", kForestEntrance, false, 2), 2 * kS);
+    auto a = s.Tick(Held(), 2 * kS);
     REQUIRE(a.pull);
     CHECK(a.pull->room == &Forest());
     CHECK_FALSE(a.pull->by_event);
@@ -247,15 +255,66 @@ TEST_CASE("boss: another player in the boss room pulls us in, five tries at most
     CHECK(a.pull->to.x == doctest::Approx(spot.x));
     CHECK(a.pull->to.z == doctest::Approx(spot.z));
     // Not again within 3 s.
-    CHECK_FALSE(s.Tick(At("ForestTemple", kForestEntrance, false, 2), 3 * kS).pull);
+    CHECK_FALSE(s.Tick(Held(), 3 * kS).pull);
     unsigned pulls = 1;
     for (std::uint64_t t = 5; t <= 30; ++t) {
         s.Receive(From(1, Forest(), proto::BossState::intro_end));  // the fight goes on
-        if (s.Tick(At("ForestTemple", kForestEntrance, false, 2), t * kS).pull) {
+        if (s.Tick(Held(), t * kS).pull) {
             ++pulls;
         }
     }
     CHECK(pulls == Sync::kPullTries);
+}
+
+TEST_CASE("boss: row 361: no pull past the door of a boss our game has not made") {
+    // meeshmouse, 3 players: Barinade never appeared for player 3. Her placement (and every boss's but Gohma's)
+    // is IsIntendedForEventAppear: only the door's appear event makes her in a game, and a pull skips that door.
+    for (const char* scene : {"DodongoCavern", "InsideJabuJabuBelly", "ForestTemple", "FireTemple", "WaterTemple",
+                              "ShadowTemple", "SpiritTemple"}) {
+        CAPTURE(scene);
+        const CoopBoss::Room& room = *CoopBoss::RoomOfScene(scene);
+        CHECK_FALSE(CoopBoss::AppearBodies(room).empty());
+        CHECK_FALSE(CoopBoss::MayMoveIn(room, std::nullopt));
+        CHECK_FALSE(CoopBoss::MayMoveIn(room, false));
+        CHECK(CoopBoss::MayMoveIn(room, true));
+    }
+    // Twinrova's room: the sisters are the event's (the merged Twinrova is placed).
+    const auto sisters = CoopBoss::AppearBodies(*CoopBoss::RoomOfScene("SpiritTemple"));
+    CHECK(std::vector<std::string_view>(sisters.begin(), sisters.end()) ==
+          std::vector<std::string_view>{"Enemy_DungeonBoss_Koume", "Enemy_DungeonBoss_Kotake"});
+    // Gohma is placed: always.
+    const CoopBoss::Room& deku = *CoopBoss::RoomOfScene("InsideTheDekuTree");
+    CHECK(CoopBoss::AppearBodies(deku).empty());
+    CHECK(CoopBoss::MayMoveIn(deku, std::nullopt));
+
+    Sync s;
+    s.Receive(From(1, Forest(), proto::BossState::intro_end));
+    Local unmade = At("ForestTemple", kForestEntrance, false, 2);
+    unmade.boss_made.reset();  // not read: no walk, or no boss in our game
+    auto a = s.Tick(unmade, 1 * kS);
+    CHECK_FALSE(a.pull);
+    CHECK(std::count_if(a.log.begin(), a.log.end(), [](const std::string& l) {
+              return l.find("not moving in") != std::string::npos;
+          }) == 1);
+    unmade.boss_made = false;
+    for (std::uint64_t t = 2; t <= 20; ++t) {
+        s.Receive(From(1, Forest(), proto::BossState::intro_end));
+        a = s.Tick(unmade, t * kS);
+        CHECK_FALSE(a.pull);
+        CHECK(std::none_of(a.log.begin(), a.log.end(), [](const std::string& l) {
+            return l.find("not moving in") != std::string::npos;  // said once per fight
+        }));
+    }
+    // Once our game has the boss (walked in through the door, then out to the entrance), the pull is as before.
+    s.Receive(From(1, Forest(), proto::BossState::intro_end));
+    CHECK(s.Tick(At("ForestTemple", kForestEntrance, false, 2), 21 * kS).pull);
+
+    // The Deku Tree: Gohma is placed, a game without a reading is pulled.
+    Sync d;
+    d.Receive(From(1, deku, proto::BossState::intro_end));
+    Local dl = At("InsideTheDekuTree", Vec{7.5f + 80.0f, 50.0f, 67.2f}, false, 2);
+    dl.boss_made.reset();
+    CHECK(d.Tick(dl, 1 * kS).pull);
 }
 
 TEST_CASE("boss: an event of our own lets the scene change take the move") {
@@ -632,6 +691,44 @@ TEST_CASE("boss: a shut boss door left in a save by an older build is opened onc
     set.clear();
     stale.Check(std::nullopt, std::nullopt, is_set);
     CHECK(stale.Check(std::string("Graveyard_Child"), Vec{}, is_set).empty());
+}
+
+TEST_CASE("boss: fix-boss-intro-unmade-0143: our own fight's floor is kept, an intro played with no boss is put back") {
+    CoopBoss::StaleBossFlags stale;
+    std::set<std::string> set{"FireTemple_BossGroundChange", "DodongoCavern_BossGroundChange"};
+    const auto is_set = [&](std::string_view n) { return set.contains(std::string(n)); };
+    const auto load = [&](bool session = true) {
+        stale.Check(std::nullopt, std::nullopt, is_set);
+        return stale.Check(std::string("FireTemple"), Vec{0.0f, 0.0f, 0.0f}, is_set, session);
+    };
+    // No appear flag of ours: both floors are stale (issue 148), cleared as before.
+    CHECK(load().size() == 2);
+    // Our own Volvagia fight is on in this save (her appear flag set): her floor stays, Dodongo's stale one goes.
+    set.insert("Enemy_DungeonBoss_Volvagia_BossAppear");
+    auto out = load();
+    REQUIRE(out.size() == 1);
+    CHECK(out[0] == "DodongoCavern_BossGroundChange");
+    CHECK_FALSE(CoopBoss::StaleBossFlags::IsIntroMend(out[0]));
+    // Her intro played here with no Volvagia ever made (the flow asked alone): the played flag goes back, in a
+    // session only, so room 26's asker is there again and the door makes her.
+    set = {"HavePlayedEvent.Dm_FireTemple_BossIn"};
+    out = load();
+    REQUIRE(out.size() == 1);
+    CHECK(out[0] == "HavePlayedEvent.Dm_FireTemple_BossIn");
+    CHECK(CoopBoss::StaleBossFlags::IsIntroMend(out[0]));
+    CHECK(load(false).empty());  // solo or co-op idle: nothing changes
+    // Made (her appear flag set: a fight on, or a Game Over in it) or beaten: left alone.
+    set.insert("Enemy_DungeonBoss_Volvagia_BossAppear");
+    CHECK(load().empty());
+    set = {"HavePlayedEvent.Dm_FireTemple_BossIn", "HavePlayedEvent.SageOfFire_DefeatBoss"};
+    CHECK(load().empty());
+    // Her death played here as the flow alone (a copy's: no setting, the beaten set waits for G2): left alone too.
+    set = {"HavePlayedEvent.Dm_FireTemple_BossIn", "HavePlayedEvent.Dm_FireTemple_BossOut"};
+    CHECK(load().empty());
+    // In the boss room: nothing (as before).
+    set = {"HavePlayedEvent.Dm_FireTemple_BossIn"};
+    stale.Check(std::nullopt, std::nullopt, is_set);
+    CHECK(stale.Check(std::string("ForestTemple"), Forest().arrive, is_set, true).empty());
 }
 
 TEST_CASE("boss: the boss's bodies are the boss actor, and Koume and Kotake for Twinrova") {
@@ -1286,4 +1383,105 @@ TEST_CASE("boss: the boss lost in an event that began with it alive, or never re
         CHECK(Has(a, proto::BossState::defeated) == !leave);
         CHECK_FALSE(a.beaten_here);
     }
+}
+
+TEST_CASE("fix-boss-entry-giveup-0143: five failed pulls tell the chat once, a movable Link gets a new round") {
+    Sync s;
+    std::vector<Actions> all;
+    unsigned chat = 0, pulls = 0;
+    std::uint64_t t = 1;
+    // Round 1: our Link is held (swimming) the whole time: five pulls, then the give-up and its chat line.
+    for (; t <= 20; ++t) {
+        s.Receive(From(1, Forest(), proto::BossState::intro_end));
+        Actions a = s.Tick(Held(), t * kS);
+        pulls += a.pull ? 1 : 0;
+        for (const auto& n : a.chat) {
+            ++chat;
+            CHECK(n.player == 0);  // our own line, no name before it
+            CHECK(n.text == "Could not bring you into the Phantom Ganon fight: walk in through the boss door");
+        }
+    }
+    CHECK(pulls == Sync::kPullTries);
+    CHECK(chat == 1);
+    // Still held: no new round.
+    for (; t <= 30; ++t) {
+        s.Receive(From(1, Forest(), proto::BossState::intro_end));
+        CHECK_FALSE(s.Tick(Held(), t * kS).pull);
+    }
+    // Movable (out of the water): nothing for the first 2 s, then round 2 begins, named in the log.
+    const Local free = At("ForestTemple", kForestEntrance, false, 2);
+    s.Receive(From(1, Forest(), proto::BossState::intro_end));
+    CHECK_FALSE(s.Tick(free, 31 * kS).pull);
+    s.Receive(From(1, Forest(), proto::BossState::intro_end));
+    CHECK_FALSE(s.Tick(free, 32 * kS).pull);
+    s.Receive(From(1, Forest(), proto::BossState::intro_end));
+    Actions a = s.Tick(free, 33 * kS);
+    REQUIRE(a.pull);
+    CHECK(Logged(a, "pull round 2 of 3"));
+    CHECK(Logged(a, "moving in (round 2, try 1)"));
+    // Rounds 2 and 3 run out; never a fourth round, never a second chat line.
+    pulls = 1;
+    chat = 0;
+    bool last = false;
+    for (t = 34; t <= 200; ++t) {
+        s.Receive(From(1, Forest(), proto::BossState::intro_end));
+        Actions b = s.Tick(free, t * kS);
+        pulls += b.pull ? 1 : 0;
+        chat += static_cast<unsigned>(b.chat.size());
+        last = last || Logged(b, "(round 3 of 3); giving up for this fight");
+    }
+    CHECK(pulls == 2 * Sync::kPullTries);
+    CHECK(chat == 0);
+    CHECK(last);
+}
+
+TEST_CASE("fix-boss-entry-giveup-0143: an event or a load stops the movable wait, the end of the fight forgets all") {
+    Sync s;
+    std::uint64_t t = 1;
+    for (; t <= 20; ++t) {
+        s.Receive(From(1, Forest(), proto::BossState::intro_end));
+        s.Tick(Held(), t * kS);
+    }
+    // Movable 1.5 s, an event, a load: the 2 s start again each time.
+    const Local free = At("ForestTemple", kForestEntrance, false, 2);
+    s.Receive(From(1, Forest(), proto::BossState::intro_end));
+    CHECK_FALSE(s.Tick(free, 21 * kS).pull);
+    s.Receive(From(1, Forest(), proto::BossState::intro_end));
+    CHECK_FALSE(s.Tick(free, 22 * kS + 500'000).pull);
+    s.Receive(From(1, Forest(), proto::BossState::intro_end));
+    CHECK_FALSE(s.Tick(At("ForestTemple", kForestEntrance, true, 2), 22 * kS + 600'000).pull);
+    s.Receive(From(1, Forest(), proto::BossState::intro_end));
+    CHECK_FALSE(s.Tick(free, 23 * kS).pull);
+    s.Receive(From(1, Forest(), proto::BossState::intro_end));
+    CHECK_FALSE(s.Tick(Local{}, 24 * kS).pull);
+    s.Receive(From(1, Forest(), proto::BossState::intro_end));
+    CHECK_FALSE(s.Tick(free, 25 * kS).pull);
+    s.Receive(From(1, Forest(), proto::BossState::intro_end));
+    CHECK(s.Tick(free, 27 * kS).pull);
+    // The fight ends (nothing heard for kFightQuietUs): all forgotten. The next fight starts at round 1 and may
+    // tell its own give-up.
+    s.Tick(free, 40 * kS);
+    unsigned chat = 0, pulls = 0;
+    for (t = 41; t <= 60; ++t) {
+        s.Receive(From(1, Forest(), proto::BossState::intro_end));
+        Actions a = s.Tick(Held(), t * kS);
+        pulls += a.pull ? 1 : 0;
+        chat += static_cast<unsigned>(a.chat.size());
+        if (t == 41) CHECK(Logged(a, "moving in (round 1, try 1)"));
+    }
+    CHECK(pulls == Sync::kPullTries);
+    CHECK(chat == 1);
+}
+
+TEST_CASE("fix-boss-entry-giveup-0143: a Link in the water, the air, on Epona or downed is not movable") {
+    CHECK(CoopBoss::MovableVerb(std::nullopt));  // unread: no reading against it
+    CHECK(CoopBoss::MovableVerb(1));             // Walk
+    CHECK(CoopBoss::MovableVerb(40));            // Wait
+    CHECK_FALSE(CoopBoss::MovableVerb(84));      // Swim
+    CHECK_FALSE(CoopBoss::MovableVerb(18));      // WaterDive
+    CHECK_FALSE(CoopBoss::MovableVerb(33));      // Fall
+    CHECK_FALSE(CoopBoss::MovableVerb(24));      // Ride
+    CHECK_FALSE(CoopBoss::MovableVerb(234));     // Crawl (downed)
+    CHECK_FALSE(CoopBoss::MovableVerb(70));      // Climb
+    CHECK(CoopBoss::BossName(*CoopBoss::RoomOfScene("WaterTemple")) == "Morpha");
 }

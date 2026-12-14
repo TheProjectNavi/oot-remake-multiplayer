@@ -37,11 +37,14 @@ The `story` ones go in kStorySettings, the rest in comments with their reason. T
 the event flow is done for the story names themselves: one that changes the player's own things
 (Zelda's letter, a reward, a pouch content) goes in kOwnStory with why, and is neither sent nor
 joined: another game would be given it too; one that turns a room's own state (room_turn) goes in
-kRoomStory with why, likewise neither sent nor joined (the room's state comes by its held flags). It also writes
+kRoomStory with why, likewise neither sent nor joined (the room's state comes by its held flags). A story name
+played in a scene of OWN_SCENES (a scene that runs on a challenge each game plays for itself: the castle's escape)
+goes in kOwnStory too: one the scene's own placements ask for (its Banc files), or one a setting placed there plays
+or goes on to by EventTransition; the table's settings of such a flow are "own". It also writes
 `kNoSetting`, the story names with no setting: no game can be asked for them, so they are neither
 sent nor joined. Every story setting and every other story name must have its played flag in
 GameData/GameDataList.Product.*.byml.zs, else the tool stops.
-Names only: nothing of the game's data but its own event and scene names.
+Names only: nothing of the game's data but its own event and scene names (a Banc is read for the names it holds).
 """
 import argparse
 import glob
@@ -119,6 +122,15 @@ OWN_ACTIONS = {
 # end-only sharing of Get_Epona counts that step as "riding out", so the group's Complete never came either).
 OWN_QUESTS = {
     "Get_Epona": "the race against Ingo: co-op shares only the quest's end, lichii/hook/coop_quests.cpp",
+}
+# Scenes that run on a challenge each game plays for itself, with why. Every story name the scene's own placements ask
+# for, or a setting placed there plays or goes on to, is each game's own (U11, Discord reports 531/532: player 1 played
+# the escape's falling rubble Dm_InsideGanonCastle_0190, player 2's game joined it and its Link stayed in the event for
+# good: the flow is asked by the rubble (EventRequestActor) of player 1's game, and the escape's other cutscenes are
+# played inside settings that move EscapeFromCrumblingGanonCastle, a step our game is not at).
+OWN_SCENES = {
+    "CrumblingGanonCastle": "the castle's escape (challenge EscapeFromCrumblingGanonCastle, its rubble and Zelda) is each "
+                            "game's own, read only by the scene's own logic (docs/dungeons-boss.md)",
 }
 CHALLENGE_STEP_ACTIONS = ("EventExecuteProgressChallengeStep", "EventExecuteRollbackChallengeStep")
 OCARINA_INPUT = ("EventWaitOcarinaInput", "EventPlayerPlayOcarinaFree")  # waits for the player to play
@@ -212,13 +224,18 @@ def classify(name, s, gimmicks, actions=()):
     return "never", "no story name in it: a room or object event"
 
 
-def table(settings, story, gimmicks, actions_of=lambda flow, entry: ()):
+def table(settings, story, gimmicks, actions_of=lambda flow, entry: (), scene_own=None):
     """[(setting, flow, class, reason)] sorted by flow and name: every named setting of a story flow
-    under another name. `actions_of(flow, entry)` gives the actions an entry runs."""
+    under another name. `actions_of(flow, entry)` gives the actions an entry runs; `scene_own` is
+    {story name: why} of scene_story, whose settings are "own" (unless a boss or a gimmick)."""
+    scene_own = scene_own or {}
     rows = []
     for name, s in settings.items():
         if s.flow in story and name != s.flow and not name[:1].isdigit():
-            rows.append((name, s.flow) + classify(name, s, gimmicks, actions_of(s.flow, s.entry)))
+            cls = classify(name, s, gimmicks, actions_of(s.flow, s.entry))
+            if s.flow in scene_own and cls[0] not in ("boss", "gimmick"):
+                cls = ("own", scene_own[s.flow])
+            rows.append((name, s.flow) + cls)
     return sorted(rows, key=lambda r: (r[1], r[0]))
 
 
@@ -247,6 +264,38 @@ def room_story(story, settings, actions_of):
             if why:
                 out.append((n, why))
     return out
+
+
+def strings_of(node):
+    """Every string in a loaded byml (dicts' keys and values, lists), depth first."""
+    if isinstance(node, str):
+        yield node
+    elif isinstance(node, dict):
+        for k, v in node.items():
+            yield from strings_of(k)
+            yield from strings_of(v)
+    elif isinstance(node, (list, tuple)):
+        for v in node:
+            yield from strings_of(v)
+
+
+def scene_story(story, settings, actions_of, placed):
+    """[(story name, why)] the story names played in a scene of OWN_SCENES. `placed` is {scene: the names its Banc
+    files hold}; a placed name counts when it is a story name, or a setting whose flow is one or whose entry goes on
+    to one (EventTransition, read through evfl.actions_of like the rest)."""
+    out = {}
+    for scene in sorted(placed):
+        why = f"played in {scene}: {OWN_SCENES[scene]}"
+        for n in sorted(placed[scene]):
+            s = settings.get(n)
+            hit = {n} & story
+            if s and s.flow:
+                hit |= {s.flow} & story
+                hit |= {str(a[2].get("EventName", "")) for a in actions_of(s.flow, s.entry)
+                        if a[1] == "EventTransition"} & story
+            for h in hit:
+                out.setdefault(h, why)
+    return sorted(out.items())
 
 
 def no_setting(story, settings):
@@ -360,8 +409,19 @@ def main(argv=None):
 
         return evfl.actions_of(flows, flow, entry, load, transition, answer) + asked
 
-    rows = table(settings, story, gimmicks, actions)
+    placed = {}
+    for scene in OWN_SCENES:
+        names = set()
+        for path in glob.glob(os.path.join(args.romfs, "Banc", "**", scene + "_*.bcett.byml.zs"), recursive=True):
+            with open(path, "rb") as fh:
+                names |= set(strings_of(byml.loads(zs.maybe_decompress(dicts, fh.read()))))
+        if not names:
+            raise SystemExit(f"no Banc of {scene} in the romfs")
+        placed[scene] = names
+    sceneown = scene_story(story, settings, actions, placed)
+    rows = table(settings, story, gimmicks, actions, dict(sceneown))
     ownstory = own_story(story, settings, actions)
+    ownstory = sorted(ownstory + [o for o in sceneown if o[0] not in dict(ownstory)])
     roomstory = room_story(story, settings, actions)
     nosetting = no_setting(story, settings)
     gamedata = read("GameData", "GameDataList.Product.*.byml.zs")

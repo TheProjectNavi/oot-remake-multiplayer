@@ -59,17 +59,50 @@ inline constexpr std::array<const char*, 4> kStuckWords{"Loading got stuck last 
                                                          "Please send /bugreport on Discord",
                                                          "with the zip of collect-logs.cmd.", "OK"};
 
-// The game folder's files: the names in bug-reports/pending (none when it is not there), and coop-asked.txt read and
-// written whole ("" when it is not there; false when it could not be written).
-std::vector<std::string> PendingNames(const std::filesystem::path& game_folder);
-std::string ReadAsked(const std::filesystem::path& game_folder);
-// bug-reports/coop-sent.txt, the kit's (read only here): "" when it is not there. Due() takes it with coop-asked.txt.
-std::string ReadSent(const std::filesystem::path& game_folder);
-bool WriteAsked(const std::filesystem::path& game_folder, const std::string& text);
-// bug-reports/coop-stuck: the names in it (none when it is not there); a record written (`text`: what the log said)
-// or taken back. False when it could not be.
-std::vector<std::string> StuckNames(const std::filesystem::path& game_folder);
-bool WriteStuck(const std::filesystem::path& game_folder, const std::string& name, const std::string& text);
-bool RemoveStuck(const std::filesystem::path& game_folder, const std::string& name);
+// Where Longshot keeps its bug reports (design-longshot4-install appendix A2, A3 (4)): a v4 build's game folder (the
+// program's own folder, builds/<name>/, which has data/image.bin: longshot-game layout.rs arrange) keeps them in
+// diagnostics/bug-reports; a v3 game (0.13.6) in bug-reports beside longshot.exe, the folder the bridge names
+// (api.game_dir, `v3_folder`). Ours (coop-asked.txt, coop-stuck/) and the kit's (coop-sent.txt) go beside its pending/.
+std::filesystem::path ReportsFolder(const std::filesystem::path& program_folder, const std::filesystem::path& v3_folder);
+// The game program's own folder (GetModuleFileNameW / /proc/self/exe); empty when unknown.
+std::filesystem::path ProgramFolder();
+
+// The bug-reports folder's files (`reports`: ReportsFolder's answer): the names in pending/ (none when it is not
+// there), and coop-asked.txt read and written whole ("" when it is not there; false when it could not be written).
+std::vector<std::string> PendingNames(const std::filesystem::path& reports);
+std::string ReadAsked(const std::filesystem::path& reports);
+// coop-sent.txt, the kit's (read only here): "" when it is not there. Due() takes it with coop-asked.txt.
+std::string ReadSent(const std::filesystem::path& reports);
+bool WriteAsked(const std::filesystem::path& reports, const std::string& text);
+// coop-stuck/: the names in it (none when it is not there); a record written (`text`: what the log said) or taken
+// back. False when it could not be.
+std::vector<std::string> StuckNames(const std::filesystem::path& reports);
+// Writes reports/coop-stuck/<name>; false when it could not be written, with the reason in *why (when given).
+bool WriteStuck(const std::filesystem::path& reports, const std::string& name, const std::string& text,
+                std::string* why = nullptr);
+bool RemoveStuck(const std::filesystem::path& reports, const std::string& name);
+
+// The record one stuck load made, taken back from the folder it was written to when the load ends after all
+// (StuckLoadFrame). Write and Take share the folder by construction: they once used two (Take's was coop.ini's
+// folder, Write's the bug-reports folder), so a recovered load's record stayed and the next title asked about it.
+class StuckRecord {
+public:
+    // Writes the record under reports/coop-stuck (WriteStuck) and keeps folder and name for Take; false when it
+    // could not be written.
+    bool Write(const std::filesystem::path& reports, std::string name, const std::string& text);
+    // Removes the record Write made (none: nothing to do); false when it is still there.
+    bool Take();
+    // Adds text to the record Write made (tooling-stuck-load-record-0143: the left / still lines); false when there
+    // is none on disk (never written, or taken back).
+    bool Append(const std::string& text);
+    const std::string& name() const { return name_; }
+    // Why the last Write failed ("" after a good one).
+    const std::string& why() const { return why_; }
+
+private:
+    std::filesystem::path reports_;
+    std::string name_;
+    std::string why_;
+};
 
 }  // namespace CoopProblemAsk

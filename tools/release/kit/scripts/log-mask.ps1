@@ -108,6 +108,55 @@ function Protect-LogText([string]$Text, [hashtable]$State,
     $t
 }
 
+# Player report (Discord 2026-12-09, fix-discord-u16): one evening's five game logs were 230 MB, too big for /bugreport.
+# Most of it is Longshot's own renderer statistics: gpu/vk/vk_replay.cpp log_frame_stats and its friends write a block
+# of about 40 'vk:' lines every 600 presents (10 s) and every 120 presents, with no switch to turn them off (38 of a
+# 67 MB log); 'vi:', 'nvn:' and 'vcores:' add their own every 5 s. The copy in the zip keeps the first $Keep lines of each
+# such statistic (its numbers aside) and one in $Every after, and all of the last $TailLines lines (what led to a crash
+# or a close); a line Longshot tagged [warn] or [error] is always kept. Then a copy still over $Cap characters keeps
+# its start and its end (the most of it) with a line between saying how much was left out. The file on the PC keeps
+# everything. Returns the copy's text.
+$script:KitLogStatsLine = [regex]::new('^\[hos [^\]]+\] (?:vk|vi|nvn|vcores): ', [System.Text.RegularExpressions.RegexOptions]::Compiled)
+$script:KitLogNumber = [regex]::new('0x[0-9a-fA-F]+|[0-9]+(?:\.[0-9]+)?', [System.Text.RegularExpressions.RegexOptions]::Compiled)
+function Compress-KitGameLog([string]$Text, [long]$Cap = 0, [int]$Keep = 3, [int]$Every = 30, [int]$TailLines = 3000) {
+    $lines = $Text.Split([char]10)
+    $tailFrom = $lines.Length - $TailLines
+    $seen = New-Object 'System.Collections.Generic.Dictionary[string,int]'
+    $sb = New-Object System.Text.StringBuilder ($Text.Length)
+    $left = 0
+    for ($i = 0; $i -lt $lines.Length; $i++) {
+        $l = $lines[$i]
+        if ($i -lt $tailFrom -and $script:KitLogStatsLine.IsMatch($l)) {
+            $shape = $script:KitLogNumber.Replace($l, '#')
+            $n = 0
+            [void]$seen.TryGetValue($shape, [ref]$n)
+            $n++
+            $seen[$shape] = $n
+            if ($n -gt $Keep -and ($n % $Every) -ne 0) { $left++; continue }
+        }
+        [void]$sb.Append($l)
+        if ($i -lt $lines.Length - 1) { [void]$sb.Append([char]10) }
+    }
+    $out = $sb.ToString()
+    $nl = if ($Text.Contains([string][char]13)) { "`r`n" } else { "`n" }
+    if ($left -gt 0) {
+        $out = "collect-logs: $left lines of the emulator's repeated statistics (vk:, vi:, nvn:, vcores:) left out of this copy: " +
+            "the first $Keep of each and one in $Every after, and all of the last $TailLines lines. The file on the PC has them all.$nl" + $out
+    }
+    if ($Cap -gt 0 -and $out.Length -gt $Cap) {
+        $head = [int][Math]::Min([long]2MB, [long]($Cap / 8))
+        $headEnd = $out.IndexOf([char]10, $head)
+        if ($headEnd -lt 0) { $headEnd = $head } else { $headEnd++ }
+        $tailStart = $out.IndexOf([char]10, $out.Length - ($Cap - $headEnd))
+        if ($tailStart -lt $headEnd) { $tailStart = $headEnd } else { $tailStart++ }
+        $cut = $tailStart - $headEnd
+        $out = $out.Substring(0, $headEnd) +
+            "collect-logs: ... $([Math]::Round($cut / 1MB, 1)) MB of the middle of this log left out of this copy (the zip has its start and its end; the file on the PC has it all) ...$nl" +
+            $out.Substring($tailStart)
+    }
+    $out
+}
+
 # Writes the staged folder into a standard zip: '/' between folders (Compress-Archive in Windows
 # PowerShell 5.1 writes '\', which unzip tools warn about), one entry per file, no './' and no
 # folder entries. .NET's ZipArchive only, so a PC without System32\tar.exe gets the same zip.

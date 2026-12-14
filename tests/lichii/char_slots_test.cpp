@@ -4,10 +4,13 @@
 #include <cstdint>
 #include <map>
 #include <optional>
+#include <set>
+#include <string>
 #include <utility>
 #include <vector>
 
 #include "../../lichii/hook/coop_char_slots.h"
+#include "../../lichii/hook/coop_char_ages.h"
 
 using CoopCharSlots::Installed;
 using CoopCharSlots::Others;
@@ -186,4 +189,76 @@ TEST_CASE("char slots: every load kind starts from a checked pick (the guard run
     const auto ui = ui_only.Check(93, kNone);
     REQUIRE(ui.set);
     CHECK(*ui.set == 0);
+}
+
+// --- Row 519 (3.2): our own pick's "installed" = the Character Select mod's own romfs/Model files ---
+namespace {
+const char* kCharacters = R"({"mod": "x", "characters": [
+  {"number": 1, "name": "A", "picker": true, "file": 101},
+  {"number": 2, "name": "B", "picker": true, "file": 102},
+  {"number": 3, "name": "C", "picker": true, "file": 103},
+  {"number": 4, "name": "D", "picker": false, "file": 104},
+  {"number": 5, "name": "E", "picker": true}
+]})";
+// The mod's romfs/Model listing (lower case, CoopManifestCache::FileNames): C102's adult model, C104's child one, and
+// the UI part's own file.
+const std::set<std::string> kModels{"player_adult_c102.player_adult.bfres.zs", "player_child_c104.player_child.bfres.zs",
+                                    "player_child_cba_animation.player_child.bfres.zs"};
+}  // namespace
+
+TEST_CASE("char slots 519: OwnFiles = the picker rows whose model file the mod has (either age)") {
+    const auto own = CoopCharAges::OwnFiles(kCharacters, kModels);
+    CHECK(own == std::map<std::uint16_t, std::uint16_t>{{2, 102}});   // (4: not a picker row; 5: no file)
+    std::set<std::string> both = kModels;
+    both.insert("player_child_c101.player_child.bfres.zs");
+    CHECK(CoopCharAges::OwnFiles(kCharacters, both) == std::map<std::uint16_t, std::uint16_t>{{1, 101}, {2, 102}});
+    CHECK(CoopCharAges::OwnFiles(kCharacters, std::set<std::string>{}).empty());
+    // A damaged list: empty here, and unknown (nothing: a pick is kept) for OwnCharacterFiles.
+    const std::string damaged = std::string(kCharacters).substr(0, 120);
+    CHECK(CoopCharAges::OwnFiles(damaged, kModels).empty());
+    CHECK_FALSE(CoopCharAges::OwnFilesOrUnknown(damaged, kModels));
+    CHECK_FALSE(CoopCharAges::OwnFilesOrUnknown("{}", kModels));
+    CHECK(CoopCharAges::OwnFilesOrUnknown(R"({"characters": []})", kModels) == std::map<std::uint16_t, std::uint16_t>{});
+    // ParseCharacters reads the same rows as before.
+    const auto list = CoopCharAges::ParseCharacters(kCharacters);
+    REQUIRE(list.size() == 4);
+    CHECK(list[0] == CoopCharAges::Character{1, "A"});
+    CHECK(list[3] == CoopCharAges::Character{5, "E"});
+}
+
+TEST_CASE("char slots 519: with the mod's map, a pick it has is kept, one it lacks goes back, the save too") {
+    const auto own_map = CoopCharAges::OwnFiles(kCharacters, kModels);
+    Own own;
+    CHECK_FALSE(own.Check(2, own_map).set);
+    const auto back = own.Check(3, own_map);
+    REQUIRE(back.set);
+    CHECK(*back.set == 2);   // (the last good one)
+    CHECK(back.say);
+    auto three = FakeSave(std::make_pair(kPick, 3));
+    CHECK(CoopCharSlots::FixSavePick(three.data(), three.size(), kPick, own_map).changed);
+    CHECK(IntIn(three, kPick) == 0);
+    auto two = FakeSave(std::make_pair(kPick, 2));
+    CHECK_FALSE(CoopCharSlots::FixSavePick(two.data(), two.size(), kPick, own_map).changed);
+    CHECK(IntIn(two, kPick) == 2);
+}
+
+TEST_CASE("char slots 519: the by-age rows offer the mod's NPCs a pack made without them lacks") {
+    const std::optional<std::map<std::uint16_t, std::uint16_t>> own_map = CoopCharAges::OwnFiles(kCharacters, kModels);
+    const std::optional<std::map<std::uint16_t, std::uint16_t>> pack_map = std::map<std::uint16_t, std::uint16_t>{};
+    const auto all = CoopCharAges::ParseCharacters(kCharacters);
+    const auto with_own = CoopCharAges::Pickable(all, own_map);
+    REQUIRE(with_own.size() == 2);   // Link and B
+    CHECK(with_own[1].number == 2);
+    CHECK(CoopCharAges::Pickable(all, pack_map).size() == 1);   // (the pack's map: Link only)
+}
+
+TEST_CASE("char slots 519: coop-charsel-values.txt reads its hashes, another text is nothing") {
+    const auto v = CoopCharSlots::ParseCharselValues("coop-charsel-values 1\r\n0xd6b580ea Int\n0x5 Bool\n\n");
+    REQUIRE(v);
+    CHECK(*v == std::vector<std::uint32_t>{0xd6b580ea, 0x5});
+    CHECK(CoopCharSlots::ParseCharselValues("coop-charsel-values 1\n") == std::vector<std::uint32_t>{});
+    CHECK_FALSE(CoopCharSlots::ParseCharselValues("coop-charsel-values 2\n0x1 Int\n"));
+    CHECK_FALSE(CoopCharSlots::ParseCharselValues("coop-charsel-values 1\n12 Int\n"));
+    CHECK_FALSE(CoopCharSlots::ParseCharselValues("coop-charsel-values 1\n0xzz Int\n"));
+    CHECK_FALSE(CoopCharSlots::ParseCharselValues(""));
 }

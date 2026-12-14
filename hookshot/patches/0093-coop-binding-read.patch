@@ -1,0 +1,96 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: coop-fetch <coop-fetch@localhost>
+Date: Sun, 13 Dec 2026 16:00:00 +0000
+Subject: [PATCH] Co-op binding read: the player's controls for the Forms
+ button help
+
+oot-remake-multiplayer's patch 0093 (design-form-buttons-0143 phase 4): the
+co-op module's Mods > Enemy forms > Forms button row names the real keys
+and gamepad inputs of the sticks' presses, says when Longshot's Sprint
+row holds the pad's left stick press, and warns when Sprint's layout
+moved B's key onto the push-to-talk key V. host/nn_hid.c exports
+hos_coop_binding (read only, over hos_binding: HOS_BIND_PAD to
+HOS_BIND_SPRINT_ON; anything else answers -1 / 0), found by name in the
+exe (GetProcAddress, as patch 0025's; nx2/build.py's list exports it on
+Linux). host/hos_coop_binding.h is the module's
+hookshot/src/hos_coop_binding.h. Without it (an older exe) the module
+shows the row's fixed help. A game rebuild.
+---
+ host/hos_coop_binding.h | 26 ++++++++++++++++++++++++++
+ host/nn_hid.c           | 15 +++++++++++++++
+ nx2/build.py            |  3 ++-
+ 3 files changed, 43 insertions(+), 1 deletion(-)
+ create mode 100644 host/hos_coop_binding.h
+
+diff --git a/host/hos_coop_binding.h b/host/hos_coop_binding.h
+new file mode 100644
+index 00000000..07e4879d
+--- /dev/null
++++ b/host/hos_coop_binding.h
+@@ -0,0 +1,26 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later
++   (oot-remake-multiplayer's patch 0093 / patches-v4 0054, coop-binding-read; design-form-buttons-0143 phase 4) The
++   player's controls as Longshot has them, read only, for the co-op module's Mods > Enemy forms > Forms button help: which
++   key and gamepad input press each stick, whether Sprint's row is on and what Sprint's layout moved. Longshot 3 exports
++   it from the exe (host/nn_hid.c, over hos_binding); Longshot 4 hands it through HosCoopApi.host_sym (host/coop_bridge.c,
++   over game_binding and game_binds_read). The module finds it by name (hookshot/src/coop_host_sym.h) and shows its fixed
++   help when the game has none. The same file is hookshot/src/hos_coop_binding.h. */
++#pragma once
++
++/* set: HOS_COOP_BIND_PAD: control `button`'s gamepad input in `slot` (0 or 1): a HOS_PAD_* position, -1 none;
++   HOS_COOP_BIND_KEY: its key, a Windows virtual-key code, 0 none. `button`: the Switch's (HOS_SW_*: B 1, the left stick's
++   press 4, the right stick's 5), then HOS_KEY_* (Sprint 31). HOS_COOP_BIND_SPRINT_AUTO: what Sprint's layout moved
++   (HOS_SPRINT_AUTO_*: bit 2, B's key went from Shift to V); HOS_COOP_BIND_SPRINT_ON: 1 while Longshot's Sprint row is on
++   (button and slot unused). Anything else: -1 for a gamepad input, else 0. Any thread. */
++enum { HOS_COOP_BIND_PAD = 0, HOS_COOP_BIND_KEY = 1, HOS_COOP_BIND_SPRINT_AUTO = 2, HOS_COOP_BIND_SPRINT_ON = 3 };
++enum { HOS_COOP_BIND_SW_B = 1, HOS_COOP_BIND_SW_LS = 4, HOS_COOP_BIND_SW_RS = 5, HOS_COOP_BIND_SPRINT = 31 };
++enum { HOS_COOP_BIND_PAD_LSTICK = 7, HOS_COOP_BIND_PAD_RSTICK = 8, HOS_COOP_BIND_AUTO_B = 2 };
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++typedef int (*hos_coop_binding_fn)(int set, int button, int slot);
++int hos_coop_binding(int set, int button, int slot);
++#ifdef __cplusplus
++}
++#endif
+diff --git a/host/nn_hid.c b/host/nn_hid.c
+index 3905e811..2e12067d 100644
+--- a/host/nn_hid.c
++++ b/host/nn_hid.c
+@@ -740,6 +740,21 @@ int hos_binding(int set, int button, int slot) {
+     ReleaseSRWLockShared(&pad_bind_lock);
+     return code;
+ }
++/* (oot-remake-multiplayer's patch 0093, coop-binding-read; design-form-buttons-0143 phase 4) hos_binding for the co-op
++   module, read only: the Mods > Enemy forms > Forms button row's help names the keys and gamepad inputs of the sticks'
++   presses, Sprint's hold on the left one and what Sprint's layout moved (host/hos_coop_binding.h). The module finds it
++   by name in the exe (GetProcAddress; nx2/build.py exports it on Linux) and shows its fixed help without it. Only the
++   reading sets (HOS_BIND_PAD to HOS_BIND_SPRINT_ON); anything else is -1 for a gamepad input, else 0. */
++#ifdef _WIN32
++#define HOS_COOP_BINDING_EXPORT __declspec(dllexport)
++#else
++#define HOS_COOP_BINDING_EXPORT __attribute__((visibility("default")))
++#endif
++HOS_COOP_BINDING_EXPORT int hos_coop_binding(int set, int button, int slot);
++HOS_COOP_BINDING_EXPORT int hos_coop_binding(int set, int button, int slot) {
++    if (set < HOS_BIND_PAD || set > HOS_BIND_SPRINT_ON) return set == HOS_BIND_PAD ? -1 : 0;
++    return hos_binding(set, button, slot);
++}
+ /* A gamepad input already bound to a slot trades places with the input being replaced; into an empty slot it is
+    taken only from a button that keeps another gamepad input (no button left without one). A key moved to a slot
+    is taken from the others. The ocarina's note rows are outside both rules: they take nothing and are not taken
+diff --git a/nx2/build.py b/nx2/build.py
+index 5bd80a27..35a27aa4 100644
+--- a/nx2/build.py
++++ b/nx2/build.py
+@@ -2315,7 +2315,8 @@ def main():
+         coop = ["-Wl,--export-dynamic-symbol=" + s for s in ("hos_coop_fs_save_root", "hos_coop_fs_save_remount", "hos_coop_fs_save_slot_opened",
+                 "hos_coop_input_select", "hos_coop_input_pad_name", "hos_coop_pad_info", "hos_coop_pad_read", "hos_coop_pad_take",
+                 "hos_coop_textures", "hos_coop_texture_override", "hos_coop_texture_overridden", "hos_coop_texture_overlay", "hos_coop_texture_paint",
+-                "hos_coop_menu_state", "hos_coop_hud_refresh")]
++                "hos_coop_menu_state", "hos_coop_hud_refresh",
++                "hos_coop_binding")]
+         # (LONGSHOT_TRACY: Tracy's client is C++, so the C++ driver links, its runtime inside as the back end's is, and the
+         # client's C API is exported for the back end's module)
+         r = run_link([toolchain.need(toolchain.find("clang++")) if TRACY else cc] + target() + ["-fuse-ld=lld", "-o", exe] +

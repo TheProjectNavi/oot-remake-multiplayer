@@ -15,11 +15,18 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <string>
+#include <vector>
 
+#include "coop_menu_state.h"
 #include "coop_pause_menu.h"
 #include "hos_coop_menu.h"
 #include "hos_coop_menu_picture.h"
+
+namespace CoopMenuHandoff {
+struct Page;
+}
 
 namespace CoopPause {
 
@@ -34,13 +41,19 @@ const std::string& ExefsList();
 
 // Each game frame (HOS_COOP_SITE_FRAME), shown or not: what follows from
 // co-op's state (the invite code copied, a connected join remembered and the
-// host's save loaded at the title). At most every 250 ms.
+// host's save loaded at the title). At most every 250 ms. Also each frame: the
+// presses Hookshot's menu queued on its tabs, carried out, and their pages
+// published (coop_menu_handoff.h).
 void Tick();
 
-// hos_coop_menu.h's exports.
+// hos_coop_menu.h's exports, on Hookshot's present thread under its menu lock: they take no co-op lock (row 279). Page
+// and Picture read the page Tick last published; Input queues the press for Tick and answers from that page.
 int Tabs();
 const char* TabName(int tab);
 bool Page(int tab, HosCoopMenuPage* out);
+// The page this thread's last Page(tab) filled (null: none yet), for what the v4 window's `page` carries beyond
+// hos_coop_menu.h (design-menu-ux G6: rows' tints, `end`). The same thread, right after Page.
+std::shared_ptr<const CoopMenuHandoff::Page> HeldPage(int tab);
 // hos_coop_menu_picture.h's export (patch 0019): the Customize page's live window onto your own Link (the camera:
 // coop_look_view.h), else its flat picture of him.
 bool Picture(int tab, HosCoopMenuPicture* out);
@@ -50,12 +63,27 @@ int Wanted();
 inline constexpr int kWantLongshotMenu = -3;
 // The pause menu's Longshot Settings button: Longshot's own menu opens at the next menu tick, in front or not.
 void WantLongshotMenu();
+// What hos_coop_menu_wanted says for Longshot's own Restart (patch 0072's HOS_COOP_MENU_WANT_RESTART, gpu/vk/hos_coop_menu.h):
+// the menu saves and closes, the window closes, and the game starts again through the kit's start file (rows 472 + 473).
+inline constexpr int kWantRestart = -4;
+// The Mods tab's Reset game row: Longshot's Restart at the next menu tick (as its Gameplay tab's Restart row).
+void WantRestart();
+// Longshot's own menu closed at its next tick, if it is open (F1 taken for co-op's - menu: nothing of Longshot's left over it).
+void WantClose();
+// Longshot's own menu opened (or brought) on the Multiplayer tab at its next tick (F1 where our - menu cannot open now:
+// coop_menu_tabs_rule.h). Any thread.
+void WantMultiplayerTab();
+// One of co-op's tabs shows in Longshot's menu now (HOS_COOP_MENU_SHOW .. _HIDE). Any thread, no co-op lock.
+bool TabShown();
 
 // The window's keys and characters (Unicode) while the tab types into a
 // field: true when taken. Hookshot's own keys (F1, Insert) are never taken.
 bool Key(std::uint32_t vk, bool repeat);
 bool Char(std::uint32_t cp);
 bool KeysTaken();
+// The Squadala window's text field (design-longshot4-ui row 0022, coop_ui_ipc_codec.h `text`): the field typed into on
+// `tab`'s row `row` set to this text whole. false: that row is not the one being typed into now. Any thread.
+bool SetText(int tab, int row, const std::vector<std::uint32_t>& text);
 
 // The menu opened on the tab at this page (the title's rows, Minus at the
 // title): Host hosts at once, Join pastes a code already copied.
@@ -80,6 +108,11 @@ void NativeRefresh();
 void NativeGo(CoopPauseMenu::Page page);
 // Co-op settings shown natively: its first host row selected (Menu::HostRulesRow; the Host view's Host settings).
 void NativeSelectHostRules();
+// design-menu-ux G3a, the - menu's Multiplayer tab draws the menu's tree: its first page (with row `row` selected,
+// for that row's help; -1 as it is) and the page its row `row` opens (Menu::Child), as they would show wherever the
+// menu is now. Read only (copies; nothing asked, nothing changed). Empty while the menu is not open natively.
+CoopPauseMenu::View NativeFirst(int row = -1);
+CoopPauseMenu::View NativeChild(int row);
 
 // The pause menu's Multiplayer page (coop_pause_tab.h): its copies, done on the page itself (co-op's menu stays shut): the host's room name (else its relay join code,
 // else its invite code), a waiting guest's answer code, the host's same-network or VPN join line (as the menu's rows).
@@ -118,6 +151,11 @@ bool RelaySet();
 bool AutoRejoin();
 void SetAutoRejoin(bool on);
 bool AutoRejoining();
+// Row 281: a restart to play the host's seed is due or not (a guest held out of the host's world): the next start joins
+// the last game again once (coop.ini rejoin_once), Auto-rejoin on or off. Any thread; written at the next update, only
+// while this game is in a friend's game it joined itself (never with co-op from the game's start), and taken back when
+// it is due no more or the player leaves, hosts or joins (CoopAutoRejoin::RestartMark).
+void RejoinAfterRestart(bool due);
 // Hosting with a relay room puts it on the relay's public room list (coop-options.ini list_room), or not; saved at once.
 bool ListRoom();
 // The kit's relay ("host" or "host:port", coop-options.ini relay), "" none: the files' setting.
@@ -142,9 +180,17 @@ bool Rejoin(std::string* host);
 // of it.
 void PasteAnswerNow();
 
-// The autotest's `menu customize|close|host` step (LICHII_COOP_TEST_COMMANDS only, coop_testinput.h): the menu
+// The autotest's `menu customize|close|host|paste|leave|main` step (LICHII_COOP_TEST_COMMANDS only, coop_testinput.h): the menu
 // opened on the Customize page, or closed, or the game hosts through the Multiplayer page's Host
-// (LICHII_COOP_TEST_HOST, CoopHostMenu::ParseTestHost). Never asked in a player's game (no commands file there).
+// (LICHII_COOP_TEST_HOST, CoopHostMenu::ParseTestHost; a relay room with kTestRelayEnv/kTestRelayRoomEnv), or joins
+// with the clipboard's code as the page's "Paste code and join" (JoinPasteNow), or leaves (LeaveNow), or opens the
+// Multiplayer page and presses nothing (main). Never asked in a player's game (no commands file there).
 bool TestMenu(const std::string& page);
+// Where co-op's own menu is, for the play-test bridge's `coop_menu` state member: "closed" while it is shut, else the
+// page word (CoopPauseMenu::PageWord). It does not see the game's own pause screen, so "closed" is not "the game's
+// pause menu is shut".
+std::string MenuState();
+// The same menu for the bridge's `menu` member: open, its page word and its rows (coop_menu_state.h).
+CoopMenuState::Tab MenuTab();
 
 }  // namespace CoopPause

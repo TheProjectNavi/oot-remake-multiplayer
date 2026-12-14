@@ -1,0 +1,72 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: coop-fetch <coop-fetch@localhost>
+Date: Sun, 29 Nov 2026 10:00:00 +0000
+Subject: [PATCH] Co-op navi glow: xlink2's ELink user override to the module
+
+One more wrapped game function in patch 0005's table
+(nx2/coop_world_wraps.py WRAPS; its id in host/hos_coop_navi_glow.h),
+for oot-remake-multiplayer's row 316 (each player's Navi glow on her
+halo, docs/puppet.md "Fairy"):
+- 35: main+0x105f60, xlink2's ELink user override (x0 the asset
+  executor, x1 its event + 0xb8, w2 the event's override bits). Bit 0
+  copies three floats at x1 into the effect's colour multiplier, which
+  the game multiplies into the emitter set's colour at the emit and every
+  frame. Navi's halo is such an effect, so a texture paint never reached
+  it.
+The module, for a Navi ELink user whose player chose a glow and only when
+the game set no colour itself, writes the glow there and sets bit 0;
+every other call is untouched and the game's function always runs.
+Nothing else changes: the wrap machinery, the checks (build id, first
+words) and the hello's bits are 0005's.
+---
+ host/hos_coop_navi_glow.h | 23 +++++++++++++++++++++++
+ nx2/coop_world_wraps.py   |  4 ++++
+ 2 files changed, 27 insertions(+)
+ create mode 100644 host/hos_coop_navi_glow.h
+
+diff --git a/host/hos_coop_navi_glow.h b/host/hos_coop_navi_glow.h
+new file mode 100644
+index 0000000..0000000
+--- /dev/null
++++ b/host/hos_coop_navi_glow.h
+@@ -0,0 +1,23 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later
++   Each player's Navi glow colour on Hookshot (oot-remake-multiplayer, docs/puppet.md "Fairy": row 316, her halo).
++
++   One wrapped game function more in the one wrap table (patch 0005's nx2/coop_world_wraps.py WRAPS; the id is in the
++   one wrap space of hos_coop_world.h). Patch 0054 adds its row and this file (Hookshot's host/hos_coop_navi_glow.h is
++   the same file). The module's hos_coop_wrap gets it; Hookshot announces it in HOS_COOP_WORLD_HELLO's bits. The row:
++     (35, 0x105f60, (0xd503237f, 0xd10143ff, 0xa9017bfd, 0xa9025ff8, 0xa90357f6, 0xa9044ff4)),
++   Plain C. */
++#ifndef HOS_COOP_NAVI_GLOW_H
++#define HOS_COOP_NAVI_GLOW_H
++
++/* main+0x105f60: xlink2's ELink user override, (x0 the asset executor, x1 its event + 0xb8, w2 the event's override
++   bits). Every effect's emit runs it (main+0x10e7c4, before the param fix-up main+0x11b4f0), and the event's own
++   re-applies (main+0xcac334/0xcac374, main+0x3736f78). Bit 0 copies the three floats at x1 into the executor's colour
++   multiplier (+0xf0..+0xf8), which the fix-up and every frame's calc (main+0x108d70) multiply into the asset's
++   Red/Green/Blue and write to the vfx3 EmitterSet's colour (+0x320, main+0x1087a0). The executor's event is at its
++   +0x18, the event's owner (the actor's ELink user, [[[actor + 0x270] + 0x68] + 0x70]) at the event's +0x28.
++   Phase 0 only: for a Navi user (our Npc_Navi, a puppet's fairy) whose player chose a glow, and only when the game
++   set no colour of its own (bit 0 clear), the module writes the glow's three floats at x1 and sets bit 0 of w2. The
++   game's function always runs. */
++#define HOS_COOP_WRAP_NAVI_GLOW 35u
++
++#endif
+diff --git a/nx2/coop_world_wraps.py b/nx2/coop_world_wraps.py
+index 0000000..0000000 100644
+--- a/nx2/coop_world_wraps.py
++++ b/nx2/coop_world_wraps.py
+@@ -89,4 +89,8 @@ WRAPS = (
+     # the scene, +0xd8 the list). For a split-screen start only, the module adds the other players' world layers to
+     # Main's list at phase 0 (and may call() the game's layer maker there), so the game makes one view per player
+     (34, 0xc5aa20, (0xd503237f, 0xa9ba7bfd, 0xa9016ffc, 0xa90267fa, 0x910003fd, 0xa9035ff8)),  # pacibsp; stp x29, x30, [sp, #-0x60]!; stp x28, x27, [sp, #0x10]; stp x26, x25, [sp, #0x20]; mov x29, sp; stp x24, x23, [sp, #0x30]
++    # HOS_COOP_WRAP_NAVI_GLOW (patch 0054): xlink2's ELink user override (x0 the executor, x1 its event + 0xb8, w2 the
++    # override bits). For a Navi ELink user whose player chose a glow, the module writes the glow's three floats at x1
++    # and sets bit 0 of w2 at phase 0 (only when the game set no colour itself); the game's function always runs
++    (35, 0x105f60, (0xd503237f, 0xd10143ff, 0xa9017bfd, 0xa9025ff8, 0xa90357f6, 0xa9044ff4)),  # pacibsp; sub sp, sp, #0x50; stp x29, x30, [sp, #0x10]; stp x24, x23, [sp, #0x20]; stp x22, x21, [sp, #0x30]; stp x20, x19, [sp, #0x40]
+ )
+
+
+--
+2.56.0.windows.4

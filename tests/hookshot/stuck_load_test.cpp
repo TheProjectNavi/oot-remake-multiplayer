@@ -3,6 +3,7 @@
 #include <doctest/doctest.h>
 
 #include <cstdint>
+#include <string>
 
 #include "coop_stuck_load.h"
 
@@ -16,23 +17,25 @@ constexpr std::uint64_t kFrame = 16;
 struct Run {
     Watch w;
     std::uint64_t at = 1000;
-    int stuck = 0, ended = 0, unclear = 0;
+    int stuck = 0, ended = 0, unclear = 0, left = 0, still = 0;
     void For(std::uint64_t ms, Sample s) {
         for (std::uint64_t end = at + ms; at < end; at += kFrame) {
             switch (w.Frame(s, at)) {
             case Step::stuck: ++stuck; break;
             case Step::ended: ++ended; break;
             case Step::unclear: ++unclear; break;
+            case Step::left: ++left; break;
+            case Step::still: ++still; break;
             case Step::none: break;
             }
         }
     }
 };
 
-const Sample kTitle{true, false, false};
-const Sample kLoading{false, true, false};
-const Sample kPlay{false, false, true};
-const Sample kNoLink{false, false, false};   // a cutscene without Link, a movie, the staff roll
+const Sample kTitle{true, false, false, false};
+const Sample kLoading{false, true, false, false};
+const Sample kPlay{false, false, true, false};
+const Sample kNoLink{false, false, false, false};   // a cutscene without Link, a movie, the staff roll
 
 }  // namespace
 
@@ -107,10 +110,46 @@ TEST_CASE("stuck load: quitting to the title from a black screen keeps the recor
     r.For(kStuckMs + 1'000, kLoading);
     REQUIRE(r.stuck == 1);
     r.For(5'000, kTitle);
-    CHECK(r.w.Marked());
+    CHECK_FALSE(r.w.Marked());   // (that load never ended: nothing may take its record back)
+    CHECK(r.w.Recorded());
     CHECK(r.ended == 0);
     r.For(kStuckMs + 1'000, kLoading);   // (stuck again: the record is there already)
     CHECK(r.stuck == 1);
+}
+
+// review-fix-stuck-load-path: a real stuck load, a quit to the title, then playing on (a save loaded, a retry, a new
+// file): the record stays for the next start's ask. Round 1 gave ended here and took it back.
+TEST_CASE("stuck load: a quit to the title from a stuck load, then playing on, keeps the record") {
+    Run r;
+    r.For(1'000, kTitle);
+    r.For(kStuckMs + 1'000, kLoading);
+    REQUIRE(r.stuck == 1);
+    r.For(5'000, kTitle);
+    r.For(3'000, kLoading);   // (a short load: a save, a retry or a new file)
+    r.For(1'000, kNoLink);
+    r.For(10'000, kPlay);
+    CHECK(r.ended == 0);
+    CHECK(r.w.Recorded());
+    r.For(5'000, kTitle);     // (and again: the title, a load that sticks)
+    r.For(kStuckMs + 1'000, kLoading);
+    CHECK(r.stuck == 1);      // (one record a run)
+    r.For(5'000, kPlay);
+    CHECK(r.ended == 0);
+}
+
+TEST_CASE("stuck load: after a load that ended after all, a later stuck load makes a record again") {
+    Run r;
+    r.For(1'000, kTitle);
+    r.For(kStuckMs + 1'000, kLoading);
+    r.For(1'000, kPlay);      // (a slow PC: the record goes)
+    REQUIRE(r.ended == 1);
+    CHECK_FALSE(r.w.Recorded());
+    r.For(5'000, kTitle);
+    r.For(kStuckMs + 1'000, kLoading);
+    CHECK(r.stuck == 2);
+    r.For(5'000, kTitle);
+    r.For(5'000, kPlay);
+    CHECK(r.ended == 1);
 }
 
 TEST_CASE("stuck load: LoadMs is the current load's running time") {
@@ -176,4 +215,212 @@ TEST_CASE("stuck load: a clock that goes back adds nothing") {
     CHECK(w.Frame(kLoading, 6'000) == Step::none);
     CHECK(w.Frame(kLoading, 1'000) == Step::none);
     CHECK(w.LoadMs() == 0);
+}
+
+// fix-stuck-load-0141 (rows 537-554): New Game's load plays the opening's movie (154 s) with the load flag on.
+namespace {
+const Sample kOpeningLoad{false, true, false, true};   // the game took its request for the opening this sample
+const Sample kOpeningAsked{false, false, false, true};  // the request just before the load
+}  // namespace
+
+TEST_CASE("stuck load: a new file's opening (its movie inside New Game's load) is not stuck") {
+    Run r;
+    r.For(5'000, kTitle);
+    r.For(kFrame, kOpeningLoad);
+    r.For(156'000, kLoading);   // (akira-20261201, kortez-0132: the load ended a second after the 154 s movie)
+    r.For(10'000, kPlay);
+    CHECK(r.stuck == 0);
+    CHECK(r.ended == 0);
+    CHECK(r.unclear == 0);
+}
+
+TEST_CASE("stuck load: the opening's request just before its load counts for that load") {
+    Run r;
+    r.For(5'000, kTitle);
+    r.For(kFrame, kOpeningAsked);
+    r.For(kStuckMs + 60'000, kLoading);
+    CHECK(r.stuck == 0);
+    CHECK(r.w.LimitMs() == kStuckMs + kOpeningMs);
+}
+
+TEST_CASE("stuck load: an opening's load that never ends is still stuck, after the movie's time on top") {
+    Run r;
+    r.For(5'000, kTitle);
+    r.For(kFrame, kOpeningLoad);
+    r.For(kStuckMs + kOpeningMs - 2 * kFrame, kLoading);
+    CHECK(r.stuck == 0);
+    r.For(60'000, kLoading);
+    CHECK(r.stuck == 1);
+    CHECK(r.w.Opening());
+}
+
+TEST_CASE("stuck load: once Link is in the world (or the title is up) the next load has the plain limit") {
+    Run r;
+    r.For(5'000, kTitle);
+    r.For(kFrame, kOpeningLoad);
+    r.For(30'000, kLoading);
+    r.For(10'000, kPlay);
+    CHECK_FALSE(r.w.Opening());
+    r.For(kStuckMs + 1'000, kLoading);
+    CHECK(r.stuck == 1);
+
+    Run t;
+    t.For(5'000, kTitle);
+    t.For(kFrame, kOpeningAsked);
+    t.For(5'000, kTitle);   // (back to the title before the load: a later load is no opening)
+    t.For(kStuckMs + 1'000, kLoading);
+    CHECK(t.stuck == 1);
+}
+
+namespace {
+// Runs a window of `frames` (1/60 s) frames from `from`; counts the lines.
+struct Lines {
+    WindowLog log;
+    int opening = 0, warn = 0;
+    void For(std::uint64_t from, std::uint64_t to, bool is_opening) {
+        for (std::uint64_t f = from; f < to; ++f) {
+            switch (log.Frame(f, is_opening)) {
+            case WindowLine::opening: ++opening; break;
+            case WindowLine::warn: ++warn; break;
+            case WindowLine::none: break;
+            }
+        }
+    }
+};
+}  // namespace
+
+TEST_CASE("load window line: a window that is no opening warns every minute, as before (rows 106/107)") {
+    Lines l;
+    l.For(1, 4 * kLongWindowFrames + 1, false);
+    CHECK(l.warn == 4);
+    CHECK(l.opening == 0);
+    l.log.Frame(0, false);   // (the window closed: the next one counts from 0 again)
+    l.For(1, kLongWindowFrames + 1, false);
+    CHECK(l.warn == 5);
+}
+
+TEST_CASE("load window line: a new file's opening (rows 557/621: 240 s) is one info line, no warning") {
+    Lines l;
+    l.For(1, 240 * 60 + 1, true);
+    CHECK(l.opening == 1);
+    CHECK(l.warn == 0);
+    l.log.Frame(0, false);   // Link in the world: the window ends; the next window is plain again
+    l.For(1, kLongWindowFrames + 1, false);
+    CHECK(l.warn == 1);
+}
+
+TEST_CASE("load window line: a slow opening (300 s, past the old 280 s) is still one info line, no warning") {
+    Lines l;   // (review note 2: the allowance ends when the opening ends, not after a fixed time)
+    l.For(1, 300 * 60 + 1, true);
+    CHECK(l.opening == 1);
+    CHECK(l.warn == 0);
+    l.For(300 * 60 + 1, 600 * 60 + 1, true);   // (a very slow reader: ten minutes)
+    CHECK(l.warn == 0);
+}
+
+TEST_CASE("load window line: the settle after the opening never warns, a window stuck a minute after it does") {
+    Lines l;
+    l.For(1, 179 * 60 + 30, true);   // the opening ends half a second before a minute mark
+    l.For(179 * 60 + 30, 179 * 60 + 30 + 150, false);   // Link read: the flags' settle (2.5 s) crosses 180 s
+    CHECK(l.warn == 0);
+    CHECK(l.opening == 1);
+    l.For(179 * 60 + 30 + 150, 179 * 60 + 30 + kLongWindowFrames + 1, false);   // still open a minute after the opening
+    CHECK(l.warn == 1);
+    l.log.Frame(0, false);   // the window closed: a later stuck load after the opening warns as any window
+    l.For(1, 2 * kLongWindowFrames + 1, false);
+    CHECK(l.warn == 3);
+    CHECK(l.opening == 1);
+}
+
+TEST_CASE("load window line: minutes at the title before the opening warn as before, the opening then does not") {
+    Lines l;
+    l.For(1, 3 * kLongWindowFrames + 1, false);   // three minutes at the title / file select first: warned as before
+    CHECK(l.warn == 3);
+    l.For(3 * kLongWindowFrames + 1, 3 * kLongWindowFrames + 300 * 60, true);
+    CHECK(l.warn == 3);
+    CHECK(l.opening == 1);
+}
+
+// tooling-stuck-load-record-0143 (rows 927 950 952): what the load was, and how it was left.
+TEST_CASE("stuck load record: a first load from the boot title says so, with the time since the menu went away") {
+    Run r;
+    r.For(5'000, kTitle);
+    r.For(3'000, kNoLink);   // (the title's menu went away: a file picked, the screen fades)
+    r.For(kStuckMs + 1'000, kLoading);
+    REQUIRE(r.stuck == 1);
+    CHECK(r.w.BeganAt() == Began::boot_title);
+    CHECK(r.w.MenuGoneMs() >= kStuckMs + 3'900);   // (3 s before the load, the load's 121 s)
+    CHECK(r.w.MenuGoneMs() <= kStuckMs + 4'100);
+}
+
+TEST_CASE("stuck load record: a load from a title reached from play, and one in play") {
+    Run r;
+    r.For(5'000, kTitle);
+    r.For(10'000, kLoading);
+    r.For(60'000, kPlay);
+    r.For(2'000, kTitle);   // (quit to the title)
+    r.For(kStuckMs + 1'000, kLoading);
+    REQUIRE(r.stuck == 1);
+    CHECK(r.w.BeganAt() == Began::title_from_play);
+    Run p;
+    p.For(5'000, kTitle);
+    p.For(10'000, kLoading);
+    p.For(60'000, kPlay);   // (a door: the next load begins in play)
+    p.For(kStuckMs + 1'000, kLoading);
+    REQUIRE(p.stuck == 1);
+    CHECK(p.w.BeganAt() == Began::play);
+}
+
+TEST_CASE("stuck load record: a marked load left for the title says so once, the record stays") {
+    Run r;
+    r.For(5'000, kTitle);
+    r.For(kStuckMs + 30'000, kLoading);
+    REQUIRE(r.stuck == 1);
+    r.For(2'000, kTitle);
+    CHECK(r.left == 1);
+    CHECK(r.w.LeftMs() >= kStuckMs + 29'000);
+    CHECK(r.w.Recorded());
+    CHECK_FALSE(r.w.Marked());
+    CHECK(r.w.Exit() == Step::none);   // (left already: the game's end adds nothing)
+    Run n;   // a load that was never marked: the title adds nothing
+    n.For(5'000, kTitle);
+    n.For(30'000, kLoading);
+    n.For(2'000, kTitle);
+    CHECK(n.left == 0);
+}
+
+TEST_CASE("stuck load record: still loading at 300 s once, the game's end leaves it (exit)") {
+    Run r;
+    r.For(5'000, kTitle);
+    r.For(kStillMs - kFrame * 2, kLoading);
+    CHECK(r.still == 0);
+    r.For(10 * 60'000, kLoading);
+    CHECK(r.still == 1);
+    CHECK(r.w.Exit() == Step::left);
+    CHECK(r.w.LeftMs() >= kStillMs + 9 * 60'000);
+    CHECK(r.w.Exit() == Step::none);   // (once)
+    Run e;   // the game ends while a load runs that was never marked
+    e.For(5'000, kTitle);
+    e.For(20'000, kLoading);
+    CHECK(e.w.Exit() == Step::none);
+}
+
+TEST_CASE("stuck load record: the record's lines") {
+    About a;
+    a.began = Began::play;
+    a.map = "spot00";
+    a.menu_gone_ms = 125'400;
+    a.coop = CoopState::guest;
+    a.save_coming = true;
+    a.free_mb = 572;
+    const std::string t = AboutText(a);
+    CHECK(t == "began in play (last map: spot00), 125 s after the title's menu went away; co-op guest, host's save "
+               "coming: yes, session live: no; opening: no; free memory: 572 MB");
+    About b;
+    CHECK(AboutText(b) == "began at the boot title, 0 s after the title's menu went away; solo, host's save coming: no, "
+                          "session live: no; opening: no; free memory: not read");
+    CHECK(t.size() < 200);   // (a kit's problem line is cut at 250)
+    CHECK(LeftLine(181'900, false) == "left with the load on after 181 s (title)");
+    CHECK(LeftLine(400'000, true) == "left with the load on after 400 s (exit)");
+    CHECK(StillLine() == "still loading at 300 s");
 }

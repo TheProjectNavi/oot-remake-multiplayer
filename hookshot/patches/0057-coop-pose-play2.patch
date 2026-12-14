@@ -1,0 +1,74 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: coop-fetch <coop-fetch@localhost>
+Date: Mon, 30 Nov 2026 12:00:00 +0000
+Subject: [PATCH] Co-op pose play 2: the game's other AS play request to the
+ module
+
+One more wrapped game function in patch 0005's table
+(nx2/coop_world_wraps.py WRAPS; its id in host/hos_coop_pose_play2.h),
+for oot-remake-multiplayer's row 44 (a downed Link held lying stays
+lying):
+- 38: main+0xace1b0, the game's other AS play request (x0 the same
+  request as 0049's main+0x2022a0: +0 actor, +8 the command's name,
+  +0x10 slot; returns 1 when played, and 1 unplayed when skip-if-same
+  is set and the slot already plays it). 37 call sites; the Player's
+  own locomotion ('Move') and the adult's 'DamageS' play through it,
+  not through 0049's function, so a downed Link held lying was drawn
+  upright again every frame.
+The module answers 1 (as played) for its own downed Link held in a
+lying pose, slot 0, any command but the pose (and a horse's), as for
+0049; every other call runs the game's play. Nothing else changes: the
+wrap machinery, the checks (build id, first words) and the hello's bits
+are 0005's.
+---
+ host/hos_coop_pose_play2.h | 23 ++++++++++++++++++++++
+ nx2/coop_world_wraps.py    |  4 ++++
+ 2 files changed, 27 insertions(+)
+ create mode 100644 host/hos_coop_pose_play2.h
+
+diff --git a/host/hos_coop_pose_play2.h b/host/hos_coop_pose_play2.h
+new file mode 100644
+index 0000000..0000000
+--- /dev/null
++++ b/host/hos_coop_pose_play2.h
+@@ -0,0 +1,23 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later
++   The game's second AS play request, on Hookshot (oot-remake-multiplayer, docs/play-online.md "Down but not out",
++   row 44: a downed Link held lying stays lying).
++
++   One wrapped game function more in the one wrap table (patch 0005's nx2/coop_world_wraps.py WRAPS; the id is in the
++   one wrap space of hos_coop_world.h). Patch 0057 adds its row and this file (Hookshot's host/hos_coop_pose_play2.h
++   is the same file). The module's hos_coop_wrap gets it; Hookshot announces it in HOS_COOP_WORLD_HELLO's bits. The row:
++     (38, 0xace1b0, (0xd503237f, 0xd10203ff, 0xa9047bfd, 0xa9055ff8, 0xa90657f6, 0xa9074ff4)),
++   Plain C. */
++#ifndef HOS_COOP_POSE_PLAY2_H
++#define HOS_COOP_POSE_PLAY2_H
++
++/* main+0xace1b0: the game's other AS play request (x0 the same request as patch 0049's main+0x2022a0: +0 actor (it
++   reads [actor+0x270]), +8 char* command, +0x10 s32 slot, +0x14 rate, +0x18 f32, +0x20 u8 skip-if-same, +0x21 u8,
++   +0x28 node). Returns a bool (w0 = w20 & 1): 1 when played, and 1 without playing when skip-if-same is set and the
++   slot already plays that command (main+0xace2c8 .. +0xace2e0 compare the names, both go to main+0xace32c = mov w20,
++   #1). 37 call sites; the Player's own locomotion plays through it (its 'Move' blend, f_71026a0ac0, and the adult's
++   'DamageS'), not through main+0x2022a0, so 0049 alone never saw them (rc17d: 0 skips, a downed Link drawn upright).
++   The module answers 1 (as played) exactly as for 0049: its own downed Link held in a lying pose, slot 0, any command
++   but the pose (and a horse's). Every other call runs the game's play. */
++#define HOS_COOP_WRAP_POSE_PLAY_2 38u
++
++#endif
+diff --git a/nx2/coop_world_wraps.py b/nx2/coop_world_wraps.py
+index 0000000..0000000 100644
+--- a/nx2/coop_world_wraps.py
++++ b/nx2/coop_world_wraps.py
+@@ -101,4 +101,8 @@ WRAPS = (
+     # speed). While the module steers its own downed Link held lying, every call for that Link's work but the
+     # module's own is skipped at phase 0 (return 1); every other call runs the game's function
+     (37, 0x9352f0, (0xd503237f, 0xd100c3ff, 0xa9027bfd, 0x910083fd, 0x39794408, 0x2d400823)),  # pacibsp; sub sp, sp, #0x30; stp x29, x30, [sp, #0x20]; add x29, sp, #0x20; ldrb w8, [x0, #0xe51]; ldp s3, s2, [x1]
++    # HOS_COOP_WRAP_POSE_PLAY_2 (patch 0057): the game's other AS play request (x0 the request, as 0049's; returns a
++    # bool). The module answers 1 (as played) for its own downed Link held in a lying pose, slot 0, any command but
++    # the pose, as for 0049: the Player's own Move / DamageS play here
++    (38, 0xace1b0, (0xd503237f, 0xd10203ff, 0xa9047bfd, 0xa9055ff8, 0xa90657f6, 0xa9074ff4)),  # pacibsp; sub sp, sp, #0x80; stp x29, x30, [sp, #0x40]; stp x24, x23, [sp, #0x50]; stp x22, x21, [sp, #0x60]; stp x20, x19, [sp, #0x70]
+ )
+
+
+--
+2.56.0.windows.4

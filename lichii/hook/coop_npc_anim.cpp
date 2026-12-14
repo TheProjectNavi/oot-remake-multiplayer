@@ -64,6 +64,23 @@ float FrameGap(float now, float want, float length) {
     return std::min(gap, length - gap);
 }
 
+std::optional<float> FrameToSet(float frame, float loop) {
+    if (!std::isfinite(frame) || frame < 0.0f) {
+        return std::nullopt;
+    }
+    if (loop > 0.0f) {
+        return Wrapped(frame, loop);
+    }
+    if (frame <= kStartWindow) {
+        return frame;
+    }
+    return std::nullopt;  // a timer past the start: no place in the animation known
+}
+
+float CopyGap(float now, float want, float loop) {
+    return FrameGap(loop > 0.0f ? Wrapped(now, loop) : now, want, loop);
+}
+
 bool Aliases::Shows(std::uint64_t actor, std::string_view wanted, std::uint64_t slot_name_at,
                     std::string_view slot_name) {
     const auto it = entries_.find(actor);

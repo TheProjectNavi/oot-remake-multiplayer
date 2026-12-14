@@ -1,6 +1,7 @@
 #include "coop/host/game_items.hpp"
 
 #include <algorithm>
+#include <initializer_list>
 #include <limits>
 #include <utility>
 #include <vector>
@@ -150,7 +151,9 @@ constexpr ItemFlag kItems[] = {
   {"PouchData.Item_Medal_Forest.StockNum", 0x692d57cb, K::int32, R::max, true},
   {"IsGet.Weapon_Range_Bow", 0x69ec28be, K::boolean, R::any, true},
   {"IsGet.Item_Token_Gold", 0x6ba394fe, K::boolean, R::any, true},
-  {"PouchData.Item_ZeldaLetter.StockNum", 0x6be5c3b0, K::int32, R::max, true},  // issue 171: each keeps theirs
+  // Issue 171: each keeps theirs (a 0 never takes ours). By `any`, not max: OOTRR 0.9.0+ parks a held child trade item
+  // at -1 (see merge_item's mirror), and max would put another game's 1 out over the item that game has out.
+  {"PouchData.Item_ZeldaLetter.StockNum", 0x6be5c3b0, K::int32, R::any, true},
   {"DungeonInfo.FinalBattleField.IsGetBossKey", 0x6d0fea11, K::boolean, R::any, true},
   {"DungeonInfo.GerudoTrainingGround.IsGetBossKey", 0x6d155841, K::boolean, R::any, true},
   {"IsGet.Item_MagicBean", 0x6d39c600, K::boolean, R::any, true},
@@ -458,6 +461,15 @@ const ItemFlag* find_item(std::uint32_t hash) {
 
 std::span<const std::uint64_t> gold_skulltula_keys() { return kGoldSkulltulas; }
 
+std::span<const std::uint32_t> gold_race_flags() {
+  static constexpr std::uint32_t kRace[] = {
+      0x9086a22e, 0x39dad76d, 0xcdcc9add, 0x8dc37ac6, 0xe3c6e4a3,  // GetReward10, 20, 30, 40, 50
+      0x1d74617e, 0xb6e5a3a5, 0x2d2c874b, 0xd1360de8, 0xafa4bb52, 0xb5031190,  // the wallet tiers (StockNum, IsGet)
+      0xdd587ed8, 0xf3b14ce2,  // IsGet.Item_AgonyStone, PouchData.Item_AgonyStone.StockNum
+  };
+  return kRace;
+}
+
 SharedFlags item_shared_flags(bool with_off) {
   std::vector<FlagKey> keys;
   for (const auto& item : kItems) {
@@ -479,6 +491,11 @@ std::uint32_t merge_item(ItemRule rule, protocol::FlagKind kind, std::uint32_t l
       // Owned once anyone owns it; an owned value is never replaced.
       return local != 0 ? local : incoming;
     case ItemRule::mirror:
+      // OOTRR >= 0.9.0 (open_world/trade_shuffle.rs, every seed) keeps a held trade item that is not on the trade slot
+      // at StockNum -1 (PARKED: a child parks the adult ones, one item of each age is out); held is any count but 0.
+      // Which held item is out is each game's own (its age, its button), so a value that is held on both sides stays
+      // ours; a hand over (0) and a new item (ours 0) are copied as before. Vanilla counts are only 0 and 1.
+      if (signed_int && local != 0 && incoming != 0) return local;
       return incoming;
     case ItemRule::count:
       if (!base || !signed_int) return incoming;
@@ -633,6 +650,10 @@ std::optional<float> dive_depth_raise(std::int32_t silver, std::int32_t gold, fl
   return want;
 }
 
+bool trade_claim_stamp_due(std::optional<std::uint32_t> step, std::optional<std::uint32_t> stamp) {
+  return step && *step == trade::kStepClaimCheck && stamp && *stamp == 0;
+}
+
 std::optional<std::size_t> trade_step_rank(std::uint32_t step) {
   const auto it = std::find(trade::kSteps.begin(), trade::kSteps.end(), step);
   if (it == trade::kSteps.end()) return std::nullopt;
@@ -648,7 +669,7 @@ std::optional<std::uint32_t> trade_step_raise(std::optional<std::uint32_t> step,
   for (const trade::Hold& h : trade::kHolds) {
     const auto n = stock(h.item);
     if (!n) return std::nullopt;  // an unread item: left alone
-    if (*n <= 0) continue;
+    if (*n == 0) continue;  // held is any count but 0: OOTRR >= 0.9.0 parks one at -1 (merge_item's mirror)
     const auto r = trade_step_rank(h.step);
     if (r && (!want || *r > *want)) want = r;
   }
@@ -657,7 +678,7 @@ std::optional<std::uint32_t> trade_step_raise(std::optional<std::uint32_t> step,
 }
 
 bool zelda_letter_spent(std::int32_t held, std::optional<bool> gate_open) {
-  return held > 0 && gate_open == true;
+  return held != 0 && gate_open == true;  // -1: held, parked by OOTRR >= 0.9.0 (merge_item's mirror)
 }
 
 std::optional<bool> king_zora_moved(std::uint32_t live_step) {
@@ -764,6 +785,12 @@ std::string_view ocarina_held(std::int32_t fairy, std::int32_t time, std::string
   return !best.empty() && current == best ? best : std::string_view{};
 }
 
+std::optional<std::string_view> sword_equip_mend(std::optional<bool> child, std::int32_t kokiri,
+                                                 std::string_view current) {
+  if (!child || !*child || kokiri < 1 || !current.empty()) return std::nullopt;
+  return sword::kKokiriName;
+}
+
 void OcarinaEquip::want(std::string_view name) {
   std::lock_guard lock(mutex_);
   want_locked(name);
@@ -803,8 +830,11 @@ std::optional<std::uint32_t> OcarinaEquip::step(bool after_call) {
   } else if (next_ == 0) {
     return std::nullopt;  // (a call that was not ours)
   }
-  if (next_ < ocarina::kEquipSlots.size()) return ocarina::kEquipSlots[next_++];
-  notes_.push_back("ocarina '" + *wanted_ + "' equipped by the game from its flags (slots 13, 16)");
+  if (next_ < slots_.size()) return slots_[next_++];
+  std::string slots;
+  for (std::size_t i = 0; i < slots_.size(); ++i) slots += (i == 0 ? "" : ", ") + std::to_string(slots_[i]);
+  notes_.push_back(what_ + " '" + *wanted_ + "' equipped by the game from its flags (slot" +
+                   (slots_.size() == 1 ? " " : "s ") + slots + ")");
   wanted_.reset();
   armed_ = false;
   seen_ = 0;
@@ -1011,3 +1041,55 @@ bool ItemFlagStore::is_max(FlagKey key) {
 }
 
 }  // namespace coop::host
+
+namespace coop::host::rewards {
+
+std::vector<std::vector<FlagKey>> units(Family family) {
+  const auto pairs = [](std::initializer_list<std::array<std::uint32_t, 2>> list) {
+    std::vector<std::vector<FlagKey>> out;
+    for (const auto& p : list) out.push_back({FlagKey(p[0], std::uint16_t{0}), FlagKey(p[1], std::uint16_t{0})});
+    return out;
+  };
+  switch (family) {
+    case Family::bottle:  // {PouchData.Bottle<X>.StockNum, BottleInfo.Bottle<X>.IsValid}, A to E
+      return pairs({{0xd53ce3a7, letters::kBottles[0].valid},
+                    {0xfca29a04, letters::kBottles[1].valid},
+                    {0x893216a1, letters::kBottles[2].valid},
+                    {0x5324f9d3, letters::kBottles[3].valid},
+                    {0xc92b16be, letters::kBottles[4].valid}});
+    // {PouchData.<tier>.StockNum, IsGet.<tier>}, small to large
+    case Family::wallet:
+      return pairs({{0x1d74617e, 0xb6e5a3a5}, {0x2d2c874b, 0xd1360de8}, {0xafa4bb52, 0xb5031190}});
+    case Family::bomb_bag:
+      return pairs({{0xb0a1bf51, 0xa63f1e2d}, {0xe5ff45aa, 0xb2c478da}, {0xbd3ca2c6, 0x968a5a79}});
+    case Family::seed_bag:  // Item_BulletBag_*
+      return pairs({{0xdc52acaf, 0x488ca1be}, {0x9a30a9e5, 0xe6cd55d2}, {0x7b9673f5, 0xb669f025}});
+    case Family::nut_bag:
+      return pairs({{0x19b80dbc, 0x2bedd82e}, {0xeaa1785e, 0x960820db}, {0xd60e4b23, 0x9a5db0b6}});
+    case Family::stick_bag:
+      return pairs({{0x2fe6ab1a, 0xde2389d4}, {0x41db7ab5, 0xcbf00480}, {0x48e53698, 0xa10f2dcf}});
+    case Family::quiver:
+      return pairs({{0xa8c3e1fb, 0x0a550531}, {0x3bb370e1, 0x9d872202}, {0xd331c7da, 0x21985b09}});
+    case Family::none:
+      break;
+  }
+  return {};
+}
+
+std::vector<FlagKey> sources(Family family) {
+  std::vector<FlagKey> out;
+  for (const Source& s : kGuarded) {
+    if (s.family == family) out.emplace_back(s.hash, std::uint16_t{0});
+  }
+  return out;
+}
+
+std::vector<FlagKey> sales(Family family) {
+  std::vector<FlagKey> out;
+  for (const Source& s : kSales) {
+    if (s.family == family) out.emplace_back(s.hash, std::uint16_t{0});
+  }
+  return out;
+}
+
+}  // namespace coop::host::rewards

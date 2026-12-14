@@ -5,12 +5,14 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <string>
 #include <vector>
 
 #include "coop_i18n.h"
 #include "coop_problem_ask.h"
 #include "coop_title_native.h"
+#include "../test_temp.h"
 
 using namespace CoopProblemAsk;
 
@@ -84,14 +86,14 @@ TEST_CASE("problem ask: the words fit the title's buttons in Chinese too") {
     }
 }
 
-TEST_CASE("problem ask: the game folder's files") {
+TEST_CASE("problem ask: the bug-reports folder's files") {
     namespace fs = std::filesystem;
-    const fs::path dir = fs::temp_directory_path() /
-                         ("coop-problem-ask-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    const fs::path game = ModTestDir("coop-problem-ask");
+    const fs::path dir = game / "bug-reports";
     CHECK(PendingNames(dir).empty());   // (no folder)
     CHECK(ReadAsked(dir).empty());
-    fs::create_directories(dir / "bug-reports" / "pending");
-    std::ofstream(dir / "bug-reports" / "pending" / "crash-20261121T110000Z.txt") << "run_id: x\n";
+    fs::create_directories(dir / "pending");
+    std::ofstream(dir / "pending" / "crash-20261121T110000Z.txt") << "run_id: x\n";
     const auto names = PendingNames(dir);
     REQUIRE(names.size() == 1);
     CHECK(names[0] == "crash-20261121T110000Z.txt");
@@ -100,15 +102,15 @@ TEST_CASE("problem ask: the game folder's files") {
     CHECK_FALSE(Due(PendingNames(dir), ReadAsked(dir), kNow));
     // A crash the kit already sent (bug-reports/coop-sent.txt, CRLF or LF) is not asked about; another one still is.
     CHECK(ReadSent(dir).empty());
-    std::ofstream(dir / "bug-reports" / "pending" / "crash-20261121T113000Z-4242-1.txt") << "run_id: y\n";
+    std::ofstream(dir / "pending" / "crash-20261121T113000Z-4242-1.txt") << "run_id: y\n";
     CHECK(Due(PendingNames(dir), ReadAsked(dir) + "\n" + ReadSent(dir), kNow) ==
           std::optional<std::string>("crash-20261121T113000Z-4242-1.txt"));
-    std::ofstream(dir / "bug-reports" / "coop-sent.txt", std::ios::binary) << "crash-20261121T113000Z-4242-1.txt\r\n";
+    std::ofstream(dir / "coop-sent.txt", std::ios::binary) << "crash-20261121T113000Z-4242-1.txt\r\n";
     CHECK(ReadSent(dir) == "crash-20261121T113000Z-4242-1.txt\r\n");
     CHECK_FALSE(Due(PendingNames(dir), ReadAsked(dir) + "\n" + ReadSent(dir), kNow));
     CHECK(Due(PendingNames(dir), ReadSent(dir), kNow) == std::optional<std::string>("crash-20261121T110000Z.txt"));
     std::error_code ec;
-    fs::remove_all(dir, ec);
+    fs::remove_all(game, ec);
 }
 
 TEST_CASE("problem ask: a stuck load's record (black-01112)") {
@@ -128,12 +130,12 @@ TEST_CASE("problem ask: a stuck load's record (black-01112)") {
 
 TEST_CASE("problem ask: stuck records in bug-reports/coop-stuck") {
     namespace fs = std::filesystem;
-    const fs::path dir = fs::temp_directory_path() /
-                         ("coop-stuck-ask-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    const fs::path game = ModTestDir("coop-stuck-ask");
+    const fs::path dir = game / "bug-reports";
     CHECK(StuckNames(dir).empty());   // (no folder)
     const std::string name = StuckName(kNow - 30);
     CHECK(WriteStuck(dir, name, "a scene load ran 120 s\n"));
-    std::ofstream(dir / "bug-reports" / "coop-stuck" / "notes.txt") << "x";   // (not a record)
+    std::ofstream(dir / "coop-stuck" / "notes.txt") << "x";   // (not a record)
     const auto names = StuckNames(dir);
     REQUIRE(names.size() == 1);
     CHECK(names[0] == name);
@@ -143,5 +145,67 @@ TEST_CASE("problem ask: stuck records in bug-reports/coop-stuck") {
     CHECK(StuckNames(dir).empty());
     CHECK(RemoveStuck(dir, name));   // (gone already: fine)
     std::error_code ec;
-    fs::remove_all(dir, ec);
+    fs::remove_all(game, ec);
+}
+
+TEST_CASE("problem ask: a stuck load's record is taken back from the folder it was written to") {
+    // fix-stuck-load-path: the frame wrote it under the bug-reports folder and removed it from coop.ini's folder, so
+    // a load that ended after all left its record and the next title asked about it.
+    namespace fs = std::filesystem;
+    const fs::path game = ModTestDir("coop-stuck-take");
+    const fs::path reports = game / "diagnostics" / "bug-reports";
+    StuckRecord record;
+    CHECK(record.Take());   // (none written: nothing to do)
+    CHECK(record.Write(reports, StuckName(kNow), "a scene load ran 120 s\n"));
+    REQUIRE(StuckNames(reports).size() == 1);
+    CHECK(record.Take());
+    CHECK(StuckNames(reports).empty());   // (the next title does not ask)
+    CHECK(record.name().empty());
+    CHECK(record.Take());   // (taken already: fine)
+    std::error_code ec;
+    fs::remove_all(game, ec);
+}
+
+TEST_CASE("problem ask: a stuck record takes later lines, a failed write says why") {
+    // tooling-stuck-load-record-0143: "left with the load on" / "still loading" go to the record; the log says why
+    // a record could not be written.
+    namespace fs = std::filesystem;
+    const fs::path game = ModTestDir("coop-stuck-append");
+    const fs::path reports = game / "bug-reports";
+    StuckRecord record;
+    CHECK_FALSE(record.Append("x\n"));   // (none written)
+    REQUIRE(record.Write(reports, StuckName(kNow), "a scene load ran 120 s\n"));
+    CHECK(record.why().empty());
+    CHECK(record.Append("left with the load on after 130 s (title)\n"));
+    std::ifstream in(reports / "coop-stuck" / record.name(), std::ios::binary);
+    const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    in.close();
+    CHECK(text == "a scene load ran 120 s\nleft with the load on after 130 s (title)\n");
+    CHECK(record.Take());
+    CHECK_FALSE(record.Append("x\n"));   // (taken back: nothing to add to)
+    StuckRecord none;
+    CHECK_FALSE(none.Write(fs::path(), StuckName(kNow), "x\n"));
+    CHECK(none.why() == "no bug-reports folder known");
+    std::ofstream(game / "file") << "x";   // (a file where the folder should be)
+    StuckRecord blocked;
+    CHECK_FALSE(blocked.Write(game / "file", StuckName(kNow), "x\n"));
+    CHECK_FALSE(blocked.why().empty());
+    std::error_code ec;
+    fs::remove_all(game, ec);
+}
+
+TEST_CASE("problem ask: where Longshot keeps its bug reports (v4 diagnostics/bug-reports, v3 beside the game)") {
+    namespace fs = std::filesystem;
+    const fs::path root = ModTestDir("coop-reports-folder");
+    const fs::path build = root / "builds" / "default", home = root / "squadala";
+    fs::create_directories(build / "data");
+    // v3 (no data/image.bin in the program's folder): bug-reports in the folder the bridge names.
+    CHECK(ReportsFolder(build, home) == home / "bug-reports");
+    CHECK(ReportsFolder(fs::path(), home) == home / "bug-reports");
+    // v4 (every v4 build has data/image.bin, longshot-game layout.rs arrange): diagnostics/bug-reports in the game folder.
+    std::ofstream(build / "data" / "image.bin") << "x";
+    CHECK(ReportsFolder(build, home) == build / "diagnostics" / "bug-reports");
+    CHECK_FALSE(ProgramFolder().empty());   // (the test program's own folder)
+    std::error_code ec;
+    fs::remove_all(root, ec);
 }

@@ -1,0 +1,454 @@
+coop: v4 world sync wraps (v3 0005 0013 0014 0024 0036 0041 0042 0045 0046 0051 0052 0054 0055 0056 0058 0064 0066 0067 0069 0070 0075): 31 coop.wrap.* wrap sites, hos_coop_wrap_<id> phase 0/1 as v3's lift
+
+Base: Longshot v4.1.0 + patches-v4 0001-0013. Apply with: git apply hookshot/patches-v4/0014-coop-v4-world-wraps.patch
+
+diff --git a/builder/crates/sites/tests/site_owners.txt b/builder/crates/sites/tests/site_owners.txt
+index f00e840c5..5ecc2f36f 100644
+--- a/builder/crates/sites/tests/site_owners.txt
++++ b/builder/crates/sites/tests/site_owners.txt
+@@ -363,3 +363,34 @@ coop.bowGuard	core
+ coop.posePlay	core
+ coop.posePlay2	core
+ coop.poseSlot	core
++coop.wrap.flagApply	core
++coop.wrap.timeSet	core
++coop.wrap.eventRequest	core
++coop.wrap.brainVerb	core
++coop.wrap.actionVerb	core
++coop.wrap.soundEmit	core
++coop.wrap.saveLoaded	core
++coop.wrap.saveLoadStart	core
++coop.wrap.tempLoadStart	core
++coop.wrap.gameOverSave	core
++coop.wrap.bossOrder	core
++coop.wrap.paneText	core
++coop.wrap.paneBody	core
++coop.wrap.paneAlias	core
++coop.wrap.shooterPrepare	core
++coop.wrap.shooterShoot	core
++coop.wrap.shooterSleep	core
++coop.wrap.crawlRoom	core
++coop.wrap.attentionPick	core
++coop.wrap.localLayers	core
++coop.wrap.naviGlow	core
++coop.wrap.crawlTurn	core
++coop.wrap.steerMove	core
++coop.wrap.equipSkip	core
++coop.wrap.crawlCamera	core
++coop.wrap.itemStep	core
++coop.wrap.eventPause	core
++coop.wrap.eventPauseQuick	core
++coop.wrap.eventVeto	core
++coop.wrap.killCount	core
++coop.wrap.naviPos	core
+diff --git a/game/sites/sites.toml b/game/sites/sites.toml
+index b681f67d5..988ac0a44 100644
+--- a/game/sites/sites.toml
++++ b/game/sites/sites.toml
+@@ -4672,3 +4672,351 @@ args = ["x0:ptr:controller"]
+ signature_offset = 8
+ signature = "6d0523e9 a9067bfd a90767fa a9085ff8 a90957f6 a90a4ff4 910183fd 2a1f03f8"   # (the prologue)
+ builds.e0f3ccfa = { fn = "f_802228f0" }
++
++# Co-op world sync (oot-remake-multiplayer patches-v4 0014 = v3 patches 0005 0013 0014 0024 0036 0041 0042 0045 0046
++# 0051 0052 0054 0055 0056 0058 0064 0066 0067 0069 0070 0075: nx2/coop_world_wraps.py WRAPS): each game function
++# below runs inside the co-op wrapper hos_coop_wrap_<id> (host/coop_bridge.c), as v3's lift had it: the co-op module
++# is asked before the function (phase 0; 1 = the module did its work, the function is not run) and after it (phase 1).
++# Without the module on, phase 0 answers 0 and the function runs as the game has it. Every entry and its first words
++# were checked against this build's image (the v3 table's words, main+X = f_<0x80020000 + X>).
++
++[[site]]
++name = "coop.wrap.flagApply"
++doc = "v3 0005, wrap 1 (main+0xb99980): HOS_COOP_WRAP_FLAG_APPLY: the game applies its queued flag writes (the save load's too); the module counts them"
++at = "wrap"
++wrapper = "hos_coop_wrap_1"
++shape = "event"
++thread = "worker"
++signature_offset = 0x24
++signature = "9100c3fd aa0003f4 b94d0c19"
++builds.e0f3ccfa = { fn = "f_80bb9980" }
++
++[[site]]
++name = "coop.wrap.timeSet"
++doc = "v3 0005, wrap 2 (main+0xeee640): HOS_COOP_WRAP_TIME_SET: the game sets its clock (the AI node's set, the Sun's Song, a night's sleep, a save's time: its three callers main+0x34522e0, 0x3cd5cc, 0x34250f4); the module sends the jump to the other games"
++at = "wrap"
++wrapper = "hos_coop_wrap_2"
++shape = "event"
++thread = "worker"
++signature_offset = 0x10
++signature = "910003fd d14007ff d106c3ff"
++builds.e0f3ccfa = { fn = "f_80f0e640" }
++
++[[site]]
++name = "coop.wrap.eventRequest"
++doc = "v3 0005, wrap 3 (main+0xd7a820): HOS_COOP_WRAP_EVENT_REQUEST: the game asks its event manager for an event (9 callers, the AI node SeqOneShotRequestEvent among them); the module learns which event started, by name, at the request. Hookshot's oot_patches.py adds a line at this function's head (the opening skip): that edits the function's own text, which a wrap leaves as it is, so both hold"
++at = "wrap"
++wrapper = "hos_coop_wrap_3"
++shape = "event"
++thread = "worker"
++signature_offset = 0x0
++signature = "b940b808 37580808 d503237f"
++builds.e0f3ccfa = { fn = "f_80d9a820" }
++
++[[site]]
++name = "coop.wrap.brainVerb"
++doc = "v3 0013, wrap 4 (main+0x6733b0): a BSA component's brain verb is set (13 callers: the AI node OneShotBSABrainVerbSetter, the plug setter, death, events). x0 the BSA, w1 the verb, w2 force, x3 the asking node. A boss's phase: the module sends the owner's and puts it into the other games' copies of that boss"
++at = "wrap"
++wrapper = "hos_coop_wrap_4"
++shape = "event"
++thread = "worker"
++signature_offset = 0xc
++signature = "a9024ff4 910003fd b9402815"
++builds.e0f3ccfa = { fn = "f_806933b0" }
++
++[[site]]
++name = "coop.wrap.actionVerb"
++doc = "v3 0013, wrap 5 (main+0xc08f0): a BSA component is asked for an action verb (9 callers, the ExecuteBSA* AI nodes). x0 the BSA, x1 the request (0x60 bytes), w2 1 when the verb changed; returns 0 when taken. A boss's move: the same sharing"
++at = "wrap"
++wrapper = "hos_coop_wrap_5"
++shape = "event"
++thread = "worker"
++signature_offset = 0x18
++signature = "a91c4ff4 910603fd d2800088"
++builds.e0f3ccfa = { fn = "f_800e08f0" }
++
++[[site]]
++name = "coop.wrap.soundEmit"
++doc = "v3 0014, wrap 24 (main+0x440630): xlink2's searchAndEmit, every named sound or effect the game starts on a user (48 callers: the AI node OneShotXLinkSearchAndEmit, the player's and the actors' own code). x0 the user, x1 the asset cell. The module keeps the names started on our own Link and the other games start them on its puppet (oot-remake-multiplayer's docs/puppet.md 'Link sounds'). Phase 0 skips it (answers 1, x0 = 0: the emit is not run, the caller gets the module's x0) while our player is an enemy form: our Link's own sounds are muted then (0.13.2 form sound, row 510); otherwise it reads only"
++at = "wrap"
++wrapper = "hos_coop_wrap_24"
++shape = "event"
++thread = "worker"
++signature_offset = 0x18
++signature = "910003fd b9401809 d0024217"
++builds.e0f3ccfa = { fn = "f_80460630" }
++
++[[site]]
++name = "coop.wrap.saveLoaded"
++doc = "v3 0024, wrap 6 (main+0x32d8690): the sequence node SeqOneShotOnloadGameSaveDataWorldMgr's one-shot body (vtable main+0x4bb4558 slot 39, only called through it): runs once for every save the game loads (the title, the System menu's Load, Game Over's Try Again), after the load. x0 the node. The module re-bases its shared flags on the save (a host's FLAG_RESET; oot-remake-multiplayer's docs/flags.md 'A load window'). Phase 0 reads only"
++at = "wrap"
++wrapper = "hos_coop_wrap_6"
++shape = "event"
++thread = "worker"
++signature_offset = 0x10
++signature = "d000cd28 aa0003f3 f9444d08"
++builds.e0f3ccfa = { fn = "f_832f8690" }
++
++[[site]]
++name = "coop.wrap.saveLoadStart"
++doc = "v3 0024, wrap 7 (main+0x32c1db0): HOS_COOP_WRAP_SAVE_LOAD_START, ..._TEMP_LOAD_START (patch 0024): the Enter of the sequence nodes that load a save (SeqExecuteLoadSaveData, vtable main+0x4ba6cf8 slot 29) or the temporary one (SeqExecuteLoadTemporarySave, vtable main+0x4ba6e40 slot 29), only called through them: a save load starts. x0 the node. Until 6 comes, the module takes no flag change as the player's own. Phase 0 reads only"
++at = "wrap"
++wrapper = "hos_coop_wrap_7"
++shape = "event"
++thread = "worker"
++signature_offset = 0xc
++signature = "a9024ff4 910003fd b000cde8"
++builds.e0f3ccfa = { fn = "f_832e1db0" }
++
++[[site]]
++name = "coop.wrap.tempLoadStart"
++doc = "v3 0024, wrap 8 (main+0x32c2080): "
++at = "wrap"
++wrapper = "hos_coop_wrap_8"
++shape = "event"
++thread = "worker"
++signature_offset = 0x4
++signature = "a9bf7bfd 910003fd b000dea8"
++builds.e0f3ccfa = { fn = "f_832e2080" }
++
++[[site]]
++name = "coop.wrap.gameOverSave"
++doc = "v3 0024, wrap 9 (main+0x32bbce0): the Enter of SeqExecuteAutoSaveMgrLastGameOverSave (vtable main+0x4ba4a28 slot 29, only called through it), which only Game Over's graphs run (Retry: Try Again, EventToTitle: Quit Game). A save load after it with no title menu between is Try Again. Phase 0 reads only"
++at = "wrap"
++wrapper = "hos_coop_wrap_9"
++shape = "event"
++thread = "worker"
++signature_offset = 0x10
++signature = "f000ce08 aa0003f3 f940c108"
++builds.e0f3ccfa = { fn = "f_832dbce0" }
++
++[[site]]
++name = "coop.wrap.bossOrder"
++doc = "v3 0036, wrap 10 (main+0x2723f80): the message handler of the AI node ExecuteKotakeKoumeReceiveMessageProc (vtable main+0x49a8568 slot 39, called through the node's receiver): Twinrova's sisters take their battle manager's orders (types 0x70210000, 0x70210001). x0 the node, x1 the message. The owner's game sends its orders; the others' copies take them through this same function, whose own manager's orders it skips there (phase 0 answers 1; the function returns 1)"
++at = "wrap"
++wrapper = "hos_coop_wrap_10"
++shape = "event"
++thread = "worker"
++signature_offset = 0x18
++signature = "91010000 aa0103f4 9422010c"
++builds.e0f3ccfa = { fn = "f_82743f80" }
++
++[[site]]
++name = "coop.wrap.paneText"
++doc = "v3 0041, wrap 25 (main+0x439520): a text pane's set-message call (x0 the pane, x1 a reference {+0 the text, +8 its length in bytes}): every text the game shows in a layout's text pane, the message window's too. The text box keeps the pointer, so the module copies the text at the call, for the play-test bridge only (oot-remake-multiplayer's docs/playtest.md 'Text boxes'). Phase 0 reads only, never skips"
++at = "wrap"
++wrapper = "hos_coop_wrap_25"
++shape = "event"
++thread = "worker"
++signature_offset = 0x14
++signature = "aa0103f3 aa0003f4 9400085d"
++builds.e0f3ccfa = { fn = "f_80459520" }
++
++[[site]]
++name = "coop.wrap.paneBody"
++doc = "v3 0042, wrap 26 (main+0x76a460): a letter-animated text pane's set-text (x0 the pane, x1 the text, w2 its length): a dialogue box's text, which skips 0041's call. For the play-test bridge only, reads only"
++at = "wrap"
++wrapper = "hos_coop_wrap_26"
++shape = "event"
++thread = "worker"
++signature_offset = 0x10
++signature = "a9034ff4 910003fd 2a0403f7"
++builds.e0f3ccfa = { fn = "f_8078a460" }
++
++[[site]]
++name = "coop.wrap.paneAlias"
++doc = "v3 0042, wrap 27 (main+0x377a990): the set-text of each pane of a layout with a matching alias (x0 the pane, x1 a reference {+0 the text, +8 its length}). For the play-test bridge only, reads only"
++at = "wrap"
++wrapper = "hos_coop_wrap_27"
++shape = "event"
++thread = "worker"
++signature_offset = 0x20
++signature = "aa0103f3 aa0003f4 9733033e"
++builds.e0f3ccfa = { fn = "f_8379a990" }
++
++[[site]]
++name = "coop.wrap.shooterPrepare"
++doc = "v3 0045, wrap 28 (main+0x2eb1ed0): HOS_COOP_WRAP_SHOOTER_PREPARE, _SHOOT, _SLEEP (patch 0045): a Shooter component prepares, shoots or puts back a bullet it keeps (x0 the shooter; x1 the params, or w1 the key and w2 the index). Reads only (row 286's probe)"
++at = "wrap"
++wrapper = "hos_coop_wrap_28"
++shape = "event"
++thread = "worker"
++signature_offset = 0xc
++signature = "a9024ff4 910003fd 52832e08"
++builds.e0f3ccfa = { fn = "f_82ed1ed0" }
++
++[[site]]
++name = "coop.wrap.shooterShoot"
++doc = "v3 0045, wrap 29 (main+0x2eb2a40): "
++at = "wrap"
++wrapper = "hos_coop_wrap_29"
++shape = "event"
++thread = "worker"
++signature_offset = 0x2c
++signature = "aa1403e0 aa1303e1 9400000f"
++builds.e0f3ccfa = { fn = "f_82ed2a40" }
++
++[[site]]
++name = "coop.wrap.shooterSleep"
++doc = "v3 0045, wrap 30 (main+0x2eb26b0): "
++at = "wrap"
++wrapper = "hos_coop_wrap_30"
++shape = "event"
++thread = "worker"
++signature_offset = 0x0
++signature = "34000341 b9402c08 34000308"
++builds.e0f3ccfa = { fn = "f_82ed26b0" }
++
++[[site]]
++name = "coop.wrap.crawlRoom"
++doc = "v3 0046, wrap 31 (main+0x301ac50): the crawl's room-to-stand-up check (x0 the player actor; returns a bool). The module answers 0 (no room) for its own downed Link only, so the game's crawl lasts the down"
++at = "wrap"
++wrapper = "hos_coop_wrap_31"
++shape = "event"
++thread = "worker"
++signature_offset = 0x10
++signature = "910003fd d13b03ff f9413808"
++builds.e0f3ccfa = { fn = "f_8303ac50" }
++
++[[site]]
++name = "coop.wrap.attentionPick"
++doc = "v3 0051, wrap 33 (main+0x206d80): an attention receiver's pick (x0 the receiver; returns the list entry). The module answers its list's Crawl record (the CrawlAnchor's) for its own downed child's receiver, arguments (0, -1, -1) only, so a target sorted before it no longer hides the game's own crawl offer"
++at = "wrap"
++wrapper = "hos_coop_wrap_33"
++shape = "event"
++thread = "worker"
++signature_offset = 0x1c
++signature = "a9074ff4 910083fd b9410808"
++builds.e0f3ccfa = { fn = "f_80226d80" }
++
++[[site]]
++name = "coop.wrap.localLayers"
++doc = "v3 0052, wrap 34 (main+0xc5aa20): a scene's ModelScene set-up (x1 the descriptor: +0x8 the layers, +0xc the scene, +0xd8 the list). For a split-screen start only, the module adds the other players' world layers to Main's list at phase 0 (and may call() the game's layer maker there), so the game makes one view per player"
++at = "wrap"
++wrapper = "hos_coop_wrap_34"
++shape = "event"
++thread = "worker"
++signature_offset = 0x1c
++signature = "a9054ff4 d10c03ff b9400c28"
++builds.e0f3ccfa = { fn = "f_80c7aa20" }
++
++[[site]]
++name = "coop.wrap.naviGlow"
++doc = "v3 0054, wrap 35 (main+0x105f60): xlink2's ELink user override (x0 the executor, x1 its event + 0xb8, w2 the override bits). For a Navi ELink user whose player chose a glow, the module writes the glow's three floats at x1 and sets bit 0 of w2 at phase 0 (only when the game set no colour itself); the game's function always runs"
++at = "wrap"
++wrapper = "hos_coop_wrap_35"
++shape = "event"
++thread = "worker"
++signature_offset = 0x18
++signature = "910043fd aa0203f4 340007d4"
++builds.e0f3ccfa = { fn = "f_80125f60" }
++
++[[site]]
++name = "coop.wrap.crawlTurn"
++doc = "v3 0055, wrap 36 (main+0x27d3640): ExecutePlayerCrawl's move step (x0 the crawl node). For the module's own downed child's node in state 4, the module turns the crawl's axis (x0 + 0x6c) toward the stick at phase 0; the game's step always runs and moves and turns Link along it"
++at = "wrap"
++wrapper = "hos_coop_wrap_36"
++shape = "event"
++thread = "worker"
++signature_offset = 0x18
++signature = "9100e3fd f9400408 aa0003f4"
++builds.e0f3ccfa = { fn = "f_827f3640" }
++
++[[site]]
++name = "coop.wrap.steerMove"
++doc = "v3 0056, wrap 37 (main+0x9352f0): a character's wanted move (x0 the Player work, x1 the direction, s0 the speed). While the module steers its own downed Link held lying, every call for that Link's work but the module's own is skipped at phase 0 (return 1); every other call runs the game's function"
++at = "wrap"
++wrapper = "hos_coop_wrap_37"
++shape = "event"
++thread = "worker"
++signature_offset = 0x8
++signature = "a9027bfd 910083fd 39794408"
++builds.e0f3ccfa = { fn = "f_809552f0" }
++
++[[site]]
++name = "coop.wrap.equipSkip"
++doc = "v3 0058, wrap 39 (main+0x2df6c80): the game's equip from the save (x0 an EquipmentUser, w1 the slot kind). Skipped at phase 0 (return 1) for the actors the module dresses itself (its puppets, donors, another player's real Player), so their setup cannot wear our save's gear over theirs; every other call runs the game's equip"
++at = "wrap"
++wrapper = "hos_coop_wrap_39"
++shape = "event"
++thread = "worker"
++signature_offset = 0x1c
++signature = "a9134ff4 910383fd 9000f448"
++builds.e0f3ccfa = { fn = "f_82e16c80" }
++
++[[site]]
++name = "coop.wrap.crawlCamera"
++doc = "v3 0064, wrap 41 (main+0x27bf960): the PlayerCamera switcher's update (x0 the node), which reads its owner's flags word ([[[[[x0+8]+8]+0x1f0]+0x270]+0x360]+0x7d0) and picks the 'Crawl' camera while bit 20 is set. For its own downed Link's PlayerCamera the module sets that bit at phase 0, on the game's thread; the function always runs"
++at = "wrap"
++wrapper = "hos_coop_wrap_41"
++shape = "event"
++thread = "worker"
++signature_offset = 0x3c
++signature = "f940f908 f9413908 b4006888"
++builds.e0f3ccfa = { fn = "f_827df960" }
++
++[[site]]
++name = "coop.wrap.itemStep"
++doc = "v3 0066, wrap 42 (main+0x30150a0): a Player's item object follows the save's selected item (x0 the item object, +0x110 its actor). Skipped at phase 0 (return 1) for the actors the module dresses itself, so my item switch no longer takes another player's held piece off; this also skips its entry checks 0x573ee0 / 0x5741f0"
++at = "wrap"
++wrapper = "hos_coop_wrap_42"
++shape = "event"
++thread = "worker"
++signature_offset = 0x18
++signature = "a90d4ff4 910243fd f9408808"
++builds.e0f3ccfa = { fn = "f_830350a0" }
++
++[[site]]
++name = "coop.wrap.eventPause"
++doc = "v3 0067, wrap 43 (main+0xa6740): pause one actor (x0 the actor, w1 the kind). For an actor in no event and kind 0 (the event's non-member pause), in a session with the module's 'World runs' option, the module skips it at phase 0 (return 1, x0 0: the function's own 'already held'), so the actor keeps running; every other call runs it"
++at = "wrap"
++wrapper = "hos_coop_wrap_43"
++shape = "event"
++thread = "worker"
++signature_offset = 0x14
++signature = "910003fd b9402c08 51000908"
++builds.e0f3ccfa = { fn = "f_800c6740" }
++
++[[site]]
++name = "coop.wrap.eventPauseQuick"
++doc = "v3 0067, wrap 44 (main+0xa66a0): its quick form (a deferred request at +0x4ac, or into 0xa6740): the same answer, so a refused pause is never posted for later"
++at = "wrap"
++wrapper = "hos_coop_wrap_44"
++shape = "event"
++thread = "worker"
++signature_offset = 0x4
++signature = "52800029 1ac12129 0a482928"
++builds.e0f3ccfa = { fn = "f_800c66a0" }
++
++[[site]]
++name = "coop.wrap.eventVeto"
++doc = "v3 0069, wrap 45 (main+0xe559b0): the Player component's slot on the event manager's veto signal (x0 the Player component, x1 the event argument; no direct caller). One 'busy' refuses an NPC talk, sign or chest. For a remote native copy's Player the module answers 0 ('not busy') at phase 0 (return 1); every other Player runs it"
++at = "wrap"
++wrapper = "hos_coop_wrap_45"
++shape = "event"
++thread = "worker"
++signature_offset = 0x10
++signature = "910043fd aa0003f4 b4000441"
++builds.e0f3ccfa = { fn = "f_80e759b0" }
++
++[[site]]
++name = "coop.wrap.killCount"
++doc = "v3 0070, wrap 46 (main+0x94ba80): the game's one kill count add (DefeatedEnemyNum.<kind>; x0 a component, [x0+0x18] its actor; runs only while bit 0x800 of [x0+0x2c] is set, which it clears). The module's count gate answers at phase 0: a kill in the Boss Rush hall, of another game's copy or with no player's hit is not added (bit cleared, return 1); every other call runs it"
++at = "wrap"
++wrapper = "hos_coop_wrap_46"
++shape = "event"
++thread = "worker"
++signature_offset = 0x0
++signature = "79405808 36581248 d503237f"
++builds.e0f3ccfa = { fn = "f_8096ba80" }
++
++[[site]]
++name = "coop.wrap.naviPos"
++doc = "v3 0075, wrap 47 (main+0x467340): the point Navi flies to for one of her target slots (x0 the slot; its affiliation u8 slot+0xdf: 3 = Player -> her wait place beside that body's shoulder). For a slot holding another player's body the module stores 1 (Enemy) at phase 0 and puts 3 back at phase 1; the function always runs"
++at = "wrap"
++wrapper = "hos_coop_wrap_47"
++shape = "event"
++thread = "worker"
++signature_offset = 0x24
++signature = "a90b4ff4 910203fd f00240a8"
++builds.e0f3ccfa = { fn = "f_80487340" }
+diff --git a/host/coop_bridge.c b/host/coop_bridge.c
+index 4133ea018..25cbc4bc3 100644
+--- a/host/coop_bridge.c
++++ b/host/coop_bridge.c
+@@ -565,3 +565,31 @@ static int pose_site(Ctx *c, uint32_t id) {
+ int hos_coop_site_pose_play(Ctx *c) { return pose_site(c, 32u); }
+ int hos_coop_site_pose_play2(Ctx *c) { return pose_site(c, 38u); }
+ int hos_coop_site_pose_slot(Ctx *c) { return pose_site(c, 40u); }
++
++/* coop.wrap.* (v3 patches 0005 0013 0014 0024 0036 0041 0042 0045 0046 0051 0052 0054 0055 0056 0058 0064 0066 0067 0069
++   0070 0075: nx2/coop_world_wraps.py WRAPS): v4 `wrap` sites, the game function runs inside hos_coop_wrap_<id>, which does
++   what v3's lifted wrapper did (`if (!hos_coop_wrap(id, 0, c)) f(c); hos_coop_wrap(id, 1, c);`): phase 0 before the
++   function (1 = the module did the call's work and set x0, the function is not run), phase 1 after it, both on the
++   game's thread with the registers. Each call to the module counts itself in (0010's close wait); the game's function
++   itself runs outside the count, so a close never waits on it. Without the module on, phase 0 answers 0. */
++typedef void (*coop_body_fn)(Ctx *);
++static void coop_wrapped(uint32_t id, Ctx *c, coop_body_fn body) {
++    int skip = 0;
++    if (enter()) {
++        skip = hos_coop_wrap(id, 0, c) != 0;
++        leave();
++    }
++    if (!skip && body) body(c);
++    if (enter()) {
++        (void)hos_coop_wrap(id, 1, c);
++        leave();
++    }
++}
++#define COOP_WRAPPER(id) \
++    void hos_coop_wrap_##id(Ctx *c, coop_body_fn body); \
++    void hos_coop_wrap_##id(Ctx *c, coop_body_fn body) { coop_wrapped(id##u, c, body); }
++COOP_WRAPPER(1) COOP_WRAPPER(2) COOP_WRAPPER(3) COOP_WRAPPER(4) COOP_WRAPPER(5) COOP_WRAPPER(6) COOP_WRAPPER(7)
++COOP_WRAPPER(8) COOP_WRAPPER(9) COOP_WRAPPER(10) COOP_WRAPPER(24) COOP_WRAPPER(25) COOP_WRAPPER(26) COOP_WRAPPER(27)
++COOP_WRAPPER(28) COOP_WRAPPER(29) COOP_WRAPPER(30) COOP_WRAPPER(31) COOP_WRAPPER(33) COOP_WRAPPER(34) COOP_WRAPPER(35)
++COOP_WRAPPER(36) COOP_WRAPPER(37) COOP_WRAPPER(39) COOP_WRAPPER(41) COOP_WRAPPER(42) COOP_WRAPPER(43) COOP_WRAPPER(44)
++COOP_WRAPPER(45) COOP_WRAPPER(46) COOP_WRAPPER(47)
+diff --git a/host/coop_world.c b/host/coop_world.c
+index f6236a540..fdad9a13a 100644
+--- a/host/coop_world.c
++++ b/host/coop_world.c
+@@ -29,8 +29,13 @@
+    work on both is the Player's pad read, the coop.pad* sites (host/coop_bridge.c), placed in every build (a signature
+    that is not found stops the build); its wraps 16-19 never run in this game (rows 368/369), so none is made here. */
+ /* Bits 32, 38, 40 = v3 patches 0049, 0057, 0059 (the pose plays): the coop.pose* entry sites, placed in every build. */
++/* Bits 1-10, 24-31, 33-37, 39, 41-47 = the coop.wrap.* sites (patches-v4 0014: v3 0005 0013 0014 0024 0036 0041 0042 0045
++   0046 0051 0052 0054 0055 0056 0058 0064 0066 0067 0069 0070 0075), each placed in every build (host/coop_bridge.c
++   hos_coop_wrap_<id>). */
++#define COOP_BITS(lo, hi) ((((1ull << ((hi) - (lo) + 1)) - 1)) << (lo))
+ const uint64_t hos_coop_wrap_mask = (1ull << 16) | (1ull << 17) | (1ull << 18) | (1ull << 19) | (1ull << 32) | (1ull << 38) |
+-                                    (1ull << 40);
++                                    (1ull << 40) | COOP_BITS(1, 10) | COOP_BITS(24, 31) | COOP_BITS(33, 37) |
++                                    (1ull << 39) | COOP_BITS(41, 47);
+ 
+ static hos_coop_world_fn world;   /* (atomic) the module's exports, once it said it is on */
+ static hos_coop_wrap_fn wrap;

@@ -31,8 +31,16 @@
 
 namespace CoopWorld {
 
-// True for the breakable world objects (by actor name).
+// True for the breakable world objects (by actor name). False for a gold twin.
 bool IsBreakable(std::string_view name);
+
+// A randomizer gold twin (OOTRR `<breakable>_Gold`, pot_slice/twin.rs KINDS +
+// SUFFIX): the shuffled pot, crate, beehive, lift rock or grass tuft that
+// always respawns and makes its check's pickup when broken (row 484). Each
+// game's own: never shared, remembered, broken or deleted by co-op; whether
+// its check is taken goes by the seed's flag + pick key (row 471).
+// Obj_Token_Gold and Enemy_Skulltula_Gold are not twins.
+bool IsGoldTwin(std::string_view name);
 
 // True for the objects a player moves without breaking them: push and pull
 // blocks of every dungeon (the MovableBox family, the Armos statue that is
@@ -108,9 +116,9 @@ bool IsGoldToken(std::string_view name);
 // True for the placement hash of a Gold Skulltula (gold_skulltula_keys).
 bool IsGoldSkulltulaKey(std::uint64_t hash);
 // The Gold Skulltula placement a taken key names: the placement for its own key
-// and for its second key (key + 2: a token pickup sets both, docs/items.md), 0
-// for any other key (skulltula-0118: a take that reached us as key + 2 only
-// took nothing).
+// and for its second key (coop::host::gold_skulltula_twin: bit 1 flipped; a token pickup sets both,
+// docs/items.md), 0 for any other key (skulltula-0118: a take that reached us as the twin only took
+// nothing).
 std::uint64_t GoldPlacementOfKey(std::uint64_t key);
 // The placement a token's id came from (TokenId the other way): 0 when `id`
 // is no Gold Skulltula's.
@@ -165,6 +173,23 @@ std::vector<std::uint64_t> TakeTakenPlacements();
 // below 0 (the frame that writes flags). The flag watcher sends the -1 like
 // any change, so the group's count rose once. Returns the log line.
 std::string GiveBack(coop::host::FlagStore& game, std::string_view count);
+// Row 63: the placements of tokens we made and our player took (WorldSync::Out::token_keys), from the
+// objects' thread to the frame that writes the game's flags. Thread safe.
+// `tries`: the writes done before (a retry).
+struct TokenKeyJob {
+    std::uint64_t placement = 0;
+    int tries = 0;
+};
+void QueueTokenKeys(std::uint64_t placement, int tries = 0);
+std::vector<TokenKeyJob> TakeTokenKeys();
+// A write the game refused (its queue busy, issue 175) is tried again on the next frames, up to this many
+// writes in all (about 5 s): without the key the Skulltula would come back after a reload (review of f36a8852).
+inline constexpr int kTokenKeyTries = 300;
+// Writes 1 to the placement's key and to its twin (gold_skulltula_twin) where not 1 yet (the frame that writes
+// flags). A failed write queues the job again (QueueTokenKeys, tries + 1) until kTokenKeyTries; a key the store
+// cannot read while its queue has room is not the game's key and is not asked again (one line names it). The log
+// line: empty for a retry that failed again (no line each frame).
+std::string WriteTokenKeys(coop::host::FlagStore& game, TokenKeyJob job);
 
 // Research for signs (issue 90; docs/world.md, "Signs: the probe"). A sign's
 // cut is not in its life and its pack keeps no flag for it, and whether the
@@ -543,7 +568,8 @@ public:
     // This far from the lock with the key unused: taken back. 3 m (was 6 m, dungeon-sync-b): our Link has left
     // that door, so the lent key can never pay for another lock (a key is only lent within kLockHoldM).
     static constexpr float kLendAwayM = 3.0f;
-    static constexpr int kMaxLends = 8;        // per lock and visit of the scene
+    static constexpr int kMaxLends = 8;        // per lock, until our Link was away from it kLendResetUs
+    static constexpr std::uint64_t kLendResetUs = 10'000'000;  // away from a lock this long: lends count again
     static constexpr std::uint64_t kOwnDropUs = 8'000'000;  // a key spent this recently can go back
     static constexpr float kBreakNearM = 8.0f;   // as CoopObjects::Sync
     static constexpr float kBreakReachM = 3.0f;
@@ -556,11 +582,22 @@ public:
     static constexpr std::uint64_t kRestUs = 400'000;        // still this long: at rest
     static constexpr std::uint64_t kRemoteHoldUs = 600'000;  // no move this long: the mover stopped
     static constexpr std::uint64_t kSettleUs = 500'000;      // a rest place is held this long
+    // Row 305: a move stamped later than this before we got the mover's rest place was sent after that place (the
+    // mover sends its place only kRestUs after its last move; kClockSlackUs covers the two games' server clocks):
+    // it took the object again, so that old place is dropped and our copy follows its moves.
+    static constexpr std::uint64_t kClockSlackUs = 100'000;
+    static constexpr std::uint64_t kPlaceStaleUs = kRestUs - kClockSlackUs;
+    // Row 305 part 2 (a late re-claim, a one-way delay over 300 ms): the same in the mover's own clock. Its place
+    // follows its last move by kRestUs when it stood still (stirred, coop_world.cpp Tick), so a move stamped more than
+    // kRestUs - kStampSlackUs after the newest move we had from it when the place came was sent after that place,
+    // whatever the delay. kStampSlackUs: one send period (its server-time estimate may step a little).
+    static constexpr std::uint64_t kStampSlackUs = kMoveEveryUs;
+    static constexpr std::uint64_t kPlaceAfterUs = kRestUs - kStampSlackUs;
     static constexpr std::uint64_t kQuietUs = 1'500'000;     // after following: no claim while it settles
     static constexpr float kAtBlockM = 2.0f;                  // push diagnostics: our Link this near a block
     static constexpr std::uint64_t kAtBlockNoteUs = 10'000'000;
     static constexpr std::uint64_t kBehindUs = 100'000;      // copies show the mover this late
-    static constexpr std::size_t kKeepSamples = 16;
+    static constexpr std::size_t kKeepSamples = 24;  // row 392: > the longest show delay (static_assert in .cpp)
     static constexpr float kSignReachM = 1.5f;  // a swing this near a sign (level) is sent
     static constexpr float kSignHighM = 2.5f;   // and no more than this above or below its foot
     static constexpr std::uint64_t kHitEveryUs = 300'000;  // per sign
@@ -634,6 +671,10 @@ public:
             int tries = 0;  // the glue's: walks its push node was not found or busy
         };
         std::vector<BlockFix> blocks;
+        // Row 63: Gold Skulltula placements whose token we made (OweToken) and our player took: the hook
+        // writes their two keys (the placement and its twin, as the game's own pickup does) in our game, so the
+        // flag sync shares the take and every save keeps it (QueueTokenKeys).
+        std::vector<std::uint64_t> token_keys;
         std::vector<std::string> notes;  // log lines
     };
 
@@ -643,14 +684,15 @@ public:
     // Present thread, before Tick: our own game lowered this count (the
     // SmallKeyNum flag's hash; FlagWatcher::take_own_count_drops).
     void OwnCountDrop(std::uint32_t key_flag, std::uint64_t now_us);
-    // door-unlock: whether a lock another player opened is deleted here (the
-    // locked-doors design). Off by default: the door set's graph
-    // (Logic/DungeonDoorSingleWithChainLockSet*) unlocks the door only on a
-    // pulse of a lock's ReceiveDoAttention, a key used on it, so a lock we
-    // delete leaves the door shut for good (player report #75). With it off
-    // the lock stays, and our player opens it with a lent key (Lend).
-    // LICHII_COOP_LOCK_DELETE=1 deletes, and then no key is ever lent.
-    void SetDeleteLocks(bool on) { delete_locks_ = on; }
+    // Row 73 phase 2 (reports/design-locked-door.md): the door Bool of this lock placement
+    // (CoopDungeon::LockDoorOf) came true from another game (the flag sync's received list: live,
+    // the join snapshot or a host save load). The lock AI reads that Bool only when its room loads,
+    // so a lock already in our walk stays shut: it is made here as another game's WORLD_BREAK with
+    // `kept` makes it (a kept break record), only when there is none yet, the lock is in our walk and
+    // the open is not ours. Our Link at it then gets a key lent (Lend), the game's own way to open it
+    // (the door set unlocks only on the lock's ReceiveDoAttention pulse, player report #75). Present
+    // thread, before Tick and after ForgetKept.
+    void DoorOpenedElsewhere(std::uint64_t lock, std::uint8_t from, std::uint64_t now_us);
     // Row 98(2) trigger guards (coop_event_result.h, Trigger::follow): the placement hashes whose following waits
     // (CoopEventResult::FollowKeepers: a world object that would raise our own asker's trigger, for an event our game
     // has not played). Another game's moves, rest place and break (a hammer switch's press, a pillar's fall) of a
@@ -670,6 +712,24 @@ public:
     // be taken a second time (41 -> 42). The key is the fact that crosses
     // every game; the token's actor is what it removes.
     void TakenKey(std::uint64_t placement);
+    // Row 63, Gold Skulltulas Shared (coop_gold_mode.h): another game's player killed this placement's
+    // Gold Skulltula, whose copy was here at `at`. Its token is owed to our game: if no token of it shows
+    // in our walk within kTokenOwedUs (our copy's death did not run: far, asleep, or deleted after the
+    // objects sync's grace), MadeTokens asks for one there, made by the game's own create. A token of it
+    // our game makes itself in that time settles it; a second one of the same id is deleted, so the
+    // group sees one. Not when the placement is taken, or in Not shared mode.
+    void OweToken(std::uint64_t placement, const coop::protocol::Vec3& at, std::uint64_t now_us);
+    struct MadeToken {
+        std::uint64_t placement = 0;
+        coop::protocol::Vec3 at{};
+        std::uint64_t actor = 0;  // the director's actor once made (BindMadeToken), else 0
+    };
+    // The tokens to make or that we made in this scene (the objects' frame hands them to the director).
+    std::vector<MadeToken> MadeTokens() const;
+    void BindMadeToken(std::uint64_t placement, std::uint64_t actor);
+    // The owed tokens against our walk (Tick): made, settled by our game's own, or deduplicated.
+    void SettleOwed(std::uint64_t now_us, Out& out);
+    static constexpr std::uint64_t kTokenOwedUs = 4'000'000;  // past the objects sync's 3 s grace
     // Whether this token id / Gold Skulltula placement is one the group has
     // taken (the sets TakenKey fills): its actor is never "back from the dead".
     bool IsTokenTaken(std::uint64_t token_id) const {
@@ -699,6 +759,12 @@ public:
     void Poses(std::uint64_t now_us, std::vector<CoopObjects::PoseWrite>& out) const;
     // This actor's place is ours to decide: the enemy sharing must not place it.
     bool Places(std::uint64_t address) const { return objects_.contains(address); }
+    // fix-rock-midair-0140: our own Link moves this actor (carried or thrown): another game's life for it is not
+    // written (its copy broke on its own: a stand-in's drop lands before our throw does).
+    bool MovesHere(std::uint64_t address) const {
+        const auto it = objects_.find(address);
+        return it != objects_.end() && it->second.ours;
+    }
     // Issue 194: Poses moves this actor (a world object, or a moved block's base anchor):
     // no event's partner, so its pose goes on while our Link is in an event.
     bool Follows(std::uint64_t address) const {
@@ -737,10 +803,12 @@ private:
         bool paid = false;          // opened here: one of our key drops paid for it
         bool lent = false;          // a key lent for it is out (not used, not taken back)
         int lends = 0;              // keys lent for it so far (kMaxLends)
+        std::uint64_t at_us = 0;    // last time our Link stood at it (kLendResetUs)
         bool seen_go = false;       // our own copy went (or never came) after it
         std::uint64_t gone_us = 0;  // when our copy went
         bool key = false;           // a lying key or token we took
         std::string count;          // its count, to give one back (may be empty)
+        std::uint8_t player = 0;    // who broke it (another game's break; 0: ours or not known)
     };
     struct Sample {
         std::uint64_t time_us = 0;
@@ -753,6 +821,12 @@ private:
         std::deque<Sample> samples;
         std::optional<Sample> place;  // its rest place (time_us: when we got it)
         std::uint32_t place_serial = 0;  // counts the rest places
+        // Row 305 part 2: the newest move's time we had (its mover's clock, kept when the samples are cleared), and
+        // from the place on, the mover's time after which a move is a new claim (unset: no move of the placer was
+        // had before its place, e.g. the server's replay on entering; then only kPlaceStaleUs counts).
+        std::uint64_t newest_move_us = 0;
+        std::uint8_t newest_mover = 0;
+        std::optional<std::uint64_t> place_after_us;
     };
     struct Object {
         std::uint64_t address = 0;
@@ -789,10 +863,17 @@ private:
         std::uint64_t sent_us = 0;
         coop::protocol::Vec3 sent_position{};
         bool following = false;            // another game's moves are placed
+        // fix-rock-midair-0140: the last walk another game's live move placed it. A break our copy shows this soon
+        // after is held (HeldBreaks): the mover's own game decides it first (its rock may still fly there).
+        std::uint64_t followed_us = 0;
         bool stirred = false;              // moved since the walk before
         bool roller = false;               // IsRoller: rolls on its own
         std::uint32_t place_seen = 0;      // the rest place we last took (Remote::place_serial)
         std::optional<coop::protocol::Vec3> follow_from;  // where it rested before another game moved it
+        // The proof line of this follow (coop_seen.h): where and when it started, and whose move it is.
+        coop::protocol::Vec3 seen_from{};
+        std::uint64_t seen_from_us = 0;
+        std::uint8_t seen_player = 0;
         bool contested = false;            // row 166: our own move of it gave way to another game's (this follow)
         std::uint64_t at_it_noted_us = 0;  // our Link at it while it follows another's move: last noted (push diagnostics)
         std::uint64_t settle_us = 0;       // when we took it
@@ -828,7 +909,18 @@ private:
     // here: the placement key is the game's to write at the pickup, and it comes
     // in through the flag list.
     void Token(const coop::protocol::WorldBreak& b);
-    void LocalBreak(Object& o, std::uint64_t now_us, const char* how, Out& out);
+    // `held`: a held break (HeldBreaks) going out now: no second hold.
+    void LocalBreak(Object& o, std::uint64_t now_us, const char* how, Out& out, bool held = false);
+    // fix-rock-midair-0140: a break of our copy while another game moved it live waits here for the mover's word.
+    struct Held {
+        Object object;
+        std::uint64_t at_us = 0;
+        std::uint32_t place_serial = 0;  // the mover's rest places when it broke (Remote::place_serial)
+        std::string how;
+    };
+    // Drops a held break when the mover's break or a new rest place came; sends it once the mover stopped.
+    void HeldBreaks(std::uint64_t now_us, Out& out);
+    std::map<std::uint64_t, Held> held_breaks_;  // by placement hash, this scene
     void MakeBreak(Object& o, Break& b, std::uint64_t now_us, Out& out);
     // One small key back to our game for a lock opened twice (marks `b`),
     // only against a drop of our own key count in the last kOwnDropUs (that
@@ -848,7 +940,9 @@ private:
     void LentGone(Break& b, std::uint64_t hash, std::uint64_t now_us);
     void Move(Object& o, std::uint8_t self, std::uint64_t now_us,
               const std::optional<coop::protocol::Vec3>& player, Out& out);
-    std::optional<Sample> PoseAt(const Remote& r, std::uint64_t now_us) const;
+    // `velocity` (if given): how fast the shown place moves, metres a second (0 when held at a sample or place).
+    std::optional<Sample> PoseAt(const Remote& r, std::uint64_t now_us,
+                                 coop::protocol::Vec3* velocity = nullptr) const;
 
     std::string scene_;
     std::uint64_t scene_since_ = 0;
@@ -858,7 +952,7 @@ private:
     std::vector<std::string> refund_notes_;
     std::vector<std::pair<std::uint32_t, std::uint64_t>> own_drops_;  // (key flag, when)
     bool no_key_logged_ = false;
-    bool delete_locks_ = false;           // SetDeleteLocks
+    bool twins_said_ = false;  // row 484: the scene's gold twins logged once
     std::uint64_t lent_hash_ = 0;         // the lock a lent key is out for (0: none)
     std::uint32_t lent_key_ = 0;            // its count's flag, to take it back
     std::vector<std::uint32_t> lend_back_;  // lent keys to take back, for this Tick's Out::lend_returns
@@ -879,6 +973,14 @@ private:
     std::map<std::uint64_t, coop::protocol::Vec3> skulltulas_;
     std::map<std::uint64_t, std::uint64_t> skulltulas_seen_us_;  // and when, in the last walk it was in
     std::set<std::uint64_t> skulltulas_dead_;  // last seen with life 0 (or none readable)
+    // OweToken, by placement: this scene only.
+    struct Owed {
+        coop::protocol::Vec3 at{};
+        std::uint64_t due_us = 0;
+        bool made = false;          // asked of the director
+        std::uint64_t actor = 0;    // BindMadeToken
+    };
+    std::map<std::uint64_t, Owed> owed_;
     // Tokens by scene, then id: where they were. Kept across scene changes,
     // so a token the game makes again on a reload is known.
     std::map<std::string, std::map<std::uint64_t, coop::protocol::Vec3>> token_spots_;

@@ -10,6 +10,7 @@
 #pragma once
 
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -21,16 +22,21 @@
 #include <utility>
 #include <vector>
 
+#include "coop/protocol/messages.hpp"
+
 namespace CoopMods {
 
 // The plugin interface this loader serves (coop_mod_api.h COOP_MOD_API_VERSION).
-inline constexpr int kApiVersion = 5;   // (Navi: 4, players and shared values; 5, a mod's menu tab)
+inline constexpr int kApiVersion = 6;   // (Navi: 6, a mod's menu tab; static_assert in coop_mod_plugins.cpp: the two stay equal)
 
 inline constexpr std::size_t kMaxId = 48;
+inline constexpr std::size_t kMaxManifestId = 128;  // mod.json's "id" as written, "<namespace>/" included
 inline constexpr std::size_t kMaxVersion = 32;
 inline constexpr std::size_t kMaxSettings = 32;       // per mod
 inline constexpr std::size_t kMaxSettingKey = 32;
-inline constexpr std::size_t kMaxSettingValue = 512;
+// A setting's value (and a text setting's "max_length"): the protocol's MOD_SETTINGS value (row 447: 30000, OOTRR's
+// settings string; 512 before), so every value a mod takes can be shared.
+inline constexpr std::size_t kMaxSettingValue = coop::protocol::kMaxModSettingValueChars;
 inline constexpr std::size_t kMaxManifestBytes = 256 * 1024;
 inline constexpr const char* kManifestFile = "mod.json";
 inline constexpr const char* kSettingsFile = "coop-mods.settings.json";
@@ -82,6 +88,9 @@ struct Manifest {
 // An id made from any name: lower case, everything else '-', never empty.
 std::string IdFrom(std::string_view name);
 bool ValidId(std::string_view id);
+// mod.json's "id" as co-op uses it: the part after a "<namespace>/" (OOTRR writes "local/randomizer-<seed>"),
+// A-Z read as a-z; a randomizer seed's folder (its IdFrom is a seed id) keeps the folder's id. Not checked: ValidId.
+std::string ManifestId(std::string_view id, std::string_view folder_name);
 // A path that stays inside its folder: relative, no "..", no drive; '/' or '\' between the parts.
 bool SafeRelative(std::string_view path);
 // Whether `value` is one the setting can have.
@@ -92,6 +101,22 @@ bool ValidValue(const Setting& setting, std::string_view value);
 std::optional<Manifest> ParseManifest(std::string_view text, std::string_view folder_name, std::string* problem);
 // The manifest of a mod without a mod.json.
 Manifest PlainManifest(std::string_view folder_name);
+
+// Longshot 4's manifest file. OOTRR >= 0.9.1 writes it into every seed in place of mod.json (its mod_out.rs
+// write_mod_toml: id "local/<the seed folder's name in lower case>", name, version, description; an old mod.json is
+// deleted). Longshot 4 then names the seed's row by that id (loader/mod.rs find_mods), no longer local/<folder>.
+inline constexpr const char* kTomlManifestFile = "mod.toml";
+// What co-op reads of a mod.toml: its top-level "id", "name" and "version" strings (the first of each, before any
+// [table]); a key that is not there, or not a plain one-line string, is empty. Not a TOML reader: Longshot's is.
+struct TomlManifest {
+    std::string id;
+    std::string name;
+    std::string version;
+};
+TomlManifest ReadTomlManifest(std::string_view text);
+// Whether a mod.toml id can be a Longshot row's id as co-op sends it: "<owner>/<name>", both parts non-empty, of
+// a-z 0-9 . _ - (OOTRR's mod_id makes no other), at most kMaxManifestId.
+bool TomlIdOk(std::string_view id);
 
 // ---- the folder ----
 
@@ -109,6 +134,7 @@ struct Mod {
     bool listable = false;          // its name can go into coop-mods.list (plain ASCII, short enough)
     std::filesystem::path code;     // the library to load, checked to be a file inside the folder; empty: none
     std::string problem;            // why its mod.json or its code is left out, in plain English; empty: fine
+    std::string toml_id;            // its mod.toml's id when TomlIdOk (Longshot 4 names its row so); empty: none
 };
 
 // Every mod under the folder, sorted by name as Hookshot sorts them. As host/mods.c finds them (a folder holding a
@@ -150,6 +176,9 @@ State Load(const std::filesystem::path& mods_root, std::vector<std::string>* pro
 bool Save(const std::filesystem::path& mods_root, const State& state, const std::vector<Mod>& mods,
           std::string* problem);
 
+// coop-mods.settings.json alone (Longshot v4: the list is the profile's, never written here, design-longshot4-p4 2.9).
+bool SaveSettings(const std::filesystem::path& mods_root, const State& state, std::string* problem);
+
 // A setting's value now: the player's when valid, else the mod's initial one.
 std::string ValueOf(const Mod& mod, const Setting& setting, const State& state);
 
@@ -159,7 +188,8 @@ std::string ValueOf(const Mod& mod, const Setting& setting, const State& state);
 // hos_coop_mods_rank over ListText, then the name.
 std::vector<std::string> IndexOrder(const std::vector<Mod>& mods, const State& state);
 
-// coop-mods.applied (written by a hookshot.exe with patch 0011 at each start).
+// coop-mods.applied (written by a hookshot.exe with patch 0011 at each start). One file per mods folder: games that
+// share the folder (local co-op, Nucleus) share it, the host started last wins (Loader::Start, row 486).
 struct Applied {
     bool valid = false;
     unsigned long pid = 0;
@@ -167,7 +197,11 @@ struct Applied {
     std::vector<std::string> off;
 };
 Applied ParseApplied(std::string_view text);
+// A file that is there but cannot be opened or is not valid is read again, up to 10 times 50 ms apart (another
+// game's host may be writing it, share mode 0). No file: no retry.
 Applied LoadApplied(const std::filesystem::path& mods_root);
+// The same; `wait` does each wait between reads (tests: counted, no real time).
+Applied LoadApplied(const std::filesystem::path& mods_root, const std::function<void(std::chrono::milliseconds)>& wait);
 
 // coop-mods.starting: the code mod whose library is being opened and started now. Written before, removed after; a
 // file still there at the next start means that mod crashed or hung the game in its start, so it is skipped.
@@ -192,9 +226,14 @@ struct Hashes {
     Hash code{};        // the library's bytes; zero without one
     std::uint64_t files = 0, bytes = 0;
 };
+// What stands for one of a mod's game files in its hash (`key`: its romfs path, lower case, '/'): the file itself,
+// another file (the mod's own copy of one the kit rewrote on this PC), or nothing (left out: not the mod's content).
+using StandIn =
+    std::function<std::optional<std::filesystem::path>(const std::filesystem::path& file, const std::string& key)>;
 // Reads the whole mod (slow for a big one: call it off the game's threads). `stop`, when given, is asked now and
-// then; true ends the work early with nothing.
-std::optional<Hashes> HashMod(const Mod& mod, const std::function<bool()>* stop = nullptr);
+// then; true ends the work early with nothing. `stand_in`, when given, picks each game file's bytes (StandIn).
+std::optional<Hashes> HashMod(const Mod& mod, const std::function<bool()>* stop = nullptr,
+                              const StandIn* stand_in = nullptr);
 std::string Hex(const Hash& hash);
 
 }  // namespace CoopMods

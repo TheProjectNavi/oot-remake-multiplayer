@@ -1,0 +1,80 @@
+coop: v4 settings (v3 0032): the bridge hands the module the game settings as the control bridge lists them
+
+Base: Longshot v4.1.0 + patches-v4 0001-0015 (does not touch the lines 0016-0018 change). Apply with: git apply hookshot/patches-v4/0019-coop-v4-settings.patch
+
+diff --git a/host/coop_bridge.c b/host/coop_bridge.c
+index 8ecf91d7c..c38a974fc 100644
+--- a/host/coop_bridge.c
++++ b/host/coop_bridge.c
+@@ -9,6 +9,8 @@
+    waits for them. Without the module (no file, refused, or co-op off in its settings) every site answers at once. */
+ #include "hos.h"
+ #include "hos_coop_api.h"
++#include "control.h"          /* (co-op patch 0019: the settings, as the control bridge lists them) */
++#include "../game/game.h"     /* (co-op patch 0019: game_control_setting_row, a cut key's whole row) */
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -117,6 +119,51 @@ static int bridge_frame_cap(int fps) {
+     return 1;
+ }
+ 
++/* (co-op patch 0019, design-longshot4-ui row 0032) The pause menu's Longshot Settings page: the game's settings as the
++   control bridge lists them (host/control.h game_setting: rx_backend.c rx_control_game_setting and _set, the settings
++   service's rows with a value, every mod's: the Insert menu's, a script mod's, the microphones' choice). v3's own two
++   (rx_control_setting, the renderer menu's rows) are gone in v4: control.c still declares them, nothing defines them.
++   A set is as the player's in the menu (game_setting_set: made at the next frame, kept in the settings file). */
++_Static_assert(sizeof(HosCoopSetting) == sizeof(HosControlSetting), "HosCoopSetting is HosControlSetting's fields");
++_Static_assert(offsetof(HosCoopSetting, value) == offsetof(HosControlSetting, value), "HosCoopSetting.value");
++_Static_assert(offsetof(HosCoopSetting, fixed) == offsetof(HosControlSetting, fixed), "HosCoopSetting.fixed");
++int rx_control_game_setting(int index, HosControlSetting *out);
++int rx_control_game_setting_set(const char *key, int value, HosControlSetting *out);
++static void setting_copy(HosCoopSetting *to, const HosControlSetting *from) {
++    memcpy(to->key, from->key, sizeof to->key), memcpy(to->name, from->name, sizeof to->name);
++    memcpy(to->text, from->text, sizeof to->text), memcpy(to->tab, from->tab, sizeof to->tab);
++    to->value = from->value, to->lo = from->lo, to->hi = from->hi, to->step = from->step;
++    to->restart = from->restart, to->fixed = from->fixed;
++}
++static int bridge_setting(int index, HosCoopSetting *out) {
++    HosControlSetting s;
++    memset(&s, 0, sizeof s);
++    if (!out || index < 0 || !rx_control_game_setting(index, &s)) return 0;
++    setting_copy(out, &s);
++    return 1;
++}
++/* A key as the list handed it out: HosControlSetting's key holds 31 bytes, so a longer one (system/interface's
++   version_and_hardware_at_every_level, 35) came out cut and matched no row (v3 patch 0032's fix, here on v4's list):
++   a cut key is the row's whose key it starts. */
++static const char *setting_whole_key(const char *key) {
++    if (strlen(key) != sizeof ((HosControlSetting *)0)->key - 1) return key;
++    const int n = game_control_setting_count();
++    for (int i = 0; i < n; i++) {
++        const struct GameSettingRow *r = game_control_setting_row(i);
++        if (r && r->key && strlen(r->key) > strlen(key) && !strncmp(r->key, key, strlen(key))) return r->key;
++    }
++    return key;
++}
++static int bridge_setting_set(const char *key, int value, HosCoopSetting *out) {
++    HosControlSetting s;
++    memset(&s, 0, sizeof s);
++    if (!key || !*key) return 0;
++    /* 1 set (clamped to the row's range), 0 no such row: the control bridge's own answer; *out the row after it */
++    const int r = rx_control_game_setting_set(setting_whole_key(key), value, &s);
++    if (r && out) setting_copy(out, &s);
++    return r;
++}
++
+ /* The module's stop, once (2 -> 3 first, so no frame calls in after it): v4's close tail (host/hos_close.c
+    hos_close_finish, every close: the window's, the control bridge's quit, hos_quit) calls it before the mods' network
+    link closes, since the close ends in ExitProcess, which runs no atexit of the game's (so the server heard no leave and
+@@ -233,9 +280,7 @@ static void start(void) {
+     api.pad_buttons = bridge_pad_buttons;
+     api.key_down = bridge_key_down;
+     api.scratch = bridge_scratch;
+-    /* (setting / setting_set: the Insert menu's rows (v3 control bridge) have no v4 home yet, P3. NULL: the module
+-       checks both and goes without) */
+-    api.setting = NULL, api.setting_set = NULL;
++    api.setting = bridge_setting, api.setting_set = bridge_setting_set;   /* (co-op patch 0019) */
+     api.frame_cap = bridge_frame_cap;
+     if (!coop_start(&api)) {
+         hos_log("coop: the module stays off");

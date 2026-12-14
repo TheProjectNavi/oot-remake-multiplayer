@@ -740,6 +740,10 @@ public:
         SetFailed(false);
         layout->addWidget(edit_);
         connect(edit_, &QLineEdit::returnPressed, this, [this] { Send(); });
+        // Row 341: open with text in it = typing (PLAYER_STATUS typing; the others show a mark over us). Close()
+        // clears the line, which says not typing.
+        connect(edit_, &QLineEdit::textChanged, this,
+                [](const QString& text) { CoopHook::SetTyping(!text.isEmpty()); });
         connect(edit_, &QLineEdit::textEdited, this, [this] { SetFailed(false); });
         edit_->installEventFilter(this);
     }
@@ -828,8 +832,8 @@ private:
             Close();
             return;
         }
-        if (!CoopHook::SendChat(text.toStdString())) {
-            SetFailed(true);  // not connected, or text the protocol refuses
+        if (!CoopHook::SendTypedChat(text.toStdString())) {
+            SetFailed(true);  // not connected, or text the protocol refuses: the chat's notice says which
             return;
         }
         Close();

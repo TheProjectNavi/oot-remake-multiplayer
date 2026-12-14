@@ -62,6 +62,13 @@ State Get();
 // the server has answered (Get). False when we do not host a session now.
 bool Set(const Choice& choice);
 
+// Any thread: this player's lobby difficulty, the one the next lobby they make starts with (docs/play-online.md
+// "Difficulty"; HosCoopHostOptions::difficulty): the kept choice (coop-difficulty.ini), automatic when none.
+Choice NextLobby();
+// Any thread: the lobby difficulty picked on the lobby-creation rows while not hosting, kept as Set keeps it. False
+// while in a session (the host's change then goes through Set, a guest's nowhere).
+bool SetNextLobby(const Choice& choice);
+
 // Any thread: the values in force now (the game as it is while not in a
 // session or before the server said them).
 Values Now();
@@ -71,18 +78,19 @@ Values Now();
 std::uint64_t PackValues(const Values& v) noexcept;
 Values UnpackValues(std::uint64_t word) noexcept;
 
-// The menu's rows. A preset or a moved slider turns the automatic scaler
-// off: what the host sets stays, whoever joins or leaves.
-enum class Slider : std::uint8_t { hp, damage, count };
+// The menu's rows: the level and "Scale with players" are set apart. A moved
+// slider makes the level Custom.
+// The boss life and damage sliders follow the enemy ones while they are equal.
+enum class Slider : std::uint8_t { hp, damage, count, boss_hp, boss_damage };
 std::string_view PresetName(Preset preset);  // "Easy", "Normal", "Hard", "Custom"
 Choice WithAuto(const Choice& now, bool on);
 Choice WithPreset(const Choice& now, Preset preset);
-// `steps` slider steps up (down when negative) from `in_force`, the values
-// shown now, kept within the slider's ends; the preset becomes custom.
-Choice WithSlider(const Choice& now, const Values& in_force, Slider slider, int steps);
+// `steps` slider steps up (down when negative) from the level's own values
+// (not the scaled ones), kept within the slider's ends; the level becomes custom.
+Choice WithSlider(const Choice& now, Slider slider, int steps);
 
-// "Automatic (3 players): life 180%, damage 140%, enemies 150%",
-// "Hard: life 200%, ...". `players` is only shown with the automatic scaler.
+// "Normal (3 players): life 180%, damage 110%, enemies 150%; bosses: ...",
+// "Hard: life 200%, ...". `players` and the bosses are only shown when the level scales with players.
 std::string Describe(const Choice& choice, const Values& values, std::size_t players);
 
 // The host's choice as kept between sessions (coop-difficulty.ini beside
@@ -91,19 +99,20 @@ std::string FormatChoice(const Choice& choice);
 std::optional<Choice> ParseChoice(std::string_view text);
 
 // /difficulty in the chat (docs/play-online.md "Difficulty"): alone, the values
-// in force; the host's /difficulty auto|easy|normal|hard, or /difficulty custom
+// in force; the host's /difficulty auto|easy|normal|hard (auto: Normal, scaled),
+// /difficulty scale on|off, or /difficulty custom
 // <life> <damage> <enemies> (percent, steps of 25 within the sliders' ends).
 // Nothing when the text is not /difficulty ("/difficultyx" is chat).
 struct Command {
     enum class Kind : std::uint8_t { show, change, bad };
     Kind kind = Kind::show;
-    bool auto_scale = false;            // change: the automatic scaler on
-    Preset preset = Preset::normal;     // change, not automatic
+    std::optional<bool> scale;          // change: "Scale with players"
+    std::optional<Preset> preset;       // change: the level
     Values custom;                      // change, Preset::custom
 };
 std::optional<Command> ParseCommand(std::string_view text);
-// The host's choice after the command `change` on `now` (a preset keeps the
-// custom values; the automatic scaler keeps the preset for when it goes off).
+// The host's choice after the command `change` on `now` (a level keeps the
+// custom values and the scaling; scaling keeps the level).
 Choice Applied(const Choice& now, const Command& change);
 
 // ---------------------------------------------------------------------------
@@ -121,10 +130,30 @@ Choice Applied(const Choice& now, const Command& change);
 // the enemy's next hit, so small hits add up to what one big one takes. A
 // heal (0 or less) is passed on as it is.
 std::int32_t EnemyTakes(std::int32_t sum, std::uint16_t hp_pct, std::int32_t& carry);
+// The carry an enemy's first scaled hit starts from, per point of that hit:
+// half the hit (EnemyTakes keeps it below one life point), so with hits of
+// one size its hits to kill are life * hp_pct / 100 / hit rounded to the
+// nearest (a half rounds down) instead of always up, and never fewer than at
+// 100%. From 0 a one-life enemy at 125% or 140% took two sword hits, as at
+// 200% (player report 2026-11-24: 'at 125% mobs took way more hits'): an
+// enemy is hit only a few times, so its first hit's round-up was most of
+// what it gained. Our Link's carry lasts across all his hits, so LinkTakes
+// starts from 0: what he takes adds up to damage_pct.
+inline constexpr std::int32_t kEnemyFirstCarry = 50;
 // Enemy damage: our Link takes damage_pct / 100 of what an enemy dealt him
 // (quarter hearts), the parts of a quarter carried in `carry` (hundredths,
 // below 100) to his next hit from an enemy.
 std::int32_t LinkTakes(std::int32_t sum, std::uint16_t damage_pct, std::int32_t& carry);
+
+// "Damage taken": each player's own setting (coop-options.ini damage_taken), percent of what an enemy's hit would
+// take from their own Link. Only in their own game: nothing of it crosses the wire.
+// The setting at `pct` (the nearest of 50, 75, 100, 125, 150), then `steps` along them, round.
+constexpr int DamageTakenStep(int pct, int steps = 0) {
+    const int at = pct < 63 ? 0 : pct < 88 ? 1 : pct < 113 ? 2 : pct < 138 ? 3 : 4;
+    return 50 + 25 * (((at + steps) % 5 + 5) % 5);
+}
+void SetDamageTaken(int pct);
+int DamageTakenNow();
 // Enemy count, folded: what an enemy that gets no copies (Treatment::fold)
 // has instead, `pct` (its life or damage %) times count_pct / 100 (enemies at
 // 200%: twice the life and twice the damage), at most 65535. Never less than
@@ -158,16 +187,23 @@ enum class Kind : std::uint8_t {
 // An attacker whose hit on Link is the enemies' damage: an enemy or a boss
 // (Enemy_*), or an enemy's shot (`enemy_shot`: coop_enemy_shots.h).
 bool IsEnemy(std::string_view actor_name, bool enemy_shot);
-// The incoming hit's attacker actor: a u64 at this offset in a Life component
-// (the hit record the Life step reads; coop_objects.cpp kHitTemplate).
-inline constexpr std::uint64_t kHitAttacker = 0x240;
+// The incoming hit's attacker actor is the one the game's Life step takes
+// from its record's handle (CoopHitReplay::ResolveLifeAttacker; the Life
+// component's +0x240 word is a handle, never the actor itself).
 
 // Addresses and their Kind, with each Life component's carry. One writer
 // (the object walk, present thread: Mark and Clear), any number of readers
-// (the game's threads: Step and Pass); no lock. A full table marks nothing
-// more (its hits then go through unscaled, counted in Unmarked) until Clear
-// (a new scene). An address that holds another actor now is marked again
-// (Kind::none when it is no enemy).
+// (the game's threads: Step and Pass); no lock. An address that holds another
+// actor now is marked again (Kind::none when it is no enemy).
+//
+// Row 270: a slot is its address's only while the walk keeps marking it. The
+// walk ends with Sweep, and an address no walk marked for kKeepWalks walks
+// (its actor deleted: a night's Stalchildren, a boss's shots) gives its slot
+// back for the next new address. Before, a slot was an address's until Clear
+// (a new scene), so a long stay in one scene with enemies coming and going
+// filled the table and every later enemy went unscaled. A table full of live
+// addresses still marks nothing more (those hits go through unscaled,
+// counted in Unmarked).
 class Kinds {
 public:
     static constexpr std::size_t kSlots = 1024;
@@ -188,13 +224,20 @@ public:
     void Pass(std::uint64_t component, std::int32_t amount, std::uint64_t now_ms) noexcept;
     Kind Of(std::uint64_t address) const noexcept;
     void Clear() noexcept;
+    // The end of one whole walk (the writer's thread): frees the slots of the
+    // addresses no walk marked for kKeepWalks walks, and closes the walk's
+    // count of refused marks (Unmarked).
+    void Sweep() noexcept;
+    // An address no walk marked for this many walks is gone: a few seconds
+    // of walks, so a walk that misses one read frees nothing.
+    static constexpr std::uint64_t kKeepWalks = 120;
 
     // One Life step of `component` with `sum` (the frame's damage): what the
     // game takes at `values`. `attacker()` reads the hit's attacker actor;
     // called only for our Link's component. Counts what it scaled.
     template <class AttackerOf>
     std::int32_t Step(std::uint64_t component, std::int32_t sum, const Values& values, std::uint64_t now_ms,
-                      AttackerOf&& attacker) noexcept {
+                      AttackerOf&& attacker, int damage_taken = 100) noexcept {
         if (sum <= 0) {
             return sum;
         }
@@ -211,7 +254,7 @@ public:
                                                    FoldCount(s->fold_key.load(std::memory_order_acquire), values.count_pct));
             const std::int32_t passed = Passed(*s, sum, now_ms);
             const std::int32_t took =
-                passed == sum ? sum : passed + Scaled(*s, sum - passed, pct, &EnemyTakes, enemy_hits_);
+                passed == sum ? sum : passed + Scaled(*s, sum - passed, pct, &EnemyTakes, kEnemyFirstCarry, enemy_hits_);
             if (kind == Kind::boss_life) {
                 // (traced apart: does a boss's damage reach this step, and what of it is taken)
                 boss_steps_.fetch_add(1, std::memory_order_relaxed);
@@ -229,7 +272,8 @@ public:
                     : by == Kind::boss ? values.boss_damage_pct
                                        : Folded(values.damage_pct,
                                                 FoldCount(a->fold_key.load(std::memory_order_acquire), values.count_pct));
-                return Scaled(*s, sum, pct, &LinkTakes, link_hits_);  // (100: unchanged)
+                const auto own = static_cast<std::uint16_t>(pct * damage_taken / 100);   // (our "Damage taken")
+                return Scaled(*s, sum, own, &LinkTakes, 0, link_hits_);  // (100: unchanged)
             }
         }
         return sum;
@@ -241,8 +285,11 @@ public:
     std::uint64_t BossSteps() const noexcept { return boss_steps_.load(std::memory_order_relaxed); }
     std::uint64_t BossDamageIn() const noexcept { return boss_in_.load(std::memory_order_relaxed); }
     std::uint64_t BossDamageTaken() const noexcept { return boss_took_.load(std::memory_order_relaxed); }
-    // Marks the full table refused since the last Clear.
-    std::uint64_t Unmarked() const noexcept { return unmarked_.load(std::memory_order_relaxed); }
+    // Marks the full table refused in the last whole walk (Sweep): that many
+    // actors or Life components are unscaled now.
+    std::uint64_t Unmarked() const noexcept { return unmarked_last_.load(std::memory_order_relaxed); }
+    // Slots that hold an address now, as of the last Sweep.
+    std::uint64_t Held() const noexcept { return held_.load(std::memory_order_relaxed); }
 
 private:
     struct Slot {
@@ -257,14 +304,24 @@ private:
         std::atomic<std::uint64_t> pass_until{0};
     };
     using Rule = std::int32_t (*)(std::int32_t, std::uint16_t, std::int32_t&);
-    static std::int32_t Scaled(Slot& s, std::int32_t sum, std::uint16_t pct, Rule rule,
+    // `first`: the carry a hit starts from, per point of it, when the slot has none at `pct`.
+    static std::int32_t Scaled(Slot& s, std::int32_t sum, std::uint16_t pct, Rule rule, std::int32_t first,
                                std::atomic<std::uint64_t>& hits) noexcept;
     static std::int32_t Passed(Slot& s, std::int32_t sum, std::uint64_t now_ms) noexcept;
     static std::size_t Hash(std::uint64_t address) noexcept;
     Slot* Find(std::uint64_t address) noexcept;
     const Slot* Find(std::uint64_t address) const noexcept;
 
+    // A freed slot's key: no address, and not the end of a probe run (a
+    // reader goes on past it; the writer puts the next new address there).
+    static constexpr std::uint64_t kFreed = 1;
+
     std::array<Slot, kSlots> slots_{};
+    // The writer's own: the walk that last marked each slot, and the walk now.
+    std::array<std::uint64_t, kSlots> marked_{};
+    std::uint64_t walk_ = 1;
+    std::atomic<std::uint64_t> unmarked_last_{0};
+    std::atomic<std::uint64_t> held_{0};
     std::atomic<std::uint64_t> enemy_hits_{0};
     std::atomic<std::uint64_t> link_hits_{0};
     std::atomic<std::uint64_t> boss_steps_{0};
@@ -552,8 +609,11 @@ private:
 // Whether a game that hosts sends its kept choice: once per connection, when
 // it was a choice of its own (not the automatic scaler) and nobody has
 // chosen for this session yet. A host who takes over a session keeps what
-// the host before set.
-bool OffersKept(bool hosts, std::uint8_t set_by, const std::optional<Choice>& kept, bool offered);
+// the host before set. `session`: the choice as the server
+// said it; a lobby made with a difficulty (the Host page, coop_server
+// --difficulty) is not Normal and scaled, and is never overridden by a kept file at connect.
+bool OffersKept(bool hosts, std::uint8_t set_by, const std::optional<Choice>& kept, bool offered,
+                const Choice& session);
 
 // Network thread, from the session's on_event (the network lock is held):
 // DIFFICULTY; a new connection starts with the game as it is.

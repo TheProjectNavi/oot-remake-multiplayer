@@ -51,6 +51,6 @@ body:
     id: logs
     attributes:
       label: Logs from every player
-      description: Each player sends their zip from `scripts\collect-logs.cmd` with `/bugreport` on the Squadala! Discord (not here). List the report numbers and say whose is whose; paste only the `coop:` lines you need, addresses masked.
+      description: Each player sends their zip from `collect-logs.cmd` in the kit folder (kits before 0.14.0: `scripts\collect-logs.cmd`) with `/bugreport` on the Squadala! Discord (not here). List the report numbers and say whose is whose; paste only the `coop:` lines you need, addresses masked.
     validations:
       required: true

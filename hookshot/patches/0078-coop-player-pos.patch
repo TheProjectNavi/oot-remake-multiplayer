@@ -1,0 +1,223 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: coop-fetch <coop-fetch@localhost>
+Date: Sat, 5 Dec 2026 07:30:00 +0000
+Subject: [PATCH] Co-op player pos: only our Link writes the game's
+ PlayerStatus.CurrentPos
+
+oot-remake-multiplayer's row 509 ("Cannot exit right now." over and
+over in boss fights, a soft lock): the Player component's frame step
+main+0x6080c0 writes GameData PlayerStatus.CurrentPos (bl main+0x608850
+at main+0x608224) for every Player, so another player's real Player (a
+native copy elsewhere in the dungeon, or parked 500 m up while its donor
+stands in) or a local co-op seat's Link wrote its place over ours, and
+the game's GameSafetyMgr asked for OutOfNoEscapeArea after every warp.
+nx2/coop_player_pos.py puts Lifter.unless (patch 0023) on main+0x608220
+of main e0f3ccfa (the movk of the member hash; words and build id
+checked): for an actor named Coop..., or whose component table the
+module lists (patch 0053's hos_coop_native_copy, or a seat's Link:
+host/coop_native_guard.c hos_coop_seat_link, the module's export
+hos_coop_seat_links, host/hos_coop_seat_links.h), w3 gets 0, and the
+setter with member hash 0 writes nothing; else the movk runs as shipped.
+---
+ host/coop_native_guard.c   | 34 ++++++++++++++
+ host/hos_coop_seat_links.h | 24 ++++++++++
+ nx2/coop_hooks.py          |  2 +
+ nx2/coop_player_pos.py     | 93 ++++++++++++++++++++++++++++++++++++++
+ 4 files changed, 153 insertions(+)
+ create mode 100644 host/hos_coop_seat_links.h
+ create mode 100644 nx2/coop_player_pos.py
+
+diff --git a/host/coop_native_guard.c b/host/coop_native_guard.c
+index b5ecf63f..6a11f0f1 100644
+--- a/host/coop_native_guard.c
++++ b/host/coop_native_guard.c
+@@ -12,6 +12,7 @@
+ #define _GNU_SOURCE   /* (RTLD_DEFAULT) */
+ #endif
+ #include "hos_coop_native_guard.h"
++#include "hos_coop_seat_links.h"   /* (patch 0078) */
+ #include <stddef.h>
+ #ifdef _WIN32
+ #define WIN32_LEAN_AND_MEAN
+@@ -51,3 +52,36 @@ int hos_coop_native_copy(uint64_t table) {
+     }
+     return 0;
+ }
++
++/* (patch 0078, row 509) a local co-op seat's Link: the module's export hos_coop_seat_links (hos_coop_seat_links.h,
++   HOS_COOP_SEAT_SLOTS words, 0 = none), looked up once as above; without the module or the export no table is a
++   seat's (a module from before 0078 has no such export). nx2/coop_player_pos.py asks it for every Player's frame. */
++static const uint64_t *seats;    /* (atomic) the module's seat words, once looked up */
++static int seats_looked;         /* (atomic) 1 once that lookup was made with the module on */
++
++static const uint64_t *find_seats(void) {
++    if (__atomic_load_n(&seats_looked, __ATOMIC_ACQUIRE)) return __atomic_load_n(&seats, __ATOMIC_RELAXED);
++    if (!hos_coop_world_on()) return NULL;
++#ifdef _WIN32
++    HMODULE m = GetModuleHandleA("hookshot_coop.dll");
++    hos_coop_seat_links_fn f = m ? (hos_coop_seat_links_fn)(void *)GetProcAddress(m, "hos_coop_seat_links") : NULL;
++#else
++    void *m = dlopen("hookshot_coop.so", RTLD_NOW | RTLD_NOLOAD);
++    hos_coop_seat_links_fn f = (hos_coop_seat_links_fn)(m ? dlsym(m, "hos_coop_seat_links")
++                                                          : dlsym(RTLD_DEFAULT, "hos_coop_seat_links"));
++#endif
++    const uint64_t *w = f ? f() : NULL;
++    __atomic_store_n(&seats, w, __ATOMIC_RELAXED);
++    __atomic_store_n(&seats_looked, 1, __ATOMIC_RELEASE);
++    return w;
++}
++
++int hos_coop_seat_link(uint64_t table) {
++    if (!table) return 0;
++    const uint64_t *w = find_seats();
++    if (!w) return 0;
++    for (int i = 0; i < HOS_COOP_SEAT_SLOTS; i++) {
++        if (__atomic_load_n(&w[i], __ATOMIC_RELAXED) == table) return 1;
++    }
++    return 0;
++}
+diff --git a/host/hos_coop_seat_links.h b/host/hos_coop_seat_links.h
+new file mode 100644
+index 00000000..437743bd
+--- /dev/null
++++ b/host/hos_coop_seat_links.h
+@@ -0,0 +1,24 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later
++   The local co-op seats' Links on Hookshot (oot-remake-multiplayer, its patch 0078, row 509).
++
++   A local co-op seat's Link (docs/local-coop.md) is the game's own Player_<Age>, made by the module's puppet Director
++   as player kMaxPlayers + k (k = 1-3). Like another player's real Player it runs the Player component's frame step,
++   which writes the game's one PlayerStatus.CurrentPos (main+0x608224 of e0f3ccfaf50065ae); the game's boss-room
++   check reads that value, so a seat's Link outside the room looped "Cannot exit right now." Patch 0078
++   (nx2/coop_player_pos.py) skips that write for another player's Player: one named Coop..., one of patch 0053's
++   copies, or one of these seats (host/coop_native_guard.c, hos_coop_seat_link).
++
++   The module's export hos_coop_seat_links() gives HOS_COOP_SEAT_SLOTS words (slot k-1: seat k's Link's component
++   table, [actor+0x270]; 0 = none), never our own Link's table. The module writes them atomically (lichii/hook/
++   coop_native_guard.h, SetSeat / Clear); Hookshot reads them with relaxed atomic loads. The words live as long as the
++   module (never unloaded). Hookshot's host/hos_coop_seat_links.h is the same file. Plain C. */
++#ifndef HOS_COOP_SEAT_LINKS_H
++#define HOS_COOP_SEAT_LINKS_H
++
++#include <stdint.h>
++
++#define HOS_COOP_SEAT_SLOTS 4
++
++typedef const uint64_t *(*hos_coop_seat_links_fn)(void);   /* the module's list of seat Links' tables */
++
++#endif
+diff --git a/nx2/coop_hooks.py b/nx2/coop_hooks.py
+index 362cbdbf..bd2f039f 100644
+--- a/nx2/coop_hooks.py
++++ b/nx2/coop_hooks.py
+@@ -89,6 +89,8 @@ def install(lifter, img, build_id):
+     coop_copy_prompt.install(lifter, img, build_id)
+     import coop_copy_guide   # (patch 0063: another player's real Player leaves the control guide to our Link)
+     coop_copy_guide.install(lifter, img, build_id)
++    import coop_player_pos   # (patch 0078: only our Link writes PlayerStatus.CurrentPos)
++    coop_player_pos.install(lifter, img, build_id)
+     import coop_gauge_lift   # (patch 0074: the heart gauge takes an enemy form's life in instead of Link's)
+     coop_gauge_lift.install(lifter, img, build_id)
+     return len(FRAME_SITES) + 1
+diff --git a/nx2/coop_player_pos.py b/nx2/coop_player_pos.py
+new file mode 100644
+index 00000000..983e69a1
+--- /dev/null
++++ b/nx2/coop_player_pos.py
+@@ -0,0 +1,93 @@
++"""Co-op: only our own Link writes the game's PlayerStatus.CurrentPos (oot-remake-multiplayer's patch 0078, row 509:
++"Cannot exit right now." over and over in boss fights, a soft lock).
++
++The Player component's frame step main+0x6080c0 (called once per frame from main+0x6095d0) writes GameData
++PlayerStatus.CurrentPos (struct 0x060890b0, member hash 0xbf031fb5) = this actor's place (actor+0x31c) with the struct
++setter main+0x608850, bl at main+0x608224. Nothing on the way asks whether this Player is the viewer's Link, so another
++player's real Player in our game (a native copy, CoopNative_<Age>..., docs/native-player.md; its PvP twin, a fresh spare,
++a look donor that is a real Player) and a local co-op seat's Link (the game's own Player_<Age>) write it too: the last
++Player to update in a frame wins. The game's GameSafetyMgr reads that value every frame (main+0x3285ff0) and asks for
++the event OutOfNoEscapeArea ("Cannot exit right now.", a warp to the boss room's anchor) each time it goes from inside
++the boss room's NoEscapeRange box to outside. A copy elsewhere in the dungeon, or parked 500 m above its place while
++its donor stands in, is outside: the box came again after every warp.
++
++The guard (a64_lift.py Lifter.unless, patch 0023) is on main+0x608220 (`movk w3, #0xbf03, lsl #16`, the last word that
++makes the member hash before the bl): for an actor (x21, [x0+0x18] at main+0x6080e8, kept to the end) that is another
++player's, w3 gets 0 instead of 0xbf031fb5. The setter with member hash 0 writes nothing: with the struct's flag byte
++clear (+0xc) `cbz w3` (main+0x608870) goes to main+0x6089c8, the tail call main+0x37527d0, whose `cbz w3`
++(main+0x37527dc) returns 0; with the flag set main+0x3752a70 (its `cbz w3` at main+0x3752a7c) returns 0, then the same tail
++call. Nothing reads x0-x3 after the bl before writing them (main+0x608228 loads [x19+0x18]; x0 is set at
++main+0x608240, x1-x3 at main+0x60826c-0x608278), so the step runs on as shipped: the facing (CurrentDir, member
++0xadf50650, no reader in main) and the two other members it writes are untouched (oot-remake-multiplayer's report
++fix-509 names them as a follow-up).
++
++Another player's: an actor whose name ([actor+0x260]) starts with "Coop" (every real Player the co-op pack makes: the
++copies, their PvP and character kinds, spares and donors; the game's own actors are never named so, its Link is
++Player_<Age>), known from the actor's first update with no list to wait for; or one whose component table
++([actor+0x270], non-zero there: main+0x6080f8) the module lists: a remote copy (patch 0053's hos_coop_native_copy) or a
++local co-op seat's Link (hos_coop_seat_link, host/coop_native_guard.c). Our Link, puppets and every other actor run as
++shipped; solo and co-op idle have one Player, which never matches. Without the module only the name test is made.
++
++The words are checked and the build id; another game version, or a site another patch guards, leaves it out.
++"""
++
++MAIN = 0x80020000
++BUILD_ID = "e0f3ccfaf50065ae4ea01eb5aeb13b1a45da3348"
++NULL_BELOW = 0x100000    # (as nx2/coop_null_guards.py: the guest's first MB is unmapped)
++SITE = 0x608220          # movk w3, #0xbf03, lsl #16: CurrentPos's member hash, high half
++HASH = 0xbf031fb5        # Murmur3 "CurrentPos" (PlayerStatus member)
++WORDS = ((0x6080e8, 0xf9400c15),   # ldr x21, [x0, #0x18]: the actor
++         (0x6080f4, 0xf9413aa8),   # ldr x8, [x21, #0x270]: its component table
++         (0x6080f8, 0xb4001cc8),   # cbz x8, main+0x608490: none -> out
++         (0x608210, 0x5283f6a3),   # mov w3, #0x1fb5
++         (0x608214, 0x910c72a1),   # add x1, x21, #0x31c: the actor's place
++         (0x608218, 0x910023e2),   # add x2, sp, #8: the struct (PlayerStatus)
++         (0x60821c, 0xaa1403e0),   # mov x0, x20: the GameData manager
++         (0x608220, 0x72b7e063),   # movk w3, #0xbf03, lsl #16: SITE
++         (0x608224, 0x9400018b),   # bl main+0x608850: the struct setter
++         (0x608228, 0xf9400e68),   # ldr x8, [x19, #0x18]: x0-x3 not read
++         (0x608870, 0x34000ac3),   # cbz w3, main+0x6089c8 (in the setter)
++         (0x6089c8, 0x9110a000),   # add x0, x0, #0x428
++         (0x6089dc, 0x14c5277d),   # b main+0x37527d0: the tail call
++         (0x37527dc, 0x340003e3),  # cbz w3, main+0x3752858: returns 0
++         (0x3752a7c, 0x340003e3))  # cbz w3, main+0x3752af8: returns 0 (the flag's path, main+0x608998)
++
++
++def text():
++    """(condition, C instead) for Lifter.unless"""
++    return ("c->x[21] >= 0x%xULL" % NULL_BELOW,
++            "{ extern int hos_coop_native_copy(uint64_t table); extern int hos_coop_seat_link(uint64_t table); "
++            "const uint64_t coop_n = *(uint64_t *)A64_PTR(c->x[21] + 0x260); "
++            "const unsigned char *coop_s = coop_n >= 0x%xULL ? (const unsigned char *)A64_PTR(coop_n) : 0; "
++            "const uint64_t coop_t = *(uint64_t *)A64_PTR(c->x[21] + 0x270); "
++            "const int coop_ours = coop_s && coop_s[0] == 'C' && coop_s[1] == 'o' && coop_s[2] == 'o' && "
++            "coop_s[3] == 'p'; "
++            "if (coop_ours || (coop_t >= 0x%xULL && (hos_coop_native_copy(coop_t) || hos_coop_seat_link(coop_t)))) { "
++            "extern void hos_log(const char *fmt, ...); static volatile long said; "
++            "if (said++ < 4) hos_log(\"coop: player pos: actor %%#llx (%%s) is another player's: PlayerStatus.\"\n"
++            "\"CurrentPos stays our Link's (nx2/coop_player_pos.py)\", (unsigned long long)c->x[21], "
++            "coop_ours ? \"ours by name\" : \"listed\"); "
++            "c->x[3] = 0; } "
++            "else c->x[3] = (uint64_t)(((uint32_t)c->x[3] & 0xffffu) | 0x%08xu); }"
++            % (NULL_BELOW, NULL_BELOW, HASH & 0xffff0000))
++
++
++def install(lifter, img, build_id):
++    """The guard into lifter.unless; nothing when the build or a word differs. Returns 1 when it went in."""
++    if build_id != BUILD_ID:
++        print("co-op player pos: build %s is not %s: left out" % (build_id or "?", BUILD_ID))
++        return 0
++    for off, want in WORDS:
++        try:
++            have = img.word(MAIN + off)
++        except Exception:
++            have = None
++        if have != want:
++            print("co-op player pos: main+%#x is not the code it was made for: left out" % off)
++            return 0
++    if MAIN + SITE in lifter.unless:
++        print("co-op player pos: main+%#x has a guard already: left out" % SITE)
++        return 0
++    lifter.unless[MAIN + SITE] = text()
++    print("co-op player pos: only our Link writes PlayerStatus.CurrentPos (main+%#x)" % SITE)
++    return 1
+-- 
+2.56.0.windows.4
+

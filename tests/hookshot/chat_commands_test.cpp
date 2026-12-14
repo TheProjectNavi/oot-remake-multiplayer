@@ -3,20 +3,26 @@
 // is on the page, and every form on the page is one the game takes (row 226: /dbno and /difficulty were missing).
 
 #include <doctest/doctest.h>
+#include "coop_test_paths.hpp"
 
 #include <fstream>
 #include <map>
 #include <regex>
 #include <set>
 #include <sstream>
+#include <utility>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "coop_chat.h"
 #include "coop_dbno.h"
 #include "coop_field_boss.h"
 #include "coop_difficulty.h"
+#include "coop_emote.h"
+#include "coop_hv_side.h"
 #include "coop_lobby.h"
+#include "coop_party_wait.h"
 #include "coop_pause_menu.h"
 #include "coop_pvp.h"
 #include "coop_teleport.h"
@@ -44,7 +50,8 @@ std::string Code(const std::string& text) {
 // One form as the page writes it ("/teleport <player>"), as a player types it.
 std::string Typed(std::string form) {
     for (const auto& [placeholder, typed] : {std::pair<std::string, std::string>{"<player>", "Saria"},
-                                             std::pair<std::string, std::string>{"<enemy>", "Enemy_Stalfos"}}) {
+                                             std::pair<std::string, std::string>{"<enemy>", "Enemy_Stalfos"},
+                                             std::pair<std::string, std::string>{"<text>", "hi"}}) {
         for (auto at = form.find(placeholder); at != std::string::npos; at = form.find(placeholder)) {
             form.replace(at, placeholder.size(), typed);
         }
@@ -54,8 +61,14 @@ std::string Typed(std::string form) {
 
 // Does the game take it: one of the modules SendChat asks (a parser's "bad" is a form it does not take).
 bool Taken(const std::string& text) {
+    if (const auto w = CoopChat::ParseWhisper(text)) {   // (/w, /r: SendChat's private line, before the chat)
+        return !w->text.empty() && (w->reply || !w->who.empty());
+    }
     if (CoopTeleport::Parse(text) || CoopPvp::Parse(text)) {
         return true;
+    }
+    if (const auto c = CoopEmote::Parse(text)) {
+        return c->kind != CoopEmote::Command::Kind::unknown;
     }
     if (const auto c = CoopDbno::Parse(text)) {
         return c->kind != CoopDbno::Command::Kind::bad;
@@ -68,6 +81,12 @@ bool Taken(const std::string& text) {
     }
     if (const auto c = CoopFieldBoss::Parse(text)) {   // (Navi)
         return c->kind != CoopFieldBoss::Command::Kind::bad;
+    }
+    if (const auto c = CoopHvSide::Parse(text)) {
+        return c->kind != CoopHvSide::Command::Kind::side_bad && c->kind != CoopHvSide::Command::Kind::round_bad;
+    }
+    if (const auto c = CoopPartyWait::Parse(text)) {
+        return *c != CoopPartyWait::Command::bad;
     }
     return false;
 }
@@ -102,6 +121,8 @@ TEST_CASE("chat commands: every command the game handles is on the Commands page
         {"Teleport", "lichii/hook/coop_teleport.cpp"}, {"Pvp", "lichii/hook/coop_pvp.cpp"},
         {"Dbno", "lichii/hook/coop_dbno.cpp"},         {"Difficulty", "lichii/hook/coop_difficulty.cpp"},
         {"Lobby", "lichii/hook/coop_lobby.cpp"},       {"FieldBoss", "lichii/hook/coop_field_boss.cpp"},
+        {"Emote", "lichii/hook/coop_emote.cpp"},
+        {"PartyWait", "lichii/hook/coop_party_wait.cpp"}, {"HvSideGame", "lichii/hook/coop_hv_side.cpp"},
     };
     const std::string hook = Code(ReadSource("lichii/hook/coop_hook.cpp"));
     const auto begin = hook.find("bool SendChat(const std::string& text) {");
@@ -154,8 +175,12 @@ TEST_CASE("chat commands: /difficulty") {
     CHECK(ParseCommand("/difficulty HARD")->preset == Preset::hard);
     CHECK(ParseCommand("/difficulty easy")->kind == Command::Kind::change);
     CHECK(ParseCommand("/difficulty normal")->preset == Preset::normal);
-    CHECK(ParseCommand("/difficulty auto")->auto_scale);
-    CHECK(ParseCommand("/difficulty automatic")->auto_scale);
+    CHECK(ParseCommand("/difficulty auto")->scale == true);
+    CHECK(ParseCommand("/difficulty automatic")->preset == Preset::normal);
+    CHECK(ParseCommand("/difficulty scale off")->scale == false);
+    CHECK_FALSE(ParseCommand("/difficulty scale off")->preset.has_value());
+    CHECK(ParseCommand("/difficulty scale on")->scale == true);
+    CHECK(ParseCommand("/difficulty scale")->kind != Command::Kind::change);
     const auto custom = ParseCommand("/difficulty custom 150 125% 200");
     REQUIRE(custom);
     CHECK(custom->kind == Command::Kind::change);
@@ -182,10 +207,13 @@ TEST_CASE("chat commands: /difficulty") {
     now.custom = {200, 150, 150, 200, 150};
     const auto on = CoopDifficulty::Applied(now, *ParseCommand("/difficulty auto"));
     CHECK(on.auto_scale);
-    CHECK(on.preset == Preset::custom);   // (kept for when it goes off)
+    CHECK(on.preset == Preset::normal);
     const auto hard = CoopDifficulty::Applied(on, *ParseCommand("/difficulty hard"));
-    CHECK_FALSE(hard.auto_scale);
+    CHECK(hard.auto_scale);   // (a level keeps the scaling)
     CHECK(hard.preset == Preset::hard);
+    const auto fixed = CoopDifficulty::Applied(hard, *ParseCommand("/difficulty scale off"));
+    CHECK_FALSE(fixed.auto_scale);
+    CHECK(fixed.preset == Preset::hard);
     const auto mine = CoopDifficulty::Applied(hard, *custom);
     CHECK(mine.preset == Preset::custom);
     CHECK(mine.custom.hp_pct == 150);

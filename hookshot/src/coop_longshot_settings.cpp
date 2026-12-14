@@ -43,6 +43,15 @@ std::optional<Setting> At(int index) {
     return FromGame(s);
 }
 
+std::optional<Setting> Find(const std::string& key) {
+    for (int i = 0; i < kMaxRows && !key.empty(); ++i) {
+        auto s = At(i);
+        if (!s) break;
+        if (s->key == key) return s;
+    }
+    return std::nullopt;
+}
+
 std::vector<Setting> All() {
     std::vector<Setting> out;
     for (int i = 0; i < kMaxRows; ++i) {

@@ -3,19 +3,24 @@
 // the mod's own number of the character) and its model / cloth / voice hooks build a path from that number every time
 // the game loads the player: a number whose files are not there would load missing files. So the hook reads the pick
 // every frame and puts a dead one back at once (the last installed pick, or 0: Link), with one chat line.
-// Installed: what the puppet pack found (tools/puppet_pack/build.py find_characters keeps only numbers whose
-// romfs/Model/Player_<age>_C<file> file is there; coop_puppet.json "characters": {"numbers": ...}).
+// Installed, for our own pick (row 519 3.2): the Character Select mod's own romfs/Model/Player_<age>_C<file> files
+// (CoopPuppetConfig::CharacterScan::own); for another player's puppet: what the puppet pack found
+// (tools/puppet_pack/build.py find_characters; coop_puppet.json "characters": {"numbers": ...}).
 // Another player's pick we do not have: their puppet is Link already (Planner::ActorFor finds no file), and the
 // same line is said once per player number (not per frame), again only when they pick another missing one.
 // Header only, standard C++ only.
 #pragma once
 
 #include <array>
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <map>
 #include <optional>
 #include <string>
+#include <string_view>
+#include <system_error>
+#include <vector>
 
 namespace CoopCharSlots {
 
@@ -153,6 +158,35 @@ inline SaveFix FixSavePick(std::uint8_t* data, std::size_t size, std::uint32_t p
     if (Installed(*out.was, files)) return out;
     for (int i = 0; i < 4; ++i) data[*at + static_cast<std::size_t>(i)] = 0;
     out.changed = true;
+    return out;
+}
+
+// Row 519 (3.5): coop-charsel-values.txt (tools/puppet_pack/merge_tables.py write_charsel_values): head
+// "coop-charsel-values 1", then one "0x<hash> <type>" line per saved value the Character Select mod adds. The hashes,
+// or nothing for a text that is not one (another version, a damaged line).
+inline std::optional<std::vector<std::uint32_t>> ParseCharselValues(std::string_view text) {
+    std::vector<std::uint32_t> out;
+    bool head = false;
+    while (!text.empty()) {
+        const auto nl = text.find('\n');
+        std::string_view line = text.substr(0, nl);
+        text = nl == std::string_view::npos ? std::string_view{} : text.substr(nl + 1);
+        if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+        if (line.empty()) continue;
+        if (!head) {
+            if (line != "coop-charsel-values 1") return std::nullopt;
+            head = true;
+            continue;
+        }
+        const auto sp = line.find(' ');
+        if (sp == std::string_view::npos || sp < 3 || line.substr(0, 2) != "0x") return std::nullopt;
+        const std::string_view h = line.substr(2, sp - 2);
+        std::uint32_t hash = 0;
+        const auto r = std::from_chars(h.data(), h.data() + h.size(), hash, 16);
+        if (r.ec != std::errc{} || r.ptr != h.data() + h.size()) return std::nullopt;
+        out.push_back(hash);
+    }
+    if (!head) return std::nullopt;
     return out;
 }
 

@@ -1,0 +1,165 @@
+coop: v4 Character Select screens free (v3 0087, crash-0140-13): coop.screens.charselFree, his closed menu let go before another screen is made
+
+Base: Longshot v4.1.0 + patches-v4 0001-0041 (0042 too: no shared lines). Apply with: git apply hookshot/patches-v4/0043-coop-v4-charsel-screens-free.patch
+
+patches/0087-coop-charsel-screens-free on v4: one `replace` site on `mov x19, x0` at f_809e1670 +0x18 (main+0x9c1688, the
+screens' make, Longshot's own saves.screenLoad location; after the prologue, before the maker's lock bl at +0x28).
+host/coop_bridge.c hos_coop_site_charsel_free: when the screen asked for (w1) is not CharacterMenu_00 (0x0b98b9e5) or
+CharacterCustomize_00 (0xccdebfea), each of the two that is made and closed (u8 [screen+0x1a6] 0, s8 [screen+0x1a5] not
+above 0) is unloaded through the game's unload f_80e64720 (maker, hash, 0) with game_call; neither while either is up;
+then the mov. Build e0f3ccfa only. Words checked against the v4 builder's image of main (e0f3ccfa): the same words as v3.
+
+diff --git a/builder/crates/sites/tests/site_owners.txt b/builder/crates/sites/tests/site_owners.txt
+index 4060b5a42..e62a4a1e5 100644
+--- a/builder/crates/sites/tests/site_owners.txt
++++ b/builder/crates/sites/tests/site_owners.txt
+@@ -435,3 +435,4 @@ coop.status.tickReq	core
+ coop.status.tickReqClear	core
+ coop.status.makeZero	core
+ coop.status.partFlag	core
++coop.screens.charselFree	core
+diff --git a/game/crates/game-core/src/engine.rs b/game/crates/game-core/src/engine.rs
+index 500ef76f2..0dda5e6ae 100644
+--- a/game/crates/game-core/src/engine.rs
++++ b/game/crates/game-core/src/engine.rs
+@@ -158,6 +158,7 @@ pub fn callbacks() -> Vec<EngineCallback> {
+         },
+         EngineCallback { site: "coop.status.makeZero", handler: Handler::C(host_sys::sites::coop_status_make_zero()) },
+         EngineCallback { site: "coop.status.partFlag", handler: Handler::C(host_sys::sites::coop_status_part_flag()) },
++        EngineCallback { site: "coop.screens.charselFree", handler: Handler::C(host_sys::sites::coop_charsel_free()) },
+         EngineCallback { site: "coop.padOffButtons", handler: Handler::C(host_sys::sites::coop_pad_off_buttons()) },
+         EngineCallback { site: "coop.padButtons", handler: Handler::C(host_sys::sites::coop_pad_buttons()) },
+         EngineCallback { site: "coop.padOffSticks", handler: Handler::C(host_sys::sites::coop_pad_off_sticks()) },
+diff --git a/game/crates/host-sys/src/ffi.rs b/game/crates/host-sys/src/ffi.rs
+index fbf8cd02d..ad286678a 100644
+--- a/game/crates/host-sys/src/ffi.rs
++++ b/game/crates/host-sys/src/ffi.rs
+@@ -180,6 +180,9 @@ unsafe extern "C" {
+     pub fn hos_coop_site_status_make_zero(c: *mut Ctx) -> c_int;
+     /// host/coop_bridge.c: `coop.status.partFlag`, PlayerStatus 0x239a10a3 (hash 0 for another player's Player).
+     pub fn hos_coop_site_status_part_flag(c: *mut Ctx) -> c_int;
++    /// host/coop_bridge.c: `coop.screens.charselFree`, Character Select's closed menu screens unloaded before another
++    /// screen is made (then the replaced mov).
++    pub fn hos_coop_site_charsel_free(c: *mut Ctx) -> c_int;
+     /// host/coop_bridge.c: `coop.padOffButtons`, the Player's pad read handed to the co-op module (pad site 22); 0.
+     pub fn hos_coop_site_pad_off_buttons(c: *mut Ctx) -> c_int;
+     /// host/coop_bridge.c: `coop.padButtons`, the Player's pad read handed to the co-op module (pad site 20); 0.
+diff --git a/game/crates/host-sys/src/sites.rs b/game/crates/host-sys/src/sites.rs
+index eceaa82fe..62f2ede6e 100644
+--- a/game/crates/host-sys/src/sites.rs
++++ b/game/crates/host-sys/src/sites.rs
+@@ -79,6 +79,8 @@ site_fns! {
+     coop_status_make_zero => hos_coop_site_status_make_zero;
+     /// `coop.status.partFlag`: only our Link writes (or takes) PlayerStatus 0x239a10a3 (host/coop_bridge.c).
+     coop_status_part_flag => hos_coop_site_status_part_flag;
++    /// `coop.screens.charselFree`: Character Select's closed screens let go before another is made (host/coop_bridge.c).
++    coop_charsel_free => hos_coop_site_charsel_free;
+     /// `coop.padOffButtons`: the Player's pad read, to the co-op module (host/coop_bridge.c).
+     coop_pad_off_buttons => hos_coop_site_pad_off_buttons;
+     /// `coop.padButtons`: the Player's pad read, to the co-op module (host/coop_bridge.c).
+diff --git a/game/sites/sites.toml b/game/sites/sites.toml
+index c324a0380..923059a00 100644
+--- a/game/sites/sites.toml
++++ b/game/sites/sites.toml
+@@ -5584,3 +5584,24 @@ signature_offset = 0x1ac
+ offset = 0x1b0
+ at = "replace"
+ builds.e0f3ccfa = { fn = "f_82e8f890" }
++
++# Co-op: Character Select's closed menu screens freed before another screen is made (oot-remake-multiplayer's v3 patch
++# 0087, crash-0140-13: the in-game Load made SystemLoadList_00 in a 10.7 KB block of StaticScreenHeap because his
++# CharacterMenu_00 / CharacterCustomize_00 stay made after his page closes). f_809e1670 is the screens' make (maker x0,
++# name hash w1, w2): the site replaces its `mov x19, x0` after the prologue, before the maker's lock (bl at +0x28).
++# host/coop_bridge.c unloads his two screens there through the game's unload f_80e64720 when both are closed and the
++# screen asked for is another, then makes the mov.
++
++[[site]]
++name = "coop.screens.charselFree"
++engine = "hos_coop_site_charsel_free"
++doc = "The screens' make is about to take the maker (mov x19, x0) for an on-demand screen; Character Select's closed CharacterMenu_00 / CharacterCustomize_00 are unloaded first when another screen is asked for, then the mov"
++shape = "data"
++thread = "worker"
++args = ["x0:ptr:maker", "w1:u32:hash"]
++signature = "910003fd aa0003f3 91008000 2a0203f6 aa0103f7"   # (mov x29, sp; mov x19, x0; add x0, x0, #0x20; mov w22, w2; mov x23, x1)
++signature_offset = 0x14
++guards = [{ offset = 0x0, signature = "d503237f a9bc7bfd" }, { offset = 0x28, signature = "94ca0372" }]   # (pacibsp; stp x29, x30, [sp, #-0x40]! / bl the maker's lock)
++offset = 0x18
++at = "replace"
++builds.e0f3ccfa = { fn = "f_809e1670" }
+diff --git a/host/coop_bridge.c b/host/coop_bridge.c
+index 8eee04a09..20739f867 100644
+--- a/host/coop_bridge.c
++++ b/host/coop_bridge.c
+@@ -1315,3 +1315,60 @@ int hos_coop_site_status_part_flag(Ctx *c) {
+     status_hash(c, 3, 19, 0x239a0000u, "0x239a10a3", &said);
+     return 0;
+ }
++
++/* coop.screens.charselFree (v3 patch 0087, oot-remake-multiplayer's crash-0140-13: the crash at an in-game Load).
++   StaticScreenHeap (29244 KB) is the parent of every screen heap, and a screen with no HeapInitialSize is made on demand
++   with ALL of its largest free block (main+0x9c00b0). Character Select's CharacterMenu_00 (2991 KB) and
++   CharacterCustomize_00 (597 KB) stay made after his page closes (his graphs unload them for Opening, Opened and
++   Closing, not Closed); with them kept the in-game Load made SystemLoadList_00 (1722 KB) in a 10.7 KB block, a layout
++   array came back null and the game wrote to guest 0x98. The site replaces `mov x19, x0` (main+0x9c1688) in the screens'
++   make f_809e1670 (maker x0, name hash w1, w2), after the prologue and before the maker's lock (main+0x9c1698): every
++   on-demand make comes there (the load nodes main+0x9c15c0, main+0x3bc7230). When the screen asked for is not one of
++   his, each of his two screens that is made and closed (state u8 [screen+0x1a6] 0 and pending s8 [screen+0x1a5] not
++   above 0: SeqSelectorScreenOpenCloseState's test, main+0x33036a0) is unloaded through the game's own unload
++   f_80e64720 (main+0xe44720: maker, hash, 0), as SeqOneShotUnloadScreen calls it; neither while either is up. The
++   table: [maker+8] (u32 count at +8, the screens at [+0x10] + 8 * index); the index from the name lookup [table+0x48]
++   (its vtable slot +0x50: hash -> index, -1 for none). game_call puts every register back; then the replaced mov. Build
++   e0f3ccfa only (the addresses are its). One log line the first time, then one each 64th. */
++#define CHARSEL_LOW 0x100000ull   /* (the guest's unmapped first MB: no pointer) */
++#define CHARSEL_U8(a) (*(const uint8_t *)A64_PTR(a))
++int hos_coop_site_charsel_free(Ctx *c) {
++    static const uint32_t names[2] = {0x0b98b9e5u, 0xccdebfeau};   /* MurmurHash3 x86_32 of the names, seed 0 */
++    static const char *const shown[2] = {"CharacterMenu_00", "CharacterCustomize_00"};
++    static volatile long freed;
++    const uint64_t maker = c->x[0];
++    const uint32_t asked = (uint32_t)c->x[1];
++    if (asked != names[0] && asked != names[1] && maker >= CHARSEL_LOW && strncmp(hos_main_build_id, "e0f3ccfa", 8) == 0) {
++        const uint64_t table = COOP_U64(maker + 0x8);
++        uint64_t scr[2] = {0, 0};
++        int open = 0;
++        for (int i = 0; i < 2 && table >= CHARSEL_LOW; i++) {
++            const uint64_t look = COOP_U64(table + 0x48);
++            const uint64_t vt = look >= CHARSEL_LOW ? COOP_U64(look) : 0;
++            if (vt < CHARSEL_LOW) continue;
++            const uint64_t args[2] = {look, names[i]};
++            uint64_t at = ~0ull;
++            if (!game_call(c, COOP_U64(vt + 0x50), 0, 2, args, &at)) continue;
++            if ((uint32_t)at >= COOP_U32(table + 0x8)) continue;   /* (-1: none) */
++            const uint64_t arr = COOP_U64(table + 0x10);
++            if (arr < CHARSEL_LOW) continue;
++            scr[i] = COOP_U64(arr + 8ull * (uint32_t)at);
++            if (scr[i] < CHARSEL_LOW) {
++                scr[i] = 0;
++                continue;
++            }
++            if (CHARSEL_U8(scr[i] + 0x1a6) != 0 || (int8_t)CHARSEL_U8(scr[i] + 0x1a5) > 0) open = 1;
++        }
++        if (!open)
++            for (int i = 0; i < 2; i++) {
++                if (!scr[i]) continue;
++                const uint64_t args[3] = {maker, names[i], 0};
++                if (!game_call(c, 0x80e64720ull, 0, 3, args, NULL)) continue;
++                if ((__atomic_fetch_add(&freed, 1, __ATOMIC_RELAXED) & 63) == 0)
++                    hos_log("coop: screens: %s freed before another screen is made: Character Select's closed menu let go"
++                            " (%ld so far; patches-v4 0043, v3 0087)", shown[i], (long)freed);
++            }
++    }
++    c->x[19] = c->x[0];   /* the replaced mov x19, x0 */
++    return 0;
++}
+diff --git a/host/game_host.h b/host/game_host.h
+index b38365e44..63b56590e 100644
+--- a/host/game_host.h
++++ b/host/game_host.h
+@@ -231,6 +231,7 @@ int hos_coop_site_status_tick_req(Ctx *c);
+ int hos_coop_site_status_tick_req_clear(Ctx *c);
+ int hos_coop_site_status_make_zero(Ctx *c);
+ int hos_coop_site_status_part_flag(Ctx *c);
++int hos_coop_site_charsel_free(Ctx *c);       /* (coop.screens.charselFree: Character Select's closed screens let go) */
+ int hos_coop_site_pad_buttons(Ctx *c);       /* (coop.pad*: the Player's pad read to the module, ids 20-23; 0) */
+ int hos_coop_site_pad_sticks(Ctx *c);
+ int hos_coop_site_pad_off_buttons(Ctx *c);

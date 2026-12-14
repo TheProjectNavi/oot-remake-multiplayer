@@ -1,0 +1,80 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: coop-fetch <coop-fetch@localhost>
+Date: Wed, 2 Dec 2026 17:30:00 +0000
+Subject: [PATCH] Co-op lift Link: find Link by his components, not by a fixed
+ offset
+
+Link's components lie in one allocation: the Life component (0x1d20
+bytes), then the next ones. hos_oot_lift_player went through slot 100
+(components +800) and took the Player block 0x1d50 below it.
+oot-remake-multiplayer's pack gives Link a LiftableRef (lifting
+players): its Liftable (0x280 bytes) goes right after the Life
+component, so slot 100 lies at +0x1fd0 and the hook returned for him on
+every frame: oot_update_player_cheats never ran (the control bridge's
+teleport was never taken, its map/loading/event stayed unset, the
+inventory, speed and flight tools did nothing), and neither did the
+state tap, the high-fps note or the input movie.
+
+hos_oot_lift_player now asks oot_lift_is_link: the block taken from
+Link's Life slot (components +0x2b8, the object patch_life's guard
+already tests with hos_oot_is_player) or his Player slot (+0x358); the
+shipped slot-100 offset only last. Only an actor whose resource is
+"Player" passes, as before. The first time slot 100 is not at +0x1d50
+of his block it is logged with the values.
+---
+ host/hos_main.c | 37 ++++++++++++++++++++++++++++++++++---
+ 1 file changed, 34 insertions(+), 3 deletions(-)
+
+diff --git a/host/hos_main.c b/host/hos_main.c
+index f091da9c5..5fe0f13f5 100644
+--- a/host/hos_main.c
++++ b/host/hos_main.c
+@@ -1906,14 +1906,45 @@ static int oot_put_link(Ctx *c, uint64_t components, const float pos[3]) {
+ }
+ #endif
+ 
++#if defined(_WIN32) || defined(__linux__)   /* (the debug tools: host/posix has what they call) */
++/* (co-op patch 0065) Whether the actor hos_oot_lift_player is given is Link, found by his components: the block
++   hos_oot_is_player knows (vtable 0x84b6c460, resource "Player") is his Life component (components +0x2b8, slot 87:
++   the object patch_life's guard tests the same way), or else the one in his Player slot (+0x358, slot 107). As shipped
++   the hook went through slot 100 (components +800) and took the block 0x1d50 below it: true while Link's components
++   lie Life (0x1d20 bytes), then the next ones, in one allocation, but a pack that gives Link a LiftableRef
++   (oot-remake-multiplayer's, for lifting players) puts its Liftable (0x280 bytes) right after the Life component, so
++   slot 100 lies 0x280 further (+0x1fd0) and every per-player debug tool (the bridge's teleport and status, the
++   inventory, speed, flight) stopped for him. That fixed offset is now only the last way (an actor without those slots
++   filled), never read first. Only an actor whose resource is "Player" passes: other actors of the class and co-op
++   copies (their own resource) never do. The first time Link's slot 100 is not at +0x1d50 of his Life block, it is
++   logged with the values. */
++static int oot_lift_is_link(Ctx *c, uint64_t actor, uint64_t components) {
++    if (!components) return 0;
++    const uint64_t slots[] = {0x2b8, 0x358};
++    for (unsigned i = 0; i < sizeof slots / sizeof slots[0]; i++) {
++        const uint64_t block = recomp_load64(c, components + slots[i]);
++        if (!block || !hos_oot_is_player(c, block)) continue;
++        static int said;
++        const uint64_t movement = recomp_load64(c, components + 800);
++        if (movement != block + 0x1d50 && !__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED))
++            hos_log("cheats: Link %#llx found by his component slot %#llx (%#llx); slot 100 is %#llx (+%#llx, as shipped "
++                    "+0x1d50: a component of the pack's lies between)", (unsigned long long)actor,
++                    (unsigned long long)slots[i], (unsigned long long)block, (unsigned long long)movement,
++                    (unsigned long long)(movement - block));
++        return 1;
++    }
++    const uint64_t movement = recomp_load64(c, components + 800);
++    return movement >= HOS_HEAP_BASE + 0x1d50 && recomp_load64(c, movement + 24) == actor &&
++           hos_oot_is_player(c, movement - 0x1d50);
++}
++#endif
++
+ void hos_oot_lift_player(Ctx *c, uint64_t actor) {
+ #if defined(_WIN32) || defined(__linux__)   /* (the debug tools: host/posix has what they call) */
+     flight_pose_actor = 0;
+     if (recomp_load64(c, actor) != 0x84b45e18ULL) return;
+     const uint64_t components = recomp_load64(c, actor + 624);
+-    const uint64_t movement = components ? recomp_load64(c, components + 800) : 0;
+-    if (movement < HOS_HEAP_BASE + 0x1d50 || recomp_load64(c, movement + 24) != actor ||
+-        !hos_oot_is_player(c, movement - 0x1d50)) return;
++    if (!oot_lift_is_link(c, actor, components)) return;
+     if (!oot_event_playing(c)) hos_oot_opening(c, 3);   /* the opening has let Link go: later events keep their own skip */
+     void hos_oot_note_link(uint64_t components);   /* host/oot_high_fps.c: his driven body's target above 60 fps (here, in the
+                                                      debug tools' block, as the player's other hooks: built on both) */

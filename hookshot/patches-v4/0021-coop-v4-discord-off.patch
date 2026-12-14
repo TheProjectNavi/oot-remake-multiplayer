@@ -1,0 +1,55 @@
+coop: v4 Discord off (design-longshot4-install I5): Longshot's system/discord is never looked at in a Squadala build; the co-op module sends Squadala's status
+
+Base: Longshot v4.1.0 (touches only game/crates/api/src/system.rs, which no other patches-v4 patch touches). Apply with: git apply hookshot/patches-v4/0021-coop-v4-discord-off.patch
+
+diff --git a/game/crates/api/src/system.rs b/game/crates/api/src/system.rs
+index b2d98b774..4277e9ce1 100644
+--- a/game/crates/api/src/system.rs
++++ b/game/crates/api/src/system.rs
+@@ -154,9 +154,17 @@ impl SystemTable {
+     }
+ }
+ 
+-/// Whether system mod `name` is switched off for this run: `HOS_SYSTEM_MODS_OFF` names it (or is `*`).
++/// The system mod a Squadala build never looks at (co-op patch 0021): Longshot's Discord status. The co-op module
++/// sends Squadala's own status (its app, its line); with both, Discord would get two statuses from one game.
++pub const SQUADALA_OFF: &str = "discord";
++
++/// Whether system mod `name` is switched off for this run: always [`SQUADALA_OFF`], else when `HOS_SYSTEM_MODS_OFF`
++/// names it (or is `*`).
+ #[must_use]
+ pub fn switched_off(entry: &SystemEntry, switch: &dyn Fn(&str) -> Option<String>) -> bool {
++    if entry.name == SQUADALA_OFF {
++        return true; // (co-op patch 0021: before the switch, so no setting or environment turns it back on)
++    }
+     let Some(v) = switch("HOS_SYSTEM_MODS_OFF") else { return false };
+     v.split([',', ' ']).filter(|p| !p.is_empty()).any(|p| p == "*" || p == entry.name)
+ }
+@@ -309,6 +317,27 @@ mod tests {
+         assert!(scan(&d, &t, Path::new("/g"), true, false, &off).found.is_empty(), "HOS_SYSTEM_MODS_OFF names it");
+     }
+ 
++    /// Co-op patch 0021: Longshot's Discord status is never looked at in a Squadala build, with no switch set, and the
++    /// other system mods are as before.
++    #[test]
++    fn the_discord_status_is_off_in_a_squadala_build_with_no_switch() {
++        let entry = |name: &str| SystemEntry {
++            name: name.to_owned().into(),
++            sha256: "0".repeat(64).into(),
++            on: true,
++            always: true,
++            required: false,
++        };
++        let none = |_: &str| None;
++        assert!(switched_off(&entry("discord"), &none), "discord: off with no HOS_SYSTEM_MODS_OFF");
++        assert!(!switched_off(&entry("inspector"), &none), "another system mod: on");
++        let d = MemDisk::new();
++        d.put("/g/system_mods/discord/mod.toml", "api = \"0.1\"\n");
++        let t = SystemTable { mods: vec![entry("discord")].into(), ipc: Vec::new().into() };
++        let s = scan(&d, &t, Path::new("/g"), true, false, &none);
++        assert!(s.found.is_empty() && s.missing.is_empty(), "not looked at: no Built-in row, no 'not there' line");
++    }
++
+     #[test]
+     fn the_dir_switch_reads_the_sources() {
+         let d = MemDisk::new();

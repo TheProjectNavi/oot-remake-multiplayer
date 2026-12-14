@@ -1,0 +1,10 @@
+{
+  "id": "label-mod",
+  "name": "Label mod",
+  "version": "1.0.0",
+  "author": "OoT co-op",
+  "description": "Text over the world: F9 puts a label where Link stands, F10 takes it away.",
+  "coop": "own",
+  "api": 5,
+  "code": "label_mod.dll"
+}

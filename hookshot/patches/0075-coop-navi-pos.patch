@@ -1,0 +1,73 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: coop-fetch <coop-fetch@localhost>
+Date: Fri, 4 Dec 2026 09:00:00 +0000
+Subject: [PATCH] Co-op Navi pos: the point Navi flies to for a target slot to
+ the module
+
+One more wrapped game function in patch 0005's table
+(nx2/coop_world_wraps.py WRAPS; its id in host/hos_coop_navi_pos.h),
+for oot-remake-multiplayer's row 494 (reports/design-fix-494.md
+option C: Navi over another player's body, not beside its face):
+- 47: main+0x467340, the point Navi flies to for one of her target
+  slots (x0 the slot, 0x130 bytes; called by her AI query
+  QueryTargetGetTargetInfoForNavi main+0x2aefd40 and twice by
+  main+0xdf4ab0). For an actor slot it branches on the target's
+  affiliation byte slot+0xdf: 3 (Player) gives her wait place beside
+  that body's shoulder and never reads the Navi manager's place.
+The module answers 0 at both phases (the function always runs): at
+phase 0, for a slot holding another player's body, it stores 1
+(Enemy) at slot+0xdf; at phase 1 it puts 3 back if the byte still
+reads 1. The first words are a plain prologue (pacibsp; sub sp; stp
+d15, d14 ...). The row goes after 0070's row 46. Nothing else
+changes: the wrap machinery, the checks (build id, first words) and
+the hello's bits are 0005's.
+---
+ host/hos_coop_navi_pos.h | 23 +++++++++++++++++++++++
+ nx2/coop_world_wraps.py  |  4 ++++
+ 2 files changed, 27 insertions(+)
+ create mode 100644 host/hos_coop_navi_pos.h
+
+diff --git a/host/hos_coop_navi_pos.h b/host/hos_coop_navi_pos.h
+new file mode 100644
+index 000000000..56ee260cb
+--- /dev/null
++++ b/host/hos_coop_navi_pos.h
+@@ -0,0 +1,23 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later
++   Navi's fly-to point, on Hookshot (oot-remake-multiplayer, reports/design-fix-494.md option C: row 494, Navi over
++   another player's body instead of beside its face).
++
++   One wrapped game function more in the one wrap table (patch 0005's nx2/coop_world_wraps.py WRAPS; the id is in the
++   one wrap space of hos_coop_world.h). Patch 0075 adds its row and this file (Hookshot's host/hos_coop_navi_pos.h
++   is the same file). The module's hos_coop_wrap gets it; Hookshot announces it in HOS_COOP_WORLD_HELLO's bits. The row:
++     (47, 0x467340, (0xd503237f, 0xd10303ff, 0x6d043bef, 0x6d0533ed, 0x6d062beb, 0x6d0723e9)),
++   Plain C. */
++#ifndef HOS_COOP_NAVI_POS_H
++#define HOS_COOP_NAVI_POS_H
++
++/* main+0x467340: the point Navi flies to for one of her target slots (x0 the slot, 0x130 bytes; called by her AI query
++   QueryTargetGetTargetInfoForNavi main+0x2aefd40 for its Pos output, and twice by main+0xdf4ab0). For an actor
++   slot (u8 slot+0x12a == 2) it branches on the target's affiliation u8 slot+0xdf: 3 (Player) -> her wait place
++   beside the shoulder, from the slot actor's root (as for our own Link); else the Navi manager's place (the target's
++   NaviPos + CenterPosOffset). At phase 0, when the slot holds ANOTHER player's body (a `_Pvp` copy, a native twin:
++   the Player's affiliation), the module stores 1 (Enemy) at slot+0xdf; at phase 1 it puts 3 back if the byte still
++   reads 1. The function always runs (answer 0). Our own Link, every other target, and every solo game get the game's
++   own point. */
++#define HOS_COOP_WRAP_NAVI_POS 47u
++
++#endif
+diff --git a/nx2/coop_world_wraps.py b/nx2/coop_world_wraps.py
+index d3db5cd29..2b0ed7135 100644
+--- a/nx2/coop_world_wraps.py
++++ b/nx2/coop_world_wraps.py
+@@ -38,6 +38,10 @@ WRAPS = (
+     # answers at phase 0: a kill in the Boss Rush hall, of another game's copy or with no player's hit is not added
+     # (bit cleared, return 1); every other call runs it
+     (46, 0x94ba80, (0x79405808, 0x36581248, 0xd503237f, 0xd10103ff, 0xa9027bfd, 0xf9001bf3)),  # ldrh w8, [x0, #0x2c]; tbz w8, #0xb; pacibsp; sub sp, sp, #0x40; stp x29, x30, [sp, #0x20]; str x19, [sp, #0x30]
++    # HOS_COOP_WRAP_NAVI_POS (patch 0075): the point Navi flies to for one of her target slots (x0 the slot; its
++    # affiliation u8 slot+0xdf: 3 = Player -> her wait place beside that body's shoulder). For a slot holding another
++    # player's body the module stores 1 (Enemy) at phase 0 and puts 3 back at phase 1; the function always runs
++    (47, 0x467340, (0xd503237f, 0xd10303ff, 0x6d043bef, 0x6d0533ed, 0x6d062beb, 0x6d0723e9)),  # pacibsp; sub sp, sp, #0xc0; stp d15, d14, [sp, #0x40]; stp d13, d12, [sp, #0x50]; stp d11, d10, [sp, #0x60]; stp d9, d8, [sp, #0x70]
+     # HOS_COOP_WRAP_BRAIN_VERB (patch 0013): a BSA component's brain verb is set (13 callers: the AI node
+     # OneShotBSABrainVerbSetter, the plug setter, death, events). x0 the BSA, w1 the verb, w2 force, x3 the asking node.
+     # A boss's phase: the module sends the owner's and puts it into the other games' copies of that boss

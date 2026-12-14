@@ -1,0 +1,1219 @@
+coop: v4 pads, local co-op and split screen shapes (v3 0015 0016 0050 0047; design-longshot4-p4 G3, 2.3)
+
+Base: Longshot v4.1.0 + patches-v4 0001-0025 (+0027). Apply with: git apply hookshot/patches-v4/0029-coop-v4-pads-split.patch
+v4.1.0 port: Longshot #3481/#3501 (mouse_captured read atomically, ui_owns), #3459 (mouse_carried) and #3341 (HosSdlPadDiag): our checks kept beside them.
+
+Pads (v3 0015): host/pad_sdl.c pad_pick/keyboard_mode/pad_rank: which controllers are this game's (two games on
+one PC), pad_counts (the Valve real pad + one Steam stand-in counted as one, v4's steam_pads_stand_in /
+steam_pads_motion_only), the pads not ours kept still (no buttons, motion, rumble), the builder's HID motion reader
+counted only for one of ours (hid_pad) while a pad is picked; nn_hid.c: a chosen pad counts behind other windows,
+keyboard mode 1 (keys behind) and 2 (no keyboard/mouse; display.c lets the mouse go and never captures it).
+Local pads (v3 0016): pad_sdl.c each pad's own state, a taken pad left out of player 1's merge and still;
+nn_hid.c npad_states: Npad No.2-No.4 from the taken pad (v4's hos_input_held for the Insert menu, the
+binds through sampled_pad, PADS_IN_BACKGROUND_SETTING); game_menu_input and the ocarina notes stay player 1's.
+Pad numbers (v3 0050): host/pad_numbers.h (Windows shared memory) + hos_sdl_pad_player_index.
+Module functions (R1): hos_coop_input_select, hos_coop_input_pad_name, hos_coop_pad_info/_read/_take are rows of
+host/coop_bridge.c's host_sym table, not exe exports.
+Split shapes (v3 0047, design answer 12-07): hos_wide_size.h hos_aspect_parse ("960:1080", "1920x2100", "8/9" or
+a number; hos_main.c HOS_ASPECT) and hos_output_size_valid_split (1:2 to 5:4, at least 320x360), taken by
+nn_applet.c only for a run's output_res (LONGSHOT_SET) with HOS_ASPECT; the widescreen mod's wide.rs
+wide_clamp_split and Picture::for_screen(.., split) (the 16:9 band still None), split = HOS_ASPECT set
+(sysmods.rs game_wide_picture). Tests: picture.rs/wide.rs rows, settings_now.rs run output_res 960x1080.
+
+diff --git a/game/crates/longshot-game/src/settings_now.rs b/game/crates/longshot-game/src/settings_now.rs
+index 585c7ea8c..b61b26315 100644
+--- a/game/crates/longshot-game/src/settings_now.rs
++++ b/game/crates/longshot-game/src/settings_now.rs
+@@ -2194,6 +2194,23 @@ fog_sky_scattering_percent = 150
+         assert!(has_line(&d, "output_res=3840x2160"));
+     }
+ 
++    #[test]
++    fn a_split_screen_windows_run_output_res_reaches_its_line() {
++        // (co-op, patch-v4 0029: the local co-op kit's LONGSHOT_SET system/graphics:output_res=960x1080, a half of a
++        // 1920x1080 screen, is not one of this PC's output sizes: the run's line still holds it, as game_setting_line
++        // hands it to the host's C (nn_applet.c output_mode), and it is never saved)
++        let mut bad = Vec::new();
++        let (set, _) = crate::run_set::parse("system/graphics:output_res=960x1080");
++        let env = settings_file::overrides(&settings_file::Schema::native(), &BTreeMap::new(), &[], &set, &mut bad);
++        assert!(bad.is_empty(), "{bad:?}");
++        assert!(env.contains(&("output_res".to_owned(), "960x1080".to_owned())), "{env:?}");
++        let file = format!("output_res=2560x1440\noptions_version={OPTIONS_VERSION}\n");
++        let d = doc(&file, &env);
++        assert_eq!(d.line("output_res").as_deref(), Some("960x1080"));
++        assert!(d.set_by_run("output_res"));
++        assert_eq!(d.text(), file.as_str(), "the run's size is not written");
++    }
++
+     #[test]
+     fn the_dlss5_preset_keeps_the_custom_set_and_leaves_the_quality_preset_alone() {
+         let d = doc("quality_preset=3\n", &[]);
+diff --git a/game/crates/longshot-game/src/sysmods.rs b/game/crates/longshot-game/src/sysmods.rs
+index 7f8e9c17c..c0d86b217 100644
+--- a/game/crates/longshot-game/src/sysmods.rs
++++ b/game/crates/longshot-game/src/sysmods.rs
+@@ -137,7 +137,9 @@ pub unsafe extern "C" fn game_wide_picture(
+     let max_switch = host_sys::paths::switch("HOS_WIDE_MAX_PX");
+     let max_px = sysmod_widescreen::wide::wide_max_px(max_switch.as_deref());
+     let max_set = sysmod_widescreen::wide::wide_max_set(max_switch.as_deref());
+-    let picture = Picture::for_screen(want, (output_w, output_h), max_px, max_set);
++    // (co-op, patch-v4 0029: a run with HOS_ASPECT, the local co-op kit's, takes a split screen window's shapes, to 1:2)
++    let split = host_sys::paths::switch("HOS_ASPECT").is_some();
++    let picture = Picture::for_screen(want, (output_w, output_h), max_px, max_set, split);
+     sysmod_widescreen::set_picture(picture);
+     let Some(p) = picture else {
+         // (the shape asked for, as the picture took it: an output of a shape of its own over want)
+diff --git a/game/mods/widescreen/src/picture.rs b/game/mods/widescreen/src/picture.rs
+index 89d98306c..9d55b7b61 100644
+--- a/game/mods/widescreen/src/picture.rs
++++ b/game/mods/widescreen/src/picture.rs
+@@ -9,7 +9,7 @@
+ 
+ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+ 
+-use crate::wide::{output_own_shape, size_words, wide_clamp, wide_picture};
++use crate::wide::{output_own_shape, size_words, wide_clamp, wide_clamp_split, wide_picture};
+ 
+ /// 16:9, the game's shape.
+ pub const SIXTEEN_NINE: f64 = 16.0 / 9.0;
+@@ -42,18 +42,22 @@ impl Picture {
+     /// The picture for a screen of ratio `want` (0: none known), at an Output resolution of `output` and at most
+     /// `max_px` pixels (`game-core`'s `wide_max_px`): `None` for 16:9 (within 1%), the game's own picture. An output of a
+     /// shape of its own (21:9, 16:10, 4:3, a 32:9 surround) asks for that shape, over `want`, and keeps its own size
+-    /// when the game accepts it (7680 x 2160: [`wide_picture`]) unless `max_set`, an explicit `HOS_WIDE_MAX_PX`.
++    /// when the game accepts it (7680 x 2160: [`wide_picture`]) unless `max_set`, an explicit `HOS_WIDE_MAX_PX`. `split`
++    /// (co-op, patch-v4 0029: a run with `HOS_ASPECT`, the local co-op kit's): shapes down to 1:2 ([`wide_clamp_split`]),
++    /// a split screen window's; otherwise 5:4 at the narrowest, as before.
+     #[must_use]
+     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "casts of positive sizes")]
+-    pub fn for_screen(want: f64, output: (u32, u32), max_px: f64, max_set: bool) -> Option<Picture> {
++    pub fn for_screen(want: f64, output: (u32, u32), max_px: f64, max_set: bool, split: bool) -> Option<Picture> {
+         let (output_w, output_h) = output;
+         let want = if output_own_shape(output_w, output_h) { f64::from(output_w) / f64::from(output_h) } else { want };
+         // (a screen narrower than 16:9 too, 16:10 to 5:4: the picture keeps the game's height and is narrower, the
+         // cameras take its ratio, and the HUD fills its width instead of a middle 16:9 wider than the screen)
+-        if !(want > SIXTEEN_NINE * 1.01 || (want > 1.0 && want < SIXTEEN_NINE * 0.99)) {
++        let narrowest = if split { 0.0 } else { 1.0 };
++        if !(want > SIXTEEN_NINE * 1.01 || (want > narrowest && want < SIXTEEN_NINE * 0.99)) {
+             return None;
+         }
+-        let (ow, oh) = wide_picture(output_w, output_h, wide_clamp(want), max_px, max_set);
++        let r = if split { wide_clamp_split(want) } else { wide_clamp(want) };
++        let (ow, oh) = wide_picture(output_w, output_h, r, max_px, max_set);
+         let scene = ((f64::from(ow) * 0.75 / 8.0 + 0.5) as u32 * 8, oh * 3 / 4);
+         let shape = f64::from(ow) / f64::from(oh);
+         let squeeze = (SIXTEEN_NINE / shape).min(1.0) as f32;
+@@ -153,13 +157,13 @@ mod tests {
+ 
+     #[test]
+     fn a_16_9_screen_has_the_games_picture() {
+-        assert_eq!(Picture::for_screen(16.0 / 9.0, (2560, 1440), WIDE_MAX_PX, false), None);
+-        assert_eq!(Picture::for_screen(0.0, (2560, 1440), WIDE_MAX_PX, false), None, "no screen known");
++        assert_eq!(Picture::for_screen(16.0 / 9.0, (2560, 1440), WIDE_MAX_PX, false, false), None);
++        assert_eq!(Picture::for_screen(0.0, (2560, 1440), WIDE_MAX_PX, false, false), None, "no screen known");
+     }
+ 
+     #[test]
+     fn an_ultrawide_screen_keeps_the_height() {
+-        let p = Picture::for_screen(21.0 / 9.0, (2560, 1440), WIDE_MAX_PX, false).unwrap();
++        let p = Picture::for_screen(21.0 / 9.0, (2560, 1440), WIDE_MAX_PX, false, false).unwrap();
+         assert_eq!(p.out, (3360, 1440));
+         assert_eq!(p.scene, (2520, 1080));
+         assert!((p.ratio - 3360.0 / 1440.0).abs() < 1e-6);
+@@ -173,15 +177,31 @@ mod tests {
+ 
+     #[test]
+     fn a_narrower_screen_uses_the_whole_width() {
+-        let p = Picture::for_screen(4.0 / 3.0, (2560, 1440), WIDE_MAX_PX, false).unwrap();
++        let p = Picture::for_screen(4.0 / 3.0, (2560, 1440), WIDE_MAX_PX, false, false).unwrap();
+         assert_eq!(p.out, (1920, 1440));
+         assert_eq!(p.scene, (1440, 1080));
+         assert_eq!((p.squeeze, p.margin), (1.0, 0.0));
+     }
+ 
++    #[test]
++    fn a_split_screen_window_keeps_its_narrow_shape() {
++        // (co-op, patch-v4 0029: a run with HOS_ASPECT, the local co-op kit's: a half of a 16:9 screen, 8:9, and 1:2)
++        let p = Picture::for_screen(8.0 / 9.0, (960, 1080), WIDE_MAX_PX, false, true).unwrap();
++        assert_eq!((p.out, p.scene), ((960, 1080), (720, 810)), "8:9 at its own output");
++        assert_eq!((p.squeeze, p.margin), (1.0, 0.0), "the HUD at the whole width");
++        let p = Picture::for_screen(0.5, (640, 1280), WIDE_MAX_PX, false, true).unwrap();
++        assert_eq!(p.out, (640, 1280), "1:2");
++        let p = Picture::for_screen(0.4, (2560, 1440), WIDE_MAX_PX, false, true).unwrap();
++        assert_eq!(p.out, (720, 1440), "0.4 clamps to 1:2");
++        // (not split: as before, 8:9 is the game's own picture, and under 5:4 stays 5:4)
++        assert_eq!(Picture::for_screen(8.0 / 9.0, (960, 1080), WIDE_MAX_PX, false, false), None);
++        assert_eq!(Picture::for_screen(8.0 / 9.0, (2560, 1440), WIDE_MAX_PX, false, false), None);
++        assert_eq!(Picture::for_screen(1.1, (2560, 1440), WIDE_MAX_PX, false, false).unwrap().out, (1800, 1440));
++    }
++
+     #[test]
+     fn an_output_of_its_own_shape_asks_for_it() {
+-        let p = Picture::for_screen(16.0 / 9.0, (2560, 1600), WIDE_MAX_PX, false).unwrap();
++        let p = Picture::for_screen(16.0 / 9.0, (2560, 1600), WIDE_MAX_PX, false, false).unwrap();
+         assert_eq!(p.out, (2560, 1600), "16:10 at the output's height");
+         assert_eq!(p.scene, (1920, 1200));
+     }
+@@ -235,7 +255,7 @@ mod tests {
+             ("5.333333", 2160, "7680x1440 5760x1080 5.3333 0.3333 0.3333"),
+         ];
+         for (want, height, expect) in cases {
+-            let got = shape(Picture::for_screen(screen(want), (height * 16 / 9, height), WIDE_MAX_PX, false));
++            let got = shape(Picture::for_screen(screen(want), (height * 16 / 9, height), WIDE_MAX_PX, false, false));
+             assert_eq!(got, expect, "ratio {want} at {height}");
+         }
+         // (an output of a 48:9 shape of its own: a surround, whatever the screen says)
+@@ -246,7 +266,7 @@ mod tests {
+             (7680, 2160, "7680x2160 5760x1620 3.5556 0.5000 0.2500"),
+         ];
+         for (width, height, expect) in surrounds {
+-            let got = shape(Picture::for_screen(screen("1.7778"), (width, height), WIDE_MAX_PX, false));
++            let got = shape(Picture::for_screen(screen("1.7778"), (width, height), WIDE_MAX_PX, false, false));
+             assert_eq!(got, expect, "explicit surround {width}x{height}");
+         }
+         // (HOS_WIDE_MAX_PX at 3840 x 2160's pixels, the cap before: 21:9 at the 4K output below native, and 48:9 at
+@@ -259,7 +279,7 @@ mod tests {
+             ("1.7778", (7680, 1440), "6528x1224 4896x918 5.3333 0.3333 0.3333"),
+         ];
+         for (want, output, expect) in capped {
+-            let got = shape(Picture::for_screen(screen(want), output, old_cap, true));
++            let got = shape(Picture::for_screen(screen(want), output, old_cap, true, false));
+             assert_eq!(got, expect, "HOS_WIDE_MAX_PX=8294400, ratio {want} at {output:?}");
+         }
+     }
+diff --git a/game/mods/widescreen/src/wide.rs b/game/mods/widescreen/src/wide.rs
+index 38c3c5fcf..43ae768f2 100644
+--- a/game/mods/widescreen/src/wide.rs
++++ b/game/mods/widescreen/src/wide.rs
+@@ -80,6 +80,20 @@ pub fn wide_clamp(want: f64) -> f64 {
+     }
+ }
+ 
++/// (co-op, patch-v4 0029 from v3 0047's hos_wide_clamp_split) The ratio of a split screen game's window (a run with
++/// `HOS_ASPECT`: the local co-op kit's): 1:2 to 48:9, so a half of a 16:9 screen (about 8:9) keeps its own shape. Every
++/// other picture keeps [`wide_clamp`]'s 5:4 at the narrowest.
++#[must_use]
++pub fn wide_clamp_split(want: f64) -> f64 {
++    if want < 0.5 {
++        0.5
++    } else if want < 5.0 / 4.0 {
++        want
++    } else {
++        wide_clamp(want)
++    }
++}
++
+ /// The most pixels a widescreen picture takes by default: 5120 x 2160's (a 21:9 screen at the 4K output; 7680 x 1440,
+ /// 48:9 at 1440, has as many). The game's render targets come from a pool scaled with the picture's pixels: 915 MB for
+ /// that, from the game's 305 MB for 2560 x 1440. (It was 3840 x 2160's: a 32:9 screen at the 4K output made a picture
+@@ -1083,6 +1097,11 @@ mod tests {
+         assert!(!output_own_shape(2560, 1440));
+         assert_eq!(wide_clamp(5.3333), 48.0 / 9.0);
+         assert_eq!(wide_clamp(1.0), 1.25);
++        assert_eq!(wide_clamp_split(0.4), 0.5, "co-op split: 1:2 at the narrowest");
++        assert_eq!(wide_clamp_split(8.0 / 9.0), 8.0 / 9.0);
++        assert_eq!(wide_clamp_split(6.0), 48.0 / 9.0);
++        assert_eq!(wide_size(1080, 8.0 / 9.0, WIDE_MAX_PX), (960, 1080), "a ratio under 1: the width from the height");
++        assert_eq!(wide_size(1280, 0.5, WIDE_MAX_PX), (640, 1280));
+         assert_eq!(wide_max_px(Some("8294400")), 8_294_400.0);
+         assert_eq!(wide_max_px(Some("12")), WIDE_MAX_PX, "too small");
+         assert_eq!(wide_max_px(None), WIDE_MAX_PX);
+diff --git a/host/coop_bridge.c b/host/coop_bridge.c
+index 2058a3254..c9990a81c 100644
+--- a/host/coop_bridge.c
++++ b/host/coop_bridge.c
+@@ -179,6 +179,13 @@ static int bridge_setting_set(const char *key, int value, HosCoopSetting *out) {
+ /* (patch-v4 0024) host/coop_texture.c's two module functions (hos_coop_texture.h has their types only) */
+ int hos_coop_textures(uint64_t size_min, uint64_t size_max, HosCoopTexture *out, int max, uint64_t *generation);
+ int hos_coop_texture_override(uint64_t address, uint64_t serial, const void *bytes, uint64_t n);
++/* (patch-v4 0029, design-longshot4-p4 2.3) pads, local co-op: host/pad_sdl.c (0015) and host/nn_hid.c (0016), the
++   module's hookshot/src/hos_coop_pads.h types */
++void hos_coop_input_select(int pad, int keyboard);
++int hos_coop_input_pad_name(int n, char *name, size_t cap);
++int hos_coop_pad_info(int n, uint32_t *serial, char *name, size_t cap, int *npad);
++int hos_coop_pad_read(int n, uint64_t *buttons, int32_t stick[4]);
++int hos_coop_pad_take(int n, uint32_t serial, int npad);
+ /* (patch-v4 0028, design-longshot4-install A3 (4) + (5)) The coop.ini hos_coop_boot chose ("" before it, or with no
+    module); the module reads and writes that file only. */
+ static const char *hos_coop_ini_path(void) { return coop_ini; }
+@@ -218,6 +225,11 @@ static const struct { const char *name; void *fn; } host_syms[] = {
+     {"hos_coop_ini_path", (void *)hos_coop_ini_path},
+     {"hos_coop_textures", (void *)hos_coop_textures},                 /* (patch-v4 0024: host/coop_texture.c) */
+     {"hos_coop_texture_override", (void *)hos_coop_texture_override},
++    {"hos_coop_input_select", (void *)hos_coop_input_select},         /* (patch-v4 0029: host/pad_sdl.c) */
++    {"hos_coop_input_pad_name", (void *)hos_coop_input_pad_name},
++    {"hos_coop_pad_info", (void *)hos_coop_pad_info},                 /* (patch-v4 0029: host/nn_hid.c) */
++    {"hos_coop_pad_read", (void *)hos_coop_pad_read},
++    {"hos_coop_pad_take", (void *)hos_coop_pad_take},
+ };
+ /* (patch-v4 0024, design-longshot4-p4 2.5) The renderer (longshot_vk, a library of its own) reads a texture's storage
+    through host/coop_texture.c's overlay, found by name in the executable (gpu/vk/vk_texture.cpp coop_texture::fns). On
+diff --git a/host/display.c b/host/display.c
+index b3195a4ea..d8ec16e17 100644
+--- a/host/display.c
++++ b/host/display.c
+@@ -55,6 +55,7 @@ int hos_window_minimized(void) {
+ /* mouse capture: raw motion accumulated here, taken by nn_hid.c */
+ static volatile LONG mouse_dx, mouse_dy;
+ static LONG mouse_captured;
++int hos_input_keyboard_mode(void);   /* (oot-remake-multiplayer's patch 0015, pad_sdl.c: 2 = this game has no keyboard or mouse) */
+ static int cursor_hidden;
+ 
+ /* (nn_hid.c, the item carousel) captured at this moment, the motion left where it is */
+@@ -903,6 +904,8 @@ static LRESULT CALLBACK wndproc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
+             if (fullscreen) set_fullscreen(w,1); /* selection/hotplug changes, on the window thread */
+         }
+         pointer_update(w, 0, 0);
++        if (__atomic_load_n(&mouse_captured, __ATOMIC_RELAXED) && hos_input_keyboard_mode() == 2) mouse_capture(w, 0);   /* (patch 0015: keyboard and mouse
++                                                                                      off: a capture from before let go) */
+         /* (longshot) a controller is not input to Windows: playing with one, the display would go off at the power
+            plan's timeout. While the game's window is in front and not minimized, the display's idle timer is reset every
+            30 s (ES_DISPLAY_REQUIRED without ES_CONTINUOUS: nothing is held when the game is left or closed).
+@@ -953,7 +956,7 @@ static LRESULT CALLBACK wndproc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
+         if (ui_owns(w, lp, &due)) menu_press(w, lp, HOS_MOUSE_LEFT);
+         else if (game_menu_open) game_menu_press(lp, HOS_MOUSE_LEFT);
+         else if (due) menu_press(w, lp, HOS_MOUSE_LEFT);   /* (the UI's answer to its last click not in yet) */
+-        else if (renderer && !__atomic_load_n(&mouse_captured, __ATOMIC_RELAXED)) mouse_capture(w, 1);
++        else if (renderer && !__atomic_load_n(&mouse_captured, __ATOMIC_RELAXED) && hos_input_keyboard_mode() != 2) mouse_capture(w, 1);   /* (0015: not off) */
+         return 0;
+     }
+     case WM_KEYDOWN: {
+diff --git a/host/hos_main.c b/host/hos_main.c
+index 3e821da8b..c11849b8e 100644
+--- a/host/hos_main.c
++++ b/host/hos_main.c
+@@ -872,7 +872,7 @@ static int game_main(int argc, char **argv) {
+            than 16:9 the HUD, menus and movies keep the middle 16:9; narrower they fill the picture's width. Until now the one 16:9
+            constant in the game's data was changed and the 16:9 picture stretched to the window. */
+         const char *e = getenv("HOS_ASPECT");
+-        float want = e ? (float)atof(e) : 0.0f;
++        float want = e ? (float)hos_aspect_parse(e) : 0.0f;   /* (co-op patch 0047: 8:9 or 0.8889, host/hos_wide_size.h) */
+         if (!e) {
+             void hos_monitor_prepare(void);
+             int hos_monitor_screen_size(int *,int *);
+diff --git a/host/hos_sdl.c b/host/hos_sdl.c
+index 1a573a897..1262b4218 100644
+--- a/host/hos_sdl.c
++++ b/host/hos_sdl.c
+@@ -1604,6 +1604,20 @@ const char *hos_sdl_pad_path(void *pad) {
+     const char *p = path_of && pad ? ((const char *(*)(void *))path_of)(pad) : NULL;
+     return p ? p : "";
+ }
++/* (oot-remake-multiplayer's patch 0050, pad_sdl.c's pad numbers) SDL_GetGamepadPlayerIndex /
++   SDL_GameControllerGetPlayerIndex, looked up on first use as the path is; -1 when none (the builder's pads too) */
++int hos_sdl_pad_player_index(void *pad) {
++    PAD_REMOTE(-1);
++    static void *index_of;
++    static int looked;
++    if (!looked) {
++        looked = 1;
++        HMODULE m = load_one(version == 3 ? "SDL3.dll" : "SDL2.dll");
++        if (m) *(FARPROC *)&index_of = GetProcAddress(m, version == 3 ? "SDL_GetGamepadPlayerIndex"
++                                                                       : "SDL_GameControllerGetPlayerIndex");
++    }
++    return index_of && pad ? ((int (*)(void *))index_of)(pad) : -1;
++}
+ int hos_sdl_hid_can(void) { return f.HidOpenPath && f.HidWrite && f.HidClose; }
+ int hos_sdl_pad_hid_can(void *pad) { PAD_REMOTE(pad != NULL); return hos_sdl_hid_can() && *hos_sdl_pad_path(pad); }
+ void *hos_sdl_pad_hid_open(void *pad) { PAD_REMOTE(pad); return hos_sdl_hid_open(hos_sdl_pad_path(pad)); }
+diff --git a/host/hos_sdl.h b/host/hos_sdl.h
+index 6b4284351..61d18338e 100644
+--- a/host/hos_sdl.h
++++ b/host/hos_sdl.h
+@@ -179,6 +179,7 @@ int hos_sdl_pad_battery(void *pad);   /* the percent while it runs on its batter
+ int hos_sdl_pad_touch(void *pad);     /* the first finger across its touchpad, 0 to 1000, else -1 */
+ int hos_sdl_pad_rumble_triggers(void *pad, uint16_t left, uint16_t right, uint32_t ms);
+ const char *hos_sdl_pad_path(void *pad);
++int hos_sdl_pad_player_index(void *pad);   /* (patch 0050) SDL's player index for it (an XInput pad's user index), -1 none */
+ int hos_sdl_hid_can(void);
+ /* (a pad's HID device for vibration's reports: whether it can be written, and a handle to it; with the builder's pads
+    the handle is the pad's own, its reports written by the builder) */
+diff --git a/host/hos_wide_size.h b/host/hos_wide_size.h
+index 0ebce547a..7d4755c4b 100644
+--- a/host/hos_wide_size.h
++++ b/host/hos_wide_size.h
+@@ -8,6 +8,7 @@
+ 
+ #include <math.h>
+ #include <stdint.h>
++#include <stdio.h>
+ #include <stdlib.h>
+ 
+ /* The host and the menu accept the same custom output shapes and pixel budget. The budget is 7680 x 2160's
+@@ -49,6 +50,31 @@ static inline double hos_wide_clamp(double want) {
+     return want >= surround - 0.0001 ? surround : want < 5.0 / 4.0 ? 5.0 / 4.0 : want;
+ }
+ 
++/* (co-op, patch-v4 0029 from v3 0047) Split screen on one PC: one game per player, each window in its part of the screen
++   (a half of a 16:9 screen is about 8:9, a quarter about 16:9). A half is narrower than the 5:4 the screens' shapes stop
++   at, and only a run of the local co-op kit asks for it: HOS_ASPECT (the widescreen mod's picture, wide.rs
++   wide_clamp_split, 1:2 at the narrowest) and a run's output_res of that shape (LONGSHOT_SET, nn_applet.c). The options
++   file's output_res=, the Insert menu's lists and the monitor's shape keep 5:4 to 48:9, so nothing changes for a game
++   started alone. */
++
++/* A split screen game's run output_res: hos_output_size_valid's, or a window's narrower one (1:2 to 5:4, at least 320 x 360) */
++static inline int hos_output_size_valid_split(uint32_t w, uint32_t h) {
++    if (hos_output_size_valid(w, h)) return 1;
++    return w >= 320 && h >= 360 && (uint64_t)w * h <= 7680ULL * 2160 && (uint64_t)w * 2 >= h && (uint64_t)w * 4 < (uint64_t)h * 5;
++}
++
++/* HOS_ASPECT's ratio: a number (2.3889) or a shape, "<w>:<h>", "<w>x<h>" or "<w>/<h>" (8:9, 1920x2100). atof alone read
++   "8:9" as 8 and "5:4" as 5: both a 48:9 strip in the window. 0 for none or nothing readable. */
++static inline double hos_aspect_parse(const char *text) {
++    if (!text || !*text) return 0.0;
++    double a = 0.0, b = 0.0;
++    char sep = 0;
++    if (sscanf(text, "%lf%c%lf", &a, &sep, &b) == 3 && (sep == ':' || sep == 'x' || sep == 'X' || sep == '/'))
++        return a > 0.0 && b > 0.0 ? a / b : 0.0;
++    a = atof(text);
++    return a > 0.0 ? a : 0.0;
++}
++
+ /* The most pixels a widescreen picture takes: 5120 x 2160's (a 21:9 screen at the 4K output, native; 7680 x 1440, 48:9 at
+    1440, has as many). The game's render targets come from a pool scaled with the picture's pixels (host/nn_applet.c
+    hos_rt_pool_size): 915 MB for that, from the game's 305 MB for 2560 x 1440. It was 3840 x 2160's: a 32:9 screen at the 4K
+diff --git a/host/nn_applet.c b/host/nn_applet.c
+index 50f2ee89d..3faa5692f 100644
+--- a/host/nn_applet.c
++++ b/host/nn_applet.c
+@@ -177,15 +177,18 @@ static int handheld(void) {
+    the system's graphics scaling parameter (10, 20, 30) to it, and 0 is the full picture. 2048x1152 asks for tier 1, the game's
+    own reduced size (what every run drew before, from x0 left at the call before's answer); each other size, and none chosen
+    (hos_output_default), uses tier 0. */
+-int hos_output_parse(const char *text, uint32_t *w, uint32_t *h) {   /* (an explicit size: 1, and *w x *h; the game's own: 0) */
++/* (co-op) narrow: a split screen game's run output_res, which also takes a window's narrower size (1:2 to 5:4: host/hos_wide_size.h
++   hos_output_size_valid_split); output_res= of the file and the menu keep 5:4 to 48:9 */
++static int output_parse(const char *text, uint32_t *w, uint32_t *h, int narrow) {
+     static const uint32_t old[][2] = {{0, 0}, {2560, 1440}, {3840, 2160}, {1920, 1080}, {5120, 1440}, {5120, 2880}};
+     unsigned a = 0, b = 0;
+     *w = *h = 0;
+     if (!text) return 0;
+     if (sscanf(text, "%u%*[xX]%u", &a, &b) == 2) {
+         a &= ~7u, b &= ~7u;
+-        if (!hos_output_size_valid(a, b)) {
+-            hos_log("oe: output_res=%s is not a size the game can use (640x360 to 7680x2160's pixels, 5:4 to 48:9): the game's own", text);
++        if (!(narrow ? hos_output_size_valid_split(a, b) : hos_output_size_valid(a, b))) {
++            hos_log("oe: output_res=%s is not a size the game can use (%s to 7680x2160's pixels, %s to 48:9): the game's own", text,
++                    narrow ? "320x360" : "640x360", narrow ? "1:2" : "5:4");
+             return 0;
+         }
+         if (a == 2048 && b == 1152) return 0;   /* (the game's own) */
+@@ -200,6 +203,9 @@ int hos_output_parse(const char *text, uint32_t *w, uint32_t *h) {   /* (an expl
+     *w = old[i][0], *h = old[i][1];
+     return 1;
+ }
++int hos_output_parse(const char *text, uint32_t *w, uint32_t *h) {   /* (an explicit size: 1, and *w x *h; the game's own: 0) */
++    return output_parse(text, w, h, 0);
++}
+ static uint32_t output_w, output_h;   /* (the explicit size; 0: the game's own) */
+ static int output_mode(void) {   /* (an explicit size: 1; the game's own: 0) */
+     static int read;
+@@ -207,7 +213,11 @@ static int output_mode(void) {   /* (an explicit size: 1; the game's own: 0) */
+         read = 1;
+         char text[80] = "";
+         const int chosen = ini_text("output_res", text, sizeof text);   /* (the run's value over the file's: LONGSHOT_SET) */
+-        if (!handheld() && chosen) hos_output_parse(text, &output_w, &output_h);
++        /* (co-op patch-v4 0029, from v3 0047) a split screen game's narrow size (1:2 to 5:4): only a run's output_res (the
++           local co-op kit's LONGSHOT_SET system/graphics:output_res=WxH) in a run with HOS_ASPECT; the file's line and the
++           menu keep 5:4 to 48:9 */
++        const int narrow = hos_options_run_set("output_res") && getenv("HOS_ASPECT") != NULL;
++        if (!handheld() && chosen) output_parse(text, &output_w, &output_h, narrow);
+         /* (none chosen, a new install: the game's 2560 x 1440, or the screen's size where that has fewer pixels,
+            hos_output_default; the menu's first start saves the same. A 2048 x 1152 screen: the game's own reduced size, as
+            hos_output_parse reads what the menu saves for it. The window's thread made the window before the game's thread
+diff --git a/host/nn_hid.c b/host/nn_hid.c
+index 6377eee98..f27edf1a4 100644
+--- a/host/nn_hid.c
++++ b/host/nn_hid.c
+@@ -741,6 +741,22 @@ static uint64_t bound_pad_buttons(uint64_t raw) {
+     return buttons;
+ }
+ 
++/* (oot-remake-multiplayer's patch 0016, local co-op) A local player's pad as the menu binds the pads, without player
++   1's ocarina notes (oc_consumed_pads are player 1's) */
++static uint64_t local_pad_buttons(uint64_t raw) {   /* (bound_pad_buttons' binds, as v4 reads them: sampled_pad) */
++    binds_fresh();
++    uint64_t buttons = 0;
++    raw &= ~hud_pad_mask();   /* (the Toggle HUD shortcut is player 1's) */
++    for (int i = 0; i < HOS_SW_N; i++) {
++        const int a = sampled_pad(i, 0), alt = sampled_pad(i, 1);
++        if ((a >= 0 && (raw >> a & 1)) || (alt >= 0 && (raw >> alt & 1))) buttons |= 1ULL << i;
++    }
++    return buttons;
++}
++int hos_sdl_pad_slot(int n, uint32_t *serial, char *name, size_t cap, uint64_t *raw, int32_t stick[4], int *npad);
++int hos_sdl_pad_take(int n, uint32_t serial, int npad);
++int hos_sdl_pad_npad(int npad, uint64_t *raw, int32_t stick[4]);   /* (pad_sdl.c) */
++
+ static volatile LONG pad_raw_now;   /* the gamepads' inputs at the last read, 1 << HOS_PAD_* */
+ static uint64_t pad_after_menu;     /* (the pads' inputs the Insert menu had, 1 << HOS_PAD_*: each waits until let go) */
+ static uint64_t pad_raw_game;       /* (pads_read: the last read's inputs without the menu's Back+Start chord) */
+@@ -834,6 +850,8 @@ static int xinput_poll(int64_t now, uint64_t *out_raw, int32_t s[4]) {
+         {XINPUT_GAMEPAD_DPAD_UP, HOS_PAD_UP}, {XINPUT_GAMEPAD_DPAD_RIGHT, HOS_PAD_RIGHT},
+         {XINPUT_GAMEPAD_DPAD_DOWN, HOS_PAD_DOWN}};
+     for (int p = 0; p < XUSER_MAX_COUNT && xinput_get; p++) {
++        int hos_input_xinput_counts(int p);   /* (oot-remake-multiplayer's patch 0015, pad_sdl.c: this game's pads) */
++        if (!hos_input_xinput_counts(p)) continue;
+         if (now < retry[p]) continue;
+         XINPUT_STATE xs;
+         if (xinput_get((DWORD)p, &xs) != ERROR_SUCCESS) {
+@@ -1396,6 +1414,22 @@ static void aim_invert(uint64_t buttons, int32_t stick[4]) {
+    Controls tab's Walk mode on Toggle), to the Walk speed row's share of the way. Only the movement keys: the camera keys,
+    the mouse, the controllers and scripted input keep their tilt. The host reads the key (readable 0 while the keys are
+    not the game's: the menu open, the window behind another one) and hands it over; the mod decides */
++/* (oot-remake-multiplayer's patch 0015, pad_sdl.c) this game's chosen pad (0 every pad, -1 none, n the n-th) and
++   keyboard (0 with the window in front, 1 also behind other windows, 2 off), for two games on one PC */
++int hos_input_pad_pick(void);
++int hos_input_keyboard_mode(void);
++/* (patch 0015) the keys alone, with the window behind another one: the buttons' and both sticks' keys, no mouse
++   (read_input loaded this read's bindings already: binds_load at its top) */
++static void keys_behind(uint64_t *buttons, int32_t stick[4]) {
++    for (int i = 0; i < HOS_SW_N; i++)
++        if (bound_down(i, 0)) *buttons |= 1ULL << i;
++    const int32_t keys[4] = {(bound_down(HOS_KEY_MOVE_RIGHT, 0) - bound_down(HOS_KEY_MOVE_LEFT, 0)) * 32767,
++                             (bound_down(HOS_KEY_MOVE_UP, 0) - bound_down(HOS_KEY_MOVE_DOWN, 0)) * 32767,
++                             (bound_down(HOS_KEY_CAM_RIGHT, 0) - bound_down(HOS_KEY_CAM_LEFT, 0)) * 32767,
++                             (bound_down(HOS_KEY_CAM_UP, 0) - bound_down(HOS_KEY_CAM_DOWN, 0)) * 32767};
++    stick_max(stick, keys);
++}
++
+ /* *taps: the host's own presses (hos_hid_tap), apart from the rest */
+ static void read_input(uint64_t *buttons, uint64_t *taps, int32_t stick[4]) {
+     *buttons = *taps = 0;
+@@ -1465,7 +1499,8 @@ static void read_input(uint64_t *buttons, uint64_t *taps, int32_t stick[4]) {
+         static const char *env;
+         static int looked;
+         if (!looked) looked = 1, env = getenv("HOS_INPUT_BACKGROUND");
+-        if (pads_in_background(env, PADS_IN_BACKGROUND_SETTING)) {
++        /* (patch 0015) a pad chosen for this game is its own, in front or not; the keys too when asked */
++        if (pads_in_background(env, PADS_IN_BACKGROUND_SETTING) || hos_input_pad_pick() > 0) {
+             uint64_t pb = 0;
+             int32_t ps[4] = {0};
+             pads_read(&pb, ps, NULL);
+@@ -1477,6 +1512,10 @@ static void read_input(uint64_t *buttons, uint64_t *taps, int32_t stick[4]) {
+         memset(mouse_counts, 0, sizeof mouse_counts);   /* (behind: a held press stops counting; the click that brings the window back is nobody's) */
+         memset(mouse_armed, 0, sizeof mouse_armed);
+         mouse_carried = 0;
++        if (hos_input_keyboard_mode() == 1) keys_behind(buttons, stick);
++        /* (patch 0015) behind other windows the mouse is never this game's, in any keyboard mode: the camera is the
++           game's and the pads' (a Mouse camera on Native, with its last free look, would put its angles back over them) */
++        hos_mouse_native_stick(1);
+         game_walk_read(0, 0);   /* (behind: a toggled walk is kept) */
+         goto done;
+     }
+@@ -1509,6 +1548,13 @@ static void read_input(uint64_t *buttons, uint64_t *taps, int32_t stick[4]) {
+             ps[3] > 12000 || ps[3] < -12000)
+             player_used();
+     }
++    if (hos_input_keyboard_mode() == 2) {   /* (patch 0015) no keyboard or mouse in this game (display.c lets the mouse
++                                               go): the camera is the game's and its pad's, its own follow included */
++        memset(mouse_counts, 0, sizeof mouse_counts);   /* (as behind: no click of the mouse is this game's) */
++        memset(mouse_armed, 0, sizeof mouse_armed);
++        hos_mouse_native_stick(1);
++        goto done;
++    }
+     for (int i = 0; i < HOS_SW_N; i++)
+         if (bound_down(i, 0)) *buttons |= 1ULL << i, down |= 1ULL << i;
+     /* (a button or a key counts as the player's input when it goes down, not at every read while it stays down: held, as
+@@ -1622,6 +1668,27 @@ static void npad_states(Ctx *c) {
+     uint64_t buttons = 0, taps = 0;
+     int32_t stick[4] = {0};
+     int connected = id == NPAD_NO1;
++    /* (oot-remake-multiplayer's patch 0016, local co-op) Npad No.2 to No.4: the pad a player on this PC took
++       (pad_sdl.c), its own buttons and sticks; nothing while the Insert menu has the pads, after it closed until that
++       pad is let go, or while the game is behind other windows (as No.1's pads). No keyboard, mouse, script or Ocarina
++       note keys: those stay player 1's */
++    int local = 0;
++    if (id >= 1 && id <= 3) {
++        uint64_t raw = 0;
++        local = hos_sdl_pad_npad((int)id, &raw, stick);
++        static const char *bg_env;
++        static int bg_looked;
++        static int local_after_menu[4];
++        if (!bg_looked) bg_looked = 1, bg_env = getenv("HOS_INPUT_BACKGROUND");
++        const int menu = hos_input_held();   /* (the Insert menu has the pads: v3's rx_option(1, 0)) */
++        if (menu) local_after_menu[id] = 1;
++        else if (local_after_menu[id] && !raw) local_after_menu[id] = 0;
++        if (local && (menu || local_after_menu[id] ||
++                      (!game_in_front() && !pads_in_background(bg_env, PADS_IN_BACKGROUND_SETTING))))
++            memset(stick, 0, sizeof stick);
++        else if (local)
++            buttons = local_pad_buttons(raw);
++    }
+     {
+         static int64_t last_read;
+         static uint32_t seen_ids[16];
+@@ -1637,7 +1704,8 @@ static void npad_states(Ctx *c) {
+         for (int i = 0; i < nseen; i++) known |= seen_ids[i] == id;
+         if (!known && nseen < 16) {
+             seen_ids[nseen++] = id;
+-            hos_log("hid: the game reads npad %#x (%s, lr %#llx)", id, connected ? "No.1" : "not connected",
++            hos_log("hid: the game reads npad %#x (%s, lr %#llx)", id,
++                    connected ? "No.1" : local ? "a local player's" : "not connected",
+                     (unsigned long long)c->x[30]);
+         }
+     }
+@@ -1745,7 +1813,8 @@ static void npad_states(Ctx *c) {
+        stick pushed forward, bit 17, held one and A pressed while running forward did not roll. They work out the
+        sticks' directions from the axes themselves) */
+     /* (what the game is given: recorded here, or the recording's; HOS_INPUT_RECORD / HOS_INPUT_PLAY) */
+-    uint64_t word = played ? 0 : oc_pad_word(buttons);   /* (while the game waits for a note button, the five are the controls: oc_notes) */
++    /* (while the game waits for a note button, the five are the controls: oc_notes; player 1's only: patch 0016) */
++    uint64_t word = played ? 0 : connected ? oc_pad_word(buttons) : buttons;
+     if (played) {   /* (the frame's pad, with the cheats' inputs as it had them) */
+         word = given.bits;
+         memcpy(stick, given.stick, sizeof given.stick);
+@@ -1758,7 +1827,7 @@ static void npad_states(Ctx *c) {
+         hos_input_movie_end(&pad);   /* (recording: the frame's pad) */
+     }
+     if (connected) oc_track(word);   /* (the note buttons of the try, for the songs: game-core's ocarina) */
+-    game_menu_input(word);
++    if (connected) game_menu_input(word);   /* (patch 0016: player 1's reads only; a local player's presses are not his menus') */
+     if (connected) __atomic_store_n(&hos_hid_given, word, __ATOMIC_RELAXED);   /* (read as an AtomicU64: host-sys's buttons_given) */
+     int64_t s = ++sampling;
+     for (int i = 0; i < count; i++) {
+@@ -1767,7 +1836,7 @@ static void npad_states(Ctx *c) {
+         G64(e) = (uint64_t)(s - i);
+         G64(e + 8) = word;
+         memcpy(GP(e + 16), stick, 16);
+-        G32(e + 32) = connected ? ATTR_CONNECTED : 0;
++        G32(e + 32) = connected || local ? ATTR_CONNECTED : 0;
+     }
+     if (connected) input_snapshot_active = 0;
+     RET(count);
+@@ -1778,14 +1847,27 @@ HLE(_ZN2nn3hid13GetNpadStatesEPNS0_16NpadJoyDualStateEiRKj) { npad_states(c); }
+ HLE(_ZN2nn3hid13GetNpadStatesEPNS0_16NpadJoyLeftStateEiRKj) { npad_states(c); }
+ HLE(_ZN2nn3hid13GetNpadStatesEPNS0_17NpadJoyRightStateEiRKj) { npad_states(c); }
+ /* GetNpadStyleSet(unsigned int const&) -> BitFlagSet<32, NpadStyleTag> */
+-HLE(_ZN2nn3hid15GetNpadStyleSetERKj) { RET(G32(ARG(0)) == NPAD_NO1 ? STYLE_FULLKEY : 0); }
++HLE(_ZN2nn3hid15GetNpadStyleSetERKj) {
++    const uint32_t id = G32(ARG(0));
++    uint64_t raw;
++    int32_t stick[4];   /* (patch 0016: No.2 to No.4 while a local player has a pad) */
++    RET(id == NPAD_NO1 || (id >= 1 && id <= 3 && hos_sdl_pad_npad((int)id, &raw, stick)) ? STYLE_FULLKEY : 0);
++}
+ 
+ HLE(_ZN2nn3hid14InitializeNpadEv) {}
+ HLE(_ZN2nn3hid18InitializeKeyboardEv) {}
+ HLE(_ZN2nn3hid15InitializeMouseEv) {}
+ HLE(_ZN2nn3hid14DisconnectNpadERKj) {}
+ HLE(_ZN2nn3hid18SetNpadJoyHoldTypeENS0_15NpadJoyHoldTypeE) {}
+-HLE(_ZN2nn3hid22SetSupportedNpadIdTypeEPKjm) {}
++HLE(_ZN2nn3hid22SetSupportedNpadIdTypeEPKjm) {   /* (patch 0016) said once: local co-op needs No.2 and on */
++    static int said;
++    if (said++) return;
++    char ids[96] = "";
++    const size_t n = ARG(1) < 16 ? (size_t)ARG(1) : 16;
++    for (size_t i = 0, at = 0; i < n && at < sizeof ids; i++)
++        at += (size_t)snprintf(ids + at, sizeof ids - at, "%s%#x", i ? " " : "", G32(ARG(0) + 4 * i));
++    hos_log("hid: the game supports npads %s", n ? ids : "(none)");
++}
+ HLE(_ZN2nn3hid24SetSupportedNpadStyleSetENS_4util10BitFlagSetILi32ENS0_12NpadStyleTagEEE) {}
+ HLE(_ZN2nn3hid18StartSixAxisSensorERKNS0_19SixAxisSensorHandleE) {}
+ 
+@@ -2047,3 +2129,25 @@ HLE(_ZN2nn3hid20GetTouchScreenStatesILm16EEEiPNS0_16TouchScreenStateIXT_EEEi) {
+     G64(ARG(0)) = (uint64_t)InterlockedIncrement64(&sampling);
+     RET(1);
+ }
++
++/* (oot-remake-multiplayer's patch 0016, local co-op) For hookshot_coop, through HosCoopApi.host_sym (rows in
++   host/coop_bridge.c, design-longshot4-p4 R1; its hookshot/src/hos_coop_pads.h). The SDL pads one by one, by their place n in SDL's list (from 1,
++   as patch 0015's hos_coop_input_pad_name):
++   - hos_coop_pad_info: -1 past the last place; 0 no pad there; 1 a pad: its serial (which opening: a pad that
++     reconnects is a new one), its name, and the Npad a local player took it as (0 none, 1 to 3: No.2 to No.4);
++   - hos_coop_pad_read: its buttons as the game would get them (Switch NpadButton bits, the menu's binds) and its
++     sticks (left x, y, right x, y), taken or not, any thread (the Local co-op page's "press A to join"); 1 when open;
++   - hos_coop_pad_take: npad 1 to 3 makes the pad of that serial Npad No.2 to No.4 (left out of player 1's merged
++     pad; another pad that was that Npad is given back), 0 gives it back; 1 when done. */
++int hos_coop_pad_info(int n, uint32_t *serial, char *name, size_t cap, int *npad) {
++    return hos_sdl_pad_slot(n, serial, name, cap, NULL, NULL, npad);
++}
++int hos_coop_pad_read(int n, uint64_t *buttons, int32_t stick[4]) {
++    uint64_t raw = 0;
++    int32_t s[4] = {0};
++    const int open = hos_sdl_pad_slot(n, NULL, NULL, 0, &raw, s, NULL) > 0;
++    if (buttons) *buttons = open ? local_pad_buttons(raw) : 0;
++    if (stick) memcpy(stick, s, sizeof s);
++    return open;
++}
++int hos_coop_pad_take(int n, uint32_t serial, int npad) { return hos_sdl_pad_take(n, serial, npad); }
+diff --git a/host/pad_numbers.h b/host/pad_numbers.h
+new file mode 100644
+index 000000000..f417282e5
+--- /dev/null
++++ b/host/pad_numbers.h
+@@ -0,0 +1,126 @@
++/* (oot-remake-multiplayer's patch 0050) One pad numbering for all the games on this PC.
++
++   Patch 0015 numbers each game's controllers itself: the lowest number no open pad has, given when the pad opens. Two
++   games on one PC (local co-op: game 1 reads pad 1, game N pad N) then disagree when they opened the pads in another
++   order: a game started after the pads were plugged in opens them in SDL's list order, the game that was running
++   numbered them in the order they were plugged in. Player report (0.12.0): both controllers plugged in, only one
++   detected: game 1's pad 1 and game 2's pad 2 were the same controller, and the other one drove nothing.
++
++   So the numbers live in one table all the games share (pad_sdl.c keeps it in named shared memory, under a named
++   mutex): a pad is known by a key the same in every game (a hash of its device path, else of its name, USB ids and
++   SDL player index), and gets the number that key already has, else the lowest number no game has open. Each game
++   holds a bit in each entry it has open; a game that ended without letting go (a crash) is found by its process id
++   and its bits are cleared. Pure functions over the table (no locks, no OS calls), so they are tested alone. */
++#ifndef HOS_PAD_NUMBERS_H
++#define HOS_PAD_NUMBERS_H
++#include <stdint.h>
++#include <string.h>
++
++#define HOS_PAD_NUMBERS_MAGIC 0x50414431u   /* "PAD1": the table's layout */
++#define HOS_PAD_NUMBERS_GAMES 32
++#define HOS_PAD_NUMBERS_ENTRIES 32
++#define HOS_PAD_NUMBERS_TOP 8                /* (MAX_PADS: the numbers given are 1 to this) */
++
++typedef struct {
++    uint64_t key;      /* 0: a free entry */
++    int32_t number;    /* 1 to HOS_PAD_NUMBERS_TOP */
++    uint32_t open;     /* the games (bit g: game slot g) that have this pad open now */
++} HosPadNumberEntry;
++
++typedef struct {
++    uint32_t magic;
++    uint32_t pid[HOS_PAD_NUMBERS_GAMES];   /* each game slot's process id, 0 free */
++    HosPadNumberEntry e[HOS_PAD_NUMBERS_ENTRIES];
++} HosPadNumbers;
++
++/* FNV-1a, 64 bits, continued from h (start: hos_pad_key_start()); never 0 at the end (0 is a free entry) */
++static inline uint64_t hos_pad_key_start(void) { return 1469598103934665603ull; }
++static inline uint64_t hos_pad_key_add(uint64_t h, const void *data, size_t n) {
++    const uint8_t *p = (const uint8_t *)data;
++    for (size_t i = 0; i < n; i++) h = (h ^ p[i]) * 1099511628211ull;
++    return h;
++}
++static inline uint64_t hos_pad_key_end(uint64_t h) { return h ? h : 1; }
++
++/* A fresh table (all zero) gets its magic; another layout's table is not used (-1). */
++static inline int hos_pad_numbers_ready(HosPadNumbers *t) {
++    if (t->magic == 0) {
++        memset(t, 0, sizeof *t);
++        t->magic = HOS_PAD_NUMBERS_MAGIC;
++    }
++    return t->magic == HOS_PAD_NUMBERS_MAGIC ? 0 : -1;
++}
++
++/* Clears game slot g: its process id and its bits in every entry. */
++static inline void hos_pad_numbers_leave(HosPadNumbers *t, int g) {
++    if (g < 0 || g >= HOS_PAD_NUMBERS_GAMES) return;
++    t->pid[g] = 0;
++    for (int i = 0; i < HOS_PAD_NUMBERS_ENTRIES; i++) t->e[i].open &= ~(1u << g);
++}
++
++/* This game's slot (its pid's, else a free one, after the slots of games that are gone, alive(pid) == 0, are
++   cleared); -1 when every slot is a running game's. */
++static inline int hos_pad_numbers_join(HosPadNumbers *t, uint32_t pid, int (*alive)(uint32_t)) {
++    int mine = -1, free_slot = -1;
++    for (int g = 0; g < HOS_PAD_NUMBERS_GAMES; g++) {
++        if (t->pid[g] == pid && pid) mine = g;
++        else if (t->pid[g] && alive && !alive(t->pid[g])) hos_pad_numbers_leave(t, g);
++        if (!t->pid[g] && free_slot < 0) free_slot = g;
++    }
++    if (mine >= 0) return mine;
++    if (free_slot >= 0) t->pid[free_slot] = pid;
++    return free_slot;
++}
++
++/* Whether any game has an entry other than `skip` with this number open. */
++static inline int hos_pad_numbers_open_elsewhere(const HosPadNumbers *t, int number, int skip) {
++    for (int i = 0; i < HOS_PAD_NUMBERS_ENTRIES; i++)
++        if (i != skip && t->e[i].key && t->e[i].open && t->e[i].number == number) return 1;
++    return 0;
++}
++
++/* Game g opens the pad of `key`: its number (1 to HOS_PAD_NUMBERS_TOP), or 0 when the table cannot give one (the
++   caller numbers it alone, as patch 0015 did). in_use(n, user): this game already has number n on another pad of its
++   own (the table cannot know a pad numbered alone). The key's number when it has one that no other pad has open now;
++   else the lowest number none has open (an entry that is open nowhere gives its number up to a new key). */
++static inline int hos_pad_numbers_take(HosPadNumbers *t, int g, uint64_t key, int (*in_use)(int, void *), void *user) {
++    if (g < 0 || g >= HOS_PAD_NUMBERS_GAMES || !key) return 0;
++    int at = -1;
++    for (int i = 0; i < HOS_PAD_NUMBERS_ENTRIES && at < 0; i++)
++        if (t->e[i].key == key) at = i;
++    if (at >= 0) {
++        const int n = t->e[at].number;
++        if (n >= 1 && n <= HOS_PAD_NUMBERS_TOP && !hos_pad_numbers_open_elsewhere(t, n, at) &&
++            !(in_use && in_use(n, user))) {
++            t->e[at].open |= 1u << g;
++            return n;
++        }
++        t->e[at].key = 0, t->e[at].open = 0;   /* (its number went to another pad meanwhile: a new one below) */
++    }
++    int n = 0;
++    for (int k = 1; k <= HOS_PAD_NUMBERS_TOP && !n; k++)
++        if (!hos_pad_numbers_open_elsewhere(t, k, -1) && !(in_use && in_use(k, user))) n = k;
++    if (!n) return 0;
++    /* an entry for it: a free one, else one open nowhere (that number's own first, then any) */
++    int slot = -1;
++    for (int i = 0; i < HOS_PAD_NUMBERS_ENTRIES && slot < 0; i++)
++        if (t->e[i].key && !t->e[i].open && t->e[i].number == n) slot = i;
++    for (int i = 0; i < HOS_PAD_NUMBERS_ENTRIES && slot < 0; i++)
++        if (!t->e[i].key) slot = i;
++    for (int i = 0; i < HOS_PAD_NUMBERS_ENTRIES && slot < 0; i++)
++        if (!t->e[i].open) slot = i;
++    if (slot < 0) return 0;
++    t->e[slot].key = key;
++    t->e[slot].number = n;
++    t->e[slot].open = 1u << g;
++    return n;
++}
++
++/* Game g closed the pad of `key` (its number stays the key's, for when it comes back, until another pad needs it). */
++static inline void hos_pad_numbers_drop(HosPadNumbers *t, int g, uint64_t key) {
++    if (g < 0 || g >= HOS_PAD_NUMBERS_GAMES || !key) return;
++    for (int i = 0; i < HOS_PAD_NUMBERS_ENTRIES; i++)
++        if (t->e[i].key == key) t->e[i].open &= ~(1u << g);
++}
++
++#endif
+diff --git a/host/pad_sdl.c b/host/pad_sdl.c
+index 17893672e..916b3a766 100644
+--- a/host/pad_sdl.c
++++ b/host/pad_sdl.c
+@@ -34,6 +34,7 @@
+ #include "hos_motion.h"
+ #include "hid_imu.h"
+ #include "steam_pads.h"
++#include "pad_numbers.h"   /* (oot-remake-multiplayer's patch 0050) */
+ #include "sandbox.h"
+ #include "../game/game.h"   /* (game_builder_pads_remote: the pads are the builder's when it serves them, builder_link/pads.rs) */
+ #include "../gpu/vk/vk_api.h"   /* (HOS_PAD_*) */
+@@ -110,6 +111,22 @@ static int state_count;
+ static int64_t state_sample_ns, motion_sample_ns;
+ static int state_deck_builtin;   /* (longshot) the Deck's built-in controls gave gameplay input in that poll */
+ static char state_name[128];   /* the first controller's name (host/prompts.c: the button prompts' Auto) */
++/* (oot-remake-multiplayer's patch 0016, local co-op) Each pad's own state, and the pads a second, third or fourth
++   player on this PC has taken: a taken pad is left out of the merged state above and is that player's Npad (No.2 to
++   No.4, nn_hid.c npad_states); its rumble stops. Pads are named as patch 0015 names them: by their place in SDL's
++   list (pad_rank, from 1). Under state_lock; taken_serial: the opening it was taken in, so a pad that reconnects
++   into its slot is free again. */
++static uint64_t slot_raw[MAX_PADS];
++static int32_t slot_stick[MAX_PADS][4];
++static uint32_t slot_serial[MAX_PADS];   /* 0: no pad in the slot (or a motion-only one) */
++static int taken_npad[MAX_PADS];          /* 0: not taken; 1 to 3: Npad No.2 to No.4 */
++static uint32_t taken_serial[MAX_PADS];
++static int pad_taken(int i) {   /* (the poll's thread) */
++    AcquireSRWLockShared(&state_lock);
++    const int taken = taken_npad[i] && taken_serial[i] == pads[i].serial;
++    ReleaseSRWLockShared(&state_lock);
++    return taken;
++}
+ static int state_type, state_sdl;   /* and its SDL type (the loaded SDL's numbers, 0 unknown), and that SDL (3, 2; 0 none) */
+ /* the last poll is old (a builder's exchange stalled): as for the buttons, what it read counts no longer */
+ static int sample_stale(void) {
+@@ -324,6 +341,59 @@ static int hd_poll(int i, const uint8_t side[3][4], long long now) {
+     return 1;
+ }
+ 
++/* (oot-remake-multiplayer's patch 0015) Which controllers are this game's, for two games on one PC each with its own
++   (hookshot_coop sets it from its LICHII_COOP_PAD switch, hos_coop_input_select below, found through HosCoopApi's
++   host_sym): 0 every pad (Longshot's own way), -1 none (keyboard and mouse only), n pad number n. A chosen pad counts
++   with the game's window behind another one (nn_hid.c); the other pads are left alone: no buttons, no motion, no
++   rumble. keyboard_mode: 0 the keyboard and mouse with the window in front (Longshot's own way), 1 the keys also behind
++   other windows (no mouse), 2 neither. pad_rank: each slot's number (1 and up, 0 closed), given when it opens: the
++   lowest one no open pad has, so the pads number 1, 2, ... in the order they were connected, a pad that goes away and
++   comes back gets its number back and the others keep theirs. pad_names by number, set at each scan (under state_lock).
++   (patch 0050) The numbers are this PC's, not this game's: pad_numbers.h's table, shared by every game on the PC, so a
++   game started after the pads were plugged in (which opens them in SDL's list order) gives each the number the
++   running games gave it. pad_key: each slot's key in that table (0 closed, or numbered alone) */
++static volatile LONG pad_pick, keyboard_mode, pads_any;
++static int pad_rank[MAX_PADS];
++static uint64_t pad_key[MAX_PADS];
++static char pad_names[MAX_PADS][64];
++/* (player report 202) A Valve pad under Steam Input is two pads in SDL's list, each with its own number: the real one
++   (motion only, host/steam_pads.h) and Steam's stand-in, which carries its buttons and sticks. With exactly one
++   stand-in open they are one controller: the real pad's number also counts the stand-in (its buttons: the pad named
++   after the controller is not a pad with no buttons), and the stand-in's also counts the real pad (its motion). Two
++   stand-ins or more (two players' pads under Steam Input) never merge: Steam does not say which real pad is whose, so
++   each pad counts by its own number alone, as does every other pad. (The poll's thread, as pads[].) */
++static int stand_in_pad(int i) { return pads[i].gc && steam_pads_stand_in(pads[i].vendor, pads[i].product, pads[i].steam); }
++static int valve_real(int i) {
++    return pads[i].gc && steam_pads_motion_only(pads[i].vendor, pads[i].product, pads[i].steam, 1);
++}
++static int pad_counts(int i) {
++    const LONG pick = pad_pick;
++    if (!pick || pad_rank[i] == pick) return 1;
++    if (pick < 0) return 0;
++    int stand_ins = 0, picked = -1;
++    for (int k = 0; k < MAX_PADS; k++) {
++        stand_ins += stand_in_pad(k);
++        if (pads[k].gc && pad_rank[k] == pick) picked = k;
++    }
++    if (picked < 0 || !(valve_real(picked) || stand_in_pad(picked))) return 0;
++    if (stand_ins != 1) {
++        static int said;   /* (once a run: the real pad picked beside two stand-ins or more gives no buttons) */
++        if (valve_real(picked) && stand_ins > 1 && !said)
++            said = 1, hos_log("hid: the picked pad %d is a Valve pad under Steam Input with more than one Steam pad "
++                              "open: pick its Steam pad by that one's number", (int)pick);
++        return 0;
++    }
++    return stand_in_pad(picked) ? valve_real(i) : stand_in_pad(i);
++}
++int hos_input_pad_pick(void) { return (int)pad_pick; }
++int hos_input_keyboard_mode(void) { return (int)keyboard_mode; }
++/* (nn_hid.c, which polls XInput only when SDL has no chosen pad open) XInput user p counts: always with no pad chosen;
++   with one chosen, only while SDL has no pads at all (SDL reads Xbox pads too: one is not two), and then the n-th */
++int hos_input_xinput_counts(int p) {
++    const LONG pick = pad_pick;
++    return !pick || (pick > 0 && !pads_any && p == pick - 1);
++}
++
+ /* (motion) the sensors on while Motion controls is on (motion_controls, on without the game's settings), off otherwise; the pad with
+    them that was used last read into the filter. count: the pads open */
+ static void motion_poll(int64_t now, int count) {
+@@ -359,7 +429,8 @@ static void motion_poll(int64_t now, int count) {
+                 pads[i].motion_retry_ns = now + 2000000000LL;
+             }
+         }
+-        if (want && pads[i].motion_on && (pick < 0 || pads[i].used_ns > pads[pick].used_ns)) pick = i;
++        if (want && pads[i].motion_on && pad_counts(i) && !pad_taken(i) &&
++            (pick < 0 || pads[i].used_ns > pads[pick].used_ns)) pick = i;
+     }
+     /* (longshot) the builder's HID reader runs while Motion controls is on, beside a pad SDL reads the sensors of
+        (Windows' SDL opens a Steam Controller itself, its gyro its own, beside Steam's stand-in pads), and whichever had
+@@ -371,8 +442,8 @@ static void motion_poll(int64_t now, int count) {
+            (28de:11ff) is another controller than the Deck's own (build_core::hid_imu) */
+         int stand = -1;
+         for (int i = 0; i < MAX_PADS; i++)
+-            if (pads[i].gc && steam_pads_stand_in(pads[i].vendor, pads[i].product, pads[i].steam) &&
+-                (stand < 0 || pads[i].used_ns > pads[stand].used_ns))
++            if (pads[i].gc && steam_pads_stand_in(pads[i].vendor, pads[i].product, pads[i].steam) && pad_counts(i) &&
++                (stand < 0 || pads[i].used_ns > pads[stand].used_ns))   /* (patch 0015: this game's pads only) */
+                 stand = i;
+         static int said_stand = -1;   /* (the log: which stand-in is the one used last, when that changes) */
+         static uint32_t said_serial;
+@@ -388,8 +459,14 @@ static void motion_poll(int64_t now, int count) {
+     uint32_t hid_serial = 0;
+     int64_t hid_input_ns = 0;
+     uint32_t hid_device = 0, hid_pad = 0;
+-    const int hid_ok =
++    const int hid_got =
+         hid_poll(want, prefer, now, hid_a, hid_g, &hid_family, &hid_serial, &hid_input_ns, &hid_device, &hid_pad);
++    /* (patch 0015) with a pad chosen for this game, the reader's controller counts only when it is one of this game's
++       pads (the builder names the SDL pad it is: hid_pad); one it cannot name may be the other game's on this PC */
++    int hid_ours = !pad_pick;
++    for (int i = 0; !hid_ours && hid_pad && i < MAX_PADS; i++)
++        if (pads[i].gc && (uint32_t)pads[i].id == hid_pad && pad_counts(i)) hid_ours = 1;
++    const int hid_ok = hid_got && hid_ours;
+     /* (the reader's controller over SDL's pad only when its own input is the newer, and never when it is a pad SDL reads
+        the sensors of: the builder names the pad on its node, host/hid_imu.h) */
+     int hid_sdl = 0;
+@@ -840,6 +917,101 @@ static int trigger_pull(int i, int t, int a, int64_t now) {
+ }
+ 
+ /* one poll: controllers plugged in or gone (each second), then every open one's buttons, sticks and rumble */
++/* (oot-remake-multiplayer's patch 0050) This PC's pad numbers (pad_numbers.h): the table in named shared memory under a
++   named mutex, made by the first game that needs it and kept while any game has it open. No table (another OS, an
++   error, the mutex not had in time): 0, and patch 0015 numbers the pad alone. The poll's thread. */
++static int pad_number_in_use(int n, void *user) {
++    const int slot = *(const int *)user;
++    for (int i = 0; i < MAX_PADS; i++)
++        if (i != slot && pads[i].gc && pad_rank[i] == n) return 1;
++    return 0;
++}
++#ifdef _WIN32
++static HANDLE pad_numbers_mutex;
++static int pad_number_alive(uint32_t pid) {
++    if (pid == GetCurrentProcessId()) return 1;
++    HANDLE h = OpenProcess(SYNCHRONIZE, FALSE, pid);
++    if (!h) return GetLastError() == ERROR_ACCESS_DENIED;   /* (another user's: there; gone: invalid parameter) */
++    const int alive = WaitForSingleObject(h, 0) == WAIT_TIMEOUT;
++    CloseHandle(h);
++    return alive;
++}
++static HosPadNumbers *pad_numbers_lock(int *game) {
++    static HANDLE map;
++    static HosPadNumbers *table;
++    static int tried, said;
++    if (!tried) {
++        tried = 1;
++        pad_numbers_mutex = CreateMutexW(NULL, FALSE, L"Local\\SquadalaPadNumbers.lock");
++        map = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, sizeof(HosPadNumbers),
++                                 L"Local\\SquadalaPadNumbers.1");
++        if (map) table = (HosPadNumbers *)MapViewOfFile(map, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(HosPadNumbers));
++        if (!pad_numbers_mutex || !table)
++            hos_log("hid: no pad numbers shared with this PC's other games (error %lu): this game numbers its "
++                    "controllers alone", GetLastError());
++    }
++    if (!pad_numbers_mutex || !table) return NULL;
++    const DWORD w = WaitForSingleObject(pad_numbers_mutex, 500);
++    if (w != WAIT_OBJECT_0 && w != WAIT_ABANDONED) {
++        if (!said++) hos_log("hid: this PC's pad numbers were busy: this controller is numbered by this game alone");
++        return NULL;
++    }
++    if (hos_pad_numbers_ready(table) < 0 ||
++        (*game = hos_pad_numbers_join(table, GetCurrentProcessId(), pad_number_alive)) < 0) {
++        ReleaseMutex(pad_numbers_mutex);
++        if (!said++) hos_log("hid: this PC's pad numbers are full or another layout: this game numbers alone");
++        return NULL;
++    }
++    return table;
++}
++static void pad_numbers_unlock(void) { ReleaseMutex(pad_numbers_mutex); }
++#else
++static HosPadNumbers *pad_numbers_lock(int *game) { (void)game; return NULL; }
++static void pad_numbers_unlock(void) {}
++#endif
++/* The slot's key: its device path, else its name, USB ids and SDL player index; a second pad of this game with the
++   same key (two of one model with no path) adds how many it follows */
++static uint64_t pad_number_key(int slot) {
++    uint64_t h = hos_pad_key_start();
++    const char *path = hos_sdl_pad_path(pads[slot].gc);
++    if (*path) {
++        h = hos_pad_key_add(h, "path", 4);
++        h = hos_pad_key_add(h, path, strlen(path));   /* (hashed only: a path is never logged) */
++    } else {
++        const char *name = hos_sdl_pad_name(pads[slot].gc);
++        const int index = hos_sdl_pad_player_index(pads[slot].gc);
++        h = hos_pad_key_add(h, "pad", 3);
++        h = hos_pad_key_add(h, name, strlen(name));
++        h = hos_pad_key_add(h, &pads[slot].vendor, sizeof pads[slot].vendor);
++        h = hos_pad_key_add(h, &pads[slot].product, sizeof pads[slot].product);
++        h = hos_pad_key_add(h, &index, sizeof index);
++    }
++    int twins = 0;
++    for (int i = 0; i < MAX_PADS; i++)
++        if (i != slot && pads[i].gc && pad_key[i] &&
++            pad_key[i] == hos_pad_key_end(hos_pad_key_add(h, &twins, sizeof twins)))
++            twins++, i = -1;
++    return hos_pad_key_end(hos_pad_key_add(h, &twins, sizeof twins));
++}
++static int pad_number_take(int slot) {
++    pad_key[slot] = 0;
++    int game = -1;
++    HosPadNumbers *t = pad_numbers_lock(&game);
++    if (!t) return 0;
++    const uint64_t key = pad_number_key(slot);
++    const int n = hos_pad_numbers_take(t, game, key, pad_number_in_use, &slot);
++    pad_numbers_unlock();
++    if (n) pad_key[slot] = key;
++    return n;
++}
++static void pad_number_drop(int slot) {
++    if (!pad_key[slot]) return;
++    int game = -1;
++    HosPadNumbers *t = pad_numbers_lock(&game);
++    if (t) hos_pad_numbers_drop(t, game, pad_key[slot]), pad_numbers_unlock();
++    pad_key[slot] = 0;
++}
++
+ static void pads_poll(void) {
+     static int64_t next_scan = 0;
+     if (vib_force < 0) vib_force = vibration_force(getenv("HOS_RUMBLE_BACKEND"));
+@@ -858,6 +1030,8 @@ static void pads_poll(void) {
+                     pads[i].rumble_lo = pads[i].rumble_hi = 0;
+                     pads[i].rumble_ns = 0;
+                     pads[i].motion = pads[i].motion_on = pads[i].motion_enabled = 0;
++                    pad_rank[i] = 0;   /* (patch 0015: its number is free for the next pad, or for it again) */
++                    pad_number_drop(i);   /* (patch 0050: and in this PC's table) */
+                 }
+             int32_t ids[32];
+             int opens[32];
+@@ -915,6 +1089,30 @@ static void pads_poll(void) {
+                     pads[slot].wireless, pads[slot].virtual_pad, hos_sdl_pad_type(gc), pads[slot].vib_kind,
+                     hos_sdl_pad_battery(gc), pads[slot].motion, pads[slot].steam != 0,
+                 });
++                {   /* (patch 0015) its number: this PC's for it (patch 0050), else the lowest no open pad has */
++                    int n = pad_number_take(slot);
++                    const int shared = n > 0;
++                    if (!shared) {
++                        n = 1;
++                        for (int i = 0; i < MAX_PADS; i++)
++                            if (i != slot && pads[i].gc && pad_rank[i] == n) n++, i = -1;
++                    }
++                    pad_rank[slot] = n;
++                    hos_log("hid: that controller is pad %d%s", n, shared ? "" : " (this game's own numbering)");
++                }
++            }
++            {   /* (patch 0015) the open pads' names by number */
++                char names[MAX_PADS][64] = {{0}};
++                int any = 0;
++                for (int i = 0; i < MAX_PADS; i++) {
++                    if (pads[i].gc && pad_rank[i] >= 1 && pad_rank[i] <= MAX_PADS)
++                        snprintf(names[pad_rank[i] - 1], sizeof names[0], "%s", hos_sdl_pad_name(pads[i].gc));
++                    any |= pads[i].gc != NULL;
++                }
++                AcquireSRWLockExclusive(&state_lock);
++                memcpy(pad_names, names, sizeof names);
++                ReleaseSRWLockExclusive(&state_lock);
++                InterlockedExchange(&pads_any, any);
+             }
+             {   /* (longshot) the controller speaker follows the DualSense that is open (host/pad_speaker.c) */
+                 void *dualsense = NULL;
+@@ -941,6 +1139,8 @@ static void pads_poll(void) {
+         uint64_t b = 0;
+         int32_t s[4] = {0};
+         int count = 0;
++        uint64_t raw_now[MAX_PADS] = {0};   /* (patch 0016) each pad's own buttons and sticks this poll */
++        int32_t stick_now[MAX_PADS][4] = {{0}};
+         /* (longshot) the Controls page's Vibration (Auto, Basic, Off) and Vibration strength (percent of the game's, every
+            backend's: host/vibration.h). An options file's Rumble strength of 0 is Off */
+         int strength = HOS_SETTING(rumble_strength, 100);
+@@ -1007,6 +1207,15 @@ static void pads_poll(void) {
+         for (int i = 0; i < MAX_PADS; i++) {
+             void *gc = pads[i].gc;
+             if (!gc) continue;
++            const int taken = pad_taken(i);   /* (patch 0016: a local player's pad is this game's too) */
++            if (!pad_counts(i) && !taken) {   /* (patch 0015) another game's pad on this PC: still, and not this game's */
++                if (pads[i].rumble_lo || pads[i].rumble_hi) hos_sdl_pad_rumble(gc, 0, 0, 0);
++                pads[i].rumble_lo = pads[i].rumble_hi = 0;
++                static const uint8_t still[3][4] = {{0x00, 0x01, 0x40, 0x40}, {0x00, 0x01, 0x40, 0x40},
++                                                    {0x00, 0x01, 0x40, 0x40}};
++                hd_poll(i, still, now);   /* (an HD rumble pad: silence once, when this game's last packet was not) */
++                continue;
++            }
+             /* (longshot) a real Valve pad beside its Steam stand-in: its motion is read (motion_poll), its buttons and
+                sticks come through the stand-in as the player's Steam layout maps them, so they are not merged twice,
+                and its rumble goes through Steam too. Its own presses still mark it the pad used last, for motion */
+@@ -1038,17 +1247,17 @@ static void pads_poll(void) {
+             /* The paddle buttons follow MISC1 in SDL, and the triggers in HOS_PAD_*. */
+             for (int k = BTN_RPADDLE1; k <= BTN_LPADDLE2; k++)
+                 if (hos_sdl_pad_button(gc, k)) sig |= 1ULL << (HOS_PAD_RPADDLE1 + k - BTN_RPADDLE1);
+-            b |= sig;
++            uint64_t pb = sig;   /* (patch 0016: this pad's alone, merged below unless a local player took it) */
+             /* (longshot) a DualShock 4's or DualSense's touchpad click: it opens the Insert menu as F1 does when it is the
+                Controller menu button (api services/menu_input.rs). SDL numbers it 20, past the buttons above; an SDL without
+                it answers 0 */
+-            if (hos_sdl_pad_button(gc, BTN_TOUCHPAD)) b |= 1ULL << HOS_PAD_TOUCHPAD;
++            if (hos_sdl_pad_button(gc, BTN_TOUCHPAD)) pb |= 1ULL << HOS_PAD_TOUCHPAD;
+             /* (longshot) A trigger presses once it has read let go for a second since the pad was opened (trigger_pull,
+                #2327). */
+             int pull[2];   /* (each trigger's axis, 0 until it counts: HD Haptics' triggers below too) */
+             for (int t = 0; t < 2; t++) {
+                 pull[t] = trigger_pull(i, t, hos_sdl_pad_axis(gc, AX_LT + t), now);
+-                if (pull[t] > 8000) b |= 1ULL << (t ? HOS_PAD_RTRIGGER : HOS_PAD_LTRIGGER);
++                if (pull[t] > 8000) pb |= 1ULL << (t ? HOS_PAD_RTRIGGER : HOS_PAD_LTRIGGER);
+             }
+             const int inv_x = HOS_SETTING(invert_camera_x, 0);
+             const int inv_y = HOS_SETTING(invert_camera_y, 0);
+@@ -1082,12 +1291,23 @@ static void pads_poll(void) {
+                toggling the setting admits a held phantom axis, which stays admitted after the setting is restored. */
+             if (inv_x) v[2] = -v[2];
+             if (inv_y) v[3] = -v[3];
+-            for (int k = 0; k < 4; k++)
+-                if ((v[k] < 0 ? -v[k] : v[k]) > (s[k] < 0 ? -s[k] : s[k])) s[k] = v[k];
++            raw_now[i] = pb;
++            memcpy(stick_now[i], v, sizeof v);
++            if (!taken) {
++                b |= pb;
++                for (int k = 0; k < 4; k++)
++                    if ((v[k] < 0 ? -v[k] : v[k]) > (s[k] < 0 ? -s[k] : s[k])) s[k] = v[k];
++            }
+             {   /* (motion: the pad last used; a stick counts by which way it is pushed, not by how far) */
+                 for (int k = 0; k < 4; k++) sig |= (uint64_t)(v[k] > 0 ? 1 : v[k] < 0 ? 2 : 0) << (32 + 2 * k);
+                 if (sig != pads[i].input_sig) pads[i].input_sig = sig, pads[i].used_ns = now;
+             }
++            if (taken) {   /* (patch 0016) the game's vibration is player 1's: a taken pad is still (its touchpad, light
++                              and HD Haptics too: player 1's) */
++                if (pads[i].rumble_lo || pads[i].rumble_hi) hos_sdl_pad_rumble(gc, 0, 0, 0);
++                pads[i].rumble_lo = pads[i].rumble_hi = 0;
++                continue;
++            }
+             /* (longshot) what plays its vibration: chosen again each poll (host/vibration.h), then played */
+             if (pull[1] * 1000 / 32767 > pulled) pulled = pull[1] * 1000 / 32767;
+             lights_poll(i, lights, have_rgb ? rgb : NULL, now);
+@@ -1176,6 +1396,13 @@ static void pads_poll(void) {
+                 state_sdl = sdl;
+                 break;
+             }
++        for (int i = 0; i < MAX_PADS; i++) {   /* (patch 0016) */
++            const int open = pads[i].gc && !pads[i].motion_only;
++            slot_serial[i] = open ? pads[i].serial : 0;
++            slot_raw[i] = raw_now[i];
++            memcpy(slot_stick[i], stick_now[i], sizeof stick_now[i]);
++            if (taken_npad[i] && taken_serial[i] != slot_serial[i]) taken_npad[i] = 0;   /* (gone, or a new opening) */
++        }
+         ReleaseSRWLockExclusive(&state_lock);
+ }
+ 
+@@ -1266,6 +1493,59 @@ void hos_sdl_pad_first(char *out, size_t cap, int *type, int *sdl) {
+     ReleaseSRWLockShared(&state_lock);
+ }
+ 
++/* (oot-remake-multiplayer's patch 0016, local co-op) The pads one by one, for nn_hid.c and the co-op module (whose
++   exports are in nn_hid.c), each by its place n in SDL's list (from 1, as patch 0015's hos_coop_input_pad_name).
++   hos_sdl_pad_slot: the n-th pad (1 when it is open, 0 none, -1 past the last place): its serial (which opening; 0
++   for none), its name, its own buttons (1 << HOS_PAD_*) and sticks, and the Npad a local player took it as (0: none,
++   1 to 3: No.2 to No.4). hos_sdl_pad_take: npad 1 to 3 gives the pad of that serial to that Npad (one pad per Npad:
++   another pad that had it is given back), 0 gives it back to the merged state; 1 when done. */
++static int slot_of(int n) {   /* (under state_lock) the slot of the n-th pad in SDL's list, -1 none */
++    for (int i = 0; i < MAX_PADS; i++)
++        if (pad_rank[i] == n) return i;
++    return -1;
++}
++int hos_sdl_pad_slot(int n, uint32_t *serial, char *name, size_t cap, uint64_t *raw, int32_t stick[4], int *npad) {
++    if (n < 1 || n > MAX_PADS) return -1;
++    AcquireSRWLockShared(&state_lock);
++    const int slot = slot_of(n);
++    const int open = slot >= 0 && slot_serial[slot] != 0;
++    if (serial) *serial = open ? slot_serial[slot] : 0;
++    if (name && cap) snprintf(name, cap, "%s", open ? pad_names[n - 1] : "");
++    if (raw) *raw = open ? slot_raw[slot] : 0;
++    if (stick) memcpy(stick, open ? slot_stick[slot] : (const int32_t[4]){0}, 4 * sizeof *stick);
++    if (npad) *npad = open && taken_serial[slot] == slot_serial[slot] ? taken_npad[slot] : 0;
++    ReleaseSRWLockShared(&state_lock);
++    return open;
++}
++int hos_sdl_pad_take(int n, uint32_t serial, int npad) {
++    if (npad < 0 || npad > 3) return 0;
++    AcquireSRWLockExclusive(&state_lock);
++    const int slot = slot_of(n);
++    const int ok = slot >= 0 && serial && slot_serial[slot] == serial;
++    if (ok) {
++        for (int i = 0; npad && i < MAX_PADS; i++)
++            if (taken_npad[i] == npad) taken_npad[i] = 0;
++        taken_npad[slot] = npad;
++        taken_serial[slot] = serial;
++    }
++    ReleaseSRWLockExclusive(&state_lock);
++    if (ok) hos_log("hid: controller %d %s", n, npad ? "taken by a local player" : "given back to player 1");
++    return ok;
++}
++/* The pad that is that Npad (1 to 3: No.2 to No.4), its own buttons and sticks; 0 when no pad is */
++int hos_sdl_pad_npad(int npad, uint64_t *raw, int32_t stick[4]) {
++    int found = 0;
++    AcquireSRWLockShared(&state_lock);
++    for (int i = 0; npad && i < MAX_PADS && !found; i++)
++        if (taken_npad[i] == npad && slot_serial[i] && taken_serial[i] == slot_serial[i]) {
++            *raw = slot_raw[i];
++            memcpy(stick, slot_stick[i], 4 * sizeof *stick);
++            found = 1;
++        }
++    ReleaseSRWLockShared(&state_lock);
++    return found;
++}
++
+ /* Vibration from the game (0..1 amplitudes of the low and high bands), for the pads that rumble. */
+ void hos_sdl_rumble(float low, float high) {
+     if (low < 0) low = 0;
+@@ -1312,3 +1592,27 @@ void hos_sdl_vibration_shutdown(void) {
+     hid_poll(0, 0, 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+     ReleaseSRWLockExclusive(&pad_poll_lock);
+ }
++/* (oot-remake-multiplayer's patch 0015, two games on one PC) For hookshot_coop, through HosCoopApi.host_sym (rows in
++   host/coop_bridge.c; design-longshot4-p4 R1: v4's Linux link exports no hos_coop_* name):
++   - hos_coop_input_select: this game's controller (0 every pad, -1 none, n the n-th in SDL's list) and keyboard
++     (0 with the window in front, 1 also behind other windows, 2 off), as pad_pick and keyboard_mode above; any thread;
++   - hos_coop_input_pad_name: the n-th pad's name (n from 1) into name, 1 when one is connected there (0 and "" when
++     not); any thread. */
++void hos_coop_input_select(int pad, int keyboard) {
++    if (pad < -1) pad = -1;
++    if (keyboard < 0 || keyboard > 2) keyboard = 0;
++    const LONG was_pad = InterlockedExchange(&pad_pick, pad);
++    const LONG was_keyboard = InterlockedExchange(&keyboard_mode, keyboard);
++    if (was_pad != pad || was_keyboard != keyboard)
++        hos_log("hid: this game's controller: %s (%d), keyboard and mouse: %s",
++                pad < 0 ? "none" : pad ? "one pad" : "every pad", pad,
++                keyboard == 1 ? "also behind other windows" : keyboard == 2 ? "off" : "with the window in front");
++}
++int hos_coop_input_pad_name(int n, char *name, size_t cap) {
++    int ok = 0;
++    AcquireSRWLockShared(&state_lock);
++    if (n >= 1 && n <= MAX_PADS) ok = pad_names[n - 1][0] != 0;
++    if (name && cap) snprintf(name, cap, "%s", ok ? pad_names[n - 1] : "");
++    ReleaseSRWLockShared(&state_lock);
++    return ok;
++}

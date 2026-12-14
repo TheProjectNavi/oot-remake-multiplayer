@@ -1,17 +1,31 @@
 // Puppets (coop_puppet.h). No emulator code.
 #include "coop_puppet.h"
 
+#include "coop_body_count.h"  // row 953: our live puppets, strays and untracked actors
 #include "coop_camera.h"
+#include "coop_cloth.h"
 #include "coop_char_colours.h"
 #include "coop_colors.h"
+#include "coop_emote.h"
 #include "coop_local_game.h"
+#include "coop_native_guard.h"  // row 11 G1: remote copies off the contact queries
+#include "coop_ocarina_sound.h"  // design-ocarina-songs-heard: OwnOcarinaUser (the receiver's one-user line)
+#include "coop_move_probe.h"    // row 11 animations: the character controller chain (NativeGravity)
 #include "coop_look_share.h"
 #include "coop_mod_data.h"
+#include "coop_form_copies_game.h"  // anim-sync P4: PoseTargets (their form copies take their form's pose)
 #include "coop_pose.h"
 #include "coop_lift_player.h"
+#include "coop_carried_pose.h"
+#include "coop_boss_shield.h"  // fix-twinrova-0140: each player's Mirror Shield state
+#include "coop_boss_native.h"  // row 312 r5: the BSA action verbs (our Link's lift)
 #include "coop_pvp_native.h"
 #include "coop_puppet_own.h"
 #include "coop_show_delay.h"
+#include "coop_ride.h"   // anim-sync-all P1: PoseTargets (their horse copies take their horse poses)
+#include "coop_spawn.h"  // row 343: CastFieldStandIn, PushFieldCast
+#include "coop_platform_carry.h"
+#include "coop_status.h"  // design-enemy-status-looks P0c: the bodies line
 
 #include <algorithm>
 #include <cctype>
@@ -24,6 +38,9 @@
 #include <memory>
 #include <string_view>
 
+#include "coop/host/as_vars.hpp"
+#include "coop/host/game_flags.hpp"
+#include "coop/host/player_reader.hpp"
 #include "coop/host/scene.hpp"
 #include "coop/host/session.hpp"
 #include "coop/net/client.hpp"
@@ -32,21 +49,99 @@
 namespace CoopPuppet {
 
 namespace {
+// The kinds of the Director's seen keys (CoopSeen::Key).
+constexpr std::uint32_t kSeenNote = 1;
+constexpr std::uint32_t kSeenBend = 0x4e;  // design-ocarina-songs-heard phase 4: the first bend heard of a player
+constexpr std::uint32_t kSeenActivity = 2;
+
+std::atomic<FairyOf>& TheFairyOf() {
+    static std::atomic<FairyOf> of{nullptr};
+    return of;
+}
+}  // namespace
+
+void SetFairyOf(FairyOf of) {
+    TheFairyOf().store(of, std::memory_order_relaxed);
+}
+
+namespace {
 // Native puppets phase 3 (coop_lift_player.h, WatchGamePlaces): off unless the lift switch is on.
 std::atomic<bool> g_watch_places{false};
 std::atomic<std::uint8_t> g_game_holds{0};
+std::atomic<std::uint32_t> g_third_lifters{0};  // lift-model-b: SetThirdCarries
+std::array<std::atomic<std::uint8_t>, 32> g_third_held_by{};  // lift-model-b step 2: SetThirdHolders
+std::array<std::atomic<std::uint64_t>, 32> g_object_held{};    // row 414: SetObjectHolders (by player)
+std::array<std::atomic<std::uint64_t>, 32> g_object_native{};  // row 414: NativelyHeldObjects (by player)
+std::array<std::atomic<std::uint64_t>, 32> g_bomb_held{};      // row 414 step 2: SetBombHolders (by player)
+std::array<std::atomic<std::uint64_t>, 32> g_bomb_in_hands{};  // row 501 F3a: SetBombHolders' in_hands (by player)
+std::atomic<std::uint32_t> g_bomb_real{0};  // row 501 F3a: HoldsBombAsRealPlayer (bit = player)
+std::atomic<std::uint32_t> g_hold_ready{0};                    // row 414 step 2: ObjectHoldReady (bit = player)
+// Row 511 G1: CarrierHere (by player; CoopLiftPlayer::CarrierHere values): set by the director's frame of each live
+// real Player slot, cleared on its delete and with the director.
+std::array<std::atomic<std::uint8_t>, 32> g_carrier_here{};
+std::array<std::atomic<std::uint8_t>, 32> g_lift_known_no{};  // interactions-smooth P3: LiftKnownNo, by player
+std::atomic<std::uint32_t> g_our_carrier_wait{0};             // interactions-smooth P3: OurCarrierWaitFrames
+std::atomic<std::uint32_t> g_third_lifted{0};
+std::atomic<std::uint8_t> g_our_carrier{0};  // lift-anim-0131: SetOurCarrier
+std::atomic<std::uint8_t> g_our_carry{0};    // row 419: SetOurCarry (CoopPuppet::OurCarry)
+std::atomic<bool> g_our_lifter_holds{false};  // row 419: OurLinkLifterHeld (the carrier copy's Lifter holds our Link)
+std::array<std::atomic<float>, 3> g_our_throw_velocity{};  // carry-fable S3: SetOurThrowVelocity
+std::array<std::atomic<float>, 3> g_our_throw_from{};      // interactions-smooth P5: SetOurThrowFrom
+std::atomic<bool> g_our_throw_from_set{false};
+std::atomic<bool> g_our_got_off{false};                    // carry-fable S2: OurLinkGotOff
+std::atomic<std::uint8_t> g_our_thrown_state{0};           // row 460: OurLinkThrownState (CoopLiftPlayer::ThrownState)
+std::atomic<std::uint32_t> g_held_preabyss{0};             // row 461: NoteHeldPreAbyssSkipped (this hold)
+std::atomic<int> g_carry_seat{-2};                         // CarrySeat: -2 not read yet, -1 off, else the seat
 struct KeptPlace {
     Vec3 drawn{};
     bool drawn_known = false;
     std::optional<Vec3> game;
+    bool left = false;  // row 312 round 6: left to the game on that frame (CoopLiftPlayer::CopyView::left)
+    std::optional<bool> held;  // round 7: our Link's Lifter holds it (CopyView::held); nothing: not read
+    std::optional<Vec3> facing;  // lift-view-0131: the game's facing of it, read with `game` (GamePlace::facing)
     std::uint64_t at_ms = 0;
 };
 std::mutex g_places_mutex;
 std::map<std::uint8_t, KeptPlace> g_places;
+// Row 430 (ShownPlace): where the main director's drawn copy of each player was on its last frame. Only the main
+// director writes it (the fairy's own Director draws a player's Navi under the same slot number).
+std::mutex g_shown_mutex;
+std::array<ShownAt, 32> g_shown{};
+std::atomic<const void*> g_main_director{nullptr};
+void NoteShown(const void* director, std::uint8_t slot_number, const Vec3& place, std::uint64_t now_ms) {
+    const std::uint8_t player = PlayerOf(slot_number);
+    if (director != g_main_director.load(std::memory_order_relaxed) || player == 0 || player >= g_shown.size()) return;
+    std::lock_guard lock(g_shown_mutex);
+    g_shown[player] = ShownAt{place, std::max<std::uint64_t>(now_ms, 1)};
+}
+// design-navi-target phase 2 (ShownBodyPlace): where each player's _Pvp body drawn at their place (LivePvpAimActor) was
+// when the main director last read it (the real Player twin is drawn by the game, not by DrawAt, so ShownPlace has
+// no place for it).
+std::mutex g_aim_mutex;
+std::array<ShownAt, 32> g_aim_shown{};
+// Row 312 round 4 (SetOurLinkLifts): the steady ms our Link was last said to play its own lift; 0 never.
+std::atomic<std::uint64_t> g_our_lifts_ms{0};
+constexpr std::uint64_t kOurLiftStaleMs = 250;  // the glue says it each frame: older is no lift
+std::uint64_t SteadyMs() {
+    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                          std::chrono::steady_clock::now().time_since_epoch())
+                                          .count());
+}
+bool OurLinkLiftsNow(std::uint64_t now_ms) {
+    const std::uint64_t said = g_our_lifts_ms.load(std::memory_order_relaxed);
+    return said != 0 && (now_ms < said || now_ms - said <= kOurLiftStaleMs);
+}
+// Row 312 round 5 (Director::OwnLift): our Link's lift from its action verbs on the director's last frame
+// (CoopLiftPlayer::OurLift as a number; -1 not read) and the steady ms it was read.
+std::atomic<int> g_our_lift{-1};
+std::atomic<std::int32_t> g_our_main_verb{-1};  // row 419: OurLinkMainVerb (-1 not read)
+std::atomic<std::uint64_t> g_our_lift_ms{0};
+std::atomic<bool> g_our_throw{false};  // lift-throw-0131: main verb Throw on that frame (g_our_lift_ms its time)
 } // namespace
 // The head show call's cell (#91) between the gear pointers and the Ocarina notes' cells.
 static_assert(block::kHeadOwnerEu >= block::kGearPtr + 8 * kGearCount);
 static_assert(block::kHeadOwnerEu + 8 <= CoopPuppetSound::block::kHandle);
+static_assert(CoopPuppetSound::block::kLongEnd == block::kSize);  // design-ocarina-songs-heard: the long voices' cells end it
 namespace {
 // The head show call (#91, addr::kShowHeadArmor). LICHII_COOP_MASK_SHOW=0
 // leaves it out (a mask is then worn and not drawn, as before 0.11.6).
@@ -108,6 +203,47 @@ std::string VecText(const Vec3& v) {
 
 bool Gone(std::uint32_t state) {
     return state >= 7 && state <= 11;  // as 0x37cca0
+}
+
+// Row 511 G4 (design-fix-511 E4): what the game's try step reads when a Lifter took nothing after its lift calls
+// (lift_gave_up): the Lifter's state +0x2b0, the target's Liftable (present; flags +0x276 bit 2 'offered'; its own
+// state +0x2c, valid: +0x28 bit 0), the link gate, and both actors' action verbs (main/sub). Before this the
+// gave-up line had none of it (husky 0.13.4 log.2: 6 x 'did not take' with no reason; the cause was no Liftable).
+std::string LiftTryText(Guest& guest, std::uint64_t carrier, std::uint64_t target, bool lifter_read,
+                        std::uint32_t lifter_state, bool gate) {
+    namespace bn = CoopBossNative::addr;
+    const auto verbs = [&](std::uint64_t actor) {
+        std::uint64_t t = 0, bsa = 0;
+        std::int32_t m = -1, s = -1;
+        if (actor != 0 && ReadValue(guest, actor + bn::kActorComponents, t) && t != 0 &&
+            ReadValue(guest, t + bn::kComponentBsa, bsa) && bsa != 0) {
+            ReadValue(guest, bn::ActionVerbAt(bsa, CoopLiftPlayer::kMainSlot), m);
+            ReadValue(guest, bn::ActionVerbAt(bsa, CoopLiftPlayer::kSubSlot), s);
+        }
+        return std::to_string(m) + "/" + std::to_string(s);
+    };
+    std::uint64_t table = 0, liftable = 0;
+    std::uint16_t flags = 0;
+    std::uint8_t valid = 0;
+    std::uint32_t state = 0;
+    const bool table_read = target != 0 && ReadValue(guest, target + bn::kActorComponents, table) && table != 0 &&
+                            ReadValue(guest, table + 0x2c0, liftable);
+    std::string liftable_text;
+    if (!table_read) {
+        liftable_text = "not read";
+    } else if (liftable == 0) {
+        liftable_text = "NONE (no LiftableRef in its pack: the try step needs one)";
+    } else {
+        const bool flags_read = ReadValue(guest, liftable + 0x276, flags);
+        const bool state_read = ReadValue(guest, liftable + 0x28, valid) && ReadValue(guest, liftable + 0x2c, state);
+        liftable_text = "at " + Hex(liftable) + " offered bit " +
+                        (!flags_read ? std::string("?") : (flags & 4u) != 0 ? std::string("SET") : std::string("clear")) +
+                        " state " +
+                        (!state_read ? std::string("?") : (valid & 1) != 0 ? std::to_string(state) : std::string("not set"));
+    }
+    return "(Lifter " + (lifter_read ? "state " + std::to_string(lifter_state) : std::string("not read")) +
+           "; target Liftable " + liftable_text + "; link gate " + (gate ? "ok" : "failed") + "; carrier verbs " +
+           verbs(carrier) + ", target verbs " + verbs(target) + ")";
 }
 
 // The actor's name (actor + 0x260 -> a C string, as coop_fairy.h's
@@ -188,7 +324,12 @@ void Director::Say(const std::string& text) const {
 std::vector<Director::SlotView> Director::Slots() const {
     std::vector<SlotView> out;
     for (const auto& s : slots_) {
-        out.push_back({s.number, s.phase, s.block, s.actor, s.actor_name, s.anim_name, s.strays.size()});
+        const Target* t = Wanted(s.number);
+        out.push_back({s.number, s.phase, s.block, s.actor, s.actor_name, s.anim_name, s.strays.size(), s.native_parked, {},
+                       s.shown, s.seen, t != nullptr && t->anim ? t->anim->name : std::string()});
+        for (const auto& stray : s.strays) {
+            if (stray.actor != 0 && CoopNativePlayer::IsPlayerActor(stray.name)) out.back().stray_players.push_back(stray.actor);
+        }
     }
     return out;
 }
@@ -197,11 +338,14 @@ std::vector<Director::DressView> Director::DressTargets() const {
     std::vector<DressView> out;
     for (const auto& s : slots_) {
         if (s.phase != Phase::live || s.actor == 0 || s.block == 0) continue;
-        const Target* t = Wanted(s.number);
-        const bool character = IsCharacterActor(s.actor_name);
+        // (a donor, the stand-in or hidden, wears its player's look: its own number has none)
+        const std::uint8_t player = PlayerOf(s.number);
+        const Target* t = Wanted(player);
+        // (G4: a character's real Player wears its character's parts, as the character's puppet does)
+        const bool character = IsCharacterActor(s.actor_name) || CoopNativePlayer::IsNativeCharacter(s.actor_name);
         // (their look as received: a Link puppet takes its eyes and hair parts, a character's puppet its character
         // parts, npc-customize; CoopCharColours::ForModel is the one rule)
-        const auto parts = CoopLookShare::Of(s.number);
+        const auto parts = CoopLookShare::Of(player);
         const auto colours = CoopCharColours::ForModel(
             !character,
             [&parts](std::uint8_t number) -> std::optional<std::uint32_t> {
@@ -214,14 +358,89 @@ std::vector<Director::DressView> Director::DressTargets() const {
             },
             t != nullptr && character ? static_cast<std::uint32_t>(t->custom & 0xFFFFFFu) : 0u);
         out.push_back({.number = s.number,
+                       .player = player,
                        .actor = s.actor,
                        .cell = s.block + block::kDress,
                        .custom = colours.custom,
                        .character = character,
-                       .mods_routine = character && character_apply_ != 0 && character_apply_state_ == 1,
+                       .mods_routine = IsCharacterActor(s.actor_name) && character_apply_ != 0 &&
+                                       character_apply_state_ == 1,  // (the mod's own routine: puppets only)
                        .actor_name = s.actor_name,
                        .eyes = colours.eyes,
                        .hair = colours.hair});
+    }
+    return out;
+}
+
+bool Director::NativeReady(std::uint8_t number) const {
+    if (number < 1 || number > coop::protocol::kMaxPlayers) return false;
+    for (const auto& s : slots_) {
+        if (s.number == number) {
+            // pickup-invis-fable: and the game runs it (Slot::native_asleep): one it no longer steps is never the
+            // body shown, so their donor is not hidden for it.
+            return s.native && s.phase == Phase::live && s.actor != 0 && !s.native_asleep &&
+                   native_dressed_[number].load(std::memory_order_relaxed) == s.actor;
+        }
+    }
+    return false;
+}
+
+bool Director::NativeParked(const Target& t) const {
+    // A local co-op player's real Player (no donor) is always its own; a remote one is parked while their action
+    // shows on their donor or until it wears their look.
+    return !t.donor.empty() && (t.native_parked || !NativeReady(t.number));
+}
+
+bool Director::NativeSettling(std::uint8_t number) const {
+    for (const auto& s : slots_) {
+        if (s.number == number) return s.native && s.native_settling;
+    }
+    return false;
+}
+
+bool Director::NativeShown(const Target& t) const {
+    // Shown only while it shows their moves, wears their look and does nothing of its own (row 381).
+    return t.donor.empty() || (!NativeParked(t) && !NativeSettling(t.number));
+}
+
+bool Director::NativeSettle(bool& settling, std::uint32_t& frames, const std::optional<std::string>& own) {
+    if (!own) {  // not read: shown as before row 381
+        settling = false;
+        frames = 0;
+        return false;
+    }
+    if (!Planner::IsNativeMoveCommand(*own)) {  // its own fall, landing, roll ...: their donor stands in
+        settling = true;
+        frames = 0;
+        return true;
+    }
+    if (settling && ++frames >= kNativeSettleFrames) {
+        settling = false;
+        frames = 0;
+    }
+    return settling;
+}
+
+std::vector<Director::LookView> Director::NativeLooks() const {
+    std::vector<LookView> out;
+    for (const auto& s : slots_) {
+        if (!RemoteNative(s) || s.phase != Phase::live || s.actor == 0 || s.block == 0) continue;
+        const Target* t = Wanted(s.number);
+        if (t == nullptr || t->donor.empty() || t->actor != s.actor_name) continue;
+        LookView v{.number = s.number, .actor = s.actor, .donor = 0, .cell = s.block + block::kNativeLook, .donor_name = t->donor,
+                   .look_key = t->look_key, .idle_handles = 0};
+        for (std::size_t i = 0; i < t->gear.size(); ++i) {
+            // (Equip never takes a carried piece off: it is only put away, and stays on the copy that wore it)
+            if (GearIsCarried(i) && kGearSlots[i] >= 0 && t->gear[i] && t->gear[i]->empty()) {
+                v.idle_handles |= 1u << kGearSlots[i];
+            }
+        }
+        for (const auto& d : slots_) {
+            if (d.number == kDonorBase + s.number && d.phase == Phase::live && d.actor_name == t->donor) {
+                v.donor = d.actor;
+            }
+        }
+        out.push_back(std::move(v));
     }
     return out;
 }
@@ -252,6 +471,9 @@ std::optional<Call> Director::Step(Guest& guest, bool after_call, std::uint64_t 
     if (!after_call) {
         NewFrame(guest, now_ms);
         PoseFrame(guest, now_ms);
+        if (as_vars_probe_on_) {
+            AsVarsProbeFrame(guest, now_ms);
+        }
     } else if (pending_ != Pending::none) {
         Finish(guest, result, now_ms);
     }
@@ -261,6 +483,20 @@ std::optional<Call> Director::Step(Guest& guest, bool after_call, std::uint64_t 
     if (!own_asked_) {
         own_asked_ = true;
         if (auto call = OwnState(guest)) {
+            ++calls_;
+            return call;
+        }
+    }
+    // fix-owner6-nayru-4: our Link made again with another player's Nayru time (the shared PlayerStatus value their
+    // body's countdown writes): the game's stop on our new part, once. Never on our own cast (see OurNayruNext).
+    if (!our_nayru_asked_) {
+        our_nayru_asked_ = true;
+        const bool remote_on = std::any_of(slots_.begin(), slots_.end(),
+                                           [](const Slot& s) { return s.nayru_timer.on; });
+        if (auto call = CoopLinkSound::OurNayruNext(our_nayru_, guest, input_.main_base,
+                                                    CoopPose::FindPlayer(guest, input_.main_base), remote_on,
+                                                    [this](const std::string& line) { Say(line); })) {
+            pending_ = Pending::our_nayru;
             ++calls_;
             return call;
         }
@@ -308,30 +544,272 @@ std::optional<Call> Director::OwnState(Guest& guest) {
 
 // Once a frame, the full-body pose copy (coop_pose.cpp): our skeleton is
 // read and each live puppet's is written.
+// Rows 435/436 (owner rc0130 4f9b8f29c: the carrier "gliding frozen in the carry pose", and on a first pick-up the
+// Cucco "equipped as a sword" with the carrier running arms down): a real Player takes no bones, so while its Lifter
+// holds a thing for its player its own AI showed a carry only as far as CarrierPoseCall could pin one clip on slot 0.
+// While it holds (an object, or a carried player on a third game) it takes its player's body poses as their copy
+// does: the same skeleton our own Link's pose is read from (CoopPose::OnCalcFrame reads ours and writes theirs by one
+// finder), so its arms, legs and the hand the Lifter binds to are the ones on its player's own screen (the pick-up,
+// the arms-up walk, the throw). Not while parked, and never a Character Select character.
+// carry-fable-5 (owner rc0130 0931c9bff: "Carry animation still sliding"): and for the WHOLE carry of our Link by this
+// player (asked yes until its end), not only while its Lifter holds. Its real Player stands in for its donor from
+// the yes on (A 10415 'shown', P66 hidden), put along its player's places with no stick of its own ('copy moves by
+// their stick 0'), so every frame without poses it glides in a stand: before the take, and for the rest of the carry
+// when the hold was lost (A 10442: every hold of that build, 8 frames after the take).
+bool Director::HolderTakesPose(const Slot& slot) const {
+    const bool carries_us = g_our_carrier.load(std::memory_order_relaxed) == PlayerOf(slot.number) &&
+                            static_cast<OurCarry>(g_our_carry.load(std::memory_order_relaxed)) != OurCarry::none;
+    return slot.phase == Phase::live && slot.actor != 0 && slot.native && !slot.native_parked &&
+           slot.number < kDonorBase && !IsCharacterActor(slot.actor_name) &&
+           !CoopNativePlayer::IsNativeCharacter(slot.actor_name) &&  // row 501 tidy: a character's real Player too
+           ((slot.object_actor != 0 && slot.object_last_held) || (slot.third_carried != 0 && slot.third_last_held) ||
+            carries_us);
+}
+
 void Director::PoseFrame(Guest& guest, std::uint64_t now_ms) {
     if (!pose_copy_) {
         return;
     }
     std::vector<std::pair<std::uint8_t, std::uint64_t>> puppets;
+    const Slot* holder = nullptr;  // carry-fable-5: the first real Player that takes poses (its proof lines below)
     for (const auto& slot : slots_) {
         // A Character Select character's puppet takes no pose: copied onto one, the sender's pose left it
         // stiff (seen 2026-11-18: Sheik stiff with the copy, moving with the animation commands), so it plays
         // the player's animation commands on its own model, as a puppet without a pose does.
         if (slot.phase == Phase::live && slot.actor != 0 && !slot.native && !IsCharacterActor(slot.actor_name)) {
-            puppets.emplace_back(slot.number, slot.actor);
+            // Row 376: a drawn look donor takes its player's poses (PoseNumberOf), a parked one none.
+            if (const std::uint8_t number = PoseNumberOf(slot.number, slot.shown != Show::hide); number != 0) {
+                puppets.emplace_back(number, slot.actor);
+            }
+        } else if (HolderTakesPose(slot)) {
+            puppets.emplace_back(PlayerOf(slot.number), slot.actor);
+            if (holder == nullptr) holder = &slot;
         }
     }
     CoopPose::OnCalcFrame(guest, input_.main_base, puppets, now_ms);
+    // anim-sync-all P1/P2: each player's copies of their other bodies (their Epona, their shots' stand-ins: the
+    // hookshot chain) take those bodies' poses.
+    {
+        const auto live = CoopSpawn::TheDirector().Live();
+        auto targets = CoopRide::PoseTargets(live);
+        auto shots = CoopSpawn::TheDirector().PoseTargets();
+        targets.insert(targets.end(), shots.begin(), shots.end());
+        // anim-sync P4: each player's enemy form copy takes their form's pose, only at the world build (its own AS
+        // keeps playing FORM_MOVES' moves and would draw over a first-SVC write: none is made without the wrap).
+        if (CoopPose::AtWorldBuild() && CoopPose::FormPoseOn()) {
+            auto forms = CoopFormCopiesGame::PoseTargets(live);
+            targets.insert(targets.end(), forms.begin(), forms.end());
+        }
+        CoopPose::WriteCopies(guest, targets, now_ms);
+    }
+    CoopPose::PublishPoses();  // anim-sync P4: the frame's writes to the world build's wrap (nothing without it)
+    // carry-fable-5 (owner rc0130 0931c9bff: "Carry animation still sliding"): the proof the holder's poses take. A
+    // line when a real Player starts taking its player's poses, then one a second: frames written, and whether the
+    // game kept the bone written the frame before (kept) or its own animation put its bone over it (overwritten).
+    static std::uint64_t s_holder_actor = 0;
+    static std::uint32_t s_holder_frames = 0;
+    if (holder == nullptr) {
+        if (s_holder_actor != 0) {
+            Say("the real Player that held no longer takes its player's poses (its Lifter holds nothing, or parked)");
+            CoopPose::TakeWritesOf(0);
+        }
+        s_holder_actor = 0;
+        s_holder_frames = 0;
+    } else {
+        const std::string who = "P" + std::to_string(PlayerOf(holder->number));
+        if (holder->actor != s_holder_actor) {
+            s_holder_actor = holder->actor;
+            s_holder_frames = 0;
+            CoopPose::TakeWritesOf(holder->actor);
+            Say(who + " real Player takes its player's poses while it carries (" +
+                (holder->object_actor != 0 && holder->object_last_held ? "an object" : "a carried player") + ")");
+        } else if (++s_holder_frames % 60 == 0) {
+            const CoopPose::ActorWrites w = CoopPose::TakeWritesOf(holder->actor);
+            Say(who + " real Player's poses, last 60 frames: " + std::to_string(w.written) + " written, " +
+                std::to_string(w.none) + " none came, " + std::to_string(w.refused) + " refused; " +
+                (CoopPose::AtWorldBuild() ? "its world was built from them " + std::to_string(w.kept) + ", not " +
+                                                std::to_string(w.overwritten)
+                                          : "the game kept " + std::to_string(w.kept) + ", put its own over " +
+                                                std::to_string(w.overwritten)));
+        }
+    }
+}
+
+// Row 307: once a frame while LICHII_COOP_AS_VARS_PROBE=1, our Link's AS controller and the live puppets' to
+// the probe (coop_as_vars.h); it only reads.
+void Director::AsVarsProbeFrame(Guest& guest, std::uint64_t now_ms) {
+    const std::uint64_t player = CoopPose::FindPlayer(guest, input_.main_base);
+    std::array<float, 3> place{};
+    if (player == 0 || !guest.Read(player + addr::kActorPosition, place.data(), sizeof(place))) {
+        return;
+    }
+    std::vector<std::pair<std::string, std::uint64_t>> puppets;
+    for (const auto& slot : slots_) {
+        if (slot.phase == Phase::live && slot.actor != 0) {
+            puppets.emplace_back("P" + std::to_string(slot.number) + " " + slot.actor_name,
+                                 Controller(guest, slot.actor));
+        }
+    }
+    const auto read = [&guest](std::uint64_t at, void* out, std::size_t size) { return guest.Read(at, out, size); };
+    for (const std::string& line :
+         as_vars_probe_.Look(read, Controller(guest, player), place, now_ms, puppets)) {
+        Say("as-vars probe: " + line);
+    }
+    // Row 307's values as the game's own lookups give them (coop/host/as_vars.hpp, reads only), every
+    // kVarsEveryMs: our Link's, then each live puppet's: `as-vars probe: vars <who> L=.. V=.. S=.. bits=..`.
+    if (as_vars_lines_ >= kVarsMaxLines || (as_vars_ms_ != 0 && now_ms - as_vars_ms_ < kVarsEveryMs)) {
+        return;
+    }
+    as_vars_ms_ = now_ms;
+    struct GuestMemory final : coop::host::GameMemory {
+        Guest& g;
+        std::uint64_t base;
+        GuestMemory(Guest& guest_in, std::uint64_t base_in) : g(guest_in), base(base_in) {}
+        std::uint64_t main_base() const override { return base; }
+        bool read(std::uint64_t address, std::span<std::uint8_t> out) override {
+            return g.Read(address, out.data(), out.size());
+        }
+    } memory(guest, input_.main_base);
+    std::string line = "as-vars probe: vars";
+    const auto add = [&](const std::string& who, std::uint64_t actor, coop::host::AsVarsMemo& memo) {
+        const std::uint64_t as = CoopAsVars::Writer::AsOf(read, actor);
+        const auto v = coop::host::read_as_vars(memory, as, memo);
+        char buf[160];
+        if (v) {
+            std::snprintf(buf, sizeof buf, " | %s L=%.3f V=%.3f S=%.3f bits=%u", who.c_str(), v->left_stick_length,
+                          v->linear_vel_xz, v->xz_speed, static_cast<unsigned>(v->bits));
+        } else {
+            std::snprintf(buf, sizeof buf, " | %s none", who.c_str());
+        }
+        line += buf;
+    };
+    add("ours", player, as_vars_memo_ours_);
+    for (auto& slot : slots_) {
+        if (slot.phase == Phase::live && slot.actor != 0) {
+            add("P" + std::to_string(slot.number) + " " + slot.actor_name, slot.actor, slot.as_vars_memo);
+        }
+    }
+    ++as_vars_lines_;
+    Say(line);
+}
+
+// pickup-invis-fable-3: the game's own wake of a suspended actor is pending (state 5, no suspend reason left, its
+// request word asks addr::kRequestWake: main+0x1a66f0).
+bool Director::NativeWaking(std::uint32_t state, bool have_request, std::uint32_t request) {
+    return state == addr::kStateSuspended && have_request && (request & addr::kRequestSuspendReasons) == 0 &&
+           (request & addr::kRequestWake) != 0;
+}
+
+// Whether a real Player that is not 'present' is taken as not run (their donor stands in). `counted`: its frames in
+// a row off without the game's wake pending; `all`: all its frames in a row off.
+bool Director::NativeOffLong(std::uint32_t state, std::uint32_t counted, std::uint32_t all) {
+    if (state == addr::kStatePresent) return false;
+    if (state != addr::kStateSuspended) return true;
+    return counted >= kNativeSuspendFrames || all >= kNativeWakeFrames;
+}
+
+// Read only, for the log: a real Player's state, request word and suspend reasons, its Lifter's state and held id,
+// and the same three words of the actor that Lifter holds (the object copy it took, else the actor of ours with that
+// id). The only proof path for who suspends it (rca-review-fable).
+std::string Director::NativeOffWords(const Slot& slot, Guest& guest, std::uint32_t state) const {
+    const auto words = [&guest](std::uint64_t actor, std::uint32_t st, bool have_st) {
+        std::uint32_t request = 0;
+        std::string out = have_st ? "state " + std::to_string(st) : std::string("state not read");
+        if (ReadValue(guest, actor + addr::kActorRequest, request)) {
+            out += ", request word " + Hex(request) + ", suspend reasons " +
+                   Hex((request & addr::kRequestSuspendReasons) >> 10);
+        } else {
+            out += ", request word not read";
+        }
+        return out;
+    };
+    std::string out = words(slot.actor, state, true);
+    std::uint64_t table = 0;
+    std::uint64_t lifter = 0;
+    CoopLiftPlayer::GameHeld g;
+    if (!(ReadValue(guest, slot.actor + CoopBossNative::addr::kActorComponents, table) && table != 0 &&
+          ReadValue(guest, table + CoopLiftPlayer::held::kComponentLifter, lifter) && lifter != 0 &&
+          ReadValue(guest, lifter + CoopLiftPlayer::held::kLifterState, g.state) &&
+          ReadValue(guest, lifter + CoopLiftPlayer::held::kLifterHeldId, g.id))) {
+        return out + ", its Lifter not read";
+    }
+    out += ", its Lifter state " + std::to_string(g.state) + " held id " + Hex(g.id);
+    if (g.id == CoopLiftPlayer::held::kNoId) return out;
+    const auto has_id = [&](std::uint64_t actor) {
+        std::uint32_t id = CoopLiftPlayer::held::kNoId;
+        return actor != 0 && actor != slot.actor && ReadValue(guest, actor + CoopLiftPlayer::held::kActorId, id) &&
+               id == g.id;
+    };
+    std::uint64_t held = has_id(slot.object_actor) ? slot.object_actor : 0;
+    if (held == 0) {
+        const std::uint64_t link = CoopPose::FindPlayer(guest, input_.main_base);
+        if (has_id(link)) held = link;
+    }
+    for (const auto& s : slots_) {
+        if (held == 0 && has_id(s.actor)) held = s.actor;
+    }
+    if (held == 0) return out + ", the held actor not found";
+    std::uint32_t held_state = 0;
+    const bool have = ReadValue(guest, held + addr::kActorState, held_state);
+    return out + ", the held actor " + Hex(held) + ": " + words(held, held_state, have);
 }
 
 void Director::NewFrame(Guest& guest, std::uint64_t now_ms) {
     ++frames_;
+    // fix-ocarina-puppet-upside-down-0143: our own Link's side of the watcher's "hand bone" facts, once per Ocarina
+    // in our hand (OwnHand), read every kOwnHandMs while another player is here (reads only; none alone).
+    if (!slots_.empty() && now_ms - std::min(now_ms, own_hand_ms_) >= kOwnHandMs) {
+        own_hand_ms_ = now_ms;
+        const auto read_word = [&guest](std::uint64_t a) -> std::optional<std::uint64_t> {
+            std::uint64_t w = 0;
+            return guest.Read(a, &w, 8) ? std::optional<std::uint64_t>(w) : std::nullopt;
+        };
+        const std::uint64_t link = CoopPose::FindPlayer(guest, input_.main_base);
+        const std::uint64_t bind = link != 0 ? CoopOcarina::HandBind::Find(read_word, link) : 0;
+        const auto in_hand = CoopOcarina::OwnHand::InHand(read_word, bind);
+        if (own_hand_.Due(in_hand.value_or(false), now_ms)) {
+            std::string line = "our ocarina in hand: " + CoopOcarina::BindText(read_word, bind);
+            const auto bone = CoopOcarina::BindBone(read_word, bind);
+            const auto table = CoopPose::BoneTableOf(guest, link);
+            if (bone && table && *bone < table->names.size()) {
+                line += "; hand bone " + CoopOcarina::HandBoneText(table->names[*bone],
+                                                                   CoopPose::LocalRotation(guest, link, *bone),
+                                                                   std::nullopt);
+            }
+            Say(line);
+        }
+    }
     calls_ = 0;
     own_asked_ = false;
-    if (pending_ == Pending::own_state) {
-        pending_ = Pending::none;  // not made: asked again this frame
+    our_nayru_asked_ = false;
+    if (pending_ == Pending::own_state || pending_ == Pending::our_nayru) {
+        pending_ = Pending::none;  // not made: asked again this frame (our_nayru_.stop_part kept)
     }
     first_slot_ = slots_.empty() ? 0 : (first_slot_ + 1) % slots_.size();
+    {
+        // Row 953: what of ours is in the game now (coop_body_count.h), for the physics load line.
+        std::uint64_t live = 0, natives = 0, strays = 0, late = 0;
+        for (const Slot& s : slots_) {
+            if (s.taken != 0) {
+                ++live;
+                if (s.native) ++natives;
+            }
+            strays += s.strays.size();
+            late += s.late.size();
+        }
+        CoopBodyCount::Set(CoopBodyCount::Field::puppets, live);
+        CoopBodyCount::Set(CoopBodyCount::Field::natives, natives);
+        CoopBodyCount::Set(CoopBodyCount::Field::strays, strays);
+        CoopBodyCount::Set(CoopBodyCount::Field::late, late);
+    }
+    if (const std::uint32_t reset = native_reset_.exchange(0, std::memory_order_relaxed); reset != 0) {
+        for (std::size_t n = 0; n < native_timeouts_.size() && n < 32; ++n) {
+            if ((reset & (1u << n)) != 0) {
+                native_timeouts_[n] = 0;   // a new session (ResetNativeTimeouts)
+                native_proven_[n].clear();
+            }
+        }
+    }
     if (pending_ == Pending::dress && ++dress_not_made_ >= kDressNotMade && character_apply_state_ == 1) {
         character_apply_state_ = 2;
         Say("characters: the Character Select mod's colour routine at main+" + Hex(character_apply_) +
@@ -344,8 +822,9 @@ void Director::NewFrame(Guest& guest, std::uint64_t now_ms) {
             slot.phase = Phase::no_block;
         } else if (pending_ == Pending::create) {
             slot.phase = Phase::idle;
-        } else if (pending_ == Pending::take || pending_ == Pending::drop) {
-            // Still creating with the flag set: asked again.
+        } else if (pending_ == Pending::take || pending_ == Pending::drop || pending_ == Pending::late_take ||
+                   pending_ == Pending::late_drop) {
+            // Still creating with the flag set, or a late create still in its handle slot: asked again.
         } else if (pending_ == Pending::stray) {
             // Its next delete is due in kStrayDeleteMs anyway.
         } else {
@@ -355,12 +834,33 @@ void Director::NewFrame(Guest& guest, std::uint64_t now_ms) {
         // (link sound), never left waiting for a Finish that cannot come.
         if (pending_ == Pending::sound) {
             slot.sound.pending = CoopPuppetSound::State::Step::none;
+        } else if (pending_ == Pending::long_sound) {
+            slot.long_sound.pending = CoopPuppetSound::LongState::Step::none;  // asked again
         } else if (pending_ == Pending::link_sound) {
             CoopLinkSound::Dropped(slot.link_sound);
+        } else if (pending_ == Pending::link_effect) {
+            CoopLinkSound::Dropped(slot.link_effect);
+        } else if (pending_ == Pending::link_piece) {
+            CoopLinkSound::Dropped(slot.link_piece);
+        } else if (pending_ == Pending::link_navi) {
+            CoopLinkSound::Dropped(slot.link_navi);
+        } else if (pending_ == Pending::navi_red) {
+            CoopLinkSound::NaviRedDropped(slot.navi_red);
         } else if (pending_ == Pending::flame) {
             CoopPuppetFlame::Dropped(slot.flame);
+        } else if (pending_ == Pending::nayru) {
+            CoopLinkSound::NayruTimerDropped(slot.nayru_timer);
         }
         pending_ = Pending::none;
+    }
+    // Row 511 G1: a real Player slot no longer live (gone with a scene, its create undone, deleting) holds nothing:
+    // CarrierHere says none until its frame in Next stores it again. (Only real Player slots: a fairy director's
+    // slot numbers are players' too, and it has none.)
+    for (const Slot& slot : slots_) {
+        if (slot.native && slot.number < kDonorBase && slot.number < g_carrier_here.size() &&
+            (slot.phase != Phase::live || slot.actor == 0)) {
+            g_carrier_here[slot.number].store(0, std::memory_order_relaxed);
+        }
     }
     {
         std::lock_guard lock(input_mutex_);
@@ -369,10 +869,91 @@ void Director::NewFrame(Guest& guest, std::uint64_t now_ms) {
             t.sounds.clear();  // each received sound is taken once
         }
     }
+    // Row 11 looks: each real Player's donor, made and parked like a hidden puppet of its own number (no tag, Navi,
+    // map icon, sound, lift or PvP: every one of those goes by a player number or a shown copy).
+    // Row 11 animations: the real Player is never deleted to show what only their puppet shows. While it is parked
+    // (Target::native_parked) or not live and dressed yet (NativeReady), the donor stands in: drawn, animated,
+    // equipped and heard as their puppet; the swap either way is show/hide only (no create, no delete).
+    for (std::size_t i = 0, n = input_.targets.size(); i < n; ++i) {
+        Target& t = input_.targets[i];
+        if (t.donor.empty() || t.number < 1 || t.number > coop::protocol::kMaxPlayers) continue;
+        Target d;
+        if (!NativeShown(t)) {
+            d = t;  // (a copy of its target: drawn, animated and equipped as their puppet)
+            d.why = "stand-in for the real Player";
+            // (heard on the stand-in: the parked real Player plays none). Row 510: but their Navi's keys stay on
+            // their own slot (NaviKeysCall: a donor never plays them, so dropped here they were never heard).
+            t.sounds.erase(std::remove_if(t.sounds.begin(), t.sounds.end(),
+                                          [](const CoopLinkSound::Sound& s) {
+                                              return !(s.effect && s.piece == CoopLinkSound::kNaviPiece);
+                                          }),
+                           t.sounds.end());
+        } else {
+            d.position = t.position;
+            d.rotation = t.rotation;
+            d.show = Show::hide;
+            d.why = "look donor";
+            d.gear = t.gear;  // its worn pieces are the real Player's gear textures
+            d.color = t.color;
+        }
+        d.number = static_cast<std::uint8_t>(kDonorBase + t.number);
+        d.actor = t.donor;
+        d.donor.clear();
+        d.native_parked = false;
+        input_.targets.push_back(std::move(d));
+    }
+    if (after_lift_) FreshCopies();  // row 408: after the donors (a donor is a copy too), before anything is drawn this frame
+    // design-ocarina-songs-heard: the player's OCARINA_SOUNDs go to their own slot only (the sound is the game-wide
+    // Ocarina user's, not placed: once per player, never on a donor or a local co-op player's slot).
+    for (const auto& t : input_.targets) {
+        if (t.ocarina_sounds.empty() || t.number < 1 || t.number > coop::protocol::kMaxPlayers) continue;
+        for (auto& slot : slots_) {
+            if (slot.number != t.number) continue;
+            for (const auto& e : t.ocarina_sounds) CoopPuppetSound::PushLong(slot.long_sound, e);
+        }
+    }
     for (auto& t : input_.targets) {
         for (auto& slot : slots_) {
             if (slot.number == t.number && !t.sounds.empty()) {
                 for (auto& s : t.sounds) {
+                    if (s.effect && s.piece == CoopLinkSound::kNaviPiece) {
+                        // Row 316: their Navi's key (lock-on, talk): on their fairy's own ELink user. Only the
+                        // player's own slot plays it (a look donor standing in gets a copy of the same keys).
+                        if (slot.number >= 1 && slot.number <= coop::protocol::kMaxPlayers) {
+                            if (s.name == CoopLinkSound::kNaviRedKey) {
+                                // Her red is a material animation, not an ELink key: played on the fairy's AS.
+                                CoopLinkSound::HeardNaviRed(slot.navi_red, s.end, now_ms);
+                            } else if (s.end) {
+                                CoopLinkSound::End(slot.link_navi, std::move(s.name));
+                            } else {
+                                slot.link_navi.heard.Push(std::move(s.name), s.at_ms);
+                            }
+                        }
+                        continue;
+                    }
+                    if (s.effect && s.piece != 0) {  // a held piece's key (the sword trail): on that piece's user
+                        if (s.end) {
+                            CoopLinkSound::End(slot.link_piece, std::move(s.name));
+                        } else {
+                            slot.link_piece.want = s.piece;  // another slot: Leave stops the old piece's first
+                            slot.link_piece.heard.Push(std::move(s.name), s.at_ms);
+                        }
+                        continue;
+                    }
+                    if (s.effect && !CoopSpawn::CastFieldStandIn(s.name).empty()) {
+                        // Row 343: their cast's own actor (Din's Fire's dome): no key of the puppet's user. Shown
+                        // by the spawn sync as its stand-in where their puppet stands (CoopSpawn::CastFieldKey).
+                        CoopSpawn::PushFieldCast({t.number, std::move(s.name), s.end, t.position});
+                        continue;
+                    }
+                    if (s.effect) {  // LINK_EFFECT (row 310): on the puppet's effect user
+                        if (s.end) {
+                            CoopLinkSound::End(slot.link_effect, std::move(s.name));
+                        } else {
+                            CoopLinkSound::HeardStart(slot.link_effect, std::move(s.name), s.at_ms);  // (a repeat renews)
+                        }
+                        continue;
+                    }
                     if (OcarinaSoundOn() && s.name.starts_with("Ocarina_")) {
                         continue;  // the OCARINA_NOTE path plays the notes: not twice
                     }
@@ -385,9 +966,24 @@ void Director::NewFrame(Guest& guest, std::uint64_t now_ms) {
         }
         t.sounds.clear();
     }
+    // design-nayru-puppet: every frame, each heard player's held Link effects (Nayru's Love) on the body shown now
+    // (the real Player, or their donor standing in: the rule above), also on the frame the body swaps.
+    for (const auto& t : input_.targets) {
+        const std::uint8_t shown = HeldEffectsSlot(t, NativeShown(t));
+        if (shown == 0) continue;
+        const auto held = CoopLinkSound::Casting(t.number, now_ms);
+        if (held.empty()) continue;
+        for (auto& slot : slots_) {
+            if (slot.number == shown) CoopLinkSound::Carry(slot.link_effect, held, now_ms);
+        }
+    }
     if (input_.scene != scene_) {
         scene_ = input_.scene;
         scene_since_ms_ = now_ms;
+        not_live_since_ms_ = {};  // row 469: a new place: each player's 'not live' wait starts again
+        // Row 509: the load made our Link anew (its table may be a deleted seat Link's): no seat stays listed from the
+        // old place; each seat is listed again once its new Link is present (below).
+        CoopNativeGuard::ClearSeats();
         // A load deletes every actor itself: what was a stray is gone or freed
         // memory now, never to be called on.
         for (auto& slot : slots_) {
@@ -400,17 +996,79 @@ void Director::NewFrame(Guest& guest, std::uint64_t now_ms) {
     }
     std::uint32_t live = 0;  // LiveMask(): rebuilt each frame
     std::array<std::uint64_t, coop::protocol::kMaxPlayers + 1> pvp_actors{};  // LivePvpActor(): the same
+    std::array<std::uint64_t, coop::protocol::kMaxPlayers + 1> pvp_parked{};  // LivePvpParkedActor(): the same
+    std::array<std::uint64_t, coop::protocol::kMaxPlayers + 1> pvp_aim{};  // LivePvpAimActor(): the same (row 382)
+    std::array<CoopStatus::Body, coop::protocol::kMaxPlayers + 1> aim_kind{};  // design-enemy-status-looks P0c: its kind
+    // LivePvpParkedActors(): the same (row 433): every parked _Pvp body of a player, in slot order, the first kPvpParkedMax.
+    std::array<std::array<std::uint64_t, kPvpParkedMax>, coop::protocol::kMaxPlayers + 1> pvp_parked_all{};
+    // (LivePvpParkedActor keeps its one body as before: a spare never takes the parked twin's or donor's place there.)
+    const auto park_body = [&pvp_parked_all](std::uint8_t owner, std::uint64_t actor) {
+        for (auto& a : pvp_parked_all[owner]) {
+            if (a == 0 || a == actor) {
+                a = actor;
+                return;
+            }
+        }
+    };
     std::array<std::uint64_t, coop::protocol::kMaxPlayers + 1> seen_actors{};  // LiveSeenActor(): the same
     if (input_.main_base == 0) {
         live_mask_.store(0, std::memory_order_relaxed);
+        CoopNativeGuard::ClearSeats();  // row 509: no game, no seat Link (a new game's tables may reuse the words)
+        NoCopyFrame(0, now_ms);  // row 469: no game, no target: every streak and timer ends
         for (auto& a : live_pvp_actor_) a.store(0, std::memory_order_relaxed);
+        for (auto& a : live_pvp_parked_) a.store(0, std::memory_order_relaxed);
+        for (auto& a : live_pvp_aim_) a.store(0, std::memory_order_relaxed);
+        for (auto& p : live_pvp_parked_all_) {
+            for (auto& a : p) a.store(0, std::memory_order_relaxed);
+        }
         for (auto& a : live_seen_actor_) a.store(0, std::memory_order_relaxed);
+        for (auto& a : dressed_actor_) a.store(0, std::memory_order_relaxed);
+        equip_guard_.Forget();   // row 499: no game: nothing remembered
+        equip_coop_link_ = 0;
+        equip_written_link_ = equip_written_eu_ = equip_written_aux_ = 0;
+        equip_slot_ours_.store(-1, std::memory_order_relaxed);
         return;
     }
     for (auto& slot : slots_) {
         KeepStrays(slot, guest);
+        // review-c123-35 nit: every end of a slot's actor (deleted, gone, freed, re-made) passes here: a slot not
+        // live keeps no third-carry state (CoopLiftPlayer::ForgetThirdCarry), so its next carry starts clean.
+        if (slot.phase != Phase::live) {
+            CoopLiftPlayer::ForgetThirdCarry(slot.third_hold, slot.third_carried, slot.third_gate_said,
+                                             slot.third_last_held, slot.third_going);
+            slot.self_throw.Reset();
+            slot.self_velocity_owed = false;
+            slot.seat_ride.Reset();  // carry-fable S2 (the cell is ours; the game's Rider sees its seat gone itself)
+            slot.seat_said = false;
+            // Row 414: the same for its object hold (the link cell is ours; the game's let-go was asked on the way).
+            if (slot.object_actor != 0 && slot.number < kDonorBase && PlayerOf(slot.number) < g_object_native.size()) {
+                g_object_native[PlayerOf(slot.number)].store(0, std::memory_order_relaxed);
+            }
+            if (slot.number < kDonorBase && PlayerOf(slot.number) < 32) {
+                g_hold_ready.fetch_and(~(std::uint32_t{1} << PlayerOf(slot.number)), std::memory_order_relaxed);
+                if (slot.native) g_carrier_here[PlayerOf(slot.number)].store(0, std::memory_order_relaxed);  // row 511
+            }
+            slot.object_hold = CoopLiftPlayer::ThirdHold{};
+            slot.object_actor = 0;
+            slot.object_gate_said = false;
+            slot.object_last_held = false;
+            slot.object_arming = false;  // row 501 F1
+            slot.object_arming_frames = 0;
+            slot.object_arms_said = false;
+            slot.carry_arms_shown = false;
+            slot.carry_vars_kept = false;
+        }
         if (slot.phase != Phase::creating && slot.phase != Phase::live &&
             slot.phase != Phase::deleting) {
+            continue;
+        }
+        // rc14 owner log B1 (hookshot_log-B 4249 -> 5108): a create asked in the old scene just before a warp never
+        // lands (the load ends the game's requests); waiting out kCreateTimeoutMs in the new scene left the other
+        // player unseen ~15 s and counted as a native timeout (two = the plain puppet for the session). Ended at
+        // the first frame of the new scene: watched as a late request (LateStep forgets it, its handle cleared),
+        // made again at once, never a timeout.
+        if (slot.phase == Phase::creating && !input_.scene.empty() && input_.scene != slot.scene) {
+            CreateEndedByLoad(slot, guest, now_ms);
             continue;
         }
         if (slot.phase == Phase::creating) {
@@ -420,6 +1078,21 @@ void Director::NewFrame(Guest& guest, std::uint64_t now_ms) {
             }
         }
         slot.actor = Resolve(slot, guest);
+        // Row 11 first run: a real Player has the game's Player class, so Resolve's vtable check also passes when the
+        // copy was freed (a load) and our own new Link was made at its address. That actor is never this slot's:
+        // forgotten at once, never called on, deleted or given another player's input (Frame lists slot actors).
+        if (slot.native && slot.actor != 0 && slot.actor == CoopPose::FindPlayer(guest, input_.main_base)) {
+            Say("P" + std::to_string(slot.number) + " " + slot.actor_name + " at " + Hex(slot.actor) +
+                " is now our own Link (freed and its address reused): forgotten, never called on");
+            slot.phase = Phase::idle;
+            slot.actor = 0;
+            slot.taken = 0;
+            slot.request = 0;
+            slot.take = slot.drop = false;
+            slot.ocarina_hand = {};
+            slot.lost_ms = now_ms;
+            continue;
+        }
         std::uint32_t state = 0;
         const bool have_state =
             slot.actor != 0 && ReadValue(guest, slot.actor + addr::kActorState, state);
@@ -428,35 +1101,104 @@ void Director::NewFrame(Guest& guest, std::uint64_t now_ms) {
             if (have_state && state == addr::kStatePresent) {
                 Vec3 at{};
                 ReadValue(guest, slot.actor + addr::kActorPosition, at);
+                const auto list = sound_lists_.find(slot.actor_name);
                 Say("P" + std::to_string(slot.number) + " " + slot.actor_name + " spawned after " +
                     std::to_string(now_ms - slot.since_ms) + " ms: request " + Hex(slot.request) +
-                    ", actor " + Hex(slot.actor) + ", state 4, at " + VecText(at));
+                    ", actor " + Hex(slot.actor) + ", state 4, at " + VecText(at) +
+                    (list == sound_lists_.end() ? std::string{} : ", sound list " + list->second));
                 slot.phase = Phase::live;
                 slot.since_ms = now_ms;
                 slot.shown = Show::show;  // a new actor stands where it was made
+                slot.seen = Show::show;
+                if (slot.native && RemoteNative(slot)) {
+                    native_timeouts_[slot.number] = 0;  // (in a row only)
+                    // row 724: this actor works. design-copy-pack-guards-0142 N3: the game's one name of an actor is
+                    // +0x260 (the event cast binds by it, main+0x4be950); said once per proof, so a log shows it is
+                    // the copy's pack name and never "Player".
+                    if (native_proven_[slot.number].insert(NativeProofKey(slot.actor_name)).second) {
+                        std::uint64_t text = 0;
+                        std::array<char, 64> name{};
+                        const bool read = ReadValue(guest, slot.actor + addr::kActorName, text) && text != 0 &&
+                                          guest.Read(text, name.data(), name.size() - 1);
+                        Say("native player: P" + std::to_string(slot.number) + "'s copy instance name '" +
+                            (read ? std::string(name.data()) : std::string("(not read)")) + "' pack name '" +
+                            slot.actor_name + "'");
+                    }
+                }
                 slot.model_checked = !IsTunicActor(slot.actor_name);
-            } else if (now_ms - slot.since_ms > kCreateTimeoutMs) {
+                if (IsLookCopy(slot.actor_name)) look_made_ = true;  // fix-fairy-no-pack-0142
+            } else if (const bool made = slot.taken != 0 && slot.actor == slot.taken && have_state && !Gone(state);
+                       made && (now_ms - slot.since_ms <= kMadeWaitMs ||
+                                (stall_guard_ && frames_ - slot.since_frame < kMadeWaitFrames))) {
+                // Row 724 (auto-dc59fa3e): the game made this actor (taken) but has not run it yet (state below 4: not
+                // started; 5: suspended for a reason of the game's). A phase of the game that holds new actors while
+                // our frames go on (an event, the age change, the title menu) did this to four different actors at
+                // once; deleting it and making it again only made another held one. Kept and waited for: it turns
+                // present by itself (live). Never a failed create, so never counted (kNativeTimeouts, carry, tunic).
+                if (!slot.made_wait_said && now_ms - slot.since_ms > kCreateTimeoutMs) {
+                    slot.made_wait_said = true;
+                    Say("P" + std::to_string(slot.number) + " " + slot.actor_name + " made (actor " + Hex(slot.actor) +
+                        ", state " + std::to_string(state) + ") but not run by the game after " +
+                        std::to_string(kCreateTimeoutMs) + " ms: kept and waited for (not a failed create)");
+                }
+            } else if (now_ms - slot.since_ms > kCreateTimeoutMs &&
+                       (!stall_guard_ || frames_ - slot.since_frame >= kCreateTimeoutFrames)) {
+                // Row 724: a create that gave no actor counts toward a give-up, and so does one the game made and
+                // held (alive, not run) the whole kMadeWaitMs (round 2: a pack actor the game never runs must still
+                // fall back, never an unseen player for the session). One the game made and then deleted again (a
+                // load before it ran) is made again, never counted.
+                const bool held_out = slot.taken != 0 && slot.actor == slot.taken && have_state && !Gone(state);
+                const bool counts = slot.taken == 0 || held_out;
                 Say("P" + std::to_string(slot.number) + " " + slot.actor_name +
-                    " not spawned after " + std::to_string(kCreateTimeoutMs) + " ms (actor " +
+                    " not spawned after " + std::to_string(now_ms - slot.since_ms) + " ms (actor " +
                     Hex(slot.actor) + ", state " + (have_state ? std::to_string(state) : "-") +
                     "); trying again in 5 s");
+                // rc6 smoke (A: the main thread held its core 10.5 s at the warp, every create timed out, the plain
+                // puppet's too): one slow load must not cost the session its real Players (the retry 5 s later
+                // spawns). Only kNativeTimeouts timeouts in a row of the same player's real Player are the fallback.
+                // Row 724: this real Player made for this player this session proves it (NativeProven, per actor:
+                // Link's, or that one character's): its later timeouts (slow phases) never end it for the session; the
+                // retry every 5 s goes on. A character the game never makes still falls back to its puppet.
+                if (counts && slot.native && RemoteNative(slot) && !NativeProven(slot) &&
+                    ++native_timeouts_[slot.number] == kNativeTimeouts) {
+                    NativeFails(slot, (held_out ? "was made but not run by the game in " : "was not made in ") +
+                                          std::to_string(now_ms - slot.since_ms) + " ms, " +
+                                          std::to_string(kNativeTimeouts) + "x");
+                }
                 // Twice for the same actor, and only while no tunic puppet has
                 // spawned yet: slow loads in a heavy scene must not cost a
                 // working pack its colours.
-                if (IsTunicActor(slot.actor_name) && MayFail(slot.actor_name) &&
+                if (counts && IsTunicActor(slot.actor_name) && MayFail(slot.actor_name) &&
                     ++tunic_timeouts_[slot.actor_name] == 2) {
                     TunicFails(slot.actor_name, IsSkinActor(slot.actor_name)
                                                     ? "not made twice: the custom model does not load here"
                                                     : "not made twice: the puppet pack has no tunic "
                                                       "colours (an older pack? run make-puppet-pack again)");
                 }
+                if (counts && IsCarryActor(slot.actor_name) && ++carry_timeouts_[slot.actor_name] == kCarryTimeouts) {
+                    CarryFails(slot.actor_name, "P" + std::to_string(slot.number),
+                               "not made " + std::to_string(kCarryTimeouts) + "x");
+                }
                 // Its actor may still be loading: made later, it would be a
                 // second puppet of this player beside the next one. Deleted.
                 if (slot.taken != 0) {
                     Abandon(slot, guest, now_ms, "its create timed out");
-                } else if (slot.request != 0) {
-                    Say("P" + std::to_string(slot.number) + ": request " + Hex(slot.request) +
-                        " timed out before it gave an actor (not taken: left to the game)");
+                } else if (slot.handle != 0) {
+                    // Not taken: the game may still make it. Watched (LateStep): kept or deleted when it lands.
+                    if (slot.late.size() + 1 >= block::kHandleCount) {
+                        Say("P" + std::to_string(slot.number) + ": late request in handle slot " +
+                            Hex(slot.late.front().handle) + " no longer watched (" +
+                            std::to_string(block::kHandleCount) + " handle slots)");
+                        slot.late.erase(slot.late.begin());
+                        CoopBodyCount::Add(CoopBodyCount::Field::leaked_late);  // row 953: if it lands, untracked
+                    }
+                    slot.late.push_back({slot.handle, slot.request, slot.actor_name, slot.scene, now_ms});
+                    Say("P" + std::to_string(slot.number) + ": request " + Hex(slot.request) + " in handle slot " +
+                        Hex(slot.handle) + " timed out before it gave an actor (" +
+                        std::to_string(frames_ - slot.since_frame) +
+                        " game frames): watched, kept or deleted if it still lands");
+                    slot.handle = 0;
+                    slot.request = 0;
                 }
                 slot.phase = Phase::idle;
                 slot.retry_ms = now_ms + 5000;
@@ -496,6 +1238,8 @@ void Director::NewFrame(Guest& guest, std::uint64_t now_ms) {
                 Say("P" + std::to_string(slot.number) + " gone (" +
                     (have_state ? "state " + std::to_string(state) : std::string("no actor")) +
                     ")");
+                // native-veto: its table is no copy's from this step (the game may reuse the address at once).
+                CoopNativeGuard::Clear(slot.number);
                 slot.phase = Phase::idle;
                 slot.actor = 0;
                 slot.ocarina_hand = {};  // its bind block is freed with it
@@ -504,36 +1248,366 @@ void Director::NewFrame(Guest& guest, std::uint64_t now_ms) {
             } else if (slot.native) {
                 // A real Player (coop_native_player.h): the game runs it; nothing of
                 // ours is written into it, it is only watched.
+                // pickup-invis-fable (owner rc0130-cand 3d547c248: "Player goes invisible for a second when they pick
+                // something up on others screens"; game-out-B 18968 on): the game stopped running P1's real Player
+                // (pad reads 'for copies' stay 18683 from 19015 to the end; no park, show or probe line of it again)
+                // while this slot stayed live, so every later pick-up hid their donor for a real Player that nothing
+                // showed. A real Player whose state is not 'present' is not the body shown (NativeReady): their
+                // donor stands in, it is not drawn, and it lifts nothing, until the game runs it again.
+                // pickup-invis-fable-2/-3 (owner rc0130-cand cd044db67, game-out-A 12129/12166/12200: "state 5, shown,
+                // request word 0x200000, suspend reasons 0, its Lifter state 3 held id 0x298", each a few lines after
+                // 'P2's Lifter takes object' and each followed by 'is run by the game again'): the game suspends a
+                // real Player for a frame or two while its Lifter holds a thing and wakes it itself. Treating that
+                // frame as 'not run' took the thing out of its hands again (native_live_frames 0 -> let-go), so the
+                // carry never held: take, let go, take ... The WHOLE reaction waits (carry-design-a):
+                // - state 5 with no reason left and the game's own wake request pending (addr::kRequestWake, what
+                //   main+0x1a66f0 asks for such an actor; all three samples): on its way back, left as it is and not
+                //   counted. Bounded by kNativeWakeFrames (ours) so a wake the game never serves ends in the stand-in.
+                // - state 5 with a reason still set (or its request word not read): left as it is for fewer than
+                //   kNativeSuspendFrames frames in a row (ours, an upper bound only).
+                // - any other state (6: another request, main+0x1a6c90): the reaction at once, as before.
+                // Who sets the reason is NOT known: the first suspended frame's words go to the log (NativeOffWords).
+                bool off_long = false;
+                if (state != addr::kStatePresent) {
+                    std::uint32_t request = 0;
+                    const bool have_request = ReadValue(guest, slot.actor + addr::kActorRequest, request);
+                    const bool waking = NativeWaking(state, have_request, request);
+                    if (slot.native_off_all == 0) slot.native_off_first = NativeOffWords(slot, guest, state);
+                    ++slot.native_off_all;
+                    if (!waking) ++slot.native_off_frames;
+                    // (rca-review-fable: once their donor stands in it stays so until the game runs it again; a
+                    // change to state 5 with low counts is not 'run again'.)
+                    off_long = slot.native_asleep ||
+                               NativeOffLong(state, slot.native_off_frames, slot.native_off_all);
+                }
+                if (off_long) {
+                    if (!slot.native_asleep) {
+                        slot.native_asleep = true;
+                        Say("P" + std::to_string(slot.number) + " real Player is not run by the game (" +
+                            NativeOffWords(slot, guest, state) + (slot.native_parked ? ", parked" : ", shown") +
+                            "; frame " + std::to_string(slot.native_off_all) + " of it, on its first: " +
+                            slot.native_off_first + "): their donor stands in until it runs again");
+                    }
+                    slot.native_live_frames = 0;  // (CarrierReady: its Lifter takes nothing)
+                    slot.native_keep_ms = 0;
+                    slot.native_far_ms = 0.0;
+                    NativeHide(slot, guest);
+                } else if (slot.native_asleep) {
+                    // Run again: their donor drew this frame (NativeReady at the frame's start), so it settles first
+                    // (not drawn this frame, as a real Player just put back: row 381).
+                    slot.native_asleep = false;
+                    slot.native_settling = true;
+                    slot.native_settle_frames = 0;
+                    Say("P" + std::to_string(slot.number) + " real Player is run by the game again (state " +
+                        std::to_string(state) + ")");
+                } else if (state == addr::kStatePresent && slot.native_off_all != 0) {
+                    if (++slot.native_short_said <= 16 || slot.native_short_said % 200 == 0) {
+                        Say("P" + std::to_string(slot.number) + " real Player was suspended by the game for " +
+                            std::to_string(slot.native_off_all) + " frame(s) and runs again: left as it was (on its " +
+                            "first suspended frame: " + slot.native_off_first + "; " +
+                            std::to_string(slot.native_short_said) + " so far)");
+                    }
+                }
+                if (state == addr::kStatePresent) slot.native_off_frames = slot.native_off_all = 0;
                 if (state == addr::kStatePresent) {
                     const auto read = [&guest](std::uint64_t a, void* out, std::size_t size) {
                         return guest.Read(a, out, size);
                     };
-                    if (auto line = slot.probe.Step(read, input_.main_base, slot.actor,
-                                                    CoopPose::FindPlayer(guest, input_.main_base),
-                                                    now_ms)) {
+                    const std::uint64_t local_link = CoopPose::FindPlayer(guest, input_.main_base);
+                    if (auto line = slot.probe.Step(read, input_.main_base, slot.actor, local_link, now_ms,
+                                                     slot.native_parked)) {  // (B5)
                         Say("P" + std::to_string(slot.number) + " " + *line);
+                    }
+                    // rc4 tour: a shown, dressed real Player IS their shown copy (LiveMask: the fairy, the name
+                    // tag, the boxes), as a drawn puppet or donor is below; parked, their donor sets it instead.
+                    // (LiveSeenActor stays the perception puppet's only: SeenPuppetActor is never a real Player.)
+                    // Row 521 (design-fix-521 1d): only our Link sets the game's current dungeon room (the HUD
+                    // minimap's floor, the room's light and room queries): clear the room write of every other
+                    // player's Player whose table the guard accepted (never our Link's: Set/SetSeat refuse it).
+                    const auto clear_sets_room = [&](std::uint64_t table, std::uint64_t local_table) {
+                        const auto write = [&guest](std::uint64_t a, const void* in, std::size_t size) {
+                            return guest.Write(a, in, size);
+                        };
+                        if (!CoopNativeGuard::ClearSetsRoom(read, write, table, local_table)) return;
+                        static int s_room_said = 0;  // first 4 a run, then silent
+                        if (s_room_said < 4 && log_) {
+                            ++s_room_said;
+                            log_("coop: map: P" + std::to_string(slot.number) + "'s Player " + Hex(slot.actor) +
+                                " no longer sets the game's dungeon room (only our Link does)");
+                        }
+                    };
+                    const auto native_live = [&] {
+                        if (input_.scene == slot.scene && slot.number < 32) live |= 1u << slot.number;
+                    };
+                    // Row 11 G1 (coop_native_guard.h): a remote copy's component table, so the game's contact
+                    // and step-switch queries (Hookshot patch 0053) never take it for the player. A local
+                    // co-op player's copy plays at this PC: not listed.
+                    if (RemoteNative(slot)) {
+                        // design-fix-coop-sfx-dropout phase 1: its sound user, for the sound count line's
+                        // "copies' own" (CoopLinkSound::OnEmit); dropped once not listed for kCopyUserStaleMs.
+                        CoopLinkSound::NoteCopyUser(slot.number, CoopPuppetSound::SoundUser(guest, slot.actor),
+                                                    now_ms);
+                        std::uint64_t table = 0;
+                        std::uint64_t local_table = 0;
+                        ReadValue(guest, slot.actor + addr::kActorParts, table);
+                        if (local_link != 0) ReadValue(guest, local_link + addr::kActorParts, local_table);
+                        // Row 353: and its starter key, so the game's event manager never takes an event the copy
+                        // asks for (hos_coop_wrap HOS_COOP_WRAP_EVENT_REQUEST, coop_native_guard.h RequestStarter).
+                        // review-c123-29: never with a key equal to our Link's or another copy's (our own events
+                        // would be refused); not listed while our Link's key cannot be read.
+                        std::uint64_t unit = 0, local_unit = 0;
+                        std::uint32_t id = 0, local_id = 0;
+                        auto starter = CoopNativeGuard::Starter::none;
+                        const bool listed = CoopNativeGuard::Set(slot.number, table, local_table);
+                        if (listed) clear_sets_room(table, local_table);  // row 521
+                        if (listed && local_link != 0 &&
+                            ReadValue(guest, slot.actor + CoopNativeGuard::kActorUnit, unit) &&
+                            ReadValue(guest, slot.actor + CoopNativeGuard::kActorId, id) &&
+                            ReadValue(guest, local_link + CoopNativeGuard::kActorUnit, local_unit) &&
+                            ReadValue(guest, local_link + CoopNativeGuard::kActorId, local_id)) {
+                            starter = CoopNativeGuard::SetStarter(slot.number, unit, id, local_unit, local_id);
+                        } else {
+                            CoopNativeGuard::SetStarter(slot.number, 0, 0);
+                        }
+                        // Row 548: and its BSA, so its own PreAbyss (the void-out reaction) is answered as taken on
+                        // the action-verb wrap: a copy never judges its own fall. Not listed while our Link's BSA
+                        // cannot be read (never our Link's own).
+                        static_assert(CoopNativeGuard::kTableBsa == CoopBossNative::addr::kComponentBsa);
+                        std::uint64_t bsa = 0, local_bsa = 0;
+                        if (!(listed && local_table != 0 &&
+                              ReadValue(guest, table + CoopNativeGuard::kTableBsa, bsa) &&
+                              ReadValue(guest, local_table + CoopNativeGuard::kTableBsa, local_bsa) &&
+                              CoopNativeGuard::SetBsa(slot.number, bsa, local_bsa))) {
+                            CoopNativeGuard::SetBsa(slot.number, 0, 0);
+                        }
+                        static std::uint32_t s_key_said = 0;  // bit n: player n's line logged (once a session)
+                        const std::uint32_t bit = slot.number < 32 ? 1u << slot.number : 0u;
+                        if ((starter == CoopNativeGuard::Starter::ours ||
+                             starter == CoopNativeGuard::Starter::shared) &&
+                            (s_key_said & bit) == 0) {
+                            s_key_said |= bit;
+                            Say("P" + std::to_string(slot.number) + " copy's starter key " +
+                                (starter == CoopNativeGuard::Starter::ours ? "equals our Link's"
+                                                                           : "equals another copy's") +
+                                ": not listed (its events are not refused)");
+                        }
+                    } else if (slot.native && CoopNativeGuard::IsSeatNumber(slot.number)) {
+                        // Row 509 (patch 0078): a local co-op seat's Link (the game's own Player_<Age>) never
+                        // writes the game's PlayerStatus.CurrentPos (the boss room's "Cannot exit right now." check).
+                        // Not a copy (0053's list): its own switches and events are real. Never our Link's table;
+                        // not listed while that cannot be read. Cleared with the slot (Clear: gone, deleted, freed).
+                        std::uint64_t table = 0;
+                        std::uint64_t local_table = 0;
+                        if (local_link != 0 && ReadValue(guest, local_link + addr::kActorParts, local_table) &&
+                            local_table != 0 && ReadValue(guest, slot.actor + addr::kActorParts, table)) {
+                            if (CoopNativeGuard::SetSeat(slot.number, table, local_table)) {
+                                clear_sets_room(table, local_table);  // row 521
+                                // Row 521 seat case (patch-v4 0030): the seat Link's bodies, which the game's
+                                // player-only map/room/save areas skip (only our Link enters them). Every pass: a
+                                // re-made Link has new bodies.
+                                const auto bodies = CoopNativeGuard::SeatBodies(read, table);
+                                const std::size_t listed = CoopNativeGuard::SetSeatBodies(slot.number, bodies);
+                                static int s_bodies_said = 0;  // first 4 a run
+                                if (s_bodies_said < 4 && log_) {
+                                    ++s_bodies_said;
+                                    log_("coop: area: P" + std::to_string(slot.number) + "'s Link " +
+                                         Hex(slot.actor) + ": " + std::to_string(listed) + " of " +
+                                         std::to_string(bodies.size()) +
+                                         " bodies listed (the map, room and save areas see only our Link)");
+                                }
+                            }
+                        } else {
+                            CoopNativeGuard::Clear(slot.number);
+                        }
+                    } else {
+                        CoopNativeGuard::Clear(slot.number);
+                    }
+                    // Row 11: the checks that end the session's real Players (every copy plain again). Not a
+                    // local co-op player's (its own pad, its own place: coop_local_game.h).
+                    if (!RemoteNative(slot)) {
+                    } else if (!slot.probe.Failed().empty()) {
+                        NativeFails(slot, slot.probe.Failed());
+                    } else if (slot.vtable != input_.main_base + addr::kActorVtable) {
+                        NativeFails(slot, "is not of the actor class the game's setter is known for");
+                    } else if (const Target* t = Wanted(slot.number);
+                               t != nullptr && (NativeParked(*t) || ThrowClear(slot, guest))) {
+                        // (throw-up-fable-2: or it threw our Link and the throw is not over: ThrowClear)
+                        // Row 11 animations: parked out of sight above their place while their donor stands in
+                        // (no input: CoopPlayerInput::Wraps::SetParked), put back there by the setter only when
+                        // it has moved off it (once a park, then as rarely as a stray). Row 353: above, not under
+                        // (kNativeParkLift): under the scene its own fall-out code asked for the void-out scene.
+                        Vec3 parked = t->position;
+                        parked[1] += kNativeParkLift;
+                        Vec3 at{};
+                        if (!slot.native_parked || !ReadValue(guest, slot.actor + addr::kActorPosition, at) ||
+                            CoopNativePlayer::Distance(at, parked) > kNativeFarM) {
+                            // sync-lag-0131-2 (row 380): their walking moves the park spot (above their place)
+                            // every frame; that is followed, not a drift. Only a move off the spot the park last
+                            // put it on is one (rc1 A: 68,357 'gravity scale 0 (parked)' lines, a gravity call and a
+                            // setter call nearly every frame of the 8 a frame has).
+                            const bool drifted = slot.native_parked && slot.native_park_at &&
+                                                 CoopNativePlayer::Distance(at, *slot.native_park_at) > kNativeFarM;
+                            if (!slot.native_parked) {
+                                Say("P" + std::to_string(slot.number) + " real Player parked (" +
+                                    ParkReasonText(slot.throw_clear, t->why, t->park_why) + ")");
+                                slot.native_drift_said = false;
+                            } else if (drifted) {
+                                // review-c123-27 nit: moved although parked (the game may have set its own scale
+                                // again): gravity 0 is given again with this re-pose (NativeGravity; one call a drift).
+                                slot.native_gravity = Slot::kGravityUnknown;
+                            }
+                            if (drifted && !slot.native_drift_said) {
+                                // (gravity scale 0 should keep it still: a drift is logged once a park)
+                                Say("P" + std::to_string(slot.number) + " parked real Player moved off its spot to " +
+                                    VecText(at) + ": put back");
+                                slot.native_drift_said = true;
+                            }
+                            Pose(slot, guest, parked, &t->rotation, now_ms);
+                            if (!slot.native_parked || drifted) slot.native_still_owed = true;  // (A2: NativeStill)
+                            slot.native_park_at = parked;
+                            slot.body_move = true;
+                        }
+                        slot.native_parked = true;
+                        slot.native_live_frames = 0;
+                        slot.native_far = 0;
+                        slot.native_keep_ms = 0;  // row 405: no nudge from the frame before the swap
+                        slot.native_far_ms = 0.0;
+                        slot.native_air = false;  // JUMP: parked, its gravity is the park's
+                        // Row 381: up there it is in the game's fall; once back it settles first (NativeSettle).
+                        slot.native_settling = true;
+                        slot.native_settle_frames = 0;
+                        NativeHide(slot, guest);  // row 353: not drawn up there (no speck, no shadow)
+                    } else if (t != nullptr && slot.native_parked) {
+                        // Back: on their place at once (a show, not a stray), its input and gravity live again,
+                        // but still not drawn (their donor drew this frame: NativeShown, settling since the park).
+                        // Row 381: it comes out of the game's fall, so it lands; its landing (a roll with the stick
+                        // held) is its own, not their player's. Drawn once its own command stands or moves
+                        // (NativeSettle, below on the next frames); not read: drawn on the next frame, as before.
+                        native_live();
+                        Say("P" + std::to_string(slot.number) + " real Player back on their place");
+                        Pose(slot, guest, t->position, &t->rotation, now_ms);
+                        slot.body_move = true;
+                        slot.native_parked = false;
+                        slot.native_live_frames = 0;
+                        slot.native_park_at.reset();
+                        slot.native_far = 0;
+                        slot.native_keep_ms = 0;  // row 405: no nudge from the frame before the swap
+                        slot.native_far_ms = 0.0;
+                        NativeSettle(slot.native_settling, slot.native_settle_frames, OwnCommand(guest, slot.actor));
+                    } else if (t != nullptr) {
+                        // Its input is its player's, its place is put back when it strays (a lost frame, a
+                        // different floor): with the game's own setter, as a copy with a body.
+                        native_live();
+                        if (slot.native_live_frames < kCarrierReadyFrames) ++slot.native_live_frames;
+                        Vec3 at{};
+                        if (ReadValue(guest, slot.actor + addr::kActorPosition, at)) {
+                            NativeKeep(slot, guest, at, *t, now_ms);
+                        } else {
+                            slot.native_keep_ms = 0;
+                            slot.native_far_ms = 0.0;
+                        }
+                        // Row 381: drawn as this frame's donor was decided at the frame's start (NativeShown: settling
+                        // or not), so the swap has no frame with both or neither; then its settle for the next frame.
+                        if (slot.native_settling) {
+                            NativeHide(slot, guest);
+                        } else if (slot.native_hidden) {
+                            NativeUnhide(slot, guest);  // row 353: drawn again (only what we hid)
+                            Say("P" + std::to_string(slot.number) + " real Player shown");
+                        }
+                        const bool was_settling = slot.native_settling;
+                        const auto own = OwnCommand(guest, slot.actor);
+                        // carry-hold-rc13 (review carry-rca-rc13): in a carry its own commands are the carry's
+                        // (CarrierPoseCall's 'LiftReady' ..., not move commands): the real Player that holds stays
+                        // shown, never hidden for its donor as a settle.
+                        if (slot.third_carried != 0 || slot.object_actor != 0) {  // (rows 435/436: or a thing)
+                            slot.native_settling = false;
+                            slot.native_settle_frames = 0;
+                        } else if (NativeSettle(slot.native_settling, slot.native_settle_frames, own) && !was_settling &&
+                            own && std::find(slot.native_own_said.begin(), slot.native_own_said.end(), *own) ==
+                                       slot.native_own_said.end()) {
+                            slot.native_own_said.push_back(*own);  // (once a command: a staircase has many steps)
+                            Say("P" + std::to_string(slot.number) + " real Player plays '" + *own +
+                                "' by itself (not their command): their donor stands in until it stands or moves");
+                        }
+                    }
+                    // rc17 (native-pvp-0130, review-c123-34): LivePvpActor is the body that is SHOWN. The real
+                    // Player's PvP twin only while it is shown; while it is parked its _Pvp donor stands in (below).
+                    // Parked, it is that player's other _Pvp body (LivePvpParkedActor: its Life kept held for the swap back).
+                    if (const Target* t = Wanted(slot.number); t != nullptr && RemoteNative(slot) &&
+                        slot.probe.Failed().empty() && slot.number < pvp_actors.size() &&
+                        CoopPvpNative::IsPvpActor(slot.actor_name)) {
+                        if (NativeShown(*t)) {
+                            pvp_actors[slot.number] = slot.actor;
+                            pvp_aim[slot.number] = slot.actor;  // row 382: drawn here, a target
+                            aim_kind[slot.number] = CoopStatus::Body::twin;
+                        } else {
+                            pvp_parked[slot.number] = slot.actor;
+                            park_body(slot.number, slot.actor);
+                        }
                     }
                 }
             } else if (const Target* t = Wanted(slot.number);
-                       t != nullptr && state == addr::kStatePresent && t->actor == slot.actor_name &&
-                       input_.scene == slot.scene) {
-                if (t->show != slot.shown) {
-                    if (slot.shown == Show::hide) {
+                       t != nullptr && state == addr::kStatePresent &&
+                       (t->actor == slot.actor_name || KindSwapping(slot)) && input_.scene == slot.scene) {
+                // Row 445: a copy whose PvP mode swap is under way is still its player's shown copy: drawn and
+                // following them until the spare is swapped in. Only the mode it no longer has is not given out:
+                // a downed player's old _Pvp copy is no target or hitter for those frames.
+                const bool kind_left = t->actor != slot.actor_name && !CoopPvpNative::IsPvpActor(t->actor);
+                if (const Show seen = t->show; seen != slot.seen) {
+                    if (slot.seen == Show::hide) {
                         slot.meter_skip = true;  // issue 194: it was parked, not drawn
                     }
-                    Say("P" + std::to_string(slot.number) + " " + ShowText(slot.shown) + " -> " +
-                        ShowText(t->show) + (*t->why ? std::string(" (") + t->why + ")" : std::string()));
-                    slot.shown = t->show;
+                    if (seen == Show::hide) slot.release_left.Reset();  // carry-smooth-0121: parked: no throw left
+                    Say("P" + std::to_string(slot.number) + " " + ShowText(slot.seen) + " -> " + ShowText(seen) +
+                        (*t->why ? std::string(" (") + t->why + ")" : std::string()));
+                    slot.seen = seen;
                 }
-                if (t->show != Show::hide && slot.number < 32) {
-                    live |= 1u << slot.number;
+                slot.shown = t->show;
+                // Row 11 animations: a drawn stand-in (a donor) is its player's shown copy.
+                const std::uint8_t owner = PlayerOf(slot.number);
+                if (slot.native_hidden) {
+                    NativeUnhide(slot, guest);
                 }
-                if (t->show != Show::hide && slot.number < seen_actors.size() &&
+                ClothRun(slot, guest);  // row 375: every live copy, parked donors too (shown on their next move)
+                if (TargetDrawn(*t) && owner < 32) {
+                    live |= 1u << owner;
+                }
+                if (TargetDrawn(*t) && owner < seen_actors.size() &&
                     SeenPuppetActor(slot.actor_name, perceived_.load())) {
-                    seen_actors[slot.number] = slot.actor;  // row 177: LiveSeenActor
+                    seen_actors[owner] = slot.actor;  // row 177: LiveSeenActor
                 }
-                if (slot.number < pvp_actors.size() && CoopPvpNative::IsPvpActor(slot.actor_name)) {
-                    pvp_actors[slot.number] = slot.actor;  // phase 4: LivePvpActor (shown or held, any show)
+                if (CoopPvpNative::IsPvpActor(slot.actor_name) && !kind_left) {
+                    // phase 4: LivePvpActor (a puppet: shown or held, any show). rc17 (native-pvp-0130, review-c123-34):
+                    // a look donor counts for its player only while it is drawn (it stands in for the parked real
+                    // Player); a parked donor is never hit, so the shown twin (above) keeps it.
+                    // Row 433 (rc13): a lift's fresh spare and the lifted copy before its delete are numbered
+                    // kFreshBase + the copy's number (row 408), which PlayerOf leaves as is (>= the players): they
+                    // were in no list, so the game's lock-on kept them as targets while parked 500 m under (the
+                    // camera framing that far away). Theirs is the copy's player; always hidden, so parked bodies.
+                    const std::uint8_t pvp_owner =
+                        slot.number >= kFreshBase ? PlayerOf(static_cast<std::uint8_t>(slot.number - kFreshBase)) : owner;
+                    const bool donor = pvp_owner != slot.number;
+                    if (pvp_owner < pvp_actors.size()) {
+                        // Row 433: a spare (row 408) and the lifted copy before its delete (row 423) are parked
+                        // bodies too, beside the parked twin or donor: each one goes in the list (park_body).
+                        if (!donor || t->show != Show::hide) {
+                            pvp_actors[pvp_owner] = slot.actor;
+                        } else {
+                            if (slot.number < kFreshBase) pvp_parked[pvp_owner] = slot.actor;  // (as before row 433)
+                            park_body(pvp_owner, slot.actor);
+                        }
+                        // Row 382: a target only while drawn at its place; parked under the floor for a hide (a
+                        // donor standing by, or the plain puppet of a player in their cutscene) it is none.
+                        // Row 312 (lift-drop-0131): never switch it off while a Lifter holds it. The game's pick-up
+                        // keeps the copy through this attention sender: switched off at the lift start (0ffdccead,
+                        // reverted) the pick-up fell from main 42/sub 43 to 40/0 a few frames in (owner-final3 B 72055-72071).
+                        // design-form-damage D3 step 1: a formed player's hidden body is no target; their Foe is
+                        // (SetFormFoes, at the end of the calc).
+                        if (t->show != Show::hide) {
+                            pvp_aim[pvp_owner] = slot.actor;
+                            aim_kind[pvp_owner] = donor ? CoopStatus::Body::donor : CoopStatus::Body::puppet;
+                        }
+                    }
                 }
                 // Issue 194 (coop_snap.h): a held puppet (their cutscene) follows their
                 // place with its frame frozen, so it is not left behind and does not jump
@@ -543,6 +1617,22 @@ void Director::NewFrame(Guest& guest, std::uint64_t now_ms) {
                 }
                 if (t->show == Show::show || t->show == Show::hold) {
                     DrawAt(slot, guest, *t, now_ms);
+                    if (ClothProbeOn() && ++slot.cloth_frames >= kClothProbeFrames) {
+                        slot.cloth_frames = 0;
+                        const std::string who = "P" + std::to_string(slot.number);
+                        ClothProbe(guest, slot.actor, who);
+                        if (const std::uint64_t player = CoopPose::FindPlayer(guest, input_.main_base)) {
+                            ClothProbe(guest, player, who + " our own Link's");  // the game's own cloth, beside it
+                        }
+                    }
+                } else if (t->show == Show::hide &&
+                           LetGoFirst(slot, guest,
+                                      g_game_holds.load(std::memory_order_relaxed) == PlayerOf(slot.number) ||
+                                          slot.lift_yield.Yielding(),
+                                      "hidden")) {
+                    // lift-model: our Link's Lifter holds it: parked only once the game let go (its own drop).
+                } else if (t->show == Show::hide && ThirdLetGoFirst(slot, "hidden")) {
+                    // lift-model-b step 2: a carrier's Lifter holds it: parked once it let go (ThirdHoldCall).
                 } else if (t->show == Show::hide) {
                     slot.smooth.Set(t->position);  // out of sight: comes back where they are
                     slot.follow.Reset();
@@ -558,18 +1648,70 @@ void Director::NewFrame(Guest& guest, std::uint64_t now_ms) {
                 if (anim_ && their != slot.their_anim) {
                     Say("P" + std::to_string(slot.number) + " their command '" + their + "'");
                 }
+                const std::uint8_t seen_player = SeenPlayer(slot);
+                if (seen_player != 0 && their != slot.their_anim && !their.empty() && t->show != Show::hide &&
+                    seen_.First(CoopSeen::Key(seen_player, kSeenActivity, CoopSeen::Hash(their)))) {
+                    Seen(CoopSeen::Activity(seen_player, their));  // once per command per player
+                }
                 slot.their_anim = their;
+                const bool was_held = slot.ocarina_hand.Held();
+                const auto read_word = [&guest](std::uint64_t a) -> std::optional<std::uint64_t> {
+                    std::uint64_t w = 0;
+                    return guest.Read(a, &w, 8) ? std::optional<std::uint64_t>(w) : std::nullopt;
+                };
+                const bool ocarina_plays =
+                    t->show != Show::hide && CoopOcarina::HandBind::Playing(their.empty() ? slot.anim_name : their);
                 const std::string hand = slot.ocarina_hand.Step(
-                    [&guest](std::uint64_t a) -> std::optional<std::uint64_t> {
-                        std::uint64_t w = 0;
-                        return guest.Read(a, &w, 8) ? std::optional<std::uint64_t>(w) : std::nullopt;
-                    },
-                    [&guest](std::uint64_t a, std::uint64_t w) { return guest.Write(a, &w, 8); },
-                    slot.actor,
-                    t->show != Show::hide &&
-                        CoopOcarina::HandBind::Playing(their.empty() ? slot.anim_name : their));
+                    read_word, [&guest](std::uint64_t a, std::uint64_t w) { return guest.Write(a, &w, 8); },
+                    slot.actor, ocarina_plays);
                 if (!hand.empty()) {
                     Say("P" + std::to_string(slot.number) + " " + hand + " ('" + their + "')");
+                    slot.ocarina_look.Hand(hand);
+                }
+                // design-ocarina-songs-heard phase 3: once per Ocarina session, what the look rests on (reads only).
+                if (slot.ocarina_look.Due(ocarina_plays, now_ms)) {
+                    CoopOcarina::LookFacts f;
+                    f.hand = slot.ocarina_look.HandText(slot.ocarina_hand.Held());
+                    f.armor8 = CoopOcarina::ArmorLinkName(read_word, slot.actor, 8);
+                    const auto commands = CoopOcarina::AsSlotCommands(read_word, slot.actor);
+                    f.slot4 = commands.size() > 4 ? commands[4] : std::string();
+                    f.slot5 = commands.size() > 5 ? commands[5] : std::string();
+                    if (const auto table = CoopPose::BoneTableOf(guest, slot.actor)) {
+                        const auto groups = CoopOcarina::GroupBones(table->names, table->parents);
+                        f.named = true;
+                        f.hand_total = groups.hand;
+                        f.finger_total = groups.finger;
+                        f.face_total = groups.face;
+                        const std::uint64_t since =
+                            now_ms - std::min<std::uint64_t>(now_ms, CoopOcarina::LookLine::kWindowMs);
+                        // (a donor's slot number is kDonorBase + n: the poses it shows are player n's, PlayerOf)
+                        const std::uint8_t heard_number = PlayerOf(slot.number);
+                        for (const std::uint16_t b : CoopPose::BonesHeard(heard_number, table->skeleton, since)) {
+                            ++f.bones;
+                            const std::uint8_t k = b < groups.kind.size() ? groups.kind[b] : 0;
+                            f.hand_chain += (k & CoopOcarina::kGroupHand) != 0;
+                            f.finger += (k & CoopOcarina::kGroupFinger) != 0;
+                            f.face += (k & CoopOcarina::kGroupFace) != 0;
+                        }
+                        // fix-ocarina-puppet-upside-down-0143: the bone the Ocarina hangs from, shown against heard,
+                        // and the bind (BindText): which of the two the in-hand turn comes from.
+                        const std::uint64_t bind = CoopOcarina::HandBind::Find(read_word, slot.actor);
+                        if (const auto bone = CoopOcarina::BindBone(read_word, bind); bone && *bone < table->names.size()) {
+                            f.hand_bone = CoopOcarina::HandBoneText(
+                                              table->names[*bone], CoopPose::LocalRotation(guest, slot.actor, *bone),
+                                              CoopPose::HeardRotation(heard_number, table->skeleton, *bone)) +
+                                          ", " + CoopOcarina::BindText(read_word, bind);
+                        }
+                    }
+                    Say(CoopOcarina::LookText(slot.number, f));
+                }
+                if (seen_player != 0 && !was_held && slot.ocarina_hand.Held()) {
+                    Seen(CoopSeen::OcarinaHand(seen_player));
+                } else if (seen_player != 0 && was_held && !slot.ocarina_hand.Held()) {
+                    // Put away: the next play logs its notes again.
+                    for (std::uint64_t note = 0; note < 32; ++note) {
+                        seen_.Forget(CoopSeen::Key(seen_player, kSeenNote, note));
+                    }
                 }
             }
             break;
@@ -581,6 +1723,10 @@ void Director::NewFrame(Guest& guest, std::uint64_t now_ms) {
                 if (have_state && !Gone(state)) {
                     Abandon(slot, guest, now_ms, "its delete did not finish");  // asked again until gone
                 }
+                // native-veto (design-native-veto section 3): a copy being deleted stays listed while its body
+                // lingers (its veto vote dropped, patch 0053's contact queries kept off it); it is Cleared on THIS
+                // step, the one the Director sees it gone, so no later step finds a freed table listed.
+                CoopNativeGuard::Clear(slot.number);
                 slot.phase = Phase::idle;
                 slot.actor = 0;
                 slot.ocarina_hand = {};  // its bind block is freed with it
@@ -592,9 +1738,152 @@ void Director::NewFrame(Guest& guest, std::uint64_t now_ms) {
         }
     }
     live_mask_.store(live, std::memory_order_relaxed);
+    // design-form-damage D3 step 1: a formed player's live Foe (CoopFormCopiesGame, PvP on) is their shown hit body and
+    // their lock-on target; the _Pvp body that held the place is parked (CopyLives holds it, the lock-on lets go of it).
+    for (std::size_t n = 1; n < pvp_actors.size(); ++n) {
+        const std::uint64_t foe = form_foe_[n].load(std::memory_order_relaxed);
+        const FoeBodies::Swap swap = FoeBodies::Apply(foe, pvp_actors[n], pvp_parked[n], pvp_aim[n]);
+        if (foe != 0) aim_kind[n] = CoopStatus::Body::foe;
+        if (swap.parked != 0) park_body(static_cast<std::uint8_t>(n), swap.parked);
+    }
+    NoCopyFrame(live, now_ms);  // row 469
     for (std::size_t n = 0; n < pvp_actors.size(); ++n) live_pvp_actor_[n].store(pvp_actors[n], std::memory_order_relaxed);
+    for (std::size_t n = 0; n < pvp_parked.size(); ++n) live_pvp_parked_[n].store(pvp_parked[n], std::memory_order_relaxed);
+    for (std::size_t n = 0; n < pvp_aim.size(); ++n) live_pvp_aim_[n].store(pvp_aim[n], std::memory_order_relaxed);
+    if (this == g_main_director.load(std::memory_order_relaxed)) {  // design-navi-target phase 2: ShownBodyPlace
+        std::array<std::optional<Vec3>, 32> aim_at{};
+        for (std::size_t n = 1; n < pvp_aim.size() && n < aim_at.size(); ++n) {
+            Vec3 at{};
+            if (pvp_aim[n] != 0 && guest.Read(pvp_aim[n] + addr::kActorPosition, at.data(), sizeof at) &&
+                std::isfinite(at[0]) && std::isfinite(at[1]) && std::isfinite(at[2])) {
+                aim_at[n] = at;
+            }
+        }
+        std::lock_guard lock(g_aim_mutex);
+        for (std::size_t n = 0; n < aim_at.size(); ++n) {
+            if (aim_at[n]) g_aim_shown[n] = ShownAt{*aim_at[n], std::max<std::uint64_t>(now_ms, 1)};
+        }
+    }
+    if (this == g_main_director.load(std::memory_order_relaxed)) {
+        // design-enemy-status-looks P0c (U4): whether each kind of shown body has a Condition component (log only;
+        // read only when a player's shown body or its kind changes).
+        static CoopStatus::Bodies bodies;  // (the main director's frame only)
+        for (std::size_t n = 1; n < pvp_aim.size(); ++n) {
+            if (const auto line = bodies.Note(guest, static_cast<std::uint8_t>(n), pvp_aim[n],
+                                              pvp_aim[n] != 0 ? aim_kind[n] : CoopStatus::Body::none)) {
+                Say(*line);
+            }
+        }
+    }
+    for (std::size_t n = 0; n < pvp_parked_all.size(); ++n) {
+        for (std::size_t i = 0; i < kPvpParkedMax; ++i) {
+            live_pvp_parked_all_[n][i].store(pvp_parked_all[n][i], std::memory_order_relaxed);
+        }
+    }
     for (std::size_t n = 0; n < seen_actors.size(); ++n) live_seen_actor_[n].store(seen_actors[n], std::memory_order_relaxed);
+    // gear-refused-0130 (patch 0058, DressedByUs): every actor whose gear we wear, the same rule as Next's Equip
+    // (a puppet or donor, or another player's real Player; a local co-op player's real Player wears its own save).
+    std::size_t dressed = 0;
+    for (const auto& slot : slots_) {
+        if (dressed < dressed_actor_.size() && slot.actor != 0 &&
+            (slot.phase == Phase::creating || slot.phase == Phase::live) && (!slot.native || RemoteNative(slot))) {
+            dressed_actor_[dressed++].store(slot.actor, std::memory_order_relaxed);
+        }
+    }
+    for (; dressed < dressed_actor_.size(); ++dressed) dressed_actor_[dressed].store(0, std::memory_order_relaxed);
+    KeepOurEquipRegistered(guest, now_ms);   // row 499: after DressedByUs is this frame's
+    KeepOurHealTarget(guest, now_ms);        // row 504: heals and magic to our Link, not a copy
+    KeepOurPlayerId(guest, now_ms);          // row 522: the game's "the player" id names our Link, not a copy
+    KeepCopiesMagic(guest, now_ms);          // owner5c U1: a copy's magic record never puts its MP into ours
     Status(guest, now_ms);
+}
+
+// Row 469 step 7 (SetCreatesHeld): string literals only, so a reader never sees a freed text.
+namespace {
+std::atomic<bool> g_creates_held{false};
+std::atomic<const char*> g_creates_held_why{""};
+std::atomic<const char*> g_creates_held_prefix{"Coop"};
+}  // namespace
+
+void SetCreatesHeld(bool held, const char* why, const char* prefix) {
+    g_creates_held_why.store(held && why != nullptr ? why : "", std::memory_order_relaxed);
+    g_creates_held_prefix.store(prefix != nullptr ? prefix : "Coop", std::memory_order_relaxed);
+    g_creates_held.store(held, std::memory_order_relaxed);
+}
+
+bool CreatesHeld() {
+    return g_creates_held.load(std::memory_order_relaxed);
+}
+
+const char* CreatesHeldWhy() {
+    return CreatesHeld() ? g_creates_held_why.load(std::memory_order_relaxed) : "";
+}
+
+bool CreateHeld(std::string_view actor) {
+    if (!CreatesHeld()) return false;
+    const std::string_view prefix = g_creates_held_prefix.load(std::memory_order_relaxed);
+    return actor.substr(0, prefix.size()) == prefix;
+}
+
+// Row 469 (NoCopyMask): run at the end of each calc frame with that frame's LiveMask. A player wanted shown here whose
+// copy is not live is marked once the game refused it kRefusedFast times in a row or kNoCopyMs went by; a pending
+// create shorter than that stays unmarked (row 352: no tag over nothing while the copy is still coming).
+void Director::NoCopyFrame(std::uint32_t live, std::uint64_t now_ms) {
+    std::uint32_t wanted = 0;
+    std::uint32_t held = 0;  // (step 8: their wanted body is one the module holds now)
+    if (input_.main_base != 0 && !input_.scene.empty()) {
+        for (const auto& t : input_.targets) {
+            if (t.number >= 32 || !TargetDrawn(t)) continue;
+            wanted |= 1u << t.number;
+            if (CreateHeld(t.actor)) held |= 1u << t.number;
+        }
+    }
+    // (the line is the players' Director's only: the fairies' Director keeps its own mask, never read, unsaid)
+    const void* main = g_main_director.load(std::memory_order_relaxed);
+    const bool says = log_ && (main == nullptr || main == this);
+    const std::uint32_t before = no_copy_mask_.load(std::memory_order_relaxed);
+    std::uint32_t mask = 0;
+    for (std::size_t n = 0; n < 32; ++n) {
+        const std::uint32_t bit = 1u << n;
+        if ((wanted & bit) == 0) {
+            not_live_since_ms_[n] = 0;
+            refused_streak_[n] = 0;  // they left (or are hidden): a new count when they come back
+            continue;
+        }
+        if ((live & bit) != 0) {
+            not_live_since_ms_[n] = 0;
+            continue;
+        }
+        if (not_live_since_ms_[n] == 0) not_live_since_ms_[n] = now_ms == 0 ? 1 : now_ms;
+        // (step 8: while the module holds their body, at once: no 3 refusals, no 15 s)
+        const bool holding = (held & bit) != 0;
+        const bool refused = refused_streak_[n] >= kRefusedFast;
+        const bool waited = now_ms >= not_live_since_ms_[n] && now_ms - not_live_since_ms_[n] >= kNoCopyMs;
+        if (!holding && !refused && !waited) continue;
+        mask |= bit;
+        if ((before & bit) == 0 && says) {
+            log_("coop: P" + std::to_string(n) + ": no copy here (" +
+                 (holding   ? std::string("bodies held: ") + CreatesHeldWhy()
+                  : refused ? "refused " + std::to_string(refused_streak_[n]) + "x"
+                            : std::string("not live 15 s")) +
+                 "): shown by name tag and fairy");
+        }
+    }
+    no_copy_mask_.store(mask, std::memory_order_relaxed);
+}
+
+// A seen line for the slot's tunic and boots when they (or its age) changed since the last one.
+void Director::SeenGear(Slot& slot) {
+    const std::uint8_t player = SeenPlayer(slot);
+    if (player == 0 || (slot.equip_index != kGearArmor && slot.equip_index != kGearBoots)) return;
+    const bool adult = CoopPuppetBody::AdultName(slot.actor_name);
+    const std::string tunic = slot.worn[kGearArmor].empty() ? "none" : slot.worn[kGearArmor];
+    const std::string boots = slot.worn[kGearBoots].empty() ? "none" : slot.worn[kGearBoots];
+    std::uint64_t key = CoopSeen::Hash(tunic + "|" + boots + (adult ? "|adult" : "|child"));
+    if (key == 0) key = 1;
+    if (key == slot.seen_gear) return;
+    slot.seen_gear = key;
+    Seen(CoopSeen::Gear(player, adult, tunic, boots));
 }
 
 void Director::Finish(Guest& guest, std::uint64_t result, std::uint64_t now_ms) {
@@ -602,6 +1891,11 @@ void Director::Finish(Guest& guest, std::uint64_t result, std::uint64_t now_ms) 
         // Its own clock: the hook's reader compares it with its own (coop_puppet_own.h).
         CoopPuppetOwn::TheDrawn().Set(own_index_, static_cast<std::uint32_t>(result),
                                       CoopPuppetOwn::NowMs());
+        pending_ = Pending::none;
+        return;
+    }
+    if (pending_ == Pending::our_nayru) {
+        CoopLinkSound::OurNayruFinish(our_nayru_);
         pending_ = Pending::none;
         return;
     }
@@ -619,6 +1913,8 @@ void Director::Finish(Guest& guest, std::uint64_t result, std::uint64_t now_ms) 
             slot.block = result;
             slot.phase = Phase::idle;
             Say(who + ": block at " + Hex(result));
+            // design-ocarina-songs-heard: listed at once (a spare is listed when it first plays an Ocarina sound).
+            if (slot.number < kFreshBase) ListBlock(slot);
         }
         break;
     case Pending::create:
@@ -626,6 +1922,7 @@ void Director::Finish(Guest& guest, std::uint64_t result, std::uint64_t now_ms) 
             Hex(result & 0xffffffff) + "), handle slot " + Hex(slot.handle));
         if ((result & 0xffffffff) != 0) {
             slot.refused = 0;
+            if (slot.number < refused_streak_.size()) refused_streak_[slot.number] = 0;  // row 469
             break;
         }
         // Refused (seen right after a load deleted the puppet, while the old
@@ -635,7 +1932,16 @@ void Director::Finish(Guest& guest, std::uint64_t result, std::uint64_t now_ms) 
         if (std::uint64_t queued = 0; ReadValue(guest, slot.handle, queued) && queued != 0) {
             break;
         }
+        // Row 469 step 7: our own hold answered (the module's Refused, set held in the same call): not the game's
+        // refusal, so no count, no fallback, no 'game does not know' line; asked again when the hold ends.
+        if (CreateHeld(slot.actor_name)) {
+            slot.phase = Phase::idle;
+            slot.retry_ms = now_ms;
+            break;
+        }
         ++slot.refused;
+        // Row 469: the same count per player number, which the tunic / native fallbacks below do not zero (NoCopyMask).
+        if (slot.number < refused_streak_.size()) ++refused_streak_[slot.number];
         slot.phase = Phase::idle;
         // A tunic actor the game keeps refusing is not in its ActorInfo: an
         // older puppet pack without the colours (Hookshot proof 3: the pairs
@@ -653,30 +1959,57 @@ void Director::Finish(Guest& guest, std::uint64_t result, std::uint64_t now_ms) 
             slot.retry_ms = now_ms;  // the plain puppet at once
             break;
         }
-        if (slot.refused < kRefusedFast) {
-            slot.retry_ms = now_ms + kRefusedRetryMs;
-            if (slot.refused == 1) {
-                Say(who + ": create refused (most often the game does not know " + slot.actor_name +
-                    ": no row in the actor table it reads, e.g. a mod with its own RSDB/ActorInfo, or an older "
-                    "puppet pack); trying again each second");
+        if (slot.refused == kRefusedFast) {
+            CarryFails(slot.actor_name, who, "refused " + std::to_string(kRefusedFast) + "x");
+        }
+        // G4: a character's real Player the game keeps refusing (its row not in the ActorInfo it reads, a heap it will
+        // not give): that character shows as its puppet. Link's real Player keeps today's retries.
+        if (CoopNativePlayer::IsNativeCharacter(slot.actor_name) && slot.refused == kRefusedTunicFallback) {
+            NativeFails(slot, "refused " + std::to_string(kRefusedTunicFallback) + " times");
+            slot.refused = 0;
+            slot.retry_ms = now_ms;  // its puppet at once
+            break;
+        }
+        // fix-fairy-no-pack-0142: a look copy the game keeps refusing while none was ever made: the copies are not in
+        // the table it reads. Off for the session (LookCopiesOff): the fairies are the game's own Dm_Npc_Navi then.
+        if (IsLookCopy(slot.actor_name) && !look_made_ && slot.refused == kRefusedTunicFallback) {
+            if (!look_off_.exchange(true)) {
+                Say(who + ": look copy " + slot.actor_name + " refused " + std::to_string(kRefusedTunicFallback) +
+                    " times: the puppet pack's look copies are not in the game's actor table; the game's own actors "
+                    "from now on");
             }
-        } else {
-            slot.retry_ms = now_ms + kRefusedSlowMs;
-            if (slot.refused == kRefusedFast) {
-                Say(who + ": create refused " + std::to_string(kRefusedFast) +
-                    " times; trying again every 5 s");
+            slot.refused = 0;
+            slot.retry_ms = now_ms;  // the game's actor at once
+            break;
+        }
+        {
+            // fix-fairy-no-pack-0142: said once per player and actor (not again at each retry step or after a
+            // fallback zeroed the count), naming the known reason when there is one (no pack: no guess line).
+            std::string known;
+            {
+                std::lock_guard lock(tunic_mutex_);
+                if (IsPackActor(slot.actor_name)) known = refused_why_;
+            }
+            if (slot.refused == 1 && refused_said_.emplace(static_cast<unsigned>(slot.number), slot.actor_name).second) {
+                Say(known.empty()
+                        ? who + ": create refused (most often the game does not know " + slot.actor_name +
+                              ": no row in the actor table it reads, e.g. a mod with its own RSDB/ActorInfo, or an "
+                              "older puppet pack); trying again each second, then every 5 s"
+                        : who + ": create refused: the game does not know " + slot.actor_name + ", the puppet pack's: " +
+                              known + "; trying again each second, then every 5 s");
             }
         }
+        slot.retry_ms = now_ms + (slot.refused < kRefusedFast ? kRefusedRetryMs : kRefusedSlowMs);
         break;
     case Pending::take:
         slot.take = false;
         WriteValue(guest, slot.handle, std::uint64_t{0});  // as the game does
-        if (result == 0 || !ReadValue(guest, result, slot.vtable)) {
+        if (std::uint64_t vtable = 0; result == 0 || !ReadValue(guest, result, vtable)) {
             Say(who + ": request " + Hex(slot.request) + " gave no actor; trying again in 5 s");
             slot.phase = Phase::idle;
             slot.retry_ms = now_ms + 5000;
         } else {
-            slot.taken = result;
+            TookActor(slot, result, vtable);
             Say(who + ": took actor " + Hex(result) + " from request " + Hex(slot.request));
         }
         break;
@@ -684,11 +2017,30 @@ void Director::Finish(Guest& guest, std::uint64_t result, std::uint64_t now_ms) 
         slot.drop = false;
         WriteValue(guest, slot.handle, std::uint64_t{0});
         Say(who + ": request " + Hex(slot.request) + " dropped (state 4); trying again in 5 s");
+        LiftDropped(slot.actor_name, who);
+        CarryFails(slot.actor_name, who, "dropped (state 4)");
         slot.phase = Phase::idle;
         slot.retry_ms = now_ms + 5000;
         break;
     case Pending::remove:
         Say(who + ": delete requested (returned " + Hex(result & 0xff) + ")");
+        break;
+    case Pending::late_take:
+    case Pending::late_drop:
+        if (late_index_ < slot.late.size()) {
+            const Slot::Late l = slot.late[late_index_];
+            slot.late.erase(slot.late.begin() + static_cast<std::ptrdiff_t>(late_index_));
+            WriteValue(guest, l.handle, std::uint64_t{0});  // as the game does
+            if (pending_ == Pending::late_drop) {
+                Say(who + ": late request " + Hex(l.request) + " dropped (state 4)");
+            } else if (result == 0) {
+                Say(who + ": late request " + Hex(l.request) + " gave no actor");
+            } else {
+                Say(who + ": late request " + Hex(l.request) + " (" + l.name + ") landed " +
+                    std::to_string(now_ms - l.since_ms) + " ms after its timeout: actor " + Hex(result));
+                LateTaken(slot, guest, l, result, now_ms);
+            }
+        }
         break;
     case Pending::stray:
         for (const auto& s : slot.strays) {
@@ -722,6 +2074,7 @@ void Director::Finish(Guest& guest, std::uint64_t result, std::uint64_t now_ms) 
         break;
     case Pending::equip:
         slot.worn[slot.equip_index] = slot.equip_name;
+        slot.worn_ms[slot.equip_index] = now_ms;   // (no refusal reading in this frame: RefusedCopy, TwinCheck)
         if (const int s = kGearSlots[slot.equip_index]; s >= 0) {
             // A new piece is worn put away, whatever the old one was.
             slot.in_hand = static_cast<std::uint8_t>(slot.in_hand & ~(1u << s));
@@ -733,6 +2086,7 @@ void Director::Finish(Guest& guest, std::uint64_t result, std::uint64_t now_ms) 
             slot.head_show = (result & 0xff) != 0 && ShowHeadArmor();   // then shown (#91)
             slot.head_hair_back = false;   // (the show call moves the hair for the new piece)
         }
+        SeenGear(slot);
         break;
     case Pending::unequip: {
         const std::size_t i = slot.equip_index;
@@ -746,6 +2100,7 @@ void Director::Finish(Guest& guest, std::uint64_t result, std::uint64_t now_ms) 
                 slot.head_hair_back = slot.head_shown;   // the hair as without a mask (#91)
                 slot.head_shown = false;
             }
+            SeenGear(slot);
         } else {
             // Refused: the next Equip makes the puppet again without it.
             Say(who + " takes off " + kGearNames[i] + " '" + slot.worn[i] +
@@ -806,9 +2161,54 @@ void Director::Finish(Guest& guest, std::uint64_t result, std::uint64_t now_ms) 
         break;
     }
     case Pending::move:
+        // Row 403: a step, not a warp: undo the setter's cloth reset mark before the game's holder update reads it.
+        if (slot.cloth_keep) {
+            slot.cloth_keep = false;
+            const CoopCloth::Kept k = CoopCloth::KeepMotion(
+                [&guest](std::uint64_t a, void* out, std::size_t n) { return guest.Read(a, out, n); },
+                [&guest](std::uint64_t a, const void* in, std::size_t n) { return guest.Write(a, in, n); },
+                slot.actor);
+            if (k == CoopCloth::Kept::cleared) ++slot.cloth_kept;
+        } else {
+            ++slot.cloth_reset;
+        }
+        // sync-lag-0131-2: the setter has taken the body's (give-way) place from the transform: the picture goes
+        // back on their synced place for this frame's draw (DrawAt).
+        if (slot.body_shown_at) {
+            Pose(slot, guest, *slot.body_shown_at, slot.body_shown_rotation ? &*slot.body_shown_rotation : nullptr,
+                 now_ms, false);  // (the picture only: the request fields keep the body's place)
+            slot.body_shown_at.reset();
+            ++slot.body_shown_back;
+        }
         break;
-    case Pending::sound:
+    case Pending::gravity:
+    case Pending::carrier_pose:  // (lift-anim-0131: read back next frame by CarrierPoseCall)
+        break;
+    case Pending::throw_kind:  // carry-fable-5: the Lifter's throw kind (ThirdHoldCall's next step uses it)
+        slot.self_throw_kind = 0;
+        if (result != 0) ReadValue(guest, result, slot.self_throw_kind);
+        break;
+    case Pending::sound: {
+        // (this path starts only the Ocarina notes, t.ocarina: their other sounds are Pending::link_sound)
+        const bool emitted = slot.sound.pending == CoopPuppetSound::State::Step::emit;
+        const bool pitched = slot.sound.pending == CoopPuppetSound::State::Step::pitch;
         CoopPuppetSound::Finish(slot.sound, result, who, [this](const std::string& line) { Say(line); });
+        const std::uint8_t player = SeenPlayer(slot);
+        if (pitched && player != 0 && slot.sound.pitched && seen_.First(CoopSeen::Key(player, kSeenBend, 0))) {
+            char ratio[24];
+            std::snprintf(ratio, sizeof ratio, "%.4f", static_cast<double>(slot.sound.last_ratio));
+            Seen("ocarina: bend of p" + std::to_string(player) + " first heard (bend " +
+                 std::to_string(slot.sound.last_pitch) + " depth " + std::to_string(slot.sound.last_vibrato) +
+                 " ratio " + ratio + ")");
+        }
+        if (emitted && player != 0 && slot.sound.sounding != 0 &&
+            seen_.First(CoopSeen::Key(player, kSeenNote, slot.sound.sounding))) {
+            Seen(CoopSeen::OcarinaNote(slot.sound.sounding, player));  // once per note per hold
+        }
+        break;
+    }
+    case Pending::long_sound:
+        CoopPuppetSound::FinishLong(slot.long_sound, result, now_ms, who, [this](const std::string& line) { Say(line); });
         break;
     case Pending::flame:
         CoopPuppetFlame::Finish(slot.flame, result, who, [this](const std::string& line) { Say(line); });
@@ -822,6 +2222,26 @@ void Director::Finish(Guest& guest, std::uint64_t result, std::uint64_t now_ms) 
         CoopLinkSound::Finish(slot.link_sound, result, guest, slot.block, who,
                               [this](const std::string& line) { Say(line); }, anim_);
         break;
+    case Pending::link_effect:
+        CoopLinkSound::Finish(slot.link_effect, result, guest, slot.block, who,
+                              [this](const std::string& line) { Say(line); }, anim_);
+        break;
+    case Pending::link_piece:
+        CoopLinkSound::Finish(slot.link_piece, result, guest, slot.block, who,
+                              [this](const std::string& line) { Say(line); }, anim_);
+        break;
+    case Pending::link_navi:
+        CoopLinkSound::Finish(slot.link_navi, result, guest, slot.block, who,
+                              [this](const std::string& line) { Say(line); }, anim_);
+        break;
+    case Pending::nayru:
+        CoopLinkSound::NayruTimerFinish(slot.nayru_timer);
+        break;
+    case Pending::navi_red:
+        CoopLinkSound::NaviRedFinish(slot.navi_red);
+        Say(who + "'s Navi " + (slot.navi_red.shown ? "turns red" : "is no longer red") +
+            " on their fairy (the game's " + (slot.navi_red.shown ? "AS play" : "AS remove") + ")");
+        break;
     case Pending::head_show:
         slot.head_show = false;
         slot.head_shown = true;
@@ -833,21 +2253,27 @@ void Director::Finish(Guest& guest, std::uint64_t result, std::uint64_t now_ms) 
         Say(who + ": hair put back after the head piece (the game's own take-off, " +
             Hex(addr::kHeadArmorHairBack) + ")");
         break;
+    case Pending::as_var:
+        if (const std::string line = slot.as_vars.Finish(result); !line.empty()) {
+            Say(who + ": " + line);
+        }
+        break;
     case Pending::own_state:  // taken above
+    case Pending::our_nayru:  // taken above
     case Pending::none:
         break;
     }
     pending_ = Pending::none;
 }
 
-// Phase 4: player `number`'s copy is lifted by our Link (GameHolds), or its player lifts or carries something
-// (a bomb, a pot, another player: its main animation has "lift" or "carry", as phase 3 reads our own): its
-// actor is not re-made for a PvP mode change now.
+// Phase 4: player `number`'s copy is carried (PlayerLifted: by our Link, GameHolds, or by another), or its player
+// lifts or carries something (a bomb, a pot, another player: its main animation has "lift" or "carry", as phase 3
+// reads our own): its actor is not re-made for a PvP mode change now.
 static bool CopyBusy(std::uint8_t number, const Target& t) {
-    if (GameHolds() == number) return true;
-    // Its player holds something, or is carried (lift-young: the carried pose on every copy of it).
-    return t.anim && (CoopLiftPlayer::OurLinkLifts(std::string_view(t.anim->name)) ||
-                      t.anim->name == CoopLiftPlayer::kCarriedPose);
+    // (row 312: a look donor is its player's copy.) design-carry-free-actions P2: carried by the lift state, not the
+    // carried pose's name (held free, a carried player sends what it really plays).
+    if (PlayerLifted(PlayerOf(number))) return true;
+    return t.anim && CoopLiftPlayer::OurLinkLifts(std::string_view(t.anim->name));
 }
 
 // The live copy keeps its actor: the wanted one differs only by the _Pvp copy and the copy is busy.
@@ -870,6 +2296,9 @@ std::optional<Call> Director::Next(Slot& slot, Guest& guest, std::uint64_t now_m
     if (slot.phase != Phase::allocating) {
         if (auto c = DeleteStray(slot, guest, now_ms)) {
             return c;  // before anything else: never two of one player
+        }
+        if (auto c = LateStep(slot, guest)) {
+            return c;  // a late create landed: taken (then kept or deleted) or dropped
         }
     }
     switch (slot.phase) {
@@ -898,9 +2327,21 @@ std::optional<Call> Director::Next(Slot& slot, Guest& guest, std::uint64_t now_m
                 }
                 return std::nullopt;
             }
+            // Row 469 step 7: a body the module holds (SetCreatesHeld) is not asked for at all; asked at once when
+            // the hold ends (retry_ms stays due). Said once a run.
+            if (CreateHeld(t->actor)) {
+                if (!held_said_) {
+                    held_said_ = true;
+                    Say(std::string("bodies held (") + CreatesHeldWhy() + "): players shown by name tag and fairy");
+                }
+                slot.retry_ms = now_ms;
+                return std::nullopt;
+            }
             auto c = Create(slot, *t, guest);
             if (c) {
                 slot.since_ms = now_ms;
+                slot.since_frame = frames_;
+                slot.made_wait_said = false;
                 slot.wait_said = false;
             }
             return c;
@@ -931,14 +2372,53 @@ std::optional<Call> Director::Next(Slot& slot, Guest& guest, std::uint64_t now_m
             if (slot.missing_ms == 0) {
                 slot.missing_ms = now_ms;
             }
-            if (now_ms - slot.missing_ms < kLeaveGraceMs) {
+            if (now_ms - slot.missing_ms < kLeaveGraceMs && slot.number < kDonorBase) {
                 return std::nullopt;  // maybe a hiccup: keep it a moment
             }
         }
+        AfterLiftFrame(slot, t, now_ms);  // row 408: a lift over: lift_fresh (a hidden spare swapped in, FreshCopies)
+        // carry-fable S2: our real Link rides the seat on the copy of the player carrying it; a copy that goes
+        // (deleted, re-made, its player gone) lets it off first.
+        if (!slot.native) {
+            // (row 445: a PvP mode swap under way keeps this actor drawn until its spare is swapped in: not going yet)
+            const bool going = !KindSwapping(slot) &&
+                               (t == nullptr || t->actor != slot.actor_name || input_.scene != slot.scene || slot.remake);
+            if (auto c = SeatRideCall(slot, guest, going)) return c;
+            // Off and unbound first (asked again): never a delete under a Rider that is pending or riding (P0).
+            if (going && slot.seat_ride.HoldsDelete()) return std::nullopt;
+        }
         // Phase 4: a copy lifted by our Link or holding something keeps its plain or _Pvp actor until that
         // ends; the re-make would drop what it carries (CoopPvpNative::RemakeNow).
-        if (!PvpHold(slot, t, input_.scene) && (t == nullptr || t->actor != slot.actor_name ||
+        // Row 445: a PvP mode change (downed / up again) keeps this actor drawn while its spare is made (FreshCopies).
+        if (!PvpHold(slot, t, input_.scene) && !KindSwapping(slot) && (t == nullptr || t->actor != slot.actor_name ||
                                                  input_.scene != slot.scene || slot.remake)) {
+            // design-ocarina-songs-heard: its player's long Ocarina sounds stop before the copy goes (they play on
+            // the game-wide Ocarina user, not on the copy: they would outlive it). Asked again until none sounds.
+            if (auto c = OcarinaLongCall(slot, nullptr, guest, now_ms)) return c;
+            // lift-model: a copy our Link's Lifter holds is let go by the game before it is deleted.
+            if (LetGoFirst(slot, guest, false, "deleted")) {
+                return LetGoCall(slot);  // (the delete is asked again on a later frame)
+            }
+            if (ThirdLetGoFirst(slot, "deleted")) {
+                return std::nullopt;  // a carrier's Lifter lets go first (ThirdHoldCall); the delete is asked again
+            }
+            // lift-model-b step 2: a carrier's real Player lets go of the donor (and its link) before it goes.
+            if (slot.native && (slot.third_carried != 0 || slot.third_hold.Bound())) {
+                // Row 448: not inside our own event (its let-go is the call that crashed in a scene exit): the delete
+                // is asked again after it.
+                if (input_.local_event) return std::nullopt;
+                if (auto c = ThirdHoldCall(slot, guest, true)) return c;
+            }
+            // Row 414: and of the object it holds for its player (the game's own drop) before it goes.
+            if (slot.native && (slot.object_actor != 0 || slot.object_hold.Bound())) {
+                if (auto c = ObjectHoldCall(slot, guest, nullptr, true)) return c;
+            }
+            // Its actor goes: not live from here, so the slot loop forgets its third-carry state (ForgetThirdCarry);
+            // CarrierHolds already needs a live slot.
+            // Row 423: a real Player is drawn off on this frame (NativeHide: draw bits, gear, shadow). From this frame
+            // its donor stands in (NativeReady needs a live slot), while the game removes the old body only frames
+            // later: drawn until then, it was a second model beside the donor (a PvP-mode or gear remake, a delete).
+            if (slot.native && !slot.native_hidden) NativeHide(slot, guest);
             slot.missing_ms = 0;
             Call c;
             c.function = input_.main_base + addr::kRequestDelete;
@@ -950,39 +2430,121 @@ std::optional<Call> Director::Next(Slot& slot, Guest& guest, std::uint64_t now_m
             return c;
         }
         if (slot.native) {
-            return std::nullopt;  // a real Player: no call of ours drives it
+            // A real Player: the game runs it from its player's input; our only calls are its gravity scale when
+            // it is parked or shown again (row 11 animations), the setter when it was put back on its player's
+            // place this frame (NewFrame), and (looks G3) for another player's real Player their gear. The game
+            // made it wearing OUR save's sword, shield, tunic, boots and gauntlets (its EquipmentUser reads our
+            // PlayerStatus.Equip* once, as a puppet's does; gear-refused-0130: patch 0058 skips that for it,
+            // DressedByUs); it now wears theirs with the same equip call and
+            // the same rules as its donor, so the two wear the same pieces and CoopNativeLook::Copy matches them
+            // piece for piece. A local co-op player's real Player is the game's own: never equipped by us.
+            if (slot.number < kDonorBase && PlayerOf(slot.number) < 32) {  // row 414 step 2 (ObjectHoldReady)
+                const std::uint32_t bit = std::uint32_t{1} << PlayerOf(slot.number);
+                if (slot.native_parked) {
+                    g_hold_ready.fetch_and(~bit, std::memory_order_relaxed);
+                } else {
+                    g_hold_ready.fetch_or(bit, std::memory_order_relaxed);
+                }
+                // Row 511 G1: whether this real Player's Lifter reads (parked is fine: it waits for its unpark,
+                // CarrierReady): a lift of our Link by this player is answered yes only then (Victim::Ask).
+                namespace ba = CoopBossNative::addr;
+                std::uint64_t table = 0, lifter = 0;
+                const bool lifter_read = ReadValue(guest, slot.actor + ba::kActorComponents, table) && table != 0 &&
+                                         ReadValue(guest, table + CoopLiftPlayer::held::kComponentLifter, lifter) &&
+                                         lifter != 0;
+                g_carrier_here[PlayerOf(slot.number)].store(
+                    static_cast<std::uint8_t>(lifter_read ? CoopLiftPlayer::CarrierHere::ready
+                                                          : CoopLiftPlayer::CarrierHere::no_lifter),
+                    std::memory_order_relaxed);
+            }
+            // Row 510 F3: does a walking real Player copy step on this game (no debug switch; once per copy). Here, in
+            // the real Player's branch (it returns below: review-fix-511 CHANGES 1), shown and not parked.
+            if (slot.number < kDonorBase && !slot.native_parked &&
+                slot.steps_watch.Frame(slot.actor,
+                                 t != nullptr && t->show != Show::hide && t->anim && t->anim->name == "Move", now_ms)) {
+                const std::uint64_t user = CoopPuppetSound::SoundUser(guest, slot.actor);
+                std::string relayed;  // row 510: what of it we started from their game (HeardCall), to tell its own apart
+                for (const auto& s : slot.link_sound.started) {
+                    if (!s.name.empty()) relayed += (relayed.empty() ? "" : ",") + s.name;
+                }
+                Say(CoopPuppetSound::StepsLine(slot.number, user,
+                                               user != 0 ? CoopPuppetSound::UserName(guest, user) : std::string(),
+                                               user != 0 ? CoopPuppetSound::Playing(guest, user) : std::string(),
+                                               relayed));
+            }
+            if (auto c = ThirdHoldCall(slot, guest, false)) return c;  // lift-model-b step 2
+            if (auto c = ThrowFlyCall(slot, guest)) return c;  // throw-c: our thrown Link's mover, once a frame
+            if (auto c = ObjectHoldCall(slot, guest, t, false)) return c;  // row 414
+            if (auto c = CarrierPoseCall(slot, t, guest)) return c;     // lift-anim-0131 order 2
+            if (auto c = NativeGravity(slot, guest)) return c;
+            if (auto c = NativeStill(slot, guest)) return c;  // sweep-fix-a A2: after gravity 0, before the setter
+            if (slot.body_move) return Move(slot, guest);
+            if (!RemoteNative(slot) || t == nullptr) return std::nullopt;  // a local co-op player's: its own game's
+            if (auto c = Equip(slot, *t, guest, now_ms)) return c;
+            if (auto c = OcarinaLongCall(slot, t, guest, now_ms)) return c;  // design-ocarina-songs-heard
+            // Row 510: their sounds and effects on their real Player while it is shown, as on a puppet (HeardCall); a
+            // parked one plays none (their donor stands in and is heard), and their Navi's keys stay on this, their
+            // own slot, either way (NaviKeysCall).
+            if (t->show != Show::hide) {
+                if (!slot.native_parked) {
+                    if (auto c = HeardCall(slot, *t, guest, now_ms)) return c;
+                } else if (auto c = CoopLinkSound::StopAll(slot.link_effect, input_.main_base, slot.block)) {
+                    pending_ = Pending::link_effect;
+                    return c;
+                }
+                return NaviKeysCall(slot, guest, now_ms);
+            }
+            // Phase 4: a hidden body's note goes back to rest (shown again, the bend is put on again).
+            if (auto c = CoopPuppetSound::PitchCall(slot.sound, 0, 0, input_.main_base, slot.block, now_ms)) {
+                pending_ = Pending::sound;
+                return c;
+            }
+            if (auto c = CoopLinkSound::StopAll(slot.link_effect, input_.main_base, slot.block)) {
+                pending_ = Pending::link_effect;
+                return c;
+            }
+            return std::nullopt;
+        }
+        // lift-model: the game's own let-go of a copy our Link's Lifter still holds goes first (LetGoFirst).
+        if (auto c = LetGoCall(slot)) {
+            return c;
+        }
+        // A copy with a body: the setter owed for the place written this frame goes before every other call
+        // of this slot (a sound, a piece, an animation can wait a frame; a body left a frame behind its
+        // picture is a wall where nobody is). Not while our Link holds the copy (phase 3).
+        if (slot.body_move && !ThirdHeld(slot) &&
+            !(g_watch_places.load(std::memory_order_relaxed) &&
+              ((g_game_holds.load(std::memory_order_relaxed) == PlayerOf(slot.number) &&
+                CoopLiftPlayer::LiftKeyed(slot.number, slot.native, slot.actor_name)) ||
+               slot.lift_yield.Yielding()))) {
+            if (auto c = Move(slot, guest)) {
+                return c;
+            }
         }
         // The player's Ocarina notes (issue 152), and with LICHII_COOP_DEBUG_ANIM
         // what the puppet's sound user plays (issue 131).
         // Not only in show: A playing is an event on A, so B holds the puppet (still,
         // seen) the whole song; the notes must sound then too.
+        if (VoiceLines() && CoopLinkSound::OurUser() != our_user_named_) {
+            // Row 319: our own Link's sound user and the name it was made with (the mod's voice hook changes the
+            // archive list it loads, not this name: the run compares it with the puppets' lines).
+            our_user_named_ = CoopLinkSound::OurUser();
+            Say("our sound user " + Hex(our_user_named_) + " is '" +
+                (our_user_named_ != 0 ? CoopPuppetSound::UserName(guest, our_user_named_) : std::string()) + "'");
+        }
+        // design-ocarina-songs-heard: their songs played back (stopped while hidden or far, so before the show test).
+        if (auto c = OcarinaLongCall(slot, t, guest, now_ms)) return c;
         if (t->show != Show::hide) {
-            const std::string who = "P" + std::to_string(slot.number);
-            const auto say = [this](const std::string& line) { Say(line); };
-            if (anim_) {
-                CoopPuppetSound::LogPlaying(slot.sound, guest, slot.actor, now_ms, who, say);
-            }
-            if (!OcarinaSoundOn()) {
-                // notes are received and logged by the receiver, not played
-            } else if (auto c = CoopPuppetSound::Next(slot.sound, t->ocarina, guest,
-                                                      input_.main_base, slot.actor, slot.block,
-                                                      now_ms, who, say)) {
-                pending_ = Pending::sound;
-                return c;
-            }
-            // The player's own sounds (coop_link_sound.h), while no note is being started:
-            // the two share the block's asset and text cells.
-            if (slot.sound.step == CoopPuppetSound::State::Step::none &&
-                slot.sound.pending == CoopPuppetSound::State::Step::none) {
-                const std::uint64_t user = CoopPuppetSound::SoundUser(guest, slot.actor);
-                if (auto c = CoopLinkSound::Next(
-                        slot.link_sound, sound_budget_, guest, input_.main_base, slot.actor, user,
-                        slot.block, now_ms,
-                        [&guest, user] { return CoopPuppetSound::Playing(guest, user); }, who, say, anim_)) {
-                    pending_ = Pending::link_sound;
-                    return c;
-                }
-            }
+            if (auto c = HeardCall(slot, *t, guest, now_ms)) return c;
+            if (auto c = NaviKeysCall(slot, guest, now_ms)) return c;
+        } else if (auto c = CoopPuppetSound::PitchCall(slot.sound, 0, 0, input_.main_base, slot.block, now_ms)) {
+            // Phase 4: a hidden puppet's note goes back to rest (shown again, the bend is put on again).
+            pending_ = Pending::sound;
+            return c;
+        } else if (auto c = CoopLinkSound::StopAll(slot.link_effect, input_.main_base, slot.block)) {
+            // design-nayru-puppet: a hidden body plays no Link effect (the body shown carries the held ones).
+            pending_ = Pending::link_effect;
+            return c;
         }
         if (auto c = Dress(slot, *t, guest, now_ms)) {
             return c;
@@ -997,7 +2559,7 @@ std::optional<Call> Director::Next(Slot& slot, Guest& guest, std::uint64_t now_m
         // (a picture only; coop_puppet_flame.h). Only for a player who sent lit bits.
         if (t->lit || slot.flame.on || slot.flame.next != CoopPuppetFlame::State::Step::none) {
             if (auto c = CoopPuppetFlame::Next(slot.flame, t->lit.value_or(0), t->drawn.value_or(0),
-                                               t->show != Show::hide, guest, input_.main_base, slot.actor,
+                                               TargetDrawn(*t), guest, input_.main_base, slot.actor,
                                                slot.block, "P" + std::to_string(slot.number),
                                                [this](const std::string& line) { Say(line); })) {
                 pending_ = Pending::flame;
@@ -1007,22 +2569,76 @@ std::optional<Call> Director::Next(Slot& slot, Guest& guest, std::uint64_t now_m
         // Row 268: held too (their cutscene). Navi's physics body undoes a plain write of her place in any
         // show; without the setter in hold her body stayed where the last hide parked it (500 m down) and
         // pulled her back each frame against our write: a tug of war, a 'snap ~500 m (warp)' line a frame.
-        if (matrix_call_ &&
-            !(g_watch_places.load(std::memory_order_relaxed) && slot.number != 0 &&
-              g_game_holds.load(std::memory_order_relaxed) == slot.number)) {
+        if (matrix_call_ && !ThirdHeld(slot) &&
+            !(g_watch_places.load(std::memory_order_relaxed) &&
+              ((g_game_holds.load(std::memory_order_relaxed) == PlayerOf(slot.number) &&
+                CoopLiftPlayer::LiftKeyed(slot.number, slot.native, slot.actor_name)) ||
+               slot.lift_yield.Yielding()))) {
             if (auto c = Move(slot, guest)) {
                 return c;
             }
         }
-        if (pose_copy_ && !IsCharacterActor(slot.actor_name) && CoopPose::Drives(slot.number, now_ms) &&
-            CoopPose::Writes(slot.number, now_ms)) {
+        if (pose_copy_ && !IsCharacterActor(slot.actor_name) &&
+            PoseNumberOf(slot.number, slot.shown != Show::hide) != 0 &&  // row 376: a drawn donor: its player's
+            CoopPose::Drives(PoseNumberOf(slot.number, slot.shown != Show::hide), now_ms) &&
+            CoopPose::Writes(PoseNumberOf(slot.number, slot.shown != Show::hide), now_ms)) {
             // The pose copy moves it. puppet-anim (#36/#41): what the slot last played is
             // forgotten, so when the copy stops (poses stop, or come for another skeleton)
             // their current command is played again at once, not an old one left on.
-            slot.anim_name.clear();
-            return std::nullopt;
+            // Row 384 part 2 (CoopCarriedPose::UnderPose): a carry pose the AS was last told is kept until their
+            // command leaves the carry, then that command is played once (Animate below), so the AS lets go of it.
+            // Row 399: the replay's frame set and partial-slot syncs (Animate's next steps) are run too (finish).
+            const bool owed = slot.carry_replay && (slot.frame_to_set.has_value() || slot.sync_next > 0);
+            if (!owed) slot.carry_replay = false;
+            // Row 400/402: after a carry the AS follows its player's commands (UnderPose following) for good: no time
+            // window, so it is never left on the clip it played when the window ended (rc7 A 9337/9347 'DamageS').
+            const bool following = slot.carry_follow;
+            const auto under = CoopCarriedPose::UnderPose(
+                slot.anim_name, t->anim ? std::string_view(t->anim->name) : std::string_view(), owed, following);
+            if (under == CoopCarriedPose::UnderPoseCopy::forget) slot.anim_name.clear();
+            // (shown only: a hold freezes the AS at its frame, a hidden copy plays nothing; both keep it for later)
+            if ((under != CoopCarriedPose::UnderPoseCopy::replay && under != CoopCarriedPose::UnderPoseCopy::finish) ||
+                t->show != Show::show) {
+                return std::nullopt;
+            }
+            if (under == CoopCarriedPose::UnderPoseCopy::finish) {
+                if (auto c = Animate(slot, *t, guest, now_ms)) return c;
+                slot.carry_replay = false;  // all done: the pose copy alone again, the name forgotten as before
+                if (!following) slot.anim_name.clear();  // (row 400: while it follows, the name is what it plays)
+                return std::nullopt;
+            }
+            const std::string left = slot.anim_name;
+            auto c = Animate(slot, *t, guest, now_ms);
+            if (c) slot.carry_replay = true;
+            if (c) slot.carry_follow = true;
+            if (c) Say("P" + std::to_string(slot.number) + " carry over: its AS leaves '" + left + "' for '" +
+                       (t->anim ? t->anim->name : std::string()) + "'" +
+                       (following ? std::string(" (following its player)") : std::string(" (the pose copy drives it again; "
+                                                                                          "it follows its player from now on)")));
+            return c;
         }
-        return Animate(slot, *t, guest, now_ms);
+        if (auto c = Animate(slot, *t, guest, now_ms)) {
+            return c;
+        }
+        // Row 307: a character's puppet takes no pose copy, so its AS reads the player's walk/run variables
+        // (coop_as_vars.h Writer). A Link puppet's pose copy shows the sender's blend already.
+        if (IsCharacterActor(slot.actor_name)) {
+            const auto read = [&guest](std::uint64_t a, void* out, std::size_t n) { return guest.Read(a, out, n); };
+            const auto write = [&guest](std::uint64_t a, const void* in, std::size_t n) {
+                return guest.Write(a, in, n);
+            };
+            if (auto ask = slot.as_vars.Next(read, write, slot.actor, slot.block, t->as_vars, frames_)) {
+                Call c;
+                c.function = ask->function;
+                c.x[0] = ask->x0;
+                c.x[1] = ask->x1;
+                c.x[2] = ask->x2;
+                c.s0 = ask->s0;
+                pending_ = Pending::as_var;
+                return c;
+            }
+        }
+        return std::nullopt;
     default:
         return std::nullopt;
     }
@@ -1060,7 +2676,17 @@ std::optional<Call> Director::Create(Slot& slot, const Target& target, Guest& gu
     // up while a scene loads: made later, its request stays in state 2.
     std::array<std::uint8_t, 0x100> arg{};
     const Vec3 scale{1.0f, 1.0f, 1.0f};
-    std::memcpy(arg.data() + 0x00, target.position.data(), 12);
+    // Row 423: a copy wanted hidden (a look donor, row 408's fresh spare, one kept out of sight in our cutscene) is made
+    // where it is parked (kHideDrop under their place, Park), not at their place: the game draws a new actor where it
+    // was made from the frame it is present (Phase::creating: slot.shown = show) until its first park; made at their
+    // place it stood there, unposed, beside their drawn copy (rc11 owner A: P194 made at (-115.79, 97.28, 58.57), its
+    // player's copy at (-115.22, 97.38, 58.36): two puppets for a moment). A real Player is not (its own Player code:
+    // parked above, kNativeParkLift, by its own rule).
+    Vec3 made_at = target.position;
+    if (target.show == Show::hide && !CoopNativePlayer::IsPlayerActor(target.actor)) {
+        made_at[1] -= kHideDrop;
+    }
+    std::memcpy(arg.data() + 0x00, made_at.data(), 12);
     std::memcpy(arg.data() + 0x0c, target.rotation.data(), 36);
     std::memcpy(arg.data() + 0x30, scale.data(), 12);
     std::memcpy(arg.data() + 0x40, &create_default, 8);
@@ -1077,6 +2703,14 @@ std::optional<Call> Director::Create(Slot& slot, const Target& target, Guest& gu
     WriteValue(guest, b + block::kName + 8, std::uint64_t{block::kNameCapacity});
 
     // A fresh handle slot each time, in case the manager still holds the last one.
+    // Never a handle slot a late create still holds (Slot::Late).
+    for (std::uint64_t i = 0; i < block::kHandleCount; ++i) {
+        const std::uint64_t h = b + block::kHandles + 8 * slot.handle_index;
+        if (std::none_of(slot.late.begin(), slot.late.end(), [&](const Slot::Late& l) { return l.handle == h; })) {
+            break;
+        }
+        slot.handle_index = (slot.handle_index + 1) % block::kHandleCount;
+    }
     slot.handle = b + block::kHandles + 8 * slot.handle_index;
     slot.handle_index = (slot.handle_index + 1) % block::kHandleCount;
     WriteValue(guest, slot.handle, std::uint64_t{0});
@@ -1093,6 +2727,33 @@ std::optional<Call> Director::Create(Slot& slot, const Target& target, Guest& gu
     slot.actor = 0;
     slot.actor_name = target.actor;
     slot.native = CoopNativePlayer::IsPlayerActor(target.actor);
+    slot.native_parked = false;
+    slot.native_settling = false;  // row 381: a new actor has not fallen yet
+    slot.native_settle_frames = 0;
+    slot.native_hidden = false;
+    slot.native_asleep = false;  // pickup-invis-fable: a new actor is run by the game
+    slot.native_off_frames = slot.native_off_all = 0;
+    slot.native_own_said.clear();
+    slot.native_gravity = 1.0f;
+    slot.native_gravity_said = Slot::kGravityUnknown;
+    slot.native_gravity_again = 0;
+    slot.native_park_at.reset();
+    slot.native_no_cct = false;
+    slot.native_still_owed = false;
+    slot.native_still_no_said = false;
+    slot.native_hid_bits = 0;  // row 353: a new actor: nothing of it hidden by us
+    slot.native_hid_gear.clear();
+    slot.native_hid_said = false;
+    slot.native_shadow.reset();
+    if (slot.native && slot.number >= 1 && slot.number <= coop::protocol::kMaxPlayers) {
+        native_dressed_[slot.number].store(0, std::memory_order_relaxed);  // (a new actor wears no look yet)
+        native_undressed_[slot.number].store(0, std::memory_order_relaxed);
+    }
+    // Decided per actor (a --puppet-pvp pack gives only its _Pvp copies a body), and all of the rule's
+    // state starts again: the new actor is warped to its place, never "at rest" by the old one's.
+    ResetBody(slot);
+    slot.body = slot.number != 0 && !slot.native &&
+                std::find(body_actors_.begin(), body_actors_.end(), target.actor) != body_actors_.end();
     slot.probe.Reset();
     slot.scene = input_.scene;
     slot.request = 0;
@@ -1101,6 +2762,16 @@ std::optional<Call> Director::Create(Slot& slot, const Target& target, Guest& gu
     slot.take = slot.drop = false;
     slot.anim_name.clear();
     slot.ocarina_hand = {};  // a new puppet may reuse the old address
+    CoopPuppetSound::MadeAgain(slot.sound);     // (so may its sound user: row 319 review)
+    CoopLinkSound::MadeAgain(slot.link_sound);
+    // owner5c U2 round 2: so is its Link effect Player. A remake (a scene load, a donor made again) at the old address
+    // with its user at the old address kept the old body's assets (a freed asset emitted: nothing plays) and started
+    // names (CarryNames: "started", never carried); only link_sound was told until now.
+    CoopLinkSound::MadeAgain(slot.link_effect);
+    // owner5c U2 round 3: and its held pieces' (the sword trail): the same per-actor/user cache. Abandon freed the old
+    // pieces, so nothing of them still plays; want/piece stay. link_navi is left: the fairy is not made with the body.
+    CoopLinkSound::MadeAgain(slot.link_piece);
+    slot.steps_watch = {};  // row 510 F3 line: watched again for a copy made again at the old address
     slot.their_anim.clear();
     slot.anim_serial = 0;
     slot.frame_to_set.reset();
@@ -1110,6 +2781,13 @@ std::optional<Call> Director::Create(Slot& slot, const Target& target, Guest& gu
     slot.follow.Reset();
     slot.meter_skip = false;
     slot.sync_next = 0;
+    slot.carry_replay = false;
+    slot.carry_follow = false;
+    slot.after_lift.Reset();   // (row 408: a new actor is the pre-lift state; no fresh copy owed)
+    slot.release_left.Reset();   // (carry-smooth-0121: a new actor is no thrown copy)
+    slot.lift_fresh = false;
+    slot.fresh_frames = 0;
+    slot.fresh_old = false;
     slot.worn = {};
     slot.in_hand = 0;
     slot.hold_known = 0;
@@ -1117,9 +2795,17 @@ std::optional<Call> Director::Create(Slot& slot, const Target& target, Guest& gu
     slot.hold_id = {};
     slot.far_since_ms = {};
     slot.rewear_tries = {};
+    slot.undressed_tries = {};
+    slot.undressed_ms = {};
+    slot.refused_since_ms = {};   // (a new actor: no reading of the old one's pieces carries over)
+    slot.refused_for = {};
+    slot.twin_since_ms = {};
+    slot.replaced_rewear = {};
+    slot.worn_ms = {};
     slot.remake = false;
     slot.off_since_ms = {};
     slot.unequip_refused = {};
+    slot.boots_held_said = false;
     slot.head_show = false;
     slot.head_shown = false;
     slot.head_hair_back = false;
@@ -1131,6 +2817,27 @@ std::optional<Call> Director::Create(Slot& slot, const Target& target, Guest& gu
 }
 
 namespace {
+// Looks G3: where the live byte of our save's Bool that the game's boots equip sets when it is false is
+// (addr::kBootsWriteFlag). nullopt when it cannot be found (no manager yet): then no co-op boots.
+// The guest as the host library's read-only GameMemory (GameFlags, PlayerReader).
+struct GuestMemory final : coop::host::GameMemory {
+    Guest& g;
+    std::uint64_t base;
+    GuestMemory(Guest& guest_in, std::uint64_t base_in) : g(guest_in), base(base_in) {}
+    std::uint64_t main_base() const override { return base; }
+    bool read(std::uint64_t address, std::span<std::uint8_t> out) override {
+        return g.Read(address, out.data(), out.size());
+    }
+};
+// `why` (row 529, design-fix-522 4d): when not found, the reason for the log line (manager, Bool table, probe).
+std::optional<std::uint64_t> BootsLiveByte(Guest& guest, std::uint64_t main_base, std::string* why = nullptr) {
+    GuestMemory memory(guest, main_base);
+    coop::host::GameFlags flags(memory);
+    const std::optional<std::uint64_t> at = flags.bool_live_address(addr::kBootsWriteFlag);
+    if (!at && why != nullptr) *why = flags.bool_live_why(addr::kBootsWriteFlag);
+    return at;
+}
+
 // The state the equip call is given (issue 91, puppet-looks): 2 (worn put
 // away, as the GameData path wears a sword or a tunic) for every piece but
 // the mask, which gets 1. Through the GameData path (state 2) the game drew
@@ -1317,6 +3024,173 @@ std::optional<Call> Director::Dress(Slot& slot, const Target& target, Guest& gue
 // gauntlets) with the game's own call (addr::kUnequipArmor); a sword or a
 // shield, which has no known call, or armor the call refused, by making the
 // puppet again without it (slot.remake; issue 91: a mask taken off stayed on).
+// Row 510: what player t's game sent of their own Link (coop_link_sound.h: sounds, effects, held pieces' effects),
+// started on the body shown for them, with the same calls for a puppet and for a shown real Player. Until row 510 the
+// real Player's branch of Next returned before these, so a walking player (shown by their real Player since 0.13.2)
+// was heard with none of their relayed footsteps, voice or effects, and Nayru's Love carried onto it
+// (HeldEffectsSlot) never started. A name the body already plays itself is not started again (AlreadyPlaying).
+std::optional<Call> Director::OcarinaLongCall(Slot& slot, const Target* t, Guest& guest, std::uint64_t now_ms) {
+    auto& s = slot.long_sound;
+    if (!OcarinaSoundOn() || slot.number < 1 || slot.number > coop::protocol::kMaxPlayers || slot.block == 0) {
+        return std::nullopt;  // (a local co-op player's slot: its game's own Ocarina is heard there)
+    }
+    if (s.queue.empty() && !s.sounding() && s.step == CoopPuppetSound::LongState::Step::none &&
+        s.pending == CoopPuppetSound::LongState::Step::none) {
+        return std::nullopt;  // nearly every frame
+    }
+    ListBlock(slot);
+    const std::string who = "P" + std::to_string(slot.number);
+    const bool hear = t != nullptr && t->ocarina_heard;
+    const bool silence = t == nullptr || t->ocarina_silence;
+    auto c = CoopPuppetSound::NextLong(s, slot.sound, guest, input_.main_base, slot.actor, slot.block, now_ms, hear,
+                                       silence, t == nullptr ? "its copy goes" : "hidden or past 40 m",
+                                       CoopOcarinaSound::OwnOcarinaUser(), who,
+                                       [this](const std::string& line) { Say(line); });
+    if (c) pending_ = Pending::long_sound;
+    return c;
+}
+
+void Director::ListBlock(Slot& slot) {
+    if (slot.block_listed || slot.block == 0) return;
+    if (CoopPuppetSound::AddBlock(slot.block)) {
+        slot.block_listed = true;
+    } else if (!blocks_full_said_) {
+        blocks_full_said_ = true;
+        Say("P" + std::to_string(slot.number) + ": the puppet block list is full (" +
+            std::to_string(CoopPuppetSound::kBlocksMax) + "): block " + Hex(slot.block) +
+            " not listed, so an Ocarina replay from it could be sent again (said once)");
+    }
+}
+
+std::optional<Call> Director::HeardCall(Slot& slot, const Target& t, Guest& guest, std::uint64_t now_ms) {
+    const std::string who = "P" + std::to_string(slot.number);
+    const auto say = [this](const std::string& line) { Say(line); };
+    if (OcarinaSoundOn()) ListBlock(slot);  // design-ocarina-songs-heard: its note replays are never re-sent
+    if (VoiceLines()) {
+        CoopPuppetSound::LogPlaying(slot.sound, guest, slot.actor, now_ms, who, say);
+    }
+    if (!OcarinaSoundOn()) {
+        // notes are received and logged by the receiver, not played
+    } else if (auto c = CoopPuppetSound::Next(slot.sound, t.ocarina, guest,
+                                              input_.main_base, slot.actor, slot.block,
+                                              now_ms, who, say)) {
+        pending_ = Pending::sound;
+        return c;
+    }
+    // The player's own sounds (coop_link_sound.h), while no note is being started:
+    // the two share the block's asset and text cells.
+    if (slot.sound.step == CoopPuppetSound::State::Step::none &&
+        slot.sound.pending == CoopPuppetSound::State::Step::none) {
+        const std::uint64_t user = CoopPuppetSound::SoundUser(guest, slot.actor);
+        // Row 707 phase 2: a shown real Player with the pack's own footstep param steps by itself; its player's
+        // relayed steps are not started on it too (one source per step). A puppet or look donor: relayed, as before.
+        if (slot.native && NativeOwnSteps()) CoopLinkSound::DropOwnSteps(slot.link_sound.heard);
+        if (auto c = CoopLinkSound::Next(
+                slot.link_sound, sound_budget_, guest, input_.main_base, slot.actor, user,
+                slot.block, now_ms,
+                [&guest, user] { return CoopPuppetSound::Playing(guest, user); }, who, say, VoiceLines())) {
+            pending_ = Pending::link_sound;
+            return c;
+        }
+    }
+    // The player's own effects (row 310, coop_link_sound.h): their own cells, on the puppet's ELink user.
+    {
+        const std::uint64_t user = CoopPuppetSound::EffectUser(guest, slot.actor);
+        // design-nayru-puppet: a started held key this body no longer plays is started again (Carry).
+        const std::uint8_t player = PlayerOf(slot.number);
+        // fix-owner6-nayru: the Nayru's Love crystal is drawn from the body's 'Nayru time left' property, which only
+        // a Player's own code feeds: fed here from their held key, every call, on the body shown now (no call made).
+        // fix-owner6-nayru-3: a shown real Player (RemoteNative) runs that Player code itself and writes -1 over a fed
+        // value each frame: it gets the spell's timer the game's own way (start / stop calls) and feeds itself.
+        if (RemoteNative(slot)) {
+            if (auto c = CoopLinkSound::NayruTimerNext(slot.nayru_timer, guest, input_.main_base, slot.actor,
+                                                       CoopLinkSound::Casting(player, now_ms), now_ms,
+                                                       "P" + std::to_string(player) + " on P" +
+                                                           std::to_string(slot.number),
+                                                       say)) {
+                pending_ = Pending::nayru;
+                return c;
+            }
+        } else {
+            CoopLinkSound::FeedNayru(slot.nayru, guest, slot.actor, user, CoopLinkSound::Casting(player, now_ms),
+                                     now_ms, "P" + std::to_string(player) + " on P" + std::to_string(slot.number),
+                                     say);
+        }
+        if (user != 0 && CoopLinkSound::HeldCheckDue(slot.link_effect, now_ms) &&
+            std::any_of(slot.link_effect.started.begin(), slot.link_effect.started.end(),
+                        [](const auto& s) { return !s.name.empty(); })) {
+            slot.link_effect.held_check_ms = now_ms;
+            if (const auto held = CoopLinkSound::Casting(player, now_ms); !held.empty()) {
+                CoopLinkSound::ForgetStopped(slot.link_effect, held, CoopPuppetSound::Playing(guest, user),
+                                             now_ms);
+            }
+        }
+        // owner5c U2: the receiver's lines (CoopLinkSound ReportEffect, ungated) name the player, the body that plays
+        // their Link's effects here and its effect user's name (read once per user).
+        if (user != slot.link_effect.user || (user != 0 && slot.link_effect.user_name.empty())) {
+            slot.link_effect.user_name = user != 0 ? CoopPuppetSound::UserName(guest, user) : std::string();
+        }
+        const std::string body = "P" + std::to_string(player) + " on P" + std::to_string(slot.number) +
+                                 (slot.native ? " (their real Player)"
+                                  : slot.number >= kDonorBase ? " (their look donor '" + slot.actor_name + "')"
+                                                              : " (their puppet '" + slot.actor_name + "')");
+        if (auto c = CoopLinkSound::Next(
+                slot.link_effect, effect_budget_, guest, input_.main_base, slot.actor, user,
+                slot.block, now_ms,
+                [&guest, user] { return CoopPuppetSound::Playing(guest, user); }, body, say, anim_)) {
+            pending_ = Pending::link_effect;
+            return c;
+        }
+    }
+    // Its held pieces' effects (the sword trail): on the puppet's piece in the same slot, its own ELink user.
+    if (auto c = CoopLinkSound::Leave(slot.link_piece, input_.main_base, slot.block)) {
+        pending_ = Pending::link_piece;
+        return c;
+    }
+    if (slot.link_piece.piece != 0) {
+        const std::uint64_t piece = PieceIn(slot, guest, slot.link_piece.piece - 1u);
+        const std::uint64_t user = piece != 0 ? CoopPuppetSound::EffectUser(guest, piece) : 0;
+        if (auto c = CoopLinkSound::Next(
+                slot.link_piece, effect_budget_, guest, input_.main_base, piece != 0 ? piece : slot.actor,
+                user, slot.block, now_ms,
+                [&guest, user] { return CoopPuppetSound::Playing(guest, user); }, who, say, anim_)) {
+            pending_ = Pending::link_piece;
+            return c;
+        }
+    }
+    return std::nullopt;
+}
+
+// Row 316 / row 510: their Navi's keys on their fairy. Only the player's own slot plays them (their puppet, or their
+// real Player shown or parked: the fairy does not change with the body), never a look donor standing in.
+std::optional<Call> Director::NaviKeysCall(Slot& slot, Guest& guest, std::uint64_t now_ms) {
+    const std::string who = "P" + std::to_string(slot.number);
+    const auto say = [this](const std::string& line) { Say(line); };
+    // Row 316: their Navi's effects, on their fairy (CoopFairy::FairyActor) and its own ELink user. With no
+    // fairy live the keys wait in the queue (Heard drops stale ones); a new fairy forgets the old one's
+    // handles (Next: another actor), as a puppet made again does.
+    if (slot.number >= 1 && slot.number <= coop::protocol::kMaxPlayers) {
+        const FairyOf of = TheFairyOf().load(std::memory_order_relaxed);
+        const std::uint64_t fairy = of != nullptr ? of(slot.number) : 0;
+        const std::uint64_t user = fairy != 0 ? CoopPuppetSound::EffectUser(guest, fairy) : 0;
+        if (fairy != 0 && user != 0) {
+            if (auto c = CoopLinkSound::Next(
+                    slot.link_navi, effect_budget_, guest, input_.main_base, fairy, user, slot.block, now_ms,
+                    [&guest, user] { return CoopPuppetSound::Playing(guest, user); }, who, say, anim_)) {
+                pending_ = Pending::link_navi;
+                return c;
+            }
+        }
+        // Her red (Status_Red): on, off, and again on a new fairy.
+        if (auto c = CoopLinkSound::NaviRedNext(slot.navi_red, guest, input_.main_base, fairy, slot.block,
+                                                now_ms)) {
+            pending_ = Pending::navi_red;
+            return c;
+        }
+    }
+    return std::nullopt;
+}
+
 std::optional<Call> Director::Equip(Slot& slot, const Target& target, Guest& guest,
                                     std::uint64_t now_ms) {
     if (anim_ && now_ms - slot.gear_log_ms >= 2000) {
@@ -1343,9 +3217,13 @@ std::optional<Call> Director::Equip(Slot& slot, const Target& target, Guest& gue
                 "): " + SlotsText(guest, player, std::nullopt));
         }
     }
-    if (target.show == Show::hide) {
+    if (target.show == Show::hide && slot.number < kDonorBase) {
         return std::nullopt;  // parked: a piece made now would stay down there
     }
+    // (row 11 looks: a donor is never shown; it wears its player's pieces under the floor, so the real Player
+    // can take their gear textures, CoopNativeLook::Copy)
+    Undressed(slot, target, guest, now_ms);
+    TwinCheck(slot, guest, now_ms);   // (row 320: before LeftBehind, so a refused twin is not said as row 198's)
     if (target.show == Show::show && now_ms >= slot.rewear_ms) {
         LeftBehind(slot, guest, now_ms);
     }
@@ -1376,7 +3254,7 @@ std::optional<Call> Director::Equip(Slot& slot, const Target& target, Guest& gue
         }
     }
     for (std::size_t i = 0; i < target.gear.size(); ++i) {
-        const auto& want = target.gear[i];
+        const std::optional<std::string> want = Wearable(target.gear[i]);
         if (want && !want->empty() && LeftOff(*want)) {
             // Issue 232: the game crashed with this piece on a puppet (the
             // Hookshot, in the held slot) where null reads cannot give 0. It stays
@@ -1395,7 +3273,12 @@ std::optional<Call> Director::Equip(Slot& slot, const Target& target, Guest& gue
                 const bool had_piece = !slot.worn[i].empty();
                 const std::string was = slot.worn[i];
                 slot.worn[i] = *want;  // (kept as theirs, so the slot is not asked again)
-                if (had_piece) {
+                if (had_piece && slot.native) {
+                    // (looks G3: a real Player made again is made wearing our save's gear: never made again for a
+                    // piece. The old one stays; CoopNativeLook::Copy sees the difference and refuses that player.)
+                    Say("P" + std::to_string(slot.number) + " real Player keeps '" + was + "' in " + kGearNames[i] +
+                        ": it is not made again for a piece");
+                } else if (had_piece) {
                     Say("P" + std::to_string(slot.number) + " is made again: '" + was +
                         "' cannot be taken off the slot it keeps");
                     slot.remake = true;
@@ -1430,6 +3313,15 @@ std::optional<Call> Director::Equip(Slot& slot, const Target& target, Guest& gue
                 pending_ = Pending::unequip;
                 return c;
             }
+            if (slot.native) {
+                // (looks G3: a sword or shield has no known take-off call, and a real Player made again wears our
+                // save's gear: it keeps the piece. Copy sees the difference from the donor and refuses the player.)
+                Say("P" + std::to_string(slot.number) + " real Player keeps " + kGearNames[i] + " '" + slot.worn[i] +
+                    "': no game call takes it off and it is not made again for a piece");
+                slot.worn[i].clear();   // (not asked again)
+                slot.off_since_ms[i] = 0;
+                continue;
+            }
             Say("P" + std::to_string(slot.number) + " takes off " + kGearNames[i] + " '" +
                 slot.worn[i] + "': puppet made again without it");
             slot.remake = true;
@@ -1439,6 +3331,28 @@ std::optional<Call> Director::Equip(Slot& slot, const Target& target, Guest& gue
         if (!want || want->empty() || *want == slot.worn[i] ||
             want->size() >= block::kGearCapacity) {
             continue;
+        }
+        // Looks G3: the game's boots equip sets OUR save's Bool addr::kBootsWriteFlag when its get (the live byte)
+        // reads 0. So the call carries that byte as `hold_one`: the runtime makes it read 1 for the call alone and
+        // puts back what it read (CoopCallers::HoldOne, around the game call): the game's get is true, nothing is
+        // queued, the saved copy and the save-file mask are never touched. Not found (no GameData manager): no
+        // boots, said once.
+        std::uint64_t boots_live = 0;
+        if (GearKind(i, *want) == addr::kBootsKind) {
+            std::string why;
+            const auto at = BootsLiveByte(guest, input_.main_base, &why);
+            std::uint8_t live = 0;
+            if (!at || !ReadValue(guest, *at, live)) {
+                if (!slot.boots_held_said) {
+                    slot.boots_held_said = true;
+                    if (why.empty()) why = "its live byte " + Hex(*at) + " unreadable";
+                    Say("P" + std::to_string(slot.number) + " boots '" + *want + "' not worn yet: our save's Bool " +
+                        Hex(addr::kBootsWriteFlag) + " (which the game's boots equip sets) is not found (" + why +
+                        "; row 529)");
+                }
+                continue;
+            }
+            boots_live = *at;
         }
         std::uint64_t parts = 0;
         std::uint64_t eu = 0;
@@ -1464,10 +3378,83 @@ std::optional<Call> Director::Equip(Slot& slot, const Target& target, Guest& gue
         c.x[4] = 0xFFFFFFFF;
         c.x[5] = 1;
         c.x[6] = 0;
+        c.hold_one = boots_live;
         pending_ = Pending::equip;
         return c;
     }
     return std::nullopt;
+}
+
+std::optional<std::string> Director::Wearable(const std::optional<std::string>& want) const {
+    if (want && !twin_refused_.empty() && twin_refused_.count(*want) != 0) {
+        return TwinOf(*want);
+    }
+    return want;
+}
+
+// Row 320: a worn twin (`<copy>_A`, the copy in the item's own model project) is checked against what the game made
+// in its slot: another actor there (the game's item kept from before) or none, on readings kRefusedForMs apart, is
+// a twin the game did not make. Then every puppet wears that twin's copy, as 0.12.0 did (Wearable), for the whole
+// run: the piece is worn again at once. Said once per twin.
+void Director::TwinCheck(Slot& slot, Guest& guest, std::uint64_t now_ms) {
+    std::uint64_t parts = 0;
+    std::uint64_t eu = 0;
+    bool set_up = false;
+    for (std::size_t i = 0; i < kGearSlots.size(); ++i) {
+        const int s = kGearSlots[i];
+        if (s < 0 || slot.worn[i].empty() || !TwinOf(slot.worn[i])) {
+            slot.twin_since_ms[i] = 0;
+            continue;
+        }
+        if (!set_up) {
+            if (!ReadValue(guest, slot.actor + addr::kActorParts, parts) || parts == 0 ||
+                !ReadValue(guest, parts + addr::kPartsEquipmentUser, eu) || eu == 0) {
+                return;   // not set up (yet): nothing read, nothing judged
+            }
+            set_up = true;
+        }
+        const std::uint64_t link = eu + addr::kEquipSlots + addr::kEquipSlotStride * s;
+        std::uint32_t id = 0xFFFFFFFFu;
+        if (!ReadValue(guest, link + addr::kEquipSlotId, id)) {
+            continue;
+        }
+        std::string made;   // "" none in the slot
+        if (id != 0xFFFFFFFFu) {
+            std::uint64_t holder = 0;
+            std::uint64_t piece = 0;
+            std::uint64_t text = 0;
+            std::array<char, 96> name{};
+            if (!ReadValue(guest, link + addr::kEquipSlotHolder, holder) || holder == 0 ||
+                !ReadValue(guest, holder + addr::kHolderActor, piece) || piece == 0 ||
+                !ReadValue(guest, piece + addr::kActorName, text) || text == 0 ||
+                !guest.Read(text, name.data(), name.size() - 1)) {
+                continue;   // (not read: not judged)
+            }
+            made = name.data();
+        }
+        if (made == slot.worn[i] || now_ms <= slot.worn_ms[i]) {   // (made, or worn this frame: the old piece still)
+            slot.twin_since_ms[i] = 0;
+            continue;
+        }
+        if (slot.twin_since_ms[i] == 0) {
+            slot.twin_since_ms[i] = std::max<std::uint64_t>(now_ms, 1);
+            continue;
+        }
+        if (now_ms - slot.twin_since_ms[i] < kRefusedForMs) {
+            continue;
+        }
+        if (GameReplaced(slot, i, made)) {   // (once per actor: the game's own equip from our save came after ours)
+            slot.twin_since_ms[i] = 0;
+            continue;
+        }
+        const std::string twin = slot.worn[i];
+        twin_refused_.insert(twin);
+        Say("P" + std::to_string(slot.number) + " " + kGearNames[i] + " twin '" + twin +
+            "' was not made by the game (its slot holds " + (made.empty() ? std::string("nothing") : "'" + made + "'") +
+            "): puppets wear '" + TwinOf(twin).value_or(std::string()) + "' instead, as 0.12.0 (row 320)");
+        slot.twin_since_ms[i] = 0;
+        slot.worn[i].clear();   // worn again: Equip asks for the copy (Wearable)
+    }
 }
 
 // Row 198: a worn copy the game did not make (CopyRefused): said once per copy,
@@ -1480,21 +3467,459 @@ void Director::RefusedCopy(Slot& slot, Guest& guest, std::size_t i, std::uint64_
         return;
     }
     const std::string made(name.data());
-    if (!CopyRefused(slot.worn[i], made)) {
+    if (TwinOf(slot.worn[i]) || !CopyRefused(slot.worn[i], made) ||   // (a twin: row 320's TwinCheck judges it)
+        now_ms <= slot.worn_ms[i]) {                                    // (worn this frame: the old piece still)
         slot.refused_since_ms[i] = 0;
         return;
     }
-    if (slot.refused_since_ms[i] == 0) {
+    if (slot.refused_since_ms[i] == 0 || slot.refused_for[i] != slot.worn[i]) {
+        // (a reading for another copy, e.g. a twin before its fallback, is not this one's)
         slot.refused_since_ms[i] = std::max<std::uint64_t>(now_ms, 1);
+        slot.refused_for[i] = slot.worn[i];
         return;
     }
     if (now_ms - slot.refused_since_ms[i] < kRefusedForMs || slot.refused_said[i] == slot.worn[i]) {
+        return;
+    }
+    if (GameReplaced(slot, i, made)) {   // (once per actor: the game's own equip from our save came after ours)
+        slot.refused_since_ms[i] = 0;
         return;
     }
     slot.refused_said[i] = slot.worn[i];
     Say("P" + std::to_string(slot.number) + " " + kGearNames[i] + " copy '" + slot.worn[i] +
         "' was not made by the game: the puppet still wears '" + made +
         "' (row 198: its colours are the viewer's own; make the puppet pack again)");
+}
+
+void Director::Undressed(Slot& slot, const Target& target, Guest& guest, std::uint64_t now_ms) {
+    const std::uint8_t player = PlayerOf(slot.number);
+    if (player < 1 || player > coop::protocol::kMaxPlayers ||
+        (!slot.native && slot.number != kDonorBase + player)) {
+        return;   // (only a real Player and its look donor are compared)
+    }
+    const std::uint32_t handles = native_undressed_[player].load(std::memory_order_relaxed);
+    std::uint64_t parts = 0;
+    std::uint64_t eu = 0;
+    for (std::size_t i = 0; i < kGearSlots.size() && i < target.gear.size(); ++i) {
+        const int s = kGearSlots[i];
+        if (s < 0) continue;
+        if (((handles >> s) & 1u) == 0) {
+            slot.undressed_tries[i] = 0;   // it matches (again): a later take-off is tried anew
+            continue;
+        }
+        const std::optional<std::string> want = Wearable(target.gear[i]);
+        if (!want || want->empty() || LeftOff(*want) || slot.worn[i] != *want ||   // (not worn yet: Equip asks)
+            slot.undressed_tries[i] >= kRewearTries || now_ms < slot.undressed_ms[i]) {
+            continue;
+        }
+        if (eu == 0 && (!ReadValue(guest, slot.actor + addr::kActorParts, parts) || parts == 0 ||
+                        !ReadValue(guest, parts + addr::kPartsEquipmentUser, eu) || eu == 0)) {
+            return;   // not set up (yet)
+        }
+        const std::uint64_t link = eu + addr::kEquipSlots + addr::kEquipSlotStride * static_cast<std::uint64_t>(s);
+        std::uint32_t id = 0xFFFFFFFFu;
+        std::uint64_t holder = 0;
+        std::uint64_t piece = 0;
+        if (!ReadValue(guest, link + addr::kEquipSlotId, id)) continue;
+        if (id != 0xFFFFFFFFu && ReadValue(guest, link + addr::kEquipSlotHolder, holder) && holder != 0 &&
+            ReadValue(guest, holder + addr::kHolderActor, piece) && piece != 0) {
+            continue;   // its slot holds a piece: the other side's difference, or another item (RefusedCopy)
+        }
+        ++slot.undressed_tries[i];
+        slot.undressed_ms[i] = now_ms + kRewearMs;
+        Say("P" + std::to_string(slot.number) + " " + kGearNames[i] + " '" + slot.worn[i] +
+            "': its slot is empty (taken off by the game: a real Player follows our own gear changes): worn again");
+        slot.worn[i].clear();   // Equip asks for it again
+    }
+}
+
+void Director::KeepOurEquipRegistered(Guest& guest, std::uint64_t now_ms) {
+    // Row 499 (reports/design-fix-499.md section 3 + 3a, review-0140-n C1). Runs on the calc thread (NewFrame, the
+    // game's sead::MainThread); each side is one plain 8-byte store to M+0x470, and every write of ours re-reads the
+    // slot right before its store.
+    const std::uint64_t link = CoopPose::FindPlayer(guest, input_.main_base);
+    // fix-host-tunic-equip-0142: a copy whose setup registered it before the Director took it from its request is
+    // another player's too (ActorNamedCoop), not only the listed ones.
+    const auto dressed = [this, &guest](std::uint64_t actor) { return DressedByUs(actor) || ActorNamedCoop(guest, actor); };
+    const bool dressed_link = link != 0 && DressedByUs(link);
+    const std::optional<EquipSlotView> view =
+        link != 0 && !dressed_link ? ReadEquipSlot(guest, input_.main_base, link) : std::nullopt;
+    // G3: a value we wrote for a Link that is gone (no Link, another one, dressed, or its eu changed) is taken out at
+    // once. Row 522 C2: one unreadable frame of the same Link whose last readable eu is ours keeps it (no 3+ frame
+    // window with the slot empty, where the menu's wear-all 0xf201b0 returns at once).
+    if (EquipWrittenGone(link, dressed_link, view ? std::optional<std::uint64_t>(view->eu) : std::nullopt,
+                         equip_written_link_, equip_written_eu_, equip_view_link_, equip_view_eu_)) {
+        if (ClearOurOldEquip(guest, input_.main_base, equip_written_eu_, equip_written_aux_)) {
+            Say("our old Link's EquipmentUser " + Hex(equip_written_eu_) + " taken out of the game's equip slot (row 499)");
+        }
+        equip_written_link_ = equip_written_eu_ = equip_written_aux_ = 0;
+    }
+    if (!view) {
+        if (link == 0 || dressed_link || link != equip_view_link_) equip_view_link_ = equip_view_eu_ = 0;
+        equip_guard_.Forget();
+        equip_slot_ours_.store(-1, std::memory_order_relaxed);
+        return;
+    }
+    equip_view_link_ = link;
+    equip_view_eu_ = view->eu;
+    equip_slot_ours_.store(view->cur == view->eu ? 1 : 0, std::memory_order_relaxed);
+    if (view->cur != equip_slot_seen_) {
+        equip_slot_seen_ = view->cur;
+        Say("equip slot: M+0x470 = " + Hex(view->cur) + " (ours: " + (view->cur == view->eu ? "yes" : "no") +
+            ", our Link " + Hex(link) + " eu " + Hex(view->eu) + ")");
+    }
+    if (equip_coop_link_ != link) {
+        // Solo / co-op idle: the slot is the game's alone. Only once another player's actor was dressed during this
+        // Link's life (a copy, a donor, a real Player of theirs: the ones whose teardown clears the slot).
+        bool any = false;
+        for (const auto& a : dressed_actor_) any = any || a.load(std::memory_order_relaxed) != 0;
+        if (!any) {
+            equip_guard_.Forget();
+            return;
+        }
+        equip_coop_link_ = link;
+    }
+    const EquipRegistration need = EquipSlotNeed(*view, dressed);
+    if (need == EquipRegistration::none && view->cur != 0 && view->cur != view->eu &&
+        view->cur_actor != equip_left_said_) {
+        equip_left_said_ = view->cur_actor;   // N1: a slot naming an actor neither ours nor dressed: left, said once
+        Say("the game's equip slot names actor " + Hex(view->cur_actor) + " (not ours, not dressed): left (row 499)");
+    }
+    if (!equip_guard_.Step(link, view->eu, input_.scene, input_.local_event, need) ||
+        !WriteEquipSlot(guest, *view, need)) {
+        return;
+    }
+    if (need != EquipRegistration::aux_only) {
+        equip_slot_ours_.store(1, std::memory_order_relaxed);
+        equip_slot_seen_ = view->eu;
+    }
+    equip_written_link_ = link;
+    equip_written_eu_ = view->eu;
+    equip_written_aux_ = view->aux;
+    ++equip_fixes_;
+    if (now_ms >= equip_said_ms_ + 10000 || equip_said_ms_ == 0) {
+        std::string was = need == EquipRegistration::was_empty ? "empty" : need == EquipRegistration::aux_only
+                                                                              ? "ours, its pair empty"
+                                                                              : "another player's copy";
+        if (need == EquipRegistration::was_dressed) {
+            for (const auto& slot : slots_) {
+                if (slot.actor != 0 && slot.actor == view->cur_actor) {
+                    was = "P" + std::to_string(PlayerOf(slot.number)) + "'s";
+                    break;
+                }
+            }
+        }
+        Say("the game's equip slot was " + was + ": our Link's EquipmentUser registered again (row 499; " +
+            std::to_string(equip_fixes_) + " since the last line)");
+        equip_said_ms_ = now_ms == 0 ? 1 : now_ms;
+        equip_fixes_ = 0;
+    }
+}
+
+std::vector<Director::TheirActor> Director::OtherPlayersActors(std::uint64_t link) const {
+    // Every actor this Director shows for another player (copies, donors, parked PvP Players, any phase) and every
+    // local co-op player's Link (a seat's Link is another player's for every game-wide one-player slot, as 0078/0080
+    // and patches-v4 0006/0016). Never our own Link.
+    std::vector<TheirActor> out;
+    const auto add = [&](std::uint64_t actor, std::string who, bool player) {
+        if (actor != 0 && actor != link) out.push_back(TheirActor{actor, std::move(who), player});
+    };
+    for (const auto& slot : slots_) add(slot.actor, "P" + std::to_string(PlayerOf(slot.number)) + "'s copy", slot.native);
+    for (const auto& parked : live_pvp_parked_all_) {
+        for (const auto& a : parked) add(a.load(std::memory_order_relaxed), "a parked PvP Player", true);
+    }
+    for (const auto& seat : CoopLocalGame::Seats()) {
+        add(seat.actor, "local P" + std::to_string(seat.player + 1) + "'s Link", true);
+    }
+    return out;
+}
+
+void Director::KeepOurHealTarget(Guest& guest, std::uint64_t now_ms) {
+    // Row 504 (reports/design-fix-504.md section 3, review-504 conditions 1-4) + row 527 (design-fix-527 3a). Calc
+    // thread (NewFrame, the game's sead::MainThread, as row 499's write); one 4-byte store to M+0x468, re-read right
+    // before it.
+    const std::uint64_t link = CoopPose::FindPlayer(guest, input_.main_base);
+    if (link == 0 || DressedByUs(link)) {
+        heal_guard_.Forget();
+        return;
+    }
+    // Row 527: the values compared and written are life receivers, [player+0x3e8] (main+0x2e6e860), read only from
+    // real Players (a copy's real Player, a parked PvP Player, a seat Link); never the +0x18 actor id (fix-526 F1).
+    std::vector<std::uint64_t> copies;
+    std::vector<std::string> whose;
+    bool any_actor = false;
+    for (auto& t : OtherPlayersActors(link)) {
+        any_actor = true;
+        if (!t.player) continue;
+        copies.push_back(t.actor);
+        whose.push_back(std::move(t.who));
+    }
+    // review-504 s6 row504-far: kept for the whole co-op session (a far player's copy is deleted, often before our
+    // Link changes scene), cleared when it ends; ~0 is ours to take back only once a copy was made in it.
+    std::vector<std::uint32_t> ids;
+    for (const std::uint64_t actor : copies) {
+        std::uint32_t id = 0;
+        if (guest.Read(actor + addr::kPlayerLifeReceiver, &id, sizeof id)) ids.push_back(id);
+    }
+    heal_session_.Frame(heal_coop_.load(std::memory_order_relaxed) || CoopLocalGame::HasSeats(), any_actor, ids);
+    const std::optional<HealTargetView> view = ReadHealTarget(guest, input_.main_base, link, copies,
+                                                              heal_session_.gone_ids, heal_session_.copy_seen);
+    if (!view) {
+        heal_guard_.Forget();
+        return;
+    }
+    if (heal_link_said_ != link) {   // row 527 proof: our receiver is what the game writes solo (0x73/0x74-like)
+        heal_link_said_ = link;
+        Say("heal target: our Link's receiver " + Hex(view->ours) + " ([link+0x3e8], " + Hex(link) + "), slot " +
+            Hex(view->cur) + " (row 527)");
+    }
+    const auto say = [&](const std::string& text) {
+        if (heal_said_ms_ != 0 && now_ms < heal_said_ms_ + 2000) {
+            ++heal_unsaid_;   // review-504 condition 3: the game may take the id back every frame
+            return;
+        }
+        Say(text + (heal_unsaid_ != 0 ? " (" + std::to_string(heal_unsaid_) + " more since the last line)" : ""));
+        heal_said_ms_ = now_ms == 0 ? 1 : now_ms;
+        heal_unsaid_ = 0;
+    };
+    std::string who = view->kind == HealTargetKind::ours    ? "ours"
+                      : view->kind == HealTargetKind::none  ? "none"
+                      : view->kind == HealTargetKind::other ? "another actor's: left"
+                                                            : "a gone copy's";
+    for (std::size_t i = 0; i < copies.size(); ++i) {
+        if (view->kind == HealTargetKind::copy && copies[i] == view->copy_actor) who = whose[i] + " " + Hex(copies[i]);
+    }
+    if (!heal_seen_valid_ || view->cur != heal_seen_) {
+        heal_seen_ = view->cur;
+        heal_seen_valid_ = true;
+        say("heal target: GameData+0x468 = " + Hex(view->cur) + " (" + who + "; own [link+0x3e8] " + Hex(view->ours) +
+            " at " + Hex(link) + ", +0x470 " + Hex(view->equip) + ")");
+    }
+    if (!heal_guard_.Step(link, *view, input_.scene, input_.local_event) || !WriteHealTarget(guest, *view)) return;
+    heal_seen_ = view->ours;
+    say("heal target was " + who + " " + Hex(view->cur) + ": our Link's receiver, own [link+0x3e8] " +
+        Hex(view->ours) + ", taken back, heals and magic reach our Link again (rows 504/527)");
+}
+
+namespace {
+std::atomic<int> g_player_id_ours{-1};   // fix-discord-u12: PlayerIdOurs
+}  // namespace
+int PlayerIdOurs() { return g_player_id_ours.load(std::memory_order_relaxed); }
+
+void Director::KeepOurPlayerId(Guest& guest, std::uint64_t now_ms) {
+    // Row 522 (reports/design-fix-522.md 4b). Calc thread (NewFrame, as the heal keeper); one 4-byte store to M+0x480,
+    // re-read right before it; the same guards (3 steady frames, same known scene, our Link only) except our own event:
+    // #346, the slot is taken back inside our cutscene too (HealGuard::Step through_event; coop_puppet.h).
+    const std::uint64_t link = CoopPose::FindPlayer(guest, input_.main_base);
+    if (link == 0 || DressedByUs(link)) {
+        id_guard_.Forget();
+        if (this == g_main_director.load(std::memory_order_relaxed)) g_player_id_ours.store(-1, std::memory_order_relaxed);
+        return;
+    }
+    const std::vector<TheirActor> theirs = OtherPlayersActors(link);
+    std::vector<std::uint64_t> actors;
+    std::vector<std::uint32_t> ids;
+    for (const auto& t : theirs) {
+        actors.push_back(t.actor);
+        std::uint32_t id = 0;
+        if (guest.Read(t.actor + addr::kActorLinkId, &id, sizeof id)) ids.push_back(id);
+    }
+    id_session_.Frame(heal_coop_.load(std::memory_order_relaxed) || CoopLocalGame::HasSeats(), !actors.empty(), ids);
+    const std::optional<HealTargetView> view =
+        ReadPlayerIdSlot(guest, input_.main_base, link, actors, id_session_.gone_ids, PlayerIdTakesNone(id_session_));
+    if (!view) {
+        id_guard_.Forget();
+        return;
+    }
+    std::string whose = view->kind == HealTargetKind::ours   ? "none"
+                        : view->kind == HealTargetKind::none ? "none"
+                        : view->kind == HealTargetKind::copy ? "a gone actor's"
+                                                             : "none of theirs";
+    for (const auto& t : theirs) {
+        if (view->kind == HealTargetKind::copy && t.actor == view->copy_actor) whose = t.who;
+    }
+    const auto say = [&](const std::string& text) {
+        if (id_said_ms_ != 0 && now_ms < id_said_ms_ + 2000) {
+            ++id_unsaid_;
+            return;
+        }
+        Say(text + (id_unsaid_ != 0 ? " (" + std::to_string(id_unsaid_) + " since the last line)" : ""));
+        id_said_ms_ = now_ms == 0 ? 1 : now_ms;
+        id_unsaid_ = 0;
+    };
+    // The one line that tells design-fix-522's candidates apart in a player log: 'ours: no' at the time of a failed
+    // equip / Sheik trigger = C1.
+    if (!id_seen_valid_ || view->cur != id_seen_) {
+        id_seen_ = view->cur;
+        id_seen_valid_ = true;
+        say("player id slot: M+0x480 = " + Hex(view->cur) + " (ours: " +
+            (view->kind == HealTargetKind::ours ? "yes" : "no") + ", our Link " + Hex(view->ours) + ", " + whose +
+            (input_.local_event ? ", in our event" : "") + ")");
+    }
+    if (this == g_main_director.load(std::memory_order_relaxed)) {
+        g_player_id_ours.store(view->kind == HealTargetKind::ours ? 1 : 0, std::memory_order_relaxed);
+    }
+    const bool through_event = PlayerIdThroughEvent(*view);
+    // fix-discord-u12: one line per value the keeper leaves (not ours and not put back), with why: no co-op session
+    // (solo), our own event (an unlisted id), or no known scene. 'ours: no' at a stuck quick-switch press = this.
+    if (view->kind != HealTargetKind::ours && view->cur != id_kept_said_) {
+        const char* why = !view->take                                ? "no co-op session (solo): left"
+                          : input_.local_event && !through_event     ? "our event runs: after it"
+                          : input_.scene.empty()                     ? "no known scene (a load): after it"
+                                                                     : nullptr;
+        if (why != nullptr) {
+            id_kept_said_ = view->cur;
+            // (fix-discord-u12-r3: the state that chose it, once per value: why copy_seen / coop were off, if so)
+            Say("player id slot: M+0x480 = " + Hex(view->cur) + " not put back now: " + why + " (copy_seen " +
+                (id_session_.copy_seen ? "yes" : "no") + ", coop " + (id_session_.coop ? "yes" : "no") + ", connected " +
+                (heal_coop_.load(std::memory_order_relaxed) ? "yes" : "no") + ", seats " +
+                (CoopLocalGame::HasSeats() ? "yes" : "no") + ", scene '" + input_.scene + "', event " +
+                (input_.local_event ? "yes" : "no") + ") (fix-discord-u12)");
+        }
+    }
+    if (view->kind == HealTargetKind::other && (!view->take || (input_.local_event && !through_event)) &&
+        view->cur != id_left_said_) {
+        id_left_said_ = view->cur;   // an actor that is none of ours or theirs: left, said once
+        Say("player id slot: M+0x480 = " + Hex(view->cur) + " names none of the other players' actors: left" +
+            std::string(view->take ? " while our event runs, taken back after it (audit v4-17 #1)" : "") + " (row 522)");
+    }
+    SayOurWear(guest, now_ms, view->kind == HealTargetKind::ours);
+    if (!id_guard_.Step(link, *view, input_.scene, input_.local_event, through_event) || !WriteHealTarget(guest, *view)) {
+        return;
+    }
+    id_seen_ = view->ours;
+    say("player id slot: M+0x480 was " + whose + " " + Hex(view->cur) + ": our Link's id " + Hex(view->ours) +
+        " put back (row 522" + std::string(input_.local_event ? "; in our event, #346" : "") + ")");
+}
+
+void Director::KeepCopiesMagic(Guest& guest, std::uint64_t now_ms) {
+    // owner5c U1 (coop_magic_record.h). Calc thread (NewFrame, as the slot keepers); each write is one 4-byte store of
+    // a record's value, re-read right before it (as the game's own record, an i32).
+    constexpr std::uint64_t kRetryMs = 1000;   // a record not found is looked for again at most once a second
+    constexpr std::uint64_t kSayEveryMs = 2000;
+    const std::uint64_t link = CoopPose::FindPlayer(guest, input_.main_base);
+    const std::vector<TheirActor> theirs = link == 0 ? std::vector<TheirActor>{} : OtherPlayersActors(link);
+    for (auto it = magic_homes_.begin(); it != magic_homes_.end();) {   // forget the actors gone
+        bool kept = it->first == link;
+        for (const auto& t : theirs) kept = kept || t.actor == it->first;
+        it = kept ? std::next(it) : magic_homes_.erase(it);
+    }
+    if (link == 0) {
+        magic_agreed_.Forget();
+        return;
+    }
+    const auto read = [&guest](std::uint64_t address, void* out, std::size_t size) {
+        return guest.Read(address, out, size);
+    };
+    // `again`: a record not found is looked for again (kRetryMs). Real Players: theirs is made with them. Puppets and
+    // donors (fix-owner5c-u1-r2, related case): the pack's Player-model actors are looked at once; most have none.
+    const auto home = [&](std::uint64_t actor, bool again = true) -> std::optional<std::uint64_t> {
+        const auto it = magic_homes_.find(actor);
+        if (it != magic_homes_.end()) {
+            if (it->second.at != 0 && CoopMagicRecord::StillThere(read, it->second.at)) return it->second.at;
+            if (it->second.at == 0 && (!again || now_ms < it->second.tried_ms + kRetryMs)) return std::nullopt;
+        }
+        const auto at = CoopMagicRecord::Find(read, actor);
+        magic_homes_[actor] = MagicHome{at.value_or(0), now_ms};
+        return at;
+    };
+    const auto ours_at = home(link);
+    std::int32_t ours = 0;
+    const bool ours_read = ours_at && guest.Read(*ours_at, &ours, sizeof ours);
+    if (ours_read) {   // fix-owner5c-u1-r2: our own record's changes, with or without other players (RecordWatch)
+        if (magic_watched_ != link) {
+            magic_watched_ = link;
+            magic_watch_.Forget();
+        }
+        if (const auto line = magic_watch_.See(ours, now_ms)) Say("magic: " + *line + " (fix-owner5c-u1-r2)");
+    }
+    if (DressedByUs(link) || theirs.empty()) {
+        magic_agreed_.Forget();
+        return;
+    }
+    if (!ours_read) {
+        if (magic_missing_said_ != link) {
+            magic_missing_said_ = link;
+            Say("magic: our Link's magic record not found (" + Hex(link) + "): the other players' real Players' "
+                "records are left alone (owner5c U1)");
+        }
+        magic_agreed_.Forget();
+        return;
+    }
+    std::set<std::uint64_t> seats;
+    for (const auto& seat : CoopLocalGame::Seats()) seats.insert(seat.actor);
+    struct Rec {
+        std::uint64_t at;
+        std::int32_t value;
+        const TheirActor* who;
+    };
+    std::vector<Rec> recs;
+    std::vector<std::int32_t> seat_values;
+    for (const auto& t : theirs) {
+        const auto at = home(t.actor, t.player);
+        std::int32_t value = 0;
+        if (!at || !guest.Read(*at, &value, sizeof value)) continue;
+        if (magic_said_.insert(t.actor).second) {
+            Say("magic: " + t.who + " " + Hex(t.actor) + " keeps its own magic record (" + Hex(*at) + ": " +
+                std::to_string(value) + "; our Link's " + std::to_string(ours) + " at " + Hex(*ours_at) +
+                "), which the game puts into PlayerStatus.MP: " +
+                (seats.count(t.actor) != 0 ? "shared with ours (a seat plays our save)" : "kept equal to ours") +
+                " (owner5c U1)");
+        }
+        recs.push_back(Rec{*at, value, &t});
+        if (seats.count(t.actor) != 0) seat_values.push_back(value);
+    }
+    const std::int32_t want = magic_agreed_.Step(ours, seat_values);
+    const auto put = [&](std::uint64_t at, std::int32_t old, const std::string& who) {
+        std::int32_t now = 0;
+        if (!guest.Read(at, &now, sizeof now) || now != old || !guest.Write(at, &want, sizeof want)) return;
+        if (magic_said_ms_ != 0 && now_ms < magic_said_ms_ + kSayEveryMs) {
+            ++magic_unsaid_;
+            return;
+        }
+        Say("magic: record written by co-op (" + who + "'s own record would go into PlayerStatus.MP) " +
+            std::to_string(old) + " -> " + std::to_string(want) + " (owner5c U1)" +
+            (magic_unsaid_ != 0 ? " (" + std::to_string(magic_unsaid_) + " more since the last line)" : ""));
+        magic_said_ms_ = now_ms == 0 ? 1 : now_ms;
+        magic_unsaid_ = 0;
+    };
+    if (want != ours) put(*ours_at, ours, "our Link, a local seat's change");
+    for (const auto& r : recs) {
+        if (r.value != want) put(r.at, r.value, r.who->who + " " + Hex(r.who->actor));
+    }
+}
+
+void Director::SayOurWear(Guest& guest, std::uint64_t now_ms, bool id_ours) {
+    // Row 522 (reports/design-fix-522.md 4e), a log line only: at a change of what our Link really wears (its armor
+    // links) or of the pause menu's flags. Flag != worn = the wear did not happen (C1/C2); flag == worn while the
+    // player says "no change" = the look override (C4). Read at most every 250 ms.
+    if (wear_read_ms_ != 0 && now_ms < wear_read_ms_ + 250) return;
+    wear_read_ms_ = now_ms == 0 ? 1 : now_ms;
+    GuestMemory memory(guest, input_.main_base);
+    coop::host::PlayerReader reader(memory);
+    coop::host::GameFlags flags(memory);
+    const std::string links = reader.read_armor_links_text();
+    const std::string armor = flags.get_string64(addr::kEquipArmorFlag).value_or("?");
+    const std::string boots = flags.get_string64(addr::kEquipBootFlag).value_or("?");
+    const std::string text = links + "|" + armor + "|" + boots;
+    if (text == wear_said_) return;
+    wear_said_ = text;
+    const int equip = equip_slot_ours_.load(std::memory_order_relaxed);
+    Say("our Link wears " + (links.empty() ? std::string("nothing in its armor links") : links) +
+        " (flags: EquipArmor '" + armor + "' EquipBoot '" + boots + "'; M+0x470 ours: " +
+        (equip == 1 ? "yes" : equip == 0 ? "no" : "?") + "; M+0x480 ours: " + (id_ours ? "yes" : "no") + "; row 522)");
+}
+
+bool Director::GameReplaced(Slot& slot, std::size_t i, const std::string& made) {
+    if (slot.worn[i].empty() || slot.replaced_rewear[i] == slot.worn[i]) {
+        return false;
+    }
+    slot.replaced_rewear[i] = slot.worn[i];
+    Say("P" + std::to_string(slot.number) + " " + kGearNames[i] + " '" + slot.worn[i] + "': its slot holds " +
+        (made.empty() ? std::string("nothing") : "'" + made + "'") +
+        " (the game's equip from our save, after ours on a new actor): worn again (gear-refused-0130)");
+    slot.worn[i].clear();   // Equip asks for it again (Wearable)
+    return true;
 }
 
 // A worn sword or shield far from its puppet does not follow it: the game
@@ -1533,6 +3958,9 @@ void Director::LeftBehind(Slot& slot, Guest& guest, std::uint64_t now_ms) {
             continue;
         }
         RefusedCopy(slot, guest, i, piece, now_ms);
+        if (slot.worn[i].empty()) {
+            continue;   // worn again (GameReplaced)
+        }
         const float far = std::sqrt((at[0] - own[0]) * (at[0] - own[0]) +
                                     (at[1] - own[1]) * (at[1] - own[1]) +
                                     (at[2] - own[2]) * (at[2] - own[2]));
@@ -1666,13 +4094,45 @@ std::optional<Call> Director::Hold(Slot& slot, const Target& target, Guest& gues
 
 // The game's own setter, once a frame, after Pose wrote the transform.
 std::optional<Call> Director::Move(Slot& slot, Guest& guest) {
-    (void)guest;
     if (slot.moved_frame == frames_) {
         return std::nullopt;
     }
     slot.moved_frame = frames_;
+    const bool owed = slot.body_move;
+    slot.body_move = false;
     if (slot.vtable != input_.main_base + addr::kActorVtable) {
-        return std::nullopt;  // not the actor class the setter is known for
+        return std::nullopt;  // not the actor class the setter is known for (a copy: said in its 'body:' line)
+    }
+    // sync-lag-0131-2 (row 380): never held for the game's queue. Row 398 (carry-fall-385-3, read in main+0x4c6630):
+    // while a teleport still waits ([set+0x228] & 3) the setter does NOT drop ours: it starts from the waiting 3x4
+    // (main+0x4c665c -> 0x4c6788), puts our place and rows over it and stores it again at set+0x1d0, so the waiting
+    // teleport is always the LAST place asked. A body off its place still owes the call next frame (Drive: any gap
+    // over kRestM; body_settle after a park). The picture does not wait for it: it is
+    // written on their place every frame (DrawAt). carry-body-0121-3 waited up to 30 frames here: rc1 63 'did not
+    // clear' / 'went after' lines, the body (and its frames at rest) up to 0.5 s behind.
+    if (TeleportQueued(guest, slot.actor)) {
+        if (slot.body_queued++ % kSayEvery == 0) {
+            Say("P" + std::to_string(slot.number) + " body: a teleport still waits in the game: ours replaced its place (" +
+                std::to_string(slot.body_queued) + " frames in a row; asked again next frame while off its place)");
+        }
+    } else {
+        slot.body_queued = 0;
+    }
+    if (owed) {
+        ++slot.body_set;
+    }
+    // Row 403 (coop_cloth.h KeepMotion): the setter is the game's teleport, which resets the copy's cloth (no
+    // speed, no swing). A call that moves it no further than a step from the last call's place keeps the motion
+    // (Finish, Pending::move); the first call for an actor, an unreadable place and a real warp keep the reset.
+    Vec3 at{};
+    const bool at_ok = ReadValue(guest, slot.actor + addr::kActorPosition, at);
+    slot.cloth_keep = at_ok && slot.cloth_moved_at && slot.cloth_moved_actor == slot.actor &&
+                      CoopCloth::KeepOnMove(slot.cloth_moved_at->data(), at.data());
+    if (at_ok) {
+        slot.cloth_moved_at = at;
+        slot.cloth_moved_actor = slot.actor;
+    } else {
+        slot.cloth_moved_at.reset();
     }
     Call c;
     c.function = input_.main_base + addr::kSetMatrix;
@@ -1680,6 +4140,176 @@ std::optional<Call> Director::Move(Slot& slot, Guest& guest) {
     c.x[1] = 0;
     pending_ = Pending::move;
     return c;
+}
+
+bool Director::TeleportQueued(Guest& guest, std::uint64_t actor) const {
+    namespace m = CoopMoveProbe::addr;
+    std::uint64_t p = actor;
+    for (const std::uint64_t offset : {m::kActorComponents, m::kComponentPhysics, m::kPhysicsInner}) {
+        if (p == 0 || !ReadValue(guest, p + offset, p)) {
+            return false;
+        }
+    }
+    std::uint32_t word = 0;
+    return p != 0 && ReadValue(guest, p + kSetQueueWord, word) && (word & 3u) != 0;
+}
+
+// Row 11 animations: the game's own OneShotPhysicsCctSetGravityScale (main+0x29015a0, read in main.flat of build
+// e0f3cc) finds any actor's character controller as cct = [[[[[actor + 0x270] + 0x50] + 0x20] + 0x10] + 8]
+// (main+0xc70e80: [[actor + 0x270] + 0x50]) and calls [[cct] + 0x1f0] with x0 = cct and the scale in s0
+// (coop_move_probe.h). The game itself puts 1.0 back the same way (main+0x27d443c, +0x27ffd00, +0x2800108,
+// +0x2e70a54, +0x301a37c: fmov s0, #1.0 then that call), so shown = 1.0, parked = 0: no fall under the floor.
+void Director::NativeHide(Slot& slot, Guest& guest) {
+    if (slot.actor == 0) return;
+    slot.native_hidden = true;
+    std::uint32_t before = 0;
+    if (guest.Fetch32(slot.actor + CoopCharColours::kActorFlags, 0, kNativeHideBits, &before)) {
+        slot.native_hid_bits |= before & kNativeHideBits;
+    }
+    CoopCharColours::Game game;
+    game.read = [&guest](std::uint64_t a, void* out, std::size_t n) { return guest.Read(a, out, n); };
+    game.write = [&guest](std::uint64_t a, const void* in, std::size_t n) { return guest.Write(a, in, n); };
+    CoopCharColours::HideGear(game, slot.actor, slot.native_hid_gear);
+    // Its shadow: alpha 0, as the game's own setter writes it (kShadowAlpha, then kShadowDirty).
+    std::uint64_t table = 0, controller = 0;
+    float alpha = 0.0f;
+    if (ReadValue(guest, slot.actor + addr::kActorParts, table) && table != 0 &&
+        ReadValue(guest, table + kModelController, controller) && controller != 0 &&
+        ReadValue(guest, controller + kShadowAlpha, alpha) && alpha != 0.0f) {
+        const float zero = 0.0f;
+        if (guest.Write(controller + kShadowAlpha, &zero, sizeof zero)) {
+            if (!slot.native_shadow) slot.native_shadow = alpha;
+            guest.Fetch32(controller + kModelDirty, kShadowDirty, 0, nullptr);
+        }
+    }
+    if (!std::exchange(slot.native_hid_said, true)) {
+        Say("P" + std::to_string(slot.number) + " parked real Player not drawn (visible bits " +
+            Hex(slot.native_hid_bits) + " off, " + std::to_string(slot.native_hid_gear.size()) + " gear pieces, " +
+            (slot.native_shadow ? "shadow alpha " + std::to_string(*slot.native_shadow) + " -> 0"
+                                : std::string("no shadow alpha read")) +
+            ")");
+    }
+}
+
+void Director::NativeUnhide(Slot& slot, Guest& guest) {
+    slot.native_hid_said = false;
+    slot.native_hidden = false;
+    if (slot.actor == 0) {
+        slot.native_hid_bits = 0;
+        slot.native_hid_gear.clear();
+        slot.native_shadow.reset();
+        return;
+    }
+    // Its shadow back: the alpha it had, only while it is still our 0 (one the game set meanwhile stays).
+    if (const std::optional<float> was = std::exchange(slot.native_shadow, std::nullopt)) {
+        std::uint64_t table = 0, controller = 0;
+        float alpha = 1.0f;
+        if (ReadValue(guest, slot.actor + addr::kActorParts, table) && table != 0 &&
+            ReadValue(guest, table + kModelController, controller) && controller != 0 &&
+            ReadValue(guest, controller + kShadowAlpha, alpha) && alpha == 0.0f &&
+            guest.Write(controller + kShadowAlpha, &*was, sizeof *was)) {
+            guest.Fetch32(controller + kModelDirty, kShadowDirty, 0, nullptr);
+        }
+    }
+    if (const std::uint32_t back = std::exchange(slot.native_hid_bits, 0u); back != 0) {
+        guest.Fetch32(slot.actor + CoopCharColours::kActorFlags, back, 0, nullptr);
+    }
+    CoopCharColours::Game game;
+    game.read = [&guest](std::uint64_t a, void* out, std::size_t n) { return guest.Read(a, out, n); };
+    game.write = [&guest](std::uint64_t a, const void* in, std::size_t n) { return guest.Write(a, in, n); };
+    CoopCharColours::ShowOurGear(game, slot.actor, slot.native_hid_gear);
+}
+
+std::optional<Call> Director::NativeGravity(Slot& slot, Guest& guest) {
+    const float want = slot.native_parked || slot.native_air ? 0.0f : 1.0f;  // JUMP: in the air with its player
+    if (slot.native_no_cct || slot.native_gravity == want || slot.vtable != input_.main_base + addr::kActorVtable) {
+        return std::nullopt;
+    }
+    namespace m = CoopMoveProbe::addr;
+    std::uint64_t p = slot.actor;
+    for (const std::uint64_t offset : {m::kActorComponents, m::kComponentPhysics, m::kPhysicsInner, m::kInnerHolder,
+                                       m::kHolderCct}) {
+        if (p == 0 || !ReadValue(guest, p + offset, p)) p = 0;
+    }
+    std::uint64_t vtable = 0;
+    std::uint64_t function = 0;
+    if (p == 0 || !ReadValue(guest, p, vtable) || vtable == 0 ||
+        !ReadValue(guest, vtable + m::kSlotSetGravityScale, function) || function == 0) {
+        slot.native_no_cct = true;
+        Say("P" + std::to_string(slot.number) + " real Player: no character controller found: parked by re-pose only");
+        return std::nullopt;
+    }
+    // Only a vtable in main's data and a function in main's text is called (never a pointer of a freed or other
+    // object: a wrong chain is left alone, the re-pose keeps it parked).
+    const std::uint64_t b = input_.main_base;
+    if (vtable < b + addr::kMainDataStart || vtable >= b + addr::kMainEnd || function < b ||
+        function >= b + addr::kMainTextEnd || (function & 3) != 0) {
+        slot.native_no_cct = true;
+        Say("P" + std::to_string(slot.number) + " real Player: its character controller's vtable " + Hex(vtable) +
+            " / gravity call " + Hex(function) + " is not main's data / text: not called, parked by re-pose only");
+        return std::nullopt;
+    }
+    Call c;
+    c.function = function;
+    c.x[0] = p;
+    c.s0 = want;
+    // (sync-lag-0131-2: the same scale given again is said once, then every kSayEvery calls)
+    const bool again = slot.native_gravity == Slot::kGravityUnknown && slot.native_gravity_said == want;
+    slot.native_gravity = want;
+    slot.native_gravity_said = want;
+    pending_ = Pending::gravity;
+    if (!again) slot.native_gravity_again = 0;
+    if (!again || ++slot.native_gravity_again % kSayEvery == 0) {
+        Say("P" + std::to_string(slot.number) + " real Player gravity scale " +
+            (want == 0.0f ? (slot.native_parked ? "0 (parked)" : "0 (in the air with its player)") : "1 (shown)") +
+            (again ? " again (" + std::to_string(slot.native_gravity_again) + " times since said)" : std::string()));
+    }
+    return c;
+}
+
+// sweep-fix-a A2 (rc0130 owner logs: 'gravity scale 0 (parked) again (20100 times since said)', a put-back every ~4
+// frames): the park's setter is a queued teleport that keeps the body's speed (docs/native-puppets.md, measured,
+// reports/held-bomb.md) and gravity scale 0 does not clear a speed already there (reports/carry-fall-385.md: the same
+// 1.5 m put-back line in rc4). So once a park and after each put-back, the parked real Player's character controller
+// (NativeGravity's chain) is given velocity {0,0,0} through its own SetLinearVelocity (only the proven class:
+// CoopLiftPlayer::VelocityCallOk). Safe whatever else moves it: a speed 0 never adds a move, and the drift check stays.
+std::optional<Call> Director::NativeStill(Slot& slot, Guest& guest) {
+    if (!slot.native_still_owed) return std::nullopt;
+    slot.native_still_owed = false;
+    if (!slot.native_parked || slot.native_no_cct || slot.block == 0 ||
+        slot.vtable != input_.main_base + addr::kActorVtable) {
+        return std::nullopt;
+    }
+    std::uint64_t p = slot.actor;
+    for (const std::uint64_t offset : CoopLiftPlayer::carried_gravity::kChain) {
+        if (p == 0 || !ReadValue(guest, p + offset, p)) p = 0;
+    }
+    std::uint64_t vtable = 0, function = 0;
+    if (p != 0 && ReadValue(guest, p, vtable) && vtable != 0) {
+        ReadValue(guest, vtable + CoopLiftPlayer::thrown_velocity::kSlotSetLinearVelocity, function);
+    }
+    if (!CoopLiftPlayer::VelocityCallOk(input_.main_base, vtable, function)) {
+        if (!slot.native_still_no_said) {
+            slot.native_still_no_said = true;
+            Say("P" + std::to_string(slot.number) + " parked real Player: its controller " + Hex(vtable) +
+                " is not the proven class: its speed is not cleared (gravity 0 and the put-back only)");
+        }
+        return std::nullopt;
+    }
+    WriteValue(guest, slot.block + block::kNativeStill, std::array<float, 4>{});
+    Call c;
+    c.function = function;
+    c.x[0] = p;
+    c.x[1] = slot.block + block::kNativeStill;
+    pending_ = Pending::gravity;  // (nothing to read back)
+    return c;
+}
+static_assert(block::kNativeStill + 0x10 <= block::kSize);
+
+std::optional<std::string> Director::OwnCommand(Guest& guest, std::uint64_t actor) {
+    const std::uint64_t controller = actor != 0 ? Controller(guest, actor) : 0;
+    if (controller == 0) return std::nullopt;
+    return Playing(guest, controller);
 }
 
 // The AS controller of an actor; 0 when the chain is not there.
@@ -1708,12 +4338,74 @@ std::optional<float> Director::Frame(Guest& guest, std::uint64_t controller) {
     return frame;
 }
 
-std::optional<std::string> Director::Playing(Guest& guest, std::uint64_t controller) {
+// design-forms-487 P1: main+0x815660's read of slot 0 (addr::kSlotPlayer's note), never a write or a call.
+Director::FinishedRead Director::CommandFinished(Guest& guest, std::uint64_t main_base, std::uint64_t controller) {
+    constexpr std::uint64_t kSlotStride = 0x48;
+    FinishedRead r;
+    std::int32_t count = 0;
+    std::uint64_t slots = 0, slot0 = 0, player = 0, cur = 0;
+    if (controller == 0 || !ReadValue(guest, controller + addr::kSlotCount, count) || count <= 0 ||
+        !ReadValue(guest, controller + addr::kSlots, slots) || slots == 0 ||
+        !ReadValue(guest, slots + kSlotStride * 0, slot0) || slot0 == 0 ||
+        !ReadValue(guest, slot0 + addr::kSlotPlayer, player) || player == 0 ||
+        !ReadValue(guest, player + addr::kPlayerCurrent, cur)) {
+        return r;
+    }
+    r.player = true;
+    if (cur == 0) {
+        r.finished = true;
+        return r;
+    }
+    std::int8_t sel = 0;
+    if (!ReadValue(guest, player + addr::kPlayerSelect, sel)) {
+        return r;
+    }
+    r.sel = sel;
+    if (sel < 0) {
+        r.finished = true;
+        return r;
+    }
+    if (sel > 3) {
+        return r;  // (the game reads the base entry then: not followed)
+    }
+    const std::uint64_t at = 8 * static_cast<std::uint64_t>(sel);
+    std::uint64_t node = 0, state = 0;
+    if (!ReadValue(guest, player + addr::kPlayerNodes + at, node)) {
+        return r;
+    }
+    if (node == 0) {
+        r.finished = true;
+        return r;
+    }
+    r.cur_same = node == cur;
+    std::uint64_t vtable = 0, fn = 0, fn_default = 0;
+    if (ReadValue(guest, node, vtable) && vtable != 0 && ReadValue(guest, vtable + addr::kNodeFinishedFn, fn) &&
+        main_base != 0 && ReadValue(guest, main_base + addr::kDefaultFinishedFnSlot, fn_default)) {
+        r.node_default = fn != 0 && fn == fn_default;
+    }
+    if (!r.cur_same) {
+        r.finished = false;  // a blend from the command before still runs (main+0x814cf0): not finished yet
+        return r;
+    }
+    if (!r.node_default || !ReadValue(guest, player + addr::kPlayerStates + at, state) || state == 0) {
+        return r;
+    }
+    std::uint8_t flag = 0;
+    if (!ReadValue(guest, state + addr::kStateFinished, flag)) {
+        return r;
+    }
+    r.flag = flag;
+    r.finished = (flag & 1) != 0;
+    return r;
+}
+
+std::optional<std::string> Director::Playing(Guest& guest, std::uint64_t controller, std::int32_t index) {
+    constexpr std::uint64_t kSlotStride = 0x48;  // (coop_puppet.h, Animation: 0x48 bytes each, the first 8 the slot)
     std::int32_t count = 0;
     std::uint64_t slots = 0, slot0 = 0, text = 0;
-    if (!ReadValue(guest, controller + addr::kSlotCount, count) || count <= 0 ||
+    if (!ReadValue(guest, controller + addr::kSlotCount, count) || count <= 0 || index < 0 || index >= count ||
         !ReadValue(guest, controller + addr::kSlots, slots) || slots == 0 ||
-        !ReadValue(guest, slots, slot0) || slot0 == 0 ||
+        !ReadValue(guest, slots + kSlotStride * static_cast<std::uint64_t>(index), slot0) || slot0 == 0 ||
         !ReadValue(guest, slot0 + addr::kSlotName, text) || text == 0) {
         return std::nullopt;
     }
@@ -1739,6 +4431,56 @@ std::optional<std::string> Director::Playing(Guest& guest, std::uint64_t control
         at = end;
     }
     return std::nullopt;  // no end within the buffer's size
+}
+
+// carry-fable-5 (CoopCarriedPose::WalkLayer): the Player AS's upper-body slot, never guessed: the slot of our own
+// Link that plays 'LiftWait' (seen while our Link carries: final), else the first slot from 1 on whose command name
+// holds 'Upper'. Scanned every 30 frames until final; what our Link's slots play is said once, and each find.
+// carry-walk-fable-2: until such a find it is the AS file's own 'Upper' slot (CoopCarriedPose::kUpperSlot), not 0: a
+// game whose own Link never carries (the held player's) found none, so its carrier's legs never walked.
+std::int32_t Director::UpperSlot(Guest& guest) {
+    static std::int32_t s_upper = CoopCarriedPose::kUpperSlot;
+    static bool s_final = false, s_listed = false;
+    static std::uint64_t s_scanned = 0, s_main = 0;
+    if (input_.main_base != s_main) {  // a new game process
+        s_main = input_.main_base;
+        s_upper = CoopCarriedPose::kUpperSlot;
+        s_final = s_listed = false;
+        s_scanned = 0;
+    }
+    if (s_final || (s_scanned != 0 && frames_ - s_scanned < 30)) return s_upper;
+    s_scanned = frames_ != 0 ? frames_ : 1;
+    const std::uint64_t ours = CoopPose::FindPlayer(guest, input_.main_base);
+    const std::uint64_t controller = ours != 0 ? Controller(guest, ours) : 0;
+    std::int32_t count = 0;
+    if (controller == 0 || !ReadValue(guest, controller + addr::kSlotCount, count) || count <= 1) return s_upper;
+    std::int32_t found = 0;
+    bool final = false;
+    std::string found_name, list;
+    for (std::int32_t i = 0; i < std::min(count, addr::kMaxAsSlots); ++i) {
+        const std::optional<std::string> name = Playing(guest, controller, i);
+        list += (i != 0 ? ", " : "") + std::to_string(i) + " '" + name.value_or("?") + "'";
+        if (i == 0 || !name || final) continue;
+        if (*name == CoopCarriedPose::kWalkCommand) {
+            found = i;
+            found_name = *name;
+            final = true;
+        } else if (found == 0 && CoopCarriedPose::UpperCommand(*name)) {
+            found = i;
+            found_name = *name;
+        }
+    }
+    if (!std::exchange(s_listed, true)) {
+        Say("carry walk layer: our Link's AS slots play: " + list + "; the upper-body slot is " +
+            std::to_string(s_upper) + " (the AS file's 'Upper') unless one of them plays 'LiftWait'");
+    }
+    if (found != 0 && (found != s_upper || (final && !s_final))) {
+        Say("carry walk layer: AS slot " + std::to_string(found) + " is the upper-body slot (our Link plays '" +
+            found_name + "' on it" + (final ? ": final)" : ")") + "; all slots: " + list);
+    }
+    if (found != 0) s_upper = found;
+    s_final = final;
+    return s_upper;
 }
 
 std::optional<Call> Director::SetFrame(Slot& slot, std::uint64_t controller, float frame) {
@@ -1818,7 +4560,14 @@ std::optional<Call> Director::Animate(Slot& slot, const Target& target, Guest& g
         target.anim->name.size() >= block::kAnimCapacity) {
         return std::nullopt;
     }
-    const Anim& anim = *target.anim;
+    // carry-fable-6 (owner 12-03: "just have Link stand"): a carried player's copy is told the game's own stand
+    // for the carried pose its player sends (CoopCarriedPose::ShownCommand; a _Carry twin's 'Wait' is Link's own).
+    Anim shown = *target.anim;
+    if (const std::string_view as = CoopCarriedPose::ShownCommand(shown.name, CoopPose::AsShown(PlayerOf(slot.number)));
+        as != shown.name) {
+        shown.name = std::string(as);
+    }
+    const Anim& anim = shown;
     // Backstop (puppet-anim, #36/#41, Hot Onion's idea): what the puppet's slot 0 really
     // plays is read now and then; another command than its player's, twice in a row, is
     // played again through the game's own play call (0x2022a0, below) and logged.
@@ -1853,13 +4602,16 @@ std::optional<Call> Director::Animate(Slot& slot, const Target& target, Guest& g
         const float rate = std::isfinite(anim.rate) ? anim.rate : 1.0f;
         std::array<std::uint8_t, 0x30> request{};
         const float unset = -1.0f;
+        // A sender's held pose (rate 0, e.g. a downed adult's DamageLStand) is played with no fade-in, as on the
+        // sender's own Link (addr::FadeInFrames): at rate 0 the fade would never finish on this copy either.
+        const float fade_in = addr::FadeInFrames(rate);
         const std::int32_t index = 0;
         std::memcpy(request.data() + 0x00, &slot.actor, 8);
         std::memcpy(request.data() + 0x08, &text, 8);
         std::memcpy(request.data() + 0x10, &index, 4);
-        std::memcpy(request.data() + 0x14, &rate, 4);
-        std::memcpy(request.data() + 0x18, &unset, 4);
-        std::memcpy(request.data() + 0x1c, &unset, 4);
+        std::memcpy(request.data() + addr::kPlayRate, &rate, 4);
+        std::memcpy(request.data() + addr::kPlayDefaultMorph, &unset, 4);
+        std::memcpy(request.data() + addr::kPlayFadeIn, &fade_in, 4);
         // +0x20 skip-if-same stays 0: we only play a new name.
         const std::uint64_t at = slot.block + block::kPlayRequest;
         if (!guest.Write(at, request.data(), request.size())) {
@@ -1924,27 +4676,33 @@ std::optional<Call> Director::Animate(Slot& slot, const Target& target, Guest& g
 // The puppet's held pieces, each as the actor the game keeps for it.
 std::vector<Director::PieceActor> Director::Pieces(Slot& slot, Guest& guest) const {
     std::vector<Director::PieceActor> out;
-    std::uint64_t parts = 0;
-    std::uint64_t eu = 0;
-    if (!ReadValue(guest, slot.actor + addr::kActorParts, parts) || parts == 0 ||
-        !ReadValue(guest, parts + addr::kPartsEquipmentUser, eu) || eu == 0) {
-        return out;
-    }
     for (std::uint32_t s = 0; s < 8; ++s) {
-        const std::uint64_t link = eu + addr::kEquipSlots + addr::kEquipSlotStride * s;
-        std::uint32_t id = 0xFFFFFFFFu;
-        std::uint64_t holder = 0;
-        std::uint64_t piece = 0;
-        std::uint32_t state = 0;
-        if (!ReadValue(guest, link + addr::kEquipSlotId, id) || id == 0xFFFFFFFFu ||
-            !ReadValue(guest, link + addr::kEquipSlotHolder, holder) || holder == 0 ||
-            !ReadValue(guest, holder + addr::kHolderActor, piece) || piece == 0 ||
-            !ReadValue(guest, piece + addr::kActorState, state) || state != addr::kStatePresent) {
-            continue;
+        if (const std::uint64_t piece = PieceIn(slot, guest, s)) {
+            out.push_back({piece, addr::kStatePresent});
         }
-        out.push_back({piece, state});
     }
     return out;
+}
+
+std::uint64_t Director::PieceIn(Slot& slot, Guest& guest, std::uint32_t s) const {
+    std::uint64_t parts = 0;
+    std::uint64_t eu = 0;
+    if (s >= 8 || !ReadValue(guest, slot.actor + addr::kActorParts, parts) || parts == 0 ||
+        !ReadValue(guest, parts + addr::kPartsEquipmentUser, eu) || eu == 0) {
+        return 0;
+    }
+    const std::uint64_t link = eu + addr::kEquipSlots + addr::kEquipSlotStride * s;
+    std::uint32_t id = 0xFFFFFFFFu;
+    std::uint64_t holder = 0;
+    std::uint64_t piece = 0;
+    std::uint32_t state = 0;
+    if (!ReadValue(guest, link + addr::kEquipSlotId, id) || id == 0xFFFFFFFFu ||
+        !ReadValue(guest, link + addr::kEquipSlotHolder, holder) || holder == 0 ||
+        !ReadValue(guest, holder + addr::kHolderActor, piece) || piece == 0 ||
+        !ReadValue(guest, piece + addr::kActorState, state) || state != addr::kStatePresent) {
+        return 0;
+    }
+    return piece;
 }
 
 void Director::Park(Slot& slot, Guest& guest, const Vec3& position, std::uint64_t now_ms) {
@@ -1955,6 +4713,2052 @@ void Director::Park(Slot& slot, Guest& guest, const Vec3& position, std::uint64_
         WriteValue(guest, p.actor + addr::kActorPositionRequest, position);
     }
     Pose(slot, guest, position, nullptr, now_ms);
+    if (slot.body) {
+        // A copy with a body: its body is parked with it through the game's setter (a bare write would leave
+        // the body standing where the copy was, a wall nobody sees), once for each place it is parked at,
+        // and the next show starts from a warp.
+        if (!slot.body_parked || *slot.body_parked != position) {
+            slot.body_parked = position;
+            slot.body_move = true;
+        }
+        slot.body_last.reset();
+        slot.body_rotation.reset();
+        slot.body_drive.Reset();
+    }
+}
+
+// A new actor, or none: the body rule knows nothing of the last one.
+void Director::ResetBody(Slot& slot) {
+    slot.body = false;
+    slot.body_drive.Reset();
+    slot.body_move = false;
+    slot.body_said = false;
+    slot.body_rotation.reset();
+    slot.body_rest = slot.body_warp = slot.body_set = slot.body_yield = 0;
+    slot.body_settle = 0;
+    slot.body_queued = 0;
+    slot.body_moved_max = 0.0f;
+    slot.body_last.reset();
+    slot.body_shown_at.reset();
+    slot.body_shown_rotation.reset();
+    slot.body_parked.reset();
+    slot.cloth_moved_at.reset();
+    slot.cloth_moved_actor = 0;
+    slot.cloth_keep = false;
+    slot.cloth_kept = slot.cloth_reset = 0;
+}
+
+// The Link this game simulates, as a body (his actor's place and his age by his actor's name), read once a
+// frame; unset when there is none (a load, the title): nothing to give way to then.
+std::optional<CoopPuppetBody::Capsule> Director::OwnBody(Guest& guest) {
+    if (own_body_frame_ == frames_) {
+        return own_body_;
+    }
+    own_body_frame_ = frames_;
+    own_body_.reset();
+    constexpr std::uint64_t kActorName = 0x260;  // as NameFits
+    const std::uint64_t player = CoopPose::FindPlayer(guest, input_.main_base);
+    Vec3 feet{};
+    std::uint64_t text = 0;
+    std::array<char, 32> name{};
+    if (player != 0 && ReadValue(guest, player + addr::kActorPosition, feet) &&
+        ReadValue(guest, player + kActorName, text) && text != 0 &&
+        guest.Read(text, name.data(), name.size() - 1)) {
+        own_body_ = CoopPuppetBody::LinkBody(feet, CoopPuppetBody::AdultName(name.data()));
+    }
+    return own_body_;
+}
+
+// Row 312 round 5: our Link's own lift, from the game's own state: the Player's BSA ([actor+0x270]+0x188, as the
+// crawl and the bosses read it) action verbs, slot 0 main and slot 1 sub (CoopBossNative::addr::ActionVerbAt;
+// CoopLiftPlayer::verb for the values). Read once a frame; a change is logged once.
+std::optional<CoopLiftPlayer::OurLift> Director::OwnLift(Guest& guest) {
+    if (own_lift_frame_ == frames_ && frames_ != 0) {
+        return own_lift_;
+    }
+    // Round 6 (CoopLiftPlayer::PickUpStarts): the reading of the frame just before; none when it was not read then.
+    own_lift_before_ = own_lift_frame_ + 1 == frames_ ? own_lift_ : std::nullopt;
+    own_lift_frame_ = frames_;
+    own_lift_.reset();
+    namespace ba = CoopBossNative::addr;
+    const std::uint64_t player = CoopPose::FindPlayer(guest, input_.main_base);
+    std::uint64_t table = 0;
+    std::uint64_t bsa = 0;
+    std::int32_t main = 0;
+    std::int32_t sub = 0;
+    if (player != 0 && ReadValue(guest, player + ba::kActorComponents, table) && table != 0 &&
+        ReadValue(guest, table + ba::kComponentBsa, bsa) && bsa != 0 &&
+        ReadValue(guest, ba::ActionVerbAt(bsa, CoopLiftPlayer::kMainSlot), main) &&
+        ReadValue(guest, ba::ActionVerbAt(bsa, CoopLiftPlayer::kSubSlot), sub)) {
+        own_lift_ = CoopLiftPlayer::LiftOfVerbs(main, sub);
+    }
+    // Round 7: what our Link's Lifter holds (coop_lift_player.h namespace held): its state and the held actor's id.
+    own_held_.reset();
+    own_lifter_ = 0;
+    std::uint64_t lifter = 0;
+    CoopLiftPlayer::GameHeld g;
+    if (table != 0 && ReadValue(guest, table + CoopLiftPlayer::held::kComponentLifter, lifter) && lifter != 0 &&
+        ReadValue(guest, lifter + CoopLiftPlayer::held::kLifterState, g.state) &&
+        ReadValue(guest, lifter + CoopLiftPlayer::held::kLifterHeldId, g.id)) {
+        own_held_ = g;
+        own_lifter_ = lifter;  // lift-model: the let-go call's x0 (LetGoCall)
+    }
+    if (own_held_.has_value() != own_held_read_said_) {
+        own_held_read_said_ = own_held_.has_value();
+        Say(own_held_ ? "our Link's Lifter read (what it holds keys the lift)"
+                      : "our Link's Lifter not read: the lift keys on the verbs alone");
+    }
+    g_our_lift.store(own_lift_ ? static_cast<int>(*own_lift_) : -1, std::memory_order_relaxed);
+    g_our_main_verb.store(own_lift_ ? main : -1, std::memory_order_relaxed);  // (own_lift_: the verbs were read)
+    const bool throws = own_lift_.has_value() && main == CoopLiftPlayer::verb::kThrow;
+    g_our_throw.store(throws, std::memory_order_relaxed);
+    if (throws) own_throw_ms_ = std::max<std::uint64_t>(SteadyMs(), 1);  // carry-smooth-0121 (ReleaseLeft's start)
+    // (release: OurLinkLiftRead takes the lift and the throw of one read)
+    g_our_lift_ms.store(std::max<std::uint64_t>(SteadyMs(), 1), std::memory_order_release);
+    // lift-throw-0131: the Lifter's own throw words (main+0x2e511a0 writes them: mode +0x264, kind +0x268, the speed
+    // vector +0x258..+0x260, the two speeds +0x29c / +0x2a0), once per throw (row 419: logged only; nothing of ours sends a speed).
+    if (throws && !own_throw_said_ && own_lifter_ != 0) {
+        own_throw_said_ = true;
+        std::uint32_t mode = 0, kind = 0;
+        Vec3 v{};
+        float s1 = 0.0f, s2 = 0.0f;
+        ReadValue(guest, own_lifter_ + 0x264, mode);
+        ReadValue(guest, own_lifter_ + 0x268, kind);
+        ReadValue(guest, own_lifter_ + 0x258, v);
+        ReadValue(guest, own_lifter_ + 0x29c, s1);
+        ReadValue(guest, own_lifter_ + 0x2a0, s2);
+        char buf[200];
+        std::snprintf(buf, sizeof(buf),
+                      "our Link throws: its Lifter's throw mode %u kind %u, speed (%.2f %.2f %.2f), speeds %.2f %.2f",
+                      mode, kind, v[0], v[1], v[2], s1, s2);
+        Say(buf);
+    } else if (!throws) {
+        own_throw_said_ = false;
+    }
+    if (own_lift_ && own_lift_ != own_lift_said_) {
+        own_lift_said_ = own_lift_;
+        Say(std::string("our Link's lift (action verbs main ") + std::to_string(main) + ", sub " +
+            std::to_string(sub) + "): " + CoopLiftPlayer::LiftText(*own_lift_));
+    } else if (!own_lift_ && !own_lift_read_said_ && player != 0) {
+        own_lift_read_said_ = true;
+        Say("our Link's action verbs not read (BSA): the lift falls back to its animation name");
+    }
+    return own_lift_;
+}
+
+// lift-model (CoopLiftPlayer::LetGo, release::kLetGo): every way a held copy leaves our Link's hands that is not
+// the game's own (a refused or freed lift placed again, LiftYield's cap, a hide that parks it, its player gone or a
+// re-make that deletes it) first asks the game to let go by its own drop, while the copy still lives.
+bool Director::LetGoFirst(Slot& slot, Guest& guest, bool kept, const char* what) {
+    if (!g_watch_places.load(std::memory_order_relaxed) ||
+        !CoopLiftPlayer::LiftKeyed(slot.number, slot.native, slot.actor_name) || slot.actor == 0) {
+        return false;
+    }
+    if (slot.let_go_frame == frames_ && frames_ != 0) {
+        return slot.let_go_now;  // judged already this frame (a re-make is both drawn and deleted)
+    }
+    slot.let_go_frame = frames_;
+    slot.let_go_now = false;
+    OwnLift(guest);  // own_held_ / own_lifter_ of this frame
+    bool held = false;
+    std::uint32_t copy_id = CoopLiftPlayer::held::kNoId;
+    if (own_held_ && own_lifter_ != 0 && ReadValue(guest, slot.actor + CoopLiftPlayer::held::kActorId, copy_id)) {
+        held = CoopLiftPlayer::HeldOf(*own_held_, copy_id) == CoopLiftPlayer::HeldBy::this_copy;
+    }
+    const std::string who = "P" + std::to_string(slot.number);
+    if (CoopLiftPlayer::release::WaitsForEvent(held, input_.local_event)) {
+        // Row 448: our own event holds our Link (a loading zone, door, warp): the game's event owns the carry. No
+        // let-go call (it crashed the game inside a scene exit), and the copy is not parked or deleted under it.
+        slot.let_go_owed = false;
+        slot.let_go_now = true;
+        if (!slot.let_go_event_said) {
+            slot.let_go_event_said = true;
+            Say(who + " lift: our Link's Lifter holds this copy as it is " + what +
+                " in our own event: the game's event keeps the carry (no let-go call until it ends)");
+        }
+        return true;
+    }
+    slot.let_go_event_said = false;
+    switch (slot.let_go.Frame(held, kept)) {
+    case CoopLiftPlayer::LetGo::Do::let_go:
+        slot.let_go_owed = true;
+        slot.let_go_now = true;
+        if (slot.let_go.Tries() == 1) {
+            Say(who + " lift: our Link's Lifter still holds this copy as it is " + what +
+                ": the game lets go first (its own drop)");
+        }
+        return true;
+    case CoopLiftPlayer::LetGo::Do::gave_up:
+        slot.let_go_owed = false;
+        Say(who + " lift: our Link's Lifter still holds this copy after " +
+            std::to_string(CoopLiftPlayer::release::kTries) + " let-go calls: " + what + " anyway");
+        return false;
+    case CoopLiftPlayer::LetGo::Do::nothing:
+        break;
+    }
+    return false;
+}
+
+std::optional<Call> Director::LetGoCall(Slot& slot) {
+    if (!slot.let_go_owed) return std::nullopt;
+    slot.let_go_owed = false;
+    if (own_lifter_ == 0 || own_lift_frame_ != frames_) return std::nullopt;  // the Lifter not read this frame
+    Call c;
+    c.function = input_.main_base + CoopLiftPlayer::release::kLetGo;
+    c.x[0] = own_lifter_;
+    c.x[1] = 1;  // drop (0 would only finish a pick-up)
+    return c;
+}
+
+// lift-anim-0131 order 2 (CoopCarriedPose::Carriers has the rules): on a third game the carrier is its real Player,
+// whose Lifter holds the carried player's donor (ThirdHoldCall), but whose own action AI was never asked the game's
+// Lift, so it walked arms down. While its Lifter holds the donor and its player's sample names a Lift* command (the
+// carry on that player's own screen), the command is played on its slot 0 through the game's play call, as a puppet's
+// (Animate), and its AI's own slot-0 plays are skipped (hookshot's 0049/0059 wraps). Every other real Player: one bit
+// read. Released the frame its Lifter lets go or the sample leaves the carry.
+std::optional<Call> Director::CarrierPoseCall(Slot& slot, const Target* target, Guest& guest) {
+    if (slot.number >= CoopCarriedPose::Carriers::kNumbers) return std::nullopt;
+    auto& carriers = CoopCarriedPose::TheCarriers();
+    const std::uint8_t number = static_cast<std::uint8_t>(slot.number);
+    std::string command = target != nullptr && target->anim ? target->anim->name : std::string();
+    // Rows 435/436 (owner rc0130: "carry animation stops immediately"): a carried object's holder samples a Lift*
+    // command only for the pick-up; after it the sample is a stand or a move. A player carry is as before (its
+    // samples are Lift* for the whole carry).
+    // Owner 4f9b8f29c (B 15004-15037: a first take that settled only after the pick-up; no 'carries on this game'
+    // line for that whole carry): the kept command was forgotten on every frame the Lifter did not hold yet, so a
+    // late take had none and the holder ran arms down with the thing on its hand. No memory now: whenever its Lifter
+    // holds an object and the sample is no Lift* command, the command is the game's own lift-up, which ends arms up
+    // (CoopCarriedPose::HeldObjectCommand). Its body poses come on top (HolderTakesPose): this clip is what shows
+    // under them, and all that shows if no pose comes.
+    // carry-fable-5 (CoopCarriedPose::WalkLayer): once its upper slot shows 'LiftWait' (asked below), slot 0 follows
+    // its player's sampled stand or move instead of the pinned clip, so its legs walk under the raised arms.
+    static std::array<CoopCarriedPose::WalkLayer, CoopCarriedPose::Carriers::kNumbers> s_walk;
+    CoopCarriedPose::WalkLayer& walk = s_walk[number];
+    const std::string sample = command;
+    // carry-fable-5 (owner 7c3cbe93f, his shot of the held game: the carrier stands arms down with the player at its
+    // waist): a player carry's samples are NOT Lift* after the pick-up either (its player's slot 0 plays 'Wait' or
+    // 'Move' under the Lift sub action: B 11329 'carry pose released' 1 s after every take). So a held player counts
+    // as a held thing here: the same lift-up clip, and the same walk layer.
+    // Row 501 F1: an object its Lifter is about to take (arming: ObjectHoldCall waits for the arms) counts as held
+    // here, so the carry variables and 'CommonUpper' come BEFORE the game pins it to the hand.
+    const bool arming = slot.object_actor != 0 && slot.object_arming;
+    const bool holds_object = (slot.object_actor != 0 && slot.object_last_held) || arming ||
+                              (slot.third_carried != 0 && slot.third_last_held);
+    // carry-walk-fable-4 (owner cd044db67: "gliding while carrying persists"): slot 0 follows its player's sampled
+    // stand or move from the first frame, not only once the upper slot shows the carry: the pinned one-shot 'LiftUp'
+    // under a moved body WAS the glide (b1965401a; A 12193, 12438). The arms are the upper slots' 'CommonUpper'.
+    const bool legs = holds_object && !sample.empty() && !CoopCarriedPose::CarrierCommand(sample);
+    if (!legs) command = std::string(
+        CoopCarriedPose::HeldObjectCommand(command, holds_object));
+    // Row 414: an object its Lifter holds for its player is a carry too (arms up, as on its player's screen).
+    const bool carrying = ((slot.third_carried != 0 && slot.third_last_held) ||
+                           (slot.object_actor != 0 && slot.object_last_held) || arming) &&
+                          slot.actor != 0 && slot.block != 0 &&
+                          (legs || CoopCarriedPose::CarrierCommand(command)) && command.size() < block::kAnimCapacity;
+    const bool was = carriers.Held(number);
+    // carry-walk-fable-4: LiftableType and UsingItem, as its player's own game has them (LiftableType 8 once nothing
+    // is held), by the game's own setter; from its first carry on for as long as the slot lives (a call only when a
+    // sampled value changed, or on the re-write below while it carries).
+    static std::array<bool, CoopCarriedPose::Carriers::kNumbers> s_vars{};
+    // (row 501: `in_carry` false after the carry: EquipShield is never written then, CoopAsVars::IsCarryOnlyVar)
+    const auto CarryVars = [&](bool in_carry) -> std::optional<Call> {
+        if (target == nullptr || slot.actor == 0 || slot.block == 0) return std::nullopt;
+        const auto read = [&guest](std::uint64_t a, void* out, std::size_t n) { return guest.Read(a, out, n); };
+        const auto write = [&guest](std::uint64_t a, const void* in, std::size_t n) { return guest.Write(a, in, n); };
+        const auto ask = slot.as_vars.Next(read, write, slot.actor, slot.block, target->as_vars, frames_, true,
+                                           in_carry);
+        if (!ask) return std::nullopt;
+        Call c;
+        c.function = ask->function;
+        c.x[0] = ask->x0;
+        c.x[1] = ask->x1;
+        c.x[2] = ask->x2;
+        c.s0 = ask->s0;
+        pending_ = Pending::as_var;
+        return c;
+    };
+    const auto IntOf = [&](std::size_t i) -> std::string {
+        if (target == nullptr || !target->as_vars || !target->as_vars->ints) return "?";
+        const std::int32_t v = (*target->as_vars->ints)[i];
+        return v == coop::protocol::kAsVarIntUnsent ? "?" : std::to_string(v);
+    };
+    // carry-walk-fable-5: the game's own carry request this real Player's animation component was handed and not yet
+    // taken back (below), and what that channel held before (texts inline). carry-walk-fable-7: channel 1, the
+    // Lift sub action's (CoopCarriedPose::kWalkChannel), not the main state's channel 0.
+    static std::array<bool, CoopCarriedPose::Carriers::kNumbers> s_handed{}, s_kept_any{};
+    static std::array<std::array<std::uint8_t, CoopCarriedPose::kWalkRequestBytes>,
+                      CoopCarriedPose::Carriers::kNumbers> s_kept{};
+    if (slot.actor == 0) s_handed[number] = false;
+    // carry-leftovers-0131: lines 'after the carry ... written' said this carry (at most kAfterSays; reset when the
+    // mirror turns on).
+    static std::array<std::uint32_t, CoopCarriedPose::Carriers::kNumbers> s_after_says{};
+    constexpr std::uint32_t kAfterSays = 3;
+    if (!carrying && !was && !walk.Syncing() && !s_handed[number]) {
+        // Review rca-review-fable: after a throw its player's own game still samples the carry values for some
+        // frames, so the mirror is not dropped at the carry's end: the sampled values are written until they are
+        // 'nothing held', and it does not stand in the carry pose after the throw.
+        // carry-leftovers-0131 (review-carry-fable-s2 'Done for 0.13.0'): it was never dropped at all, so for the
+        // rest of the slot's life every UsingItem of its player (an item drawn, used, put away) was written on its
+        // real Player outside any carry, and every sampled change logged a line. Now it ends once its player's
+        // sampled LiftableType is kLiftableNothing and both values are written (the game's own code owns them
+        // again, as before the first carry); the next carry turns it on again (want_upper below).
+        if (!s_vars[number]) return std::nullopt;
+        auto c = CarryVars(false);
+        const std::string p = "P" + std::to_string(PlayerOf(slot.number));
+        if (c) {
+            if (++s_after_says[number] <= kAfterSays) {
+                Say(p + " real Player after the carry: its player's LiftableType " + IntOf(1) + " / UsingItem " +
+                    IntOf(2) + " written on it" + (s_after_says[number] == kAfterSays ? " (no more of these lines "
+                                                                                       "this carry)" : ""));
+            }
+            return c;
+        }
+        const bool nothing = target != nullptr && target->as_vars && target->as_vars->ints &&
+                             (*target->as_vars->ints)[CoopAsVars::kLiftableTypeVar - CoopAsVars::kIntsAt] ==
+                                 CoopAsVars::kLiftableNothing;
+        if (nothing && slot.as_vars.CarryWritten(*target->as_vars)) {
+            s_vars[number] = false;
+            Say(p + " real Player after the carry: its player holds nothing (LiftableType " + IntOf(1) +
+                ", UsingItem " + IntOf(2) + " written): its carry variables are its own game's again");
+        }
+        return std::nullopt;
+    }
+    // Review carry-design-a: its own code may write these from its own (not carrying) state, so while it carries
+    // they are read back and written again; about once a second a line says what the game kept.
+    // Row 501 F2 (design-fix-501: 8 of 9 first read-backs of a bomb take read 'LiftableType 8 (its player's 4)': the
+    // game puts its own back at the take, and with the old fixed 10-frame wait 'CommonUpper' played no carry pose for
+    // up to 10 frames each time): read back EVERY frame while carrying or arming (F1), and written again on the frame
+    // one differs. Also what F1 waits on (slot.carry_vars_kept). F4c: once a carry, before our first write of it, the
+    // real Player's own WeaponType and EquipShield next to its player's.
+    static std::array<bool, CoopCarriedPose::Carriers::kNumbers> s_proof{};
+    if (!carrying) {
+        slot.carry_vars_kept = false;
+        slot.carry_arms_shown = false;
+        s_proof[number] = false;
+    }
+    if (carrying && s_vars[number] && target != nullptr && target->as_vars && target->as_vars->ints) {
+        constexpr std::uint64_t kCarryVarsSayEvery = 60;
+        static std::array<std::uint64_t, CoopCarriedPose::Carriers::kNumbers> s_said{};
+        static std::array<std::uint32_t, CoopCarriedPose::Carriers::kNumbers> s_kept{}, s_over{};
+        struct GuestMemory final : coop::host::GameMemory {
+            Guest& g;
+            std::uint64_t base;
+            GuestMemory(Guest& guest_in, std::uint64_t base_in) : g(guest_in), base(base_in) {}
+            std::uint64_t main_base() const override { return base; }
+            bool read(std::uint64_t address, std::span<std::uint8_t> out) override {
+                return g.Read(address, out.data(), out.size());
+            }
+        } memory(guest, input_.main_base);
+        const auto read = [&guest](std::uint64_t a, void* out, std::size_t n) { return guest.Read(a, out, n); };
+        const std::uint64_t as = CoopAsVars::Writer::AsOf(read, slot.actor);
+        const auto Own = [&](std::size_t i) -> std::optional<std::int32_t> {
+            const std::int32_t h = slot.as_vars.Handle(i);
+            if (h < 0 || as == 0) return std::nullopt;
+            if (CoopAsVars::IsBool(i)) {
+                const auto b = coop::host::as_bool(memory, as, h);
+                return b ? std::optional<std::int32_t>(*b ? 1 : 0) : std::nullopt;
+            }
+            return coop::host::as_s32(memory, as, h);
+        };
+        const auto Want = [&](std::size_t i) -> std::optional<std::int32_t> {
+            if (!CoopAsVars::Writer::Has(*target->as_vars, i)) return std::nullopt;
+            return static_cast<std::int32_t>(CoopAsVars::Writer::Value(*target->as_vars, i));
+        };
+        constexpr std::array<std::size_t, 4> kCarry{CoopAsVars::kLiftableTypeVar, CoopAsVars::kUsingItemVar,
+                                                    CoopAsVars::kWeaponTypeVar, CoopAsVars::kEquipShieldVar};
+        const auto Text = [](const std::optional<std::int32_t>& v) { return v ? std::to_string(*v) : std::string("?"); };
+        bool known = true;
+        for (const std::size_t i : kCarry) known = known && slot.as_vars.Handle(i) != CoopAsVars::Writer::kUnknown;
+        if (!s_proof[number] && known) {
+            s_proof[number] = true;
+            Say("P" + std::to_string(PlayerOf(slot.number)) + " real Player at the take, its own before our writes: " +
+                "WeaponType " + Text(Own(CoopAsVars::kWeaponTypeVar)) + " (its player's " +
+                Text(Want(CoopAsVars::kWeaponTypeVar)) + "), EquipShield " +
+                Text(Own(CoopAsVars::kEquipShieldVar)) + " (its player's " +
+                Text(Want(CoopAsVars::kEquipShieldVar)) + ") (row 501 F4c)");
+        }
+        std::string now;
+        bool all = true, any = false;
+        for (const std::size_t i : kCarry) {
+            const auto want = Want(i);
+            if (slot.as_vars.Handle(i) == -1 || !want) continue;  // not in this AS, or not sent: nothing to keep
+            const auto v = Own(i);
+            any = true;
+            if (!v) {
+                all = false;
+                continue;
+            }
+            all = all && *v == *want;
+            now += " " + std::string(CoopAsVars::NameOf(i)) + " " + std::to_string(*v) + " (its player's " +
+                   std::to_string(*want) + ")";
+        }
+        slot.carry_vars_kept = any && all;
+        if (any) ++(all ? s_kept : s_over)[number];
+        if (any && !all) slot.as_vars.ReassertCarry();
+        if (!now.empty() && frames_ - s_said[number] >= kCarryVarsSayEvery) {
+            s_said[number] = frames_;
+            Say("P" + std::to_string(PlayerOf(slot.number)) + " real Player's carry variables read back:" + now +
+                "; since the last line " + std::to_string(s_kept[number]) + " frame(s) kept, " +
+                std::to_string(s_over[number]) + " overwritten by the game (written again on that frame)");
+            s_kept[number] = 0;
+            s_over[number] = 0;
+        }
+    }
+    if (carriers.SteppedIn(number, frames_)) return std::nullopt;  // once a frame (Carriers::Frame), before any read
+    const std::uint64_t controller = carrying ? Controller(guest, slot.actor) : 0;
+    const std::optional<std::string> playing = controller != 0 ? Playing(guest, controller) : std::nullopt;
+    const auto d = carriers.Frame(number, frames_, carrying, slot.actor, controller, playing, command,
+                                  CoopCarriedPose::SteadyMs());
+    const std::string who = "P" + std::to_string(PlayerOf(slot.number));
+    using Do = CoopCarriedPose::Rule::Do;
+    if (!was && carriers.Held(number)) {
+        Say(who + " carries on this game: its real Player held in its carry '" + command + "' (was '" +
+            playing.value_or("?") + "')");
+    }
+    // carry-fable-5, the walk layer's own step (not on a frame slot 0 is played: one call a step).
+    if (d != Do::play) {
+        using Walk = CoopCarriedPose::WalkLayer::Do;
+        const std::int32_t upper = carrying && holds_object ? CoopCarriedPose::kUpperSlot : 0;
+        const bool wanted = upper > 0 && carriers.Held(number) && !CoopCarriedPose::CarrierCommand(sample);
+        const std::optional<std::string> upper_now =
+            wanted && controller != 0 ? Playing(guest, controller, upper) : std::nullopt;
+        // (review carry-design-a: only when slot U reads on the CARRIER itself, not only on our Link: a play with a
+        // slot index above 0 is asked of a slot that is proven to exist there)
+        const bool want_upper = wanted && upper_now.has_value();
+        // carry-walk-fable-4: shown only when all three slots play it (the game's mask 0xe)
+        std::string upper_all;
+        bool shows = upper_now.has_value();
+        for (std::int32_t k = 0; shows && k < CoopCarriedPose::kUpperSlots; ++k) {
+            const auto p = Playing(guest, controller, upper + k);
+            upper_all += (k != 0 ? "/'" : "'") + p.value_or("?") + "'";
+            shows = p && *p == CoopCarriedPose::kWalkCommand;
+        }
+        if (want_upper && !s_vars[number]) {
+            s_vars[number] = true;
+            s_after_says[number] = 0;
+            Say(who + " carries: its player's LiftableType " + IntOf(1) + ", UsingItem " + IntOf(2) +
+                ", WeaponType " + IntOf(3) + " (written on its real Player with EquipShield, row 501; slot 0 " +
+                "follows '" + sample + "')");
+        }
+        // carry-walk-fable-5: the component and what a channel of it holds now (main+0x49ae40: component + 0x230 +
+        // 0xd8 a channel; each entry's text read through its own char*).
+        constexpr std::uint64_t kComponents = 0x270, kAnimComponent = 0x358;  // [[actor+0x270]+0x358]
+        constexpr std::uint64_t kSubmitRequest = 0x49ae20;    // (component, channel, request)
+        constexpr std::uint64_t kRequestVtableCell = 0x4c7ec10;  // the request's vtable: [cell] + 0x10 (0x26c3fc8)
+        using WalkImage = std::array<std::uint8_t, CoopCarriedPose::kWalkRequestBytes>;
+        std::uint64_t table = 0, component = 0, vtable = 0;
+        const bool have = (want_upper || s_handed[number]) && slot.actor != 0 &&
+                          ReadValue(guest, slot.actor + kComponents, table) && table != 0 &&
+                          ReadValue(guest, table + kAnimComponent, component) && component != 0 &&
+                          ReadValue(guest, input_.main_base + kRequestVtableCell, vtable) && vtable != 0;
+        const auto Channel = [&](std::uint64_t channel_at) -> std::optional<WalkImage> {
+            WalkImage raw{}, image{};
+            if (!have || !guest.Read(component + channel_at, raw.data(), raw.size())) {
+                return std::nullopt;
+            }
+            for (std::size_t i = 0; i < 4; ++i) {
+                std::uint64_t text = 0;
+                std::memcpy(&text, raw.data() + 0x08 + 0x30 * i, 8);
+                if (text != 0 && !guest.Read(text, image.data() + 0x14 + 0x30 * i,
+                                             CoopCarriedPose::kWalkRequestNameCapacity - 1)) {
+                    return std::nullopt;
+                }
+            }
+            std::memcpy(image.data() + 0xc8, raw.data() + 0xc8, 0x10);  // the masks and the flags
+            return image;
+        };
+        // carry-walk-fable-7: ours is on the Lift sub action's channel (CoopCarriedPose::kWalkChannel has the
+        // game's code): its main state's 'Wait' / 'Move' on channel 0 no longer replaces it.
+        const std::optional<WalkImage> channel = Channel(CoopCarriedPose::kWalkChannelAt);
+        // For the log (the owner's next play decides what the game's own states see): the component's flag word
+        // (+0x1c3c, bit 10 = its Lifter holds) and +0x28 (bit 12: the word is computed), its Lifter's link
+        // (+0x1a8) and generation (+0x1c0), the held actor's state (+0x2c), and what its main state has on channel 0.
+        const auto Proof = [&]() -> std::string {
+            if (!have) return "component not read";
+            std::uint16_t word = 0;
+            std::uint32_t bits = 0, link = 0, generation = 0, held_state = 0;
+            std::uint64_t lifter = 0, record = 0, held = 0;
+            ReadValue(guest, component + 0x1c3c, word);
+            ReadValue(guest, component + 0x28, bits);
+            const bool lifter_read = ReadValue(guest, table + CoopLiftPlayer::held::kComponentLifter, lifter) &&
+                                     lifter != 0 && ReadValue(guest, lifter + 0x1a8, link) &&
+                                     ReadValue(guest, lifter + 0x1c0, generation);
+            const bool held_read = lifter_read && ReadValue(guest, lifter + 0x1b8, record) && record != 0 &&
+                                   ReadValue(guest, record + 0x40, held) && held != 0 &&
+                                   ReadValue(guest, held + 0x2c, held_state);
+            const std::optional<WalkImage> main_state = Channel(CoopCarriedPose::kWalkChannel0);
+            return "component +0x1c3c " + Hex(word) + " +0x28 " + Hex(bits) +
+                   (lifter_read ? ", Lifter +0x1a8 " + Hex(link) + " +0x1c0 " + Hex(generation) : ", Lifter not read") +
+                   (held_read ? ", held +0x2c " + std::to_string(held_state) : ", held not read") + ", channel 0 " +
+                   (main_state ? "'" + std::string(CoopCarriedPose::WalkRequestText(*main_state, 0)) + "' mask " +
+                                     std::to_string((*main_state)[0xc8]) + " + '" +
+                                     std::string(CoopCarriedPose::WalkRequestText(*main_state, 1)) + "' mask " +
+                                     std::to_string((*main_state)[0xc9])
+                               : "not read");
+        };
+        // The take-back, before anything else of the layer once the arms are no longer wanted (the carry is over, or
+        // its player's sample is a Lift* command again: the put-down, the throw): if our channel still holds ours, the
+        // request we replaced goes back through the same call (its own last one: the component is as it was before
+        // the carry), or an empty one when none was read (the channel as the game's own clears leave it: every bit
+        // falls to the other channels, or 'Wait'). Not ours any more: its own state already handed another, nothing
+        // to do.
+        static_assert(block::kWalkRequest + CoopCarriedPose::kWalkRequestBytes <= block::kSize);
+        if (!want_upper && s_handed[number]) {
+            s_handed[number] = false;
+            if (channel && CoopCarriedPose::WalkRequestOurs(*channel)) {
+                const std::uint64_t at = slot.block + block::kWalkRequest;
+                const WalkImage back = CoopCarriedPose::WalkRequestAt(
+                    s_kept_any[number] ? s_kept[number] : WalkImage{}, at, vtable + 0x10);
+                Say(who + " carry walk layer over: its real Player's animation component's channel " +
+                    std::to_string(CoopCarriedPose::kWalkChannel) + " gets the request it held " +
+                    "before the carry back ('" + std::string(CoopCarriedPose::WalkRequestText(back, 0)) + "' mask " +
+                    std::to_string(back[0xc8]) + ", '" + std::string(CoopCarriedPose::WalkRequestText(back, 1)) +
+                    "' mask " + std::to_string(back[0xc9]) + (s_kept_any[number] ? ")" : "; none was read: empty)"));
+                if (slot.block != 0 && guest.Write(at, back.data(), back.size())) {
+                    if (d == Do::release) Say(who + "'s carry pose released: its own animation again");
+                    Call c;
+                    c.function = input_.main_base + kSubmitRequest;
+                    c.x[0] = component;
+                    c.x[1] = CoopCarriedPose::kWalkChannel;
+                    c.x[2] = at;
+                    pending_ = Pending::carrier_pose;
+                    return c;
+                }
+            } else {
+                Say(who + " carry walk layer over: its real Player's animation component's channel " +
+                    std::to_string(CoopCarriedPose::kWalkChannel) + " " +
+                    (channel ? "already holds another request ('" +
+                                   std::string(CoopCarriedPose::WalkRequestText(*channel, 0)) + "'): nothing to take back"
+                             : "was not read: nothing taken back"));
+            }
+        }
+        // Shown = the three slots play it AND the component still holds our request with these legs: when its own
+        // state handed channel 0 another request, or its player's legs' command changed (carry-design-a 03:47: a stale
+        // 'Wait' under a walk), the request is handed again.
+        const bool ours_now = channel && CoopCarriedPose::WalkRequestOurs(*channel, command);
+        // carry-arm-fix (owner f2ec4a382: "sometimes carrying puts the player on the arm"): shown IS the component
+        // holding our request, not the slots' names: slots 2 and 3 read '' while slot 1 plays it (f2ec B 8041
+        // 'CommonUpper'/''), so 'shown' was never true and the asks came about 6 frames apart and stopped at
+        // kMaxAsks; in between its own state's request played (arms down, the held player at the hand, a throw from
+        // there over in one frame: B 9007-9010).
+        // carry-leftovers-0131: the old log's 'mask bits 0-3 are AS slots 0/2/3/4' was a misread, not a mask table:
+        // the component's +0xfdc.. words are AS slot indices looked up BY NAME when it is made (main+0x2e710b8 'Upper'
+        // -> +0xfdc, 0x2e7114c 'Lower' -> +0xfe0, 0x2e71204 'RightArm' -> +0xfe4, 0x2e712b0 'LeftArm' -> +0xfe8,
+        // 0x2e71338 'Face' -> +0xfec), and the log read +0xfe0..+0xfec (Lower/RightArm/LeftArm/Face = 0/2/3/4). Mask
+        // 0xe is Upper/RightArm/LeftArm = AS slots 1/2/3, the slots the end-of-carry syncs give back (WalkLayer).
+        if (want_upper && channel) shows = ours_now;
+        slot.carry_arms_shown = want_upper && shows;  // row 501 F1 (ObjectHoldCall's next frame)
+        const bool showed = walk.Shows();
+        const Walk wd = walk.Frame(want_upper, upper, shows, frames_);
+        carriers.SetUpper(number, want_upper ? upper : -1);
+        if (shows && !showed) {
+            Say(who + " carry walk layer: its real Player's AS slots " + std::to_string(upper) + "-" +
+                std::to_string(upper + CoopCarriedPose::kUpperSlots - 1) + " show '" +
+                std::string(CoopCarriedPose::kWalkCommand) + "' after " + std::to_string(walk.Asks()) +
+                " asks (LiftableType " + IntOf(1) + "): slot 0 follows its player's '" + sample + "'");
+        }
+        if (walk.GaveUp()) {
+            Say(who + " carry walk layer: AS slots " + std::to_string(upper) + "-" +
+                std::to_string(upper + CoopCarriedPose::kUpperSlots - 1) + " never all showed '" +
+                std::string(CoopCarriedPose::kWalkCommand) + "' (they play " + upper_all + " after " +
+                std::to_string(CoopCarriedPose::WalkLayer::kMaxAsks) + " asks, LiftableType " + IntOf(1) +
+                "): its legs still follow its player");
+        }
+        if (wd == Walk::sync_upper && slot.actor != 0 && walk.SyncSlot() > 0) {
+            Say(who + " carry walk layer over: AS slot " + std::to_string(walk.SyncSlot()) + " follows slot 0 again");
+            if (d == Do::release) Say(who + "'s carry pose released: its own animation again");
+            Call c;
+            c.function = input_.main_base + addr::kSyncAsSlot;
+            c.x[0] = slot.actor;
+            c.x[1] = 0;
+            c.x[2] = static_cast<std::uint64_t>(walk.SyncSlot());
+            pending_ = Pending::carrier_pose;
+            return c;
+        }
+        if (wd == Walk::play_upper && d == Do::nothing) {
+            // hold-c: the game's own request (CoopCarriedPose::WalkRequest), handed to the real Player's animation
+            // component as the game's lift code does (main+0x26c40a8-0x26c40c4), not a play on each upper slot.
+            // component: s32 AS slot of 'Upper', 'Lower', 'RightArm', 'LeftArm' (named at main+0x2e710b8-0x2e712b0)
+            constexpr std::uint64_t kPartSlots = 0xfdc;
+            const std::uint64_t at = slot.block + block::kWalkRequest;
+            std::array<std::int32_t, 4> parts{-1, -1, -1, -1};
+            // carry-walk-fable-5: what our channel holds that is not ours is kept for the take-back (its own state's
+            // last request, also one it handed in the middle of the carry).
+            if (channel && !CoopCarriedPose::WalkRequestOurs(*channel)) {
+                s_kept[number] = *channel;
+                s_kept_any[number] = true;
+                // carry-walk-fable-7: ours was there and something of its own handed this channel another request
+                // (not expected: no Lift, item or other sub action of its own runs while it carries). Said, with what
+                // the game's states see, the first times of a carry and then every 60th.
+                static std::array<std::uint32_t, CoopCarriedPose::Carriers::kNumbers> s_replaced{};
+                if (!s_handed[number]) s_replaced[number] = 0;
+                if (s_handed[number] && (++s_replaced[number] <= 3 || s_replaced[number] % 60 == 0)) {
+                    Say(who + " carry walk layer: its real Player's own code handed channel " +
+                        std::to_string(CoopCarriedPose::kWalkChannel) + " '" +
+                        std::string(CoopCarriedPose::WalkRequestText(*channel, 0)) + "' mask " +
+                        std::to_string((*channel)[0xc8]) + " over ours (time " + std::to_string(s_replaced[number]) +
+                        " this carry; " + Proof() + "): handed again");
+                }
+            } else if (!channel) {
+                s_kept_any[number] = false;
+            }
+            const auto request = have ? CoopCarriedPose::WalkRequest(at, vtable + 0x10, command) : std::nullopt;
+            if (have) guest.Read(component + kPartSlots, parts.data(), sizeof parts);
+            if (walk.Asks() <= 1 || walk.Asks() % 30 == 0) {
+                Say(who + " carry walk layer: the game's own request " +
+                    (request ? "handed to" : "NOT handed to (no component, vtable or name too long)") +
+                    " its real Player's animation component on channel " +
+                    std::to_string(CoopCarriedPose::kWalkChannel) + ": '" + std::string(CoopCarriedPose::kWalkCommand) +
+                    "' mask 0xe + '" + command + "' mask 1 (ask " + std::to_string(walk.Asks()) + "; " + Proof() +
+                    "; its AS slots Upper " + std::to_string(parts[0]) + ", Lower " + std::to_string(parts[1]) +
+                    ", RightArm " + std::to_string(parts[2]) + ", LeftArm " + std::to_string(parts[3]) +
+                    "; slots " + std::to_string(upper) +
+                    "-" + std::to_string(upper + CoopCarriedPose::kUpperSlots - 1) + " play " + upper_all +
+                    "; slot 0 '" + playing.value_or("?") + "')");
+            }
+            if (request && guest.Write(at, request->data(), request->size())) {
+                s_handed[number] = true;
+                Call c;
+                c.function = input_.main_base + kSubmitRequest;
+                c.x[0] = component;
+                c.x[1] = CoopCarriedPose::kWalkChannel;
+                c.x[2] = at;
+                pending_ = Pending::carrier_pose;
+                return c;
+            }
+        }
+    }
+    switch (d) {
+    case Do::nothing:
+        return s_vars[number] ? CarryVars(true) : std::nullopt;
+    case Do::release:
+        Say(who + "'s carry pose released: its own animation again");
+        return std::nullopt;
+    case Do::refused:
+        Say(who + "'s real Player never showed '" + command + "': its own animation this carry");
+        return std::nullopt;
+    case Do::flicker:
+        Say(who + "'s real Player: its own AI put '" + playing.value_or("?") + "' past the skips " +
+            std::to_string(CoopCarriedPose::kMaxReplays) + " times: its own animation this carry (no flashing)");
+        return std::nullopt;
+    case Do::play:
+        break;
+    }
+    const std::uint64_t text = slot.block + block::kAnimText + block::kAnimCapacity * slot.anim_buffer;
+    std::array<char, block::kAnimCapacity> name{};
+    std::memcpy(name.data(), command.data(), command.size());
+    if (!guest.Write(text, name.data(), name.size())) return std::nullopt;
+    slot.anim_buffer ^= 1;
+    std::array<std::uint8_t, 0x30> request{};
+    const float rate = 1.0f;
+    const float unset = -1.0f;
+    const float fade_in = addr::FadeInFrames(rate);
+    const std::int32_t index = 0;
+    std::memcpy(request.data() + 0x00, &slot.actor, 8);
+    std::memcpy(request.data() + 0x08, &text, 8);
+    std::memcpy(request.data() + 0x10, &index, 4);
+    std::memcpy(request.data() + addr::kPlayRate, &rate, 4);
+    std::memcpy(request.data() + addr::kPlayDefaultMorph, &unset, 4);
+    std::memcpy(request.data() + addr::kPlayFadeIn, &fade_in, 4);
+    const std::uint64_t at = slot.block + block::kPlayRequest;
+    if (!guest.Write(at, request.data(), request.size())) return std::nullopt;
+    slot.anim_name.clear();  // a puppet again later plays its own command anew (Animate)
+    Call c;
+    c.function = input_.main_base + addr::kPlayAs;
+    c.x[0] = at;
+    pending_ = Pending::carrier_pose;
+    return c;
+}
+
+// throw-up-fable-2 (third_hold::ThrownClear): whether this real Player, which threw our Link, is still kept out from
+// under it: until our carry is no longer thrown (the Victim's landing, a block, any end) or it is not our carrier.
+// Said when it ends; the trace line of this frame is said here too (once a director frame, NewFrame).
+bool Director::ThrowClear(Slot& slot, Guest& guest) {
+    if (slot.throw_trace > 0) ThrowTrace(slot, guest);
+    // throw-c: this frame's mover call (ThrowFlyCall) is owed while the throw is on, and once after it for its stop.
+    if (slot.throw_clear || slot.throw_fly != CoopLiftPlayer::thrown_fly::Phase::idle) slot.throw_fly_owed = true;
+    if (!slot.throw_clear) return false;
+    const std::uint8_t a = PlayerOf(slot.number);
+    const bool carrier_thrown = a != 0 && g_our_carrier.load(std::memory_order_relaxed) == a &&
+                                static_cast<OurCarry>(g_our_carry.load(std::memory_order_relaxed)) == OurCarry::thrown;
+    slot.throw_clear = CoopLiftPlayer::third_hold::ThrownClear(true, carrier_thrown, false);
+    if (!slot.throw_clear) {
+        Say("P" + std::to_string(a) + "'s real Player is no longer kept clear of our thrown Link (the throw is over)");
+    }
+    return slot.throw_clear;
+}
+
+// throw-c (CoopLiftPlayer::thrown_fly has the why and every address): once a director frame while this real Player's
+// throw of our Link is on, our Link's own mover (main+0x9352f0, the one function every Player action moves it with,
+// and the one the game's own throw of a Player uses: ExecutePlayerReleaseRestraint -> main+0x9339f0) is given the
+// flat part of the game's own throw velocity (our Liftable+0x17c) for as long as the game's thrown state lasts
+// (Liftable state 6). The wrap of that function (patch 0056) skips the game's own writes for our Link's work
+// meanwhile (thrown_fly::TheMover), so Fall's every-frame write (main+0x27da9b0) cannot eat the flat speed. The
+// thrown state over, or the throw: one stop and the mover is the game's again. No place, body or speed is written.
+std::optional<Call> Director::ThrowFlyCall(Slot& slot, Guest& guest) {
+    if (!slot.throw_fly_owed) return std::nullopt;
+    slot.throw_fly_owed = false;
+    namespace tf = CoopLiftPlayer::thrown_fly;
+    const std::uint64_t dir_at = slot.block != 0 ? slot.block + block::kThrowFlyDir : 0;
+    const std::uint64_t ours = CoopPose::FindPlayer(guest, input_.main_base);
+    std::uint64_t table = 0, work = 0, liftable = 0;
+    std::uint32_t state = 0xffffffffu;
+    bool state_read = false;  // row 460 (review A1): the Liftable state was read this frame
+    Vec3 velocity{};
+    if (ours != 0 && ReadValue(guest, ours + CoopBossNative::addr::kActorComponents, table) && table != 0) {
+        ReadValue(guest, table + tf::kWork, work);
+        if (ReadValue(guest, table + tf::kLiftable, liftable) && liftable != 0) {
+            state_read = ReadValue(guest, liftable + tf::kLiftableState, state);
+            ReadValue(guest, liftable + tf::kThrownVelocity, velocity);
+        }
+    }
+    const bool thrown_state = dir_at != 0 && work != 0 && state == tf::kStateThrown;
+    // Row 460 (design-fix-460-461): the game's own word that the throw is over, for the Victim's landing: our carrier's
+    // throw, the Liftable state read: 6 -> on; another after on -> over. A failed read changes nothing (review A1).
+    if (slot.throw_clear) {
+        using TS = CoopLiftPlayer::ThrownState;
+        const auto now_state = static_cast<TS>(g_our_thrown_state.load(std::memory_order_relaxed));
+        g_our_thrown_state.store(static_cast<std::uint8_t>(CoopLiftPlayer::NextThrownState(
+                                     now_state, state_read, state, tf::kStateThrown)),
+                                 std::memory_order_relaxed);
+    }
+    // (taken once a throw, before its flight: never again after its landing's stop)
+    const bool before = slot.throw_fly == tf::Phase::idle || slot.throw_fly == tf::Phase::waiting;
+    if (slot.throw_clear && thrown_state && before && !slot.throw_fly_moved) {
+        if (const auto move = tf::MoveFor(velocity)) {
+            const std::array<float, 4> dir{move->dir[0], move->dir[1], move->dir[2], 0.0f};
+            if (WriteValue(guest, dir_at, dir)) {
+                slot.throw_fly_moved = true;
+                slot.throw_fly_speed = move->speed;
+                char text[200];
+                std::snprintf(text, sizeof text,
+                              "our thrown Link flies: its mover is given %.2f m/s along (%.2f, %.2f), the flat part of "
+                              "the game's throw velocity (%.2f %.2f %.2f), every frame of the game's thrown state",
+                              static_cast<double>(move->speed * tf::kFramesPerS), static_cast<double>(move->dir[0]),
+                              static_cast<double>(move->dir[2]), static_cast<double>(velocity[0]),
+                              static_cast<double>(velocity[1]), static_cast<double>(velocity[2]));
+                Say(std::string(text) + " (main+0x9352f0; the game's own mover writes for it are skipped meanwhile)");
+            }
+        }
+    }
+    const auto now_us = static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+    switch (tf::Step(slot.throw_fly, slot.throw_fly_waited, slot.throw_clear, thrown_state, slot.throw_fly_moved)) {
+    case tf::Do::fly: {
+        ++slot.throw_fly_frames;
+        slot.throw_fly_work = work;
+        tf::TheMover().Renew(work, dir_at, now_us);
+        Call c;
+        c.function = input_.main_base + tf::kMoverSet;
+        c.x[0] = work;
+        c.x[1] = dir_at;
+        c.s0 = slot.throw_fly_speed;
+        pending_ = Pending::gravity;  // (nothing to read back)
+        return c;
+    }
+    case tf::Do::stop: {
+        const std::uint64_t was = std::exchange(slot.throw_fly_work, 0);
+        const std::uint32_t frames = std::exchange(slot.throw_fly_frames, 0);
+        slot.throw_fly_moved = false;
+        tf::TheMover().Clear();
+        Say("our thrown Link's flight is over after " + std::to_string(frames) + " frame(s) (" +
+            (slot.throw_clear ? "the game's thrown state ended: its own landing" : "the throw ended") +
+            "): one stop, its mover is the game's again");
+        if (was == 0 || was != work || dir_at == 0) return std::nullopt;  // (another Link, or none: nothing to stop)
+        Call c;
+        c.function = input_.main_base + tf::kMoverSet;
+        c.x[0] = was;
+        c.x[1] = dir_at;
+        c.s0 = 0.0f;
+        pending_ = Pending::gravity;
+        return c;
+    }
+    case tf::Do::gave_up:
+        Say("our thrown Link is not flown by its mover: after " + std::to_string(tf::kWaitFrames) +
+            " frames its Liftable state is " + std::to_string(static_cast<int>(state)) + " (thrown is 6) and the "
+            "game's throw velocity is " + VecText(velocity) + ": left to the game");
+        break;
+    case tf::Do::nothing:
+        if (!slot.throw_clear) {  // (a throw that never flew: ready for the next)
+            slot.throw_fly_moved = false;
+            slot.throw_fly_frames = 0;
+            slot.throw_fly_work = 0;
+        }
+        break;
+    }
+    return std::nullopt;
+}
+static_assert(block::kThrowFlyDir + 0x10 <= block::kSize);
+
+// throw-up-fable-2 (reports/throw-up-fable.md section 4), LOG ONLY, plain reads: one line a director frame for
+// kThrowTraceFrames after a release, on the thrown player's game. Our Link's place and step, its action verbs, its
+// Liftable's state (+0x2c; 6 thrown), the throw vector it took (+0x128) and the speed it made of it (+0x17c), the
+// thrown state's step ([Liftable+0x70]+0x28), whether our Link has the rigid body the throw writes
+// ([[[actor+0x270]+0x50]+0x20]+0x190) and how many bodies its list holds, its controller's wanted direction and speed
+// ([ctrl+0x28]+0x1c0 / +0x1d8), and where the carrier's real Player is from our Link (parked: far above).
+void Director::ThrowTrace(Slot& slot, Guest& guest) {
+    --slot.throw_trace;
+    namespace bn = CoopBossNative::addr;
+    const std::uint64_t ours = CoopPose::FindPlayer(guest, input_.main_base);
+    Vec3 at{}, theirs{};
+    std::uint64_t table = 0;
+    if (ours == 0 || !ReadValue(guest, ours + addr::kActorPosition, at) ||
+        !ReadValue(guest, ours + bn::kActorComponents, table) || table == 0) {
+        Say("throw trace f" + std::to_string(slot.throw_trace_number++) + ": our Link not read");
+        return;
+    }
+    const Vec3 step = slot.throw_trace_at ? Vec3{at[0] - (*slot.throw_trace_at)[0], at[1] - (*slot.throw_trace_at)[1],
+                                                 at[2] - (*slot.throw_trace_at)[2]}
+                                          : Vec3{};
+    slot.throw_trace_at = at;
+    std::int32_t main_verb = -1, sub_verb = -1;
+    std::uint64_t bsa = 0;
+    if (ReadValue(guest, table + bn::kComponentBsa, bsa) && bsa != 0) {
+        ReadValue(guest, bn::ActionVerbAt(bsa, CoopLiftPlayer::kMainSlot), main_verb);
+        ReadValue(guest, bn::ActionVerbAt(bsa, CoopLiftPlayer::kSubSlot), sub_verb);
+    }
+    std::uint64_t liftable = 0, state_object = 0;
+    std::uint32_t liftable_state = 0xffffffffu, thrown_step = 0xffffffffu;
+    Vec3 v128{}, v17c{};
+    if (ReadValue(guest, table + 0x2c0, liftable) && liftable != 0) {
+        ReadValue(guest, liftable + 0x2c, liftable_state);
+        ReadValue(guest, liftable + 0x128, v128);
+        ReadValue(guest, liftable + 0x17c, v17c);
+        if (ReadValue(guest, liftable + 0x70, state_object) && state_object != 0) {
+            ReadValue(guest, state_object + 0x28, thrown_step);
+        }
+    }
+    std::uint64_t physics = 0, inner = 0, body = 0, list = 0, list_data = 0, holder = 0, cct = 0, cct_data = 0;
+    std::int32_t bodies = -1;
+    Vec3 direction{};
+    float speed = 0.0f;
+    if (ReadValue(guest, table + 0x50, physics) && physics != 0 && ReadValue(guest, physics + 0x20, inner) &&
+        inner != 0) {
+        ReadValue(guest, inner + 0x190, body);
+        if (ReadValue(guest, inner + 0x10, holder) && holder != 0 && ReadValue(guest, holder + 8, cct) && cct != 0 &&
+            ReadValue(guest, cct + 0x28, cct_data) && cct_data != 0) {
+            ReadValue(guest, cct_data + 0x1c0, direction);
+            ReadValue(guest, cct_data + 0x1d8, speed);
+        }
+    }
+    if (ReadValue(guest, table + 0x268, list) && list != 0 && ReadValue(guest, list + 0x20, list_data) &&
+        list_data != 0) {
+        ReadValue(guest, list_data + 0x40, bodies);
+    }
+    const bool theirs_read = slot.actor != 0 && ReadValue(guest, slot.actor + addr::kActorPosition, theirs);
+    const double flat = theirs_read ? std::sqrt(static_cast<double>((at[0] - theirs[0]) * (at[0] - theirs[0]) +
+                                                                    (at[2] - theirs[2]) * (at[2] - theirs[2])))
+                                    : -1.0;
+    char buf[640];
+    std::snprintf(buf, sizeof buf,
+                  "throw trace f%u: pos %.2f %.2f %.2f, step %.3f %.3f %.3f m, verb %d/%d, Liftable state %d v128 "
+                  "(%.1f %.1f %.1f) v17c (%.2f %.2f %.2f), thrown step %d, rigid body %s, bodies %d, ctrl dir "
+                  "(%.2f %.2f %.2f) speed %.2f; carrier real Player %s, dy %.2f m flat %.2f m",
+                  slot.throw_trace_number++, static_cast<double>(at[0]), static_cast<double>(at[1]),
+                  static_cast<double>(at[2]), static_cast<double>(step[0]), static_cast<double>(step[1]),
+                  static_cast<double>(step[2]), main_verb, sub_verb, static_cast<int>(liftable_state),
+                  static_cast<double>(v128[0]), static_cast<double>(v128[1]), static_cast<double>(v128[2]),
+                  static_cast<double>(v17c[0]), static_cast<double>(v17c[1]), static_cast<double>(v17c[2]),
+                  static_cast<int>(thrown_step), body != 0 ? "yes" : "NONE", bodies,
+                  static_cast<double>(direction[0]), static_cast<double>(direction[1]),
+                  static_cast<double>(direction[2]), static_cast<double>(speed),
+                  slot.native_parked ? "parked" : "NOT parked",
+                  theirs_read ? static_cast<double>(at[1] - theirs[1]) : 0.0, flat);
+    Say(buf);
+}
+
+// lift-model-b step 2 (CoopLiftPlayer::ThirdHold, namespace third_hold for each address): on a third game, the
+// carrier's real Player (this slot) holds the carried player's liftable donor with its own Lifter for as long as the
+// carry is held (SetThirdHolders), by the game's own way into a carry; every end (set down, thrown, freed, a refusal,
+// no place, either player gone or elsewhere, our scene changed, disconnect: the glue's Watcher and Reset clear the
+// holder; this slot deleted: `ending`) is the game's own drop while the donor still lives. Never ours: our own Link's
+// Lifter (LetGoFirst) and a donor no carrier's Lifter holds.
+std::optional<Call> Director::ThirdHoldCall(Slot& slot, Guest& guest, bool ending) {
+    namespace th = CoopLiftPlayer::third_hold;
+    const std::uint8_t a = PlayerOf(slot.number);
+    std::uint8_t now = 0;  // the player this one carries now (held), 0: none
+    if (!ending && g_watch_places.load(std::memory_order_relaxed)) {
+        for (std::size_t n = 1; n < g_third_held_by.size(); ++n) {
+            if (g_third_held_by[n].load(std::memory_order_relaxed) == a + 1) {
+                now = static_cast<std::uint8_t>(n);
+                break;
+            }
+        }
+    }
+    // Row 419: on OUR game, the player carrying our Link (SetOurCarrier) is this slot: its Lifter holds OUR real Link
+    // (th::kSelf) while the carry is held, and throws it by the game's own throw when it is thrown (OurCarry).
+    // carry-fable S2: not with the seat ride on (CarrySeat): our real Link then rides the seat on the carrier's COPY
+    // (SeatRideCall). The seat ride is OFF by default (its ride call crashed the game in P0b), so this hold is what
+    // a player lift is.
+    const bool seat_on = CarrySeat().has_value();
+    const auto our_carry = seat_on ? OurCarry::none : static_cast<OurCarry>(g_our_carry.load(std::memory_order_relaxed));
+    const bool our_carrier = !seat_on && !ending && a != 0 && g_our_carrier.load(std::memory_order_relaxed) == a;
+    if (now == 0 && our_carrier && our_carry == OurCarry::held) now = th::kSelf;
+    if (now == 0 && slot.third_carried == 0 && !slot.third_hold.Bound()) return std::nullopt;
+    if (slot.actor == 0 || slot.block == 0) return std::nullopt;
+    // Row 448 (third games, review-fix-owner-0140-third-event): while our own event runs (a loading zone, door, warp),
+    // no carrier call at all: no take, no let-go (the call that crashed the game in a scene exit), no throw or its
+    // steps. The game's event owns what the Lifter holds; the carry's state (held, a drop asked: third_going, a throw
+    // under way) is left as it is and goes on after the event, or ends with the scene.
+    if (input_.local_event) {
+        if (!slot.third_hold_event_said) {
+            slot.third_hold_event_said = true;
+            Say("P" + std::to_string(a) + "'s carry: our own event runs: no carrier call until it ends");
+        }
+        return std::nullopt;
+    }
+    slot.third_hold_event_said = false;
+    // Another carry than the one held: the old one ends first (its let-go), then the new one is taken.
+    const std::uint8_t carried = slot.third_carried != 0 ? slot.third_carried : now;
+    const bool self = carried == th::kSelf;
+    const std::string who = "P" + std::to_string(a);
+    const std::string whom = self ? std::string("our Link") : "P" + std::to_string(carried);
+    Slot* donor = nullptr;
+    std::uint64_t donor_actor = 0;
+    if (self) {
+        donor_actor = CoopPose::FindPlayer(guest, input_.main_base);  // our REAL Link, never a copy
+    } else {
+        for (Slot& d : slots_) {
+            if (d.number == kDonorBase + carried && d.phase == Phase::live && d.actor != 0 &&
+                CoopLiftPlayer::LiftKeyed(d.number, d.native, d.actor_name)) {
+                donor = &d;
+                donor_actor = d.actor;
+                break;
+            }
+        }
+    }
+    namespace ba = CoopBossNative::addr;
+    std::uint64_t table = 0, lifter = 0;
+    CoopLiftPlayer::GameHeld g;
+    const bool lifter_read = ReadValue(guest, slot.actor + ba::kActorComponents, table) && table != 0 &&
+                             ReadValue(guest, table + CoopLiftPlayer::held::kComponentLifter, lifter) && lifter != 0 &&
+                             ReadValue(guest, lifter + CoopLiftPlayer::held::kLifterState, g.state) &&
+                             ReadValue(guest, lifter + CoopLiftPlayer::held::kLifterHeldId, g.id);
+    std::uint32_t copy_id = CoopLiftPlayer::held::kNoId;
+    bool held = false, other = false;
+    if (lifter_read) {
+        const bool id_read = donor_actor != 0 && ReadValue(guest, donor_actor + CoopLiftPlayer::held::kActorId, copy_id);
+        const auto h = CoopLiftPlayer::HeldOf(g, id_read ? copy_id : CoopLiftPlayer::held::kNoId);
+        held = h == CoopLiftPlayer::HeldBy::this_copy;
+        other = h == CoopLiftPlayer::HeldBy::other;
+    }
+    // The gate: the donor's record names it with its generation (as the game's resolver takes a link), and both
+    // vtables read from the GOT; else no lift (said once a carry).
+    std::uint64_t vt = 0, base_vt = 0;
+    const bool vt_read = ReadValue(guest, input_.main_base + th::kLinkVtableGot, vt) && vt != 0 &&
+                         ReadValue(guest, input_.main_base + th::kLinkBaseVtableGot, base_vt) && base_vt != 0;
+    bool gate = false;
+    if (donor_actor != 0 && vt_read) {
+        std::uint64_t record = 0, record_actor = 0;
+        std::uint32_t record_gen = 0, actor_gen = 0;
+        gate = ReadValue(guest, donor_actor + th::kActorRecord, record) && record != 0 &&
+               ReadValue(guest, record + th::kRecordActor, record_actor) &&
+               ReadValue(guest, record + th::kRecordGeneration, record_gen) &&
+               ReadValue(guest, donor_actor + th::kActorGeneration, actor_gen) &&
+               CoopLiftPlayer::LinkGateOk(donor_actor, record_actor, record_gen, actor_gen);
+    }
+    // A donor going (deleted or parked: ThirdLetGoFirst) is let go first, as any end of the carry.
+    const bool going = donor != nullptr && donor->third_going;
+    const bool want = now != 0 && now == carried && lifter_read && gate && !going;
+    if (going && lifter_read && !held) donor->third_going = false;  // let go: its delete or park goes on
+    if (now != 0 && now == carried && !want && !slot.third_gate_said) {
+        slot.third_gate_said = true;
+        Say(who + " carries " + whom + ": not held by its Lifter (" +
+            (!lifter_read ? "its Lifter not read" : donor_actor == 0 ? "no live liftable donor" : "the link gate failed") +
+            (self ? "): our Link is not lifted (no fallback)" : "): the donor follows " + whom + "'s own places"));
+    }
+    // carry-held-grav (Coordinator #233 (a)): our Link taken by this Lifter: kTakeLogFrames lines, one a director
+    // frame this slot is stepped, so any owner run tells why a hold ends (rc14 B 6495 -> 6512: dropped ~3 frames
+    // after the take with nothing of ours moving). Each line: the Lifter's state and held id (our Link's id), our
+    // Link's action verbs (main/sub) and height, the carrier's action verbs and height, their distance.
+    if (self && lifter_read && held && !slot.third_last_held) {
+        slot.take_log_frames = CoopLiftPlayer::third_hold::kTakeLogFrames;
+        slot.take_log_number = 0;
+    }
+    if (self && slot.take_log_frames > 0) {
+        --slot.take_log_frames;
+        namespace bn = CoopBossNative::addr;
+        const auto verbs = [&](std::uint64_t actor) {
+            std::uint64_t t = 0, bsa = 0;
+            std::int32_t m = -1, s = -1;
+            if (actor != 0 && ReadValue(guest, actor + bn::kActorComponents, t) && t != 0 &&
+                ReadValue(guest, t + bn::kComponentBsa, bsa) && bsa != 0) {
+                ReadValue(guest, bn::ActionVerbAt(bsa, CoopLiftPlayer::kMainSlot), m);
+                ReadValue(guest, bn::ActionVerbAt(bsa, CoopLiftPlayer::kSubSlot), s);
+            }
+            return std::to_string(m) + "/" + std::to_string(s);
+        };
+        Vec3 ours{}, theirs{};
+        const bool ours_read = donor_actor != 0 && ReadValue(guest, donor_actor + addr::kActorPosition, ours);
+        const bool theirs_read = ReadValue(guest, slot.actor + addr::kActorPosition, theirs);
+        // carry-fable-5: and what the Lifter's own keep-or-reset step reads (main+0x2e51cf0): its state counter
+        // +0x2b4 against the grace (5 with byte +0x171 set), and our Link's Liftable: flags +0x276 (bit 2 'offered':
+        // must be clear while held) and its own state +0x2c (valid: +0x28 bit 0; 2 while a Lifter carries it).
+        std::uint32_t counter = 0, liftable_state = 0;
+        std::uint8_t grace_byte = 0, liftable_valid = 0;
+        std::uint16_t liftable_flags = 0;
+        std::uint64_t our_table = 0, our_liftable = 0;
+        if (lifter_read) {
+            ReadValue(guest, lifter + 0x2b4, counter);
+            ReadValue(guest, lifter + 0x171, grace_byte);
+        }
+        const bool liftable_read = donor_actor != 0 && ReadValue(guest, donor_actor + bn::kActorComponents, our_table) &&
+                                   our_table != 0 && ReadValue(guest, our_table + 0x2c0, our_liftable) &&
+                                   our_liftable != 0 && ReadValue(guest, our_liftable + 0x276, liftable_flags) &&
+                                   ReadValue(guest, our_liftable + 0x28, liftable_valid) &&
+                                   ReadValue(guest, our_liftable + 0x2c, liftable_state);
+        char buf[448];
+        std::snprintf(buf, sizeof(buf),
+                      "post-take %u: %s's Lifter state %u held id %#x (our Link %#x: %s) counter %u grace %u; our "
+                      "Liftable flags %#x (offered bit %s) state %s; our Link verbs %s y %s; carrier verbs %s y %s; "
+                      "apart %s m",
+                      slot.take_log_number, who.c_str(), lifter_read ? g.state : 0u, lifter_read ? g.id : 0u,
+                      copy_id, held ? "held" : "NOT held", counter, grace_byte != 0 ? 5u : 1u,
+                      static_cast<unsigned>(liftable_flags),
+                      !liftable_read ? "?" : (liftable_flags & 4u) != 0 ? "SET" : "clear",
+                      !liftable_read ? "?"
+                                     : (liftable_valid & 1) != 0 ? std::to_string(liftable_state).c_str() : "not set",
+                      verbs(donor_actor).c_str(),
+                      ours_read ? std::to_string(ours[1]).c_str() : "?", verbs(slot.actor).c_str(),
+                      theirs_read ? std::to_string(theirs[1]).c_str() : "?",
+                      ours_read && theirs_read ? std::to_string(CoopNativePlayer::Distance(ours, theirs)).c_str() : "?");
+        ++slot.take_log_number;
+        Say(buf);
+    }
+    // carry-fable-5: the proof a hold LASTS (the owner's "immediately dropped"): one line a second while this Lifter
+    // holds our Link, and one the frame it no longer does, with how long it held and what the Lifter then says.
+    if (self && lifter_read) {
+        static std::uint32_t s_self_held_frames = 0;  // one carry of our Link at a time (g_our_carrier)
+        if (held) {
+            ++s_self_held_frames;
+            if (s_self_held_frames % 60 == 0) {
+                Vec3 ours{}, theirs{};
+                const bool both = donor_actor != 0 && ReadValue(guest, donor_actor + addr::kActorPosition, ours) &&
+                                  ReadValue(guest, slot.actor + addr::kActorPosition, theirs);
+                Say(who + "'s Lifter still holds our Link: " + std::to_string(s_self_held_frames) +
+                    " frames (Lifter state " + std::to_string(g.state) + ", apart " +
+                    (both ? std::to_string(CoopNativePlayer::Distance(ours, theirs)) : std::string("?")) + " m)");
+            }
+        } else if (s_self_held_frames != 0) {
+            Say(who + "'s Lifter no longer holds our Link after " + std::to_string(s_self_held_frames) +
+                " frames (Lifter state " + std::to_string(g.state) + ", held id " + Hex(g.id) + "; our carry " +
+                (our_carry == OurCarry::held ? "still held: the GAME dropped it"
+                 : our_carry == OurCarry::thrown ? "thrown" : "over") + ")");
+            s_self_held_frames = 0;
+        }
+    }
+    // The evidence ThirdHeld reads (CarrierHolds): what this Lifter held when last read.
+    if (lifter_read) slot.third_last_held = held;
+    if (self) g_our_lifter_holds.store(lifter_read && held, std::memory_order_relaxed);
+    if (self && our_carry == OurCarry::held) slot.throw_clear = false;  // throw-up-fable-2: a new carry, a new throw
+    // Row 419: thrown, while this Lifter still holds our Link: the game's own throw (its arc, its walls), once a carry;
+    // if it is still held the frame after, the let-go below drops it (every end path leaves nothing held).
+    // carry-fable-5: the game's throw answers false for our real Link nearly every time (owner 7c3cbe93f B: 'throws'
+    // then 'lets go' in one frame, 25 of 27 throws: a 1 m toss by our drop). Then its own steps are called one by one
+    // (third_hold::SelfThrow): the kind from the Lifter's params, the release set-up as a throw, the note, the reset.
+    if (self && our_carrier && our_carry == OurCarry::thrown && lifter_read && !slot.third_hold.Bound()) {
+        std::uint64_t params = 0;
+        ReadValue(guest, lifter + th::kLifterParams, params);
+        // throw-up-fable-2: a throw is up to 6 calls (the game's throw, its 4 own steps, then the setter that takes
+        // this real Player out from under our Link), and all of them must fit in ONE director frame: a throw cut by
+        // the frame's call budget would let go on one frame and park on the next, with our Link on its head between.
+        // So it starts only on a frame with that room left (the slots take turns: at most a few frames later).
+        if (held && !slot.self_throw.Started() &&
+            !CoopLiftPlayer::third_hold::ThrowFits(calls_, kMaxCallsPerFrame)) {
+            return std::nullopt;
+        }
+        const bool was_refused = slot.self_throw.Refused();
+        using Throw = th::SelfThrow::Do;
+        const Throw td = slot.self_throw.Frame(held, params != 0);
+        if (!was_refused && slot.self_throw.Refused()) {
+            // What the game's can-throw read (main+0x2e51490), for the next log: the Lifter's state, and our Link's
+            // Liftable: valid +0x28, state +0x2c, and the type its params give (+0x20 -> +0x19c when +0x1c6 bit 0).
+            std::uint64_t components = 0, liftable = 0, lp = 0;
+            std::uint32_t lstate = 0, ltype = 0;
+            std::uint8_t lvalid = 0, lown = 0;
+            if (donor_actor != 0 && ReadValue(guest, donor_actor + ba::kActorComponents, components) && components != 0 &&
+                ReadValue(guest, components + 0x2c0, liftable) && liftable != 0) {
+                ReadValue(guest, liftable + 0x28, lvalid);
+                ReadValue(guest, liftable + 0x2c, lstate);
+                if (ReadValue(guest, liftable + 0x20, lp) && lp != 0) {
+                    ReadValue(guest, lp + 0x1c6, lown);
+                    ReadValue(guest, lp + 0x19c, ltype);
+                }
+            }
+            Say(who + "'s Lifter still holds our Link after the game's own throw: it said no (Lifter state " +
+                std::to_string(g.state) + ", params " + (params != 0 ? "set" : "NOT set") + "; our Liftable valid " +
+                std::to_string(lvalid & 1) + " state " + std::to_string(lstate) + ", type " +
+                ((lown & 1) != 0 ? std::to_string(ltype) : std::string("from its parent")) +
+                (params != 0 ? "): the throw's own steps are called one by one" : "): no throw, the game's drop"));
+        }
+        // throw-dist-fable: the Lifter's own throw vector (the set-up's, in the game's throw units: forward and up
+        // from its params) flies our Link, by the game's own release alone. The carrier game's measure (m/s, from its
+        // copy of us) only names the heading (third_hold::ThrowVector); it is never written as the vector and our
+        // Link is given no speed by us (ca4010868 did both: every throw landed 0.3 m from the hands).
+        const Vec3 measured{g_our_throw_velocity[0].load(std::memory_order_relaxed),
+                            g_our_throw_velocity[1].load(std::memory_order_relaxed),
+                            g_our_throw_velocity[2].load(std::memory_order_relaxed)};
+        if (td == Throw::game_throw) slot.self_velocity_owed = true;  // (the release line is owed, once a throw)
+        if (!held && slot.self_velocity_owed) {
+            slot.self_velocity_owed = false;
+            Say("our Link released as thrown by " + who + ": the game's own release flies it with its Lifter's throw "
+                "vector (no speed given by us)");
+        }
+        // throw-up-fable-2 (third_hold::ThrownClear): the frame this Lifter let go of our thrown Link, its real Player
+        // is taken out from under it by the park's own put (above its place; gravity 0 and no draw follow from
+        // native_parked: NativeGravity, NewFrame), and the game's setter for it is this frame's next call, before the
+        // game steps our Link's thrown state. Its donor stands in from the next frame (NativeSettling).
+        if (CoopLiftPlayer::third_hold::ThrownClear(slot.throw_clear, true, !held && slot.self_throw.Started()) &&
+            !slot.throw_clear) {
+            slot.throw_clear = true;
+            slot.throw_trace = CoopLiftPlayer::third_hold::kThrowTraceFrames;
+            slot.throw_trace_number = 0;
+            slot.throw_trace_at.reset();
+            Vec3 at{}, ours{};
+            if (ReadValue(guest, slot.actor + addr::kActorPosition, at)) {
+                const bool ours_read = donor_actor != 0 && ReadValue(guest, donor_actor + addr::kActorPosition, ours);
+                Vec3 parked = at;
+                parked[1] += kNativeParkLift;
+                char buf[200];
+                std::snprintf(buf, sizeof buf, " (it stood %.2f m under it, %.2f m flat)",
+                              ours_read ? static_cast<double>(ours[1] - at[1]) : 0.0,
+                              ours_read ? std::sqrt(static_cast<double>((ours[0] - at[0]) * (ours[0] - at[0]) +
+                                                                        (ours[2] - at[2]) * (ours[2] - at[2])))
+                                        : 0.0);
+                Say(who + "'s real Player is taken out from under our thrown Link" + buf +
+                    ": parked until the throw is over, its donor stands in (the game's throw is one speed, lost at "
+                    "once by a Link that stands on something)");
+                Pose(slot, guest, parked, nullptr, slot.pose_log_ms);
+                slot.native_park_at = parked;
+                slot.native_parked = true;
+                slot.native_live_frames = 0;
+                slot.native_far = 0;
+                slot.native_keep_ms = 0;
+                slot.native_far_ms = 0.0;
+                slot.native_air = false;
+                slot.native_settling = true;
+                slot.native_settle_frames = 0;
+                slot.native_still_owed = true;
+                slot.body_move = true;
+                if (auto move = Move(slot, guest)) return move;
+            }
+        }
+        Call t;
+        t.x[0] = lifter;
+        switch (td) {
+        case Throw::nothing:
+            break;
+        case Throw::game_throw:
+            Say(who + "'s Lifter throws our Link (the game's own throw main+" + Hex(th::kThrow) + ")");
+            t.function = input_.main_base + th::kThrow;
+            t.x[1] = input_.main_base + th::kThrowTag;
+            return t;
+        case Throw::kind:
+            t.function = input_.main_base + th::kThrowKind;
+            t.x[0] = params;
+            pending_ = Pending::throw_kind;
+            return t;
+        case Throw::set:
+            Say(who + "'s Lifter throws our Link by the throw's own steps (kind " + std::to_string(slot.self_throw_kind) +
+                ": set-up main+" + Hex(th::kThrowSet) + ", note, reset)");
+            t.function = input_.main_base + th::kThrowSet;
+            t.x[1] = th::kThrowMode;
+            t.x[2] = slot.self_throw_kind;
+            t.x[3] = input_.main_base + th::kThrowTag;
+            t.x[4] = 0;
+            t.s0 = 1.0f;
+            return t;
+        case Throw::note: {
+            Vec3 game{};
+            const bool game_read = ReadValue(guest, lifter + th::kLifterThrowVelocity, game);
+            const Vec3 headed = game_read ? th::ThrowVector(game, measured) : game;
+            const bool turned = game_read && headed != game;
+            // interactions-smooth P5: our Link starts at our copy of the carrier's hands, drawn D behind its game;
+            // the carrier's game threw from its hands at the let-go (the mark's place). The landing is moved by that
+            // flat gap (third_hold::ThrowVectorFrom), so ours lands where the carrier's screen shows it.
+            Vec3 thrown = headed;
+            if (game_read) {
+                Vec3 ours{};
+                const bool from_set = g_our_throw_from_set.load(std::memory_order_acquire);
+                const Vec3 from{g_our_throw_from[0].load(std::memory_order_relaxed),
+                                g_our_throw_from[1].load(std::memory_order_relaxed),
+                                g_our_throw_from[2].load(std::memory_order_relaxed)};
+                const bool ours_read = donor_actor != 0 && ReadValue(guest, donor_actor + addr::kActorPosition, ours);
+                const auto gap = from_set && ours_read ? th::ThrowOriginGap(from, ours) : std::nullopt;
+                if (gap) thrown = th::ThrowVectorFrom(headed, *gap);
+                char gap_m[48];
+                std::snprintf(gap_m, sizeof gap_m, "%.2f",
+                              from_set && ours_read
+                                  ? std::sqrt(static_cast<double>((from[0] - ours[0]) * (from[0] - ours[0]) +
+                                                                  (from[2] - ours[2]) * (from[2] - ours[2])))
+                                  : 0.0);
+                Say("throw origin: " + who + "'s game let go at " + (from_set ? VecText(from) : std::string("(no mark place)")) +
+                    ", our Link starts at " + (ours_read ? VecText(ours) : std::string("(not read)")) + ": " +
+                    (!from_set || !ours_read ? std::string("gap unknown, the throw is not moved")
+                     : gap ? std::string(gap_m) + " m flat, landing moved by it (vector " + VecText(headed) + " -> " +
+                                 VecText(thrown) + ")"
+                           : std::string(gap_m) + " m flat, not moved (under 0.10 m or over 2.00 m)"));
+            }
+            if (thrown != game) WriteValue(guest, lifter + th::kLifterThrowVelocity, thrown);
+            char angle[32];
+            std::snprintf(angle, sizeof angle, "%.1f", static_cast<double>(th::FlatAngleDeg(game, measured)));
+            Say(who + "'s Lifter: the set-up's throw vector " + (game_read ? VecText(game) : std::string("(not read)")) +
+                " (the game's throw units, from its real Player's body on this game) " +
+                (turned ? "kept in size, its heading turned " + std::string(angle) + " deg to its own game's measured " +
+                              VecText(measured) + " m/s: thrown with " + VecText(thrown)
+                        : "kept as it is (its own game's measured " + VecText(measured) + " m/s names no other heading)"));
+            t.function = input_.main_base + th::kThrowNote;
+            return t;
+        }
+        case Throw::reset:
+            t.function = input_.main_base + th::kLifterReset;
+            return t;
+        }
+    }
+    // carry-hold-rc13 (row 430, owner rc13: "I can pick up the player but it doesn't show on the other screen and then
+    // they teleport to where they were standing"): a lift is called only on a carrier that stands on its place and
+    // whose Lifter can take. Near our Link the carrier's real Player is PARKED above its place (its look donor stands
+    // in, LiftNear); the carry's yes unparks it, but the lift ran first: the game's Lifter took our Link up at the park
+    // spot (B 7204/7205), our unpark then put the carrier down (7210, Pose) into the game's landing (7214 'was
+    // Land'), and the game dropped our Link 3 frames later (7219 released, our Link 'Fall'); every one of the 5 lifts.
+    // Wait (no try spent) while it is parked or settling (NativeSettle: its own fall, landing, roll), and while its
+    // Lifter's state is not 0 (the try step refuses at once: dump main+0x2e50570 `ldr w8,[x0,#0x2b0]` .. `mov w0,wzr`).
+    // A wait that never ends is the Victim's kNoHoldUs (freed, input back, the carrier told).
+    // (review carry-rca-rc13: not native_settling, which the carry's own 'LiftReady' sets again every frame: frames
+    // live on its place since the unpark, whatever it plays.)
+    const bool carrier_ready = th::CarrierReady(slot.native, slot.native_parked, slot.native_live_frames);
+    const bool lifter_busy = lifter_read && g.state != 0 && !held && !other;
+    const bool busy = !held && (!carrier_ready || lifter_busy);
+    if (want && busy && !slot.third_busy_said) {
+        slot.third_busy_said = true;
+        Say(who + "'s Lifter waits to take " + whom + " (" +
+            (!carrier_ready ? (slot.native_parked ? "parked above its place" : "just put back on its place")
+                            : "its Lifter in state " + std::to_string(g.state)) +
+            "): no lift call until it stands and its Lifter is free");
+    }
+    if (!want) slot.third_busy_said = false;
+    if (self) {
+        // interactions-smooth P3 (N3): the frames our carrier waited on CarrierReady in this carry (the Victim's
+        // 'held N ms after the ask' line names them).
+        if (!want) {
+            g_our_carrier_wait.store(0, std::memory_order_relaxed);
+        } else if (!held && !carrier_ready) {
+            g_our_carrier_wait.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    const auto step = slot.third_hold.Frame(want, held, other, busy);
+    if (!want && !held && !slot.third_hold.Bound()) {
+        if (slot.third_carried != 0) Say(who + "'s Lifter: " + whom + (self ? " no longer held" : "'s donor no longer held"));
+        if (self) g_our_lifter_holds.store(false, std::memory_order_relaxed);
+        slot.self_throw.Reset();
+        slot.self_velocity_owed = false;
+        slot.third_carried = 0;
+        slot.third_gate_said = false;
+        slot.third_last_held = false;
+    } else {
+        slot.third_carried = carried;
+    }
+    const std::uint64_t cell = slot.block + block::kThirdLink;
+    Call c;
+    switch (step) {
+    case CoopLiftPlayer::ThirdHold::Do::nothing:
+        return std::nullopt;
+    case CoopLiftPlayer::ThirdHold::Do::bind:
+        WriteValue(guest, cell, vt + th::kVtableOffset);
+        WriteValue(guest, cell + 8, std::uint64_t{0});
+        WriteValue(guest, cell + 0x10, th::kLinkGeneration);
+        WriteValue(guest, slot.block + block::kThirdName, input_.main_base + th::kEmptyName);
+        c.function = input_.main_base + th::kBind;
+        c.x[0] = cell;
+        c.x[1] = donor_actor;  // want: donor read
+        c.x[2] = 0;
+        return c;
+    case CoopLiftPlayer::ThirdHold::Do::lift:
+        Say(who + "'s Lifter takes " + whom + (self ? " (our real Link, the game's own carry, row 419)" : "'s donor (the game's own carry)"));
+        c.function = input_.main_base + th::kLift;
+        c.x[0] = lifter;
+        c.x[1] = cell;
+        c.x[2] = slot.block + block::kThirdName;
+        c.x[3] = 1;
+        return c;
+    case CoopLiftPlayer::ThirdHold::Do::unbind:
+        if (vt_read) WriteValue(guest, cell, base_vt + th::kVtableOffset);
+        c.function = input_.main_base + th::kUnbind;
+        c.x[0] = cell;
+        return c;
+    case CoopLiftPlayer::ThirdHold::Do::let_go:
+        if (!lifter_read) {
+            if (slot.third_hold.LetGoTries() == 1) Say(who + "'s Lifter not read: no let-go call for " + whom + "'s donor");
+            return std::nullopt;
+        }
+        if (slot.third_hold.LetGoTries() == 1) Say(who + "'s Lifter lets go of " + whom + "'s donor (the game's own drop)");
+        c.function = input_.main_base + CoopLiftPlayer::release::kLetGo;
+        c.x[0] = lifter;
+        c.x[1] = 1;
+        return c;
+    case CoopLiftPlayer::ThirdHold::Do::lift_gave_up:
+        Say(who + "'s Lifter did not take " + whom + "'s donor after " + std::to_string(th::kLiftTries) +
+            " lift calls: it follows " + whom + "'s own places " +
+            LiftTryText(guest, slot.actor, donor_actor, lifter_read, g.state, gate));
+        return std::nullopt;
+    case CoopLiftPlayer::ThirdHold::Do::gave_up:
+        Say(who + "'s Lifter still holds " + whom + "'s donor after " +
+            std::to_string(CoopLiftPlayer::release::kTries) + " let-go calls: left to the game");
+        return std::nullopt;
+    }
+    return std::nullopt;
+}
+
+// carry-fable S2/S3 (CoopLiftPlayer::seat, SeatRide; coord reports/carry-fable.md): on OUR game, while another player
+// carries our Link (SetOurCarrier, OurCarry::held), our REAL Link rides the seat on that player's COPY (this slot: their
+// look donor, or their puppet with real Players off) by the game's own ride call, as Link rides a Like Like: the game
+// holds him on the copy's Weapon_R bone every frame, with no body of his own, so nothing falls or snaps back (rows
+// 430/431/434: the Lifter of a remote real Player dropped a held Link ~3 frames after every take). Every end is the
+// game's own get-off (mode 3: its safe-spot check); thrown, our Link's controller then gets the carrier game's
+// measured velocity once, through its own SetLinearVelocity, and its own fall flies and lands it. `ending`: this
+// slot's actor goes (deleted, re-made): off first.
+std::optional<Call> Director::SeatRideCall(Slot& slot, Guest& guest, bool ending) {
+    namespace st = CoopLiftPlayer::seat;
+    namespace th = CoopLiftPlayer::third_hold;
+    namespace ba = CoopBossNative::addr;
+    // A player's copy only (CoopPuppet_*): the fairies' director runs this code too, on their Navi copies.
+    if (slot.native || slot.actor == 0 || slot.block == 0 || slot.number >= kFreshBase ||
+        slot.actor_name.rfind("CoopPuppet_", 0) != 0) {
+        return std::nullopt;
+    }
+    // KILL SWITCH: off (the default), nothing here ever runs: no bind, no ride call (P0b: the call crashed the game).
+    const std::optional<std::int32_t> seat_on = CarrySeat();
+    if (!seat_on && !slot.seat_ride.Bound()) return std::nullopt;
+    const std::uint8_t a = PlayerOf(slot.number);
+    const auto our_carry = static_cast<OurCarry>(g_our_carry.load(std::memory_order_relaxed));
+    const bool our_carrier = a != 0 && g_our_carrier.load(std::memory_order_relaxed) == a;
+    const bool carry_held = seat_on && !ending && our_carrier && our_carry == OurCarry::held;
+    if (!carry_held && !slot.seat_ride.Bound()) {
+        slot.seat_said = false;
+        return std::nullopt;
+    }
+    const std::string who = "P" + std::to_string(a);
+    const std::uint64_t ours = CoopPose::FindPlayer(guest, input_.main_base);  // our REAL Link, never a copy
+    std::uint64_t our_table = 0, rider = 0, host_table = 0, ridable = 0;
+    const bool rider_read = ours != 0 && ReadValue(guest, ours + ba::kActorComponents, our_table) && our_table != 0 &&
+                            ReadValue(guest, our_table + st::kComponentRider, rider) && rider != 0;
+    const bool ridable_read = ReadValue(guest, slot.actor + ba::kActorComponents, host_table) && host_table != 0 &&
+                              ReadValue(guest, host_table + st::kComponentRidable, ridable) && ridable != 0;
+    bool riding_any = false, riding_host = false;
+    std::uint32_t rider_state = 0;  // (not read: idle, nothing of ours is pending on a Rider that is gone)
+    std::uint32_t gen = st::kNoGeneration;
+    if (rider_read) {
+        ReadValue(guest, rider + st::kRiderState, rider_state);
+        std::uint64_t record = 0, ridden = 0;
+        if (ReadValue(guest, rider + st::kRiderGeneration, gen) && gen != st::kNoGeneration) {
+            riding_any = true;
+            riding_host = ReadValue(guest, rider + st::kRiderRecord, record) && record != 0 &&
+                          ReadValue(guest, record + st::kRecordActor, ridden) && ridden == slot.actor;
+        }
+    }
+    // The gate, as ThirdHoldCall's: the copy's record names it with its generation, and both vtables read.
+    std::uint64_t vt = 0, base_vt = 0;
+    const bool vt_read = ReadValue(guest, input_.main_base + th::kLinkVtableGot, vt) && vt != 0 &&
+                         ReadValue(guest, input_.main_base + th::kLinkBaseVtableGot, base_vt) && base_vt != 0;
+    bool gate = false;
+    if (vt_read) {
+        std::uint64_t record = 0, record_actor = 0;
+        std::uint32_t record_gen = 0, actor_gen = 0;
+        gate = ReadValue(guest, slot.actor + th::kActorRecord, record) && record != 0 &&
+               ReadValue(guest, record + th::kRecordActor, record_actor) &&
+               ReadValue(guest, record + th::kRecordGeneration, record_gen) &&
+               ReadValue(guest, slot.actor + th::kActorGeneration, actor_gen) &&
+               CoopLiftPlayer::LinkGateOk(slot.actor, record_actor, record_gen, actor_gen);
+    }
+    const bool want = carry_held && rider_read && ridable_read && gate;
+    if (carry_held && !want && !slot.seat_said) {
+        slot.seat_said = true;
+        Say(who + " carries our Link: no seat ride on " + slot.actor_name + " (" +
+            (!rider_read ? "our Link's Rider not read"
+             : !ridable_read ? "the copy has no Ridable: a pack without the carry seat"
+                             : "the link gate failed") +
+            "): our Link is not lifted (freed after " + std::to_string(CoopLiftPlayer::kNoHoldUs / 1000) + " ms)");
+    }
+    // What the Victim reads (OurLinkLifterHeld): our Link is on the carrier copy's seat now.
+    if (our_carrier && our_carry != OurCarry::none) g_our_lifter_holds.store(riding_host, std::memory_order_relaxed);
+    const int waited = slot.seat_ride.WaitFrames();
+    const auto step = slot.seat_ride.Frame(want, riding_host, riding_any, rider_state == 0);
+    // The watch while the mount is pending (P0: the ride is asynchronous): the Rider's state, what it rides and our
+    // Link's main verb, on the first pending frame and every 30th; then the frame it lands.
+    if (want && !riding_host && slot.seat_ride.RideTries() > 0 && rider_state != 0 &&
+        slot.seat_ride.WaitFrames() != waited && slot.seat_ride.WaitFrames() % 30 == 1) {
+        Say("our Link's ride on " + who + "'s copy is pending: frame " + std::to_string(slot.seat_ride.WaitFrames()) +
+            ", rider state " + std::to_string(rider_state) + ", riding gen " +
+            (gen == st::kNoGeneration ? std::string("none") : std::to_string(gen)) + ", our main verb " +
+            std::to_string(g_our_main_verb.load(std::memory_order_relaxed)));
+    }
+    if (slot.seat_ride.Mounted()) {
+        Say("our Link is ON the seat of " + who + "'s copy after " + std::to_string(waited) +
+            " pending frame(s) (rider state " + std::to_string(rider_state) + ", our main verb " +
+            std::to_string(g_our_main_verb.load(std::memory_order_relaxed)) + ")");
+    }
+    const std::uint64_t cell = slot.block + block::kThirdLink;
+    const std::int32_t seat = seat_on.value_or(st::kSeat);
+    Call c;
+    switch (step) {
+    case CoopLiftPlayer::SeatRide::Do::nothing:
+        break;
+    case CoopLiftPlayer::SeatRide::Do::bind:
+        WriteValue(guest, cell, vt + th::kVtableOffset);  // want: vt read
+        WriteValue(guest, cell + 8, std::uint64_t{0});
+        WriteValue(guest, cell + 0x10, th::kLinkGeneration);
+        c.function = input_.main_base + th::kBind;
+        c.x[0] = cell;
+        c.x[1] = slot.actor;
+        c.x[2] = 0;
+        return c;
+    case CoopLiftPlayer::SeatRide::Do::ride:
+    case CoopLiftPlayer::SeatRide::Do::get_off: {
+        const bool off = step == CoopLiftPlayer::SeatRide::Do::get_off;
+        if (!rider_read) return std::nullopt;  // (our Link gone: a load; the next frames see nothing ridden)
+        std::uint64_t arg = 0;
+        ReadValue(guest, input_.main_base + st::kRideArgGot, arg);
+        if (off ? slot.seat_ride.OffTries() == 1 : true) {
+            Say(off ? "our Link gets off " + who + "'s copy (the game's own get-off, main+" + Hex(st::kRide) + " mode 3" +
+                          (our_carry == OurCarry::thrown ? ", thrown)" : ")")
+                    : "our Link rides " + who + "'s copy " + slot.actor_name + " (the game's own ride, main+" +
+                          Hex(st::kRide) + " seat " + std::to_string(seat) + ", call " +
+                          std::to_string(slot.seat_ride.RideTries()) + ", rider state " + std::to_string(rider_state) +
+                          ", carry-fable S2)");
+        }
+        c.function = input_.main_base + st::kRide;
+        c.x[0] = rider;
+        c.x[1] = cell;
+        c.x[2] = static_cast<std::uint64_t>(off ? st::kModeOff : st::kModeRide);
+        c.x[3] = static_cast<std::uint64_t>(seat);
+        c.x[4] = arg;
+        return c;
+    }
+    case CoopLiftPlayer::SeatRide::Do::unbind:
+        if (slot.seat_ride.GotOff()) {
+            const bool thrown = our_carrier && our_carry == OurCarry::thrown;
+            // interactions-smooth P1 (r2 C2): no velocity call after the get-off any more (it never flew a Player,
+            // throw-dist-fable); the game's own fall flies our Link. The mark's velocity is read by ThrowVector only.
+            Say("our Link is off " + who + "'s copy" + (thrown ? " (thrown: the game's own fall flies it)" : ""));
+            if (thrown) g_our_got_off.store(true, std::memory_order_relaxed);
+        }
+        if (vt_read) WriteValue(guest, cell, base_vt + th::kVtableOffset);
+        c.function = input_.main_base + th::kUnbind;
+        c.x[0] = cell;
+        return c;
+    case CoopLiftPlayer::SeatRide::Do::ride_gave_up:
+        Say("our Link does not ride " + who + "'s copy (" + std::to_string(slot.seat_ride.RideTries()) +
+            " ride call(s), " + std::to_string(slot.seat_ride.WaitFrames()) + " frames pending, rider state " +
+            std::to_string(rider_state) + (riding_any ? ", it rides another actor" : "") + "): not lifted");
+        break;
+    case CoopLiftPlayer::SeatRide::Do::off_gave_up:
+        Say("our Link still rides after " + std::to_string(st::kOffTries) +
+            " get-off calls (rider state " + std::to_string(rider_state) + "): left to the game, the cell stays bound");
+        break;
+    }
+    return std::nullopt;
+}
+static_assert(block::kSeatVelocity + 0x10 <= block::kSize);
+
+// Row 414 (CoopLiftPlayer::object_hold; reports/remote-hold-414.md): on a game where another player holds a thing (a
+// cucco or Ruto copy, a pot or rock), that player's real Player (this slot) holds our copy of it with its own Lifter,
+// as the game holds any carried thing, by the same steps as ThirdHoldCall (bind a link to the actor, the Lifter's
+// lift, unbind; the game's own drop at every end: its player threw, put down or let go, the actor is no longer the
+// one it holds, this slot goes: `ending`). While it holds it the pose paths write no place to it
+// (NativelyHeldObjects), so the game's hold alone keeps it in the hands: no sinking and snapping back. Not taken
+// (no link gate, kLiftTries refused): said once, and the copy follows its owner's places as before. A player carry
+// (ThirdHoldCall) has the Lifter and the link cell first.
+std::optional<Call> Director::ObjectHoldCall(Slot& slot, Guest& guest, const Target* target, bool ending) {
+    namespace th = CoopLiftPlayer::third_hold;
+    namespace oh = CoopLiftPlayer::object_hold;
+    if (slot.number >= kDonorBase) return std::nullopt;
+    const std::uint8_t a = PlayerOf(slot.number);
+    if (a >= oh::kPlayers) return std::nullopt;
+    // Row 414 step 2: an object its player holds, else the bomb copy in its hands (the game's own Item_Bomb).
+    const std::uint64_t object = g_object_held[a].load(std::memory_order_relaxed);
+    const std::uint64_t candidate = ending || !g_watch_places.load(std::memory_order_relaxed) ? 0
+                                    : object != 0 ? object
+                                                  : g_bomb_held[a].load(std::memory_order_relaxed);
+    if (candidate == 0 && slot.object_actor == 0 && !slot.object_hold.Bound()) return std::nullopt;
+    if (slot.actor == 0 || slot.block == 0) return std::nullopt;
+    const bool third_busy = slot.third_carried != 0 || slot.third_hold.Bound();
+    // Another actor than the one held: the old one is let go first, then the new one taken.
+    const std::uint64_t actor = slot.object_actor != 0 ? slot.object_actor : candidate;
+    const std::string who = "P" + std::to_string(a);
+    char name[24];
+    std::snprintf(name, sizeof(name), "%#llx", static_cast<unsigned long long>(actor));
+    const std::string what = std::string("object ") + name;
+    namespace ba = CoopBossNative::addr;
+    std::uint64_t table = 0, lifter = 0;
+    CoopLiftPlayer::GameHeld g;
+    const bool lifter_read = ReadValue(guest, slot.actor + ba::kActorComponents, table) && table != 0 &&
+                             ReadValue(guest, table + CoopLiftPlayer::held::kComponentLifter, lifter) && lifter != 0 &&
+                             ReadValue(guest, lifter + CoopLiftPlayer::held::kLifterState, g.state) &&
+                             ReadValue(guest, lifter + CoopLiftPlayer::held::kLifterHeldId, g.id);
+    bool held = false, other = false;
+    if (lifter_read) {
+        std::uint32_t id = CoopLiftPlayer::held::kNoId;
+        const bool id_read = ReadValue(guest, actor + CoopLiftPlayer::held::kActorId, id);
+        const auto h = CoopLiftPlayer::HeldOf(g, id_read ? id : CoopLiftPlayer::held::kNoId);
+        held = h == CoopLiftPlayer::HeldBy::this_copy;
+        other = h == CoopLiftPlayer::HeldBy::other;
+    }
+    std::uint64_t vt = 0, base_vt = 0;
+    const bool vt_read = ReadValue(guest, input_.main_base + th::kLinkVtableGot, vt) && vt != 0 &&
+                         ReadValue(guest, input_.main_base + th::kLinkBaseVtableGot, base_vt) && base_vt != 0;
+    bool gate = false;
+    if (vt_read && actor == candidate) {
+        std::uint64_t record = 0, record_actor = 0;
+        std::uint32_t record_gen = 0, actor_gen = 0;
+        gate = ReadValue(guest, actor + th::kActorRecord, record) && record != 0 &&
+               ReadValue(guest, record + th::kRecordActor, record_actor) &&
+               ReadValue(guest, record + th::kRecordGeneration, record_gen) &&
+               ReadValue(guest, actor + th::kActorGeneration, actor_gen) &&
+               CoopLiftPlayer::LinkGateOk(actor, record_actor, record_gen, actor_gen);
+    }
+    const std::string command = target != nullptr && target->anim ? target->anim->name : std::string();
+    // A parked real Player (its donor stands in, out of sight) holds nothing for its player, and one just put back on
+    // its place lifts only once it stands there (th::CarrierReady, as a player carry: a lift taken during the unpark's
+    // put and landing is dropped by the game): the copy follows places until then.
+    const bool carrier_ready = th::CarrierReady(slot.native, slot.native_parked, slot.native_live_frames);
+    const bool want =
+        actor == candidate && lifter_read && carrier_ready && oh::Wanted(candidate, command, third_busy, gate);
+    if (candidate != 0 && actor == candidate && oh::HoldCommand(command) && !want && !slot.object_gate_said) {
+        slot.object_gate_said = true;
+        Say(who + " holds " + what + ": not held by its Lifter (" +
+            (!lifter_read           ? "its Lifter not read"
+             : slot.native_parked ? "its real Player is parked"
+             : !carrier_ready     ? "its real Player was just put back on its place"
+             : third_busy         ? "it carries a player"
+                                  : "the link gate failed") +
+            "): it follows its owner's places");
+    }
+    // Row 501 F1 (oh::ArmsReady): arms first, then the hold. While wanted and not yet held the slot is ARMING:
+    // CarrierPoseCall writes the carry variables and asks 'CommonUpper' as for a held thing, and the bind waits (the
+    // ThirdHold busy wait: no lift try spent) until last frame's walk layer showed and every carry variable read back
+    // as its player's, or oh::kArmsFirstFrames passed. Meanwhile no Lifter holds the copy (g_object_native 0), so it
+    // stays on today's pre-take path: coop_spawn's followed place + setter of a copy no holder holds (review-0140-o R2).
+    slot.object_arming = want && !held;
+    slot.object_arming_frames = slot.object_arming ? slot.object_arming_frames + 1 : 0;
+    const bool arms_ready = oh::ArmsReady(slot.carry_arms_shown, slot.carry_vars_kept, slot.object_arming_frames);
+    if (slot.object_arming && arms_ready && !slot.object_arms_said) {
+        slot.object_arms_said = true;
+        const bool timed_out = !(slot.carry_arms_shown && slot.carry_vars_kept);
+        Say(who + " arms first for " + what + ": " +
+            (timed_out ? "the carry arms " + std::string(slot.carry_arms_shown ? "show" : "do not show") +
+                             " and its carry variables are " + (slot.carry_vars_kept ? "kept" : "not kept") +
+                             " after " + std::to_string(oh::kArmsFirstFrames) + " frames: lifted anyway"
+                       : "the carry arms show and its carry variables read back as its player's after " +
+                             std::to_string(slot.object_arming_frames) + " frame(s): lifted now"));
+    }
+    const bool arms_wait = slot.object_arming && !arms_ready && !slot.object_hold.Bound();
+    const auto step = slot.object_hold.Frame(want, held, other, arms_wait);
+    if (lifter_read) slot.object_last_held = held;
+    g_object_native[a].store(held ? actor : 0, std::memory_order_relaxed);
+    if (!want && !held && !slot.object_hold.Bound()) {
+        if (slot.object_actor != 0) Say(who + "'s Lifter: " + what + " no longer held");
+        slot.object_actor = 0;
+        if (candidate == 0) slot.object_gate_said = false;  // (once a hold, not every frame it is not taken)
+        slot.object_last_held = false;
+        slot.object_arms_said = false;  // row 501 F1: said again next carry
+    } else {
+        slot.object_actor = actor;
+    }
+    // A player carry owns the link cell: only a let-go of ours may go then.
+    if (third_busy && step != CoopLiftPlayer::ThirdHold::Do::let_go) return std::nullopt;
+    const std::uint64_t cell = slot.block + block::kThirdLink;
+    Call c;
+    switch (step) {
+    case CoopLiftPlayer::ThirdHold::Do::nothing:
+        return std::nullopt;
+    case CoopLiftPlayer::ThirdHold::Do::bind:
+        WriteValue(guest, cell, vt + th::kVtableOffset);
+        WriteValue(guest, cell + 8, std::uint64_t{0});
+        WriteValue(guest, cell + 0x10, th::kLinkGeneration);
+        WriteValue(guest, slot.block + block::kThirdName, input_.main_base + th::kEmptyName);
+        c.function = input_.main_base + th::kBind;
+        c.x[0] = cell;
+        c.x[1] = actor;  // want: its gate read on this actor
+        c.x[2] = 0;
+        return c;
+    case CoopLiftPlayer::ThirdHold::Do::lift:
+        Say(who + "'s Lifter takes " + what + " (the game's own carry, row 414)");
+        c.function = input_.main_base + th::kLift;
+        c.x[0] = lifter;
+        c.x[1] = cell;
+        c.x[2] = slot.block + block::kThirdName;
+        c.x[3] = 1;
+        return c;
+    case CoopLiftPlayer::ThirdHold::Do::unbind:
+        if (vt_read) WriteValue(guest, cell, base_vt + th::kVtableOffset);
+        c.function = input_.main_base + th::kUnbind;
+        c.x[0] = cell;
+        return c;
+    case CoopLiftPlayer::ThirdHold::Do::let_go:
+        if (!lifter_read) return std::nullopt;
+        if (slot.object_hold.LetGoTries() == 1) Say(who + "'s Lifter lets go of " + what + " (the game's own drop)");
+        c.function = input_.main_base + CoopLiftPlayer::release::kLetGo;
+        c.x[0] = lifter;
+        c.x[1] = 1;
+        return c;
+    case CoopLiftPlayer::ThirdHold::Do::lift_gave_up:
+        Say(who + "'s Lifter did not take " + what + " after " + std::to_string(th::kLiftTries) +
+            " lift calls: it follows its owner's places " +
+            LiftTryText(guest, slot.actor, actor, lifter_read, g.state, gate));
+        return std::nullopt;
+    case CoopLiftPlayer::ThirdHold::Do::gave_up:
+        Say(who + "'s Lifter still holds " + what + " after " + std::to_string(CoopLiftPlayer::release::kTries) +
+            " let-go calls: left to the game");
+        return std::nullopt;
+    }
+    return std::nullopt;
+}
+
+static_assert(block::kNativeLook + 0x10 <= block::kThirdLink);  // CoopNativeLook::kCellBytes (0x10)
+static_assert(block::kThirdLink + CoopLiftPlayer::third_hold::kLinkBytes <= block::kThirdName);
+static_assert(block::kThirdName + 8 <= block::kSize);
+
+// Row 408 (CoopLiftPlayer::AfterLift; owner: "after a player is dropped or thrown there should be no lasting effects
+// lingering"). Every lift signal this copy has, on any game: its player carried (CoopPose::AsShown: its AS shows the
+// carried pose, ours or a watched pair's), its player's command the carried pose, our Lifter holding it (asked or the
+// game's own grab, lift_held_said) or owing its let-go, our Link holding its player (GameHolds), the game's own lift
+// left to the game (lift_yield), a carrier's Lifter holding it (ThirdHeld), or its player the carrier of our Link or of
+// a watched pair. Once none has been seen for kAfterLiftQuietMs, every end path (set down, a throw's landing, a drop on
+// a hit, freed, the game's own let-go) asks the same thing: the copy made again fresh (lift_fresh: FreshCopies makes it
+// hidden and swaps it in on one frame, no blink). A warp, a scene change or a disconnect deletes the slot's actor
+// anyway; the new one starts with no lift state (the create's reset). A real Player (slot.native) is the game's own and
+// keeps its actor (its donor slot is the one made fresh); a spare (kFreshBase) is never lifted.
+void Director::AfterLiftFrame(Slot& slot, const Target* t, std::uint64_t now_ms) {
+    if (!after_lift_ || slot.native || t == nullptr || slot.number >= kFreshBase) {  // (A1: not the fairies)
+        slot.after_lift.Reset();
+        return;
+    }
+    const std::uint8_t player = PlayerOf(slot.number);
+    const bool carrier = player != 0 && (g_our_carrier.load(std::memory_order_relaxed) == player ||
+                                         (player < 32 && (g_third_lifters.load(std::memory_order_relaxed) &
+                                                          (1u << player)) != 0));
+    // design-carry-free-actions P2: carried by the lift state (PlayerLifted), not the carried pose's name.
+    const bool in_lift = PlayerLifted(player) ||
+                         slot.lift_held_said == CoopLiftPlayer::HeldBy::this_copy || slot.let_go_owed ||
+                         slot.lift_yield.Yielding() ||
+                         ThirdHeld(slot) || carrier || slot.release_left.Active();  // (carry-smooth-0121)
+    if (in_lift && slot.lift_fresh) {
+        slot.lift_fresh = false;  // a new lift before the swap: never swap a copy being lifted (the spare goes, hidden)
+        Say("P" + std::to_string(slot.number) + " lift again before its fresh copy: made after this lift");
+    }
+    if (!slot.after_lift.Frame(in_lift, now_ms)) return;
+    slot.lift_fresh = true;
+    Say("P" + std::to_string(slot.number) + " lift over (" + slot.actor_name +
+        "): a fresh copy is made hidden and swapped in on one frame, its pre-lift state (row 408: no lift state lingers)");
+}
+
+// Row 408: each copy owed a fresh copy (lift_fresh) gets a spare target: its own, hidden (parked as a look donor is),
+// numbered kFreshBase + its number, no sounds. Once the spare is live, parked and dressed (CoopLiftPlayer::FreshSwapNow)
+// the two slots swap actors in this frame, before NewFrame draws: the copy's number draws the fresh actor at its place
+// this very frame and the old actor, now under the spare's number (fresh_old), is parked out of sight this same frame
+// (row 423: never drawn beside the fresh one) and, once parked (CoopLiftPlayer::FreshOldGoes), has no target and is
+// deleted unseen. So every frame has exactly one copy drawn. A copy going anyway (no target, another
+// actor, not live) needs no spare: its next actor is fresh. A spare with no lift_fresh copy has no target: deleted
+// unseen (parked).
+void Director::FreshCopies() {
+    for (auto& old : slots_) {
+        if (!old.fresh_old) continue;
+        const Target* t = Wanted(static_cast<std::uint8_t>(old.number - kFreshBase));
+        // (row 445: after a PvP mode swap the old actor is the other mode's: still that copy's, parked the same way)
+        if (t == nullptr ||
+            (t->actor != old.actor_name && !CoopPvpNative::OnlyPvpDiffers(t->actor, old.actor_name)) ||
+            CoopLiftPlayer::FreshOldGoes(old.fresh_frames, old.body && old.body_move)) {
+            old.fresh_old = false;  // (no target from here: deleted, parked out of sight)
+            continue;
+        }
+        ++old.fresh_frames;
+        Target s = *t;  // parked under where the copy is (no sounds: the fresh one plays them)
+        s.number = old.number;
+        s.actor = old.actor_name;  // (its own actor: a target for another one would delete it where it is drawn)
+        s.show = Show::hide;
+        s.why = "the lifted copy swapped out, parked before its delete (row 423)";
+        s.sounds.clear();
+        s.donor.clear();
+        s.native_parked = false;
+        input_.targets.push_back(std::move(s));
+    }
+    for (auto& slot : slots_) {
+        if (slot.number >= kFreshBase) continue;
+        const Target* t = Wanted(slot.number);
+        // Row 445: a live copy whose player was downed or is up again wants the other PvP mode's actor: made hidden
+        // here and swapped in on one frame, as a lift's fresh copy is (no frame without the copy drawn).
+        const bool live_here = t != nullptr && slot.phase == Phase::live && slot.actor != 0 && input_.scene == slot.scene;
+        const bool only_pvp = t != nullptr && CoopPvpNative::OnlyPvpDiffers(t->actor, slot.actor_name);
+        if (!only_pvp) slot.kind_gave_up = false;
+        const bool kind = CoopPvpNative::KindSwapNow(only_pvp, live_here && !slot.remake, slot.native,
+                                                     t != nullptr && CopyBusy(slot.number, *t), slot.kind_gave_up);
+        if (kind && !slot.kind_fresh) {
+            slot.kind_frames = 0;
+            Say("P" + std::to_string(slot.number) + " PvP mode change (" + slot.actor_name + " -> " + t->actor +
+                "): the new copy is made hidden and swapped in on one frame, this one drawn until then (row 445)");
+        }
+        slot.kind_fresh = kind;
+        if (kind && CoopPvpNative::KindSwapGivesUp(++slot.kind_frames)) {
+            slot.kind_fresh = false;
+            slot.kind_gave_up = true;  // (re-made the old way: Next deletes it and creates the wanted one)
+            Say("P" + std::to_string(slot.number) + " PvP mode change: its spare was not ready in " +
+                std::to_string(slot.kind_frames) + " frames, re-made instead (row 445)");
+        }
+        if (!slot.lift_fresh && !slot.kind_fresh) continue;
+        if (!live_here || (!slot.kind_fresh && t->actor != slot.actor_name)) {
+            slot.lift_fresh = false;
+            continue;
+        }
+        const auto spare_number = static_cast<std::uint8_t>(kFreshBase + slot.number);
+        Slot* spare = nullptr;
+        for (auto& s : slots_) {
+            if (s.number == spare_number) spare = &s;
+        }
+        if (spare != nullptr) {
+            const bool parked = spare->phase == Phase::live && spare->actor != 0 && spare->shown == Show::hide &&
+                                spare->actor_name == t->actor && spare->scene == slot.scene;  // (row 445: the wanted one)
+            spare->fresh_frames = parked ? spare->fresh_frames + 1 : 0;
+            if (CoopLiftPlayer::FreshSwapNow(true, parked, spare->fresh_frames, spare->worn == slot.worn)) {
+                const std::uint64_t old_actor = slot.actor;
+                std::swap(slot, *spare);
+                std::swap(slot.number, spare->number);  // (each number keeps its own: only the actors trade places)
+                slot.lift_fresh = false;
+                slot.fresh_frames = 0;
+                slot.kind_fresh = false;
+                slot.kind_gave_up = false;
+                spare->lift_fresh = false;
+                spare->kind_fresh = false;  // (row 445)
+                spare->fresh_old = true;  // (parked out of sight from this frame, then deleted: FreshOldGoes)
+                spare->fresh_frames = 1;  // this frame is the first: parked now (row 423: never drawn beside the fresh one)
+                Target o = *t;
+                o.number = spare->number;
+                o.actor = spare->actor_name;  // (row 445: the old mode's actor after a PvP mode swap)
+                o.show = Show::hide;
+                o.why = "the lifted copy swapped out, parked before its delete (row 423)";
+                o.sounds.clear();
+                o.donor.clear();
+                o.native_parked = false;
+                input_.targets.push_back(std::move(o));
+                Say("P" + std::to_string(slot.number) + " fresh copy swapped in on one frame (" + slot.actor_name +
+                    ", actor " + std::to_string(slot.actor) + "); the lifted one (" + std::to_string(old_actor) +
+                    ") goes once the fresh one is drawn (row 408)");
+                continue;
+            }
+        }
+        Target s = *t;  // (copied before the push: `t` points into the targets)
+        s.number = spare_number;
+        s.show = Show::hide;
+        s.why = slot.kind_fresh ? "PvP mode change, hidden until swapped in (row 445)"
+                                : "fresh copy after a lift, hidden until swapped in (row 408)";
+        s.sounds.clear();
+        s.donor.clear();
+        s.native_parked = false;
+        input_.targets.push_back(std::move(s));
+    }
+}
+
+bool Director::ThirdHeld(const Slot& slot) const {
+    if (slot.native || !CoopLiftPlayer::LiftKeyed(slot.number, slot.native, slot.actor_name)) return false;
+    const std::uint8_t p = PlayerOf(slot.number);
+    if (slot.number == p) return false;  // a donor (kDonorBase + p) only
+    for (const Slot& s : slots_) {
+        if (CoopLiftPlayer::CarrierHolds(s.native && s.phase == Phase::live && s.actor != 0, s.third_carried, p,
+                                         s.third_last_held, s.third_hold.GaveUp())) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// review-c123-35: every delete or park of a donor a carrier's Lifter holds goes through here: the donor is marked going
+// (the carrier's want false: its own drop, capped by release::kTries) and the delete or park waits until it is not held.
+bool Director::ThirdLetGoFirst(Slot& slot, const char* what) {
+    if (!ThirdHeld(slot)) {
+        slot.third_going = false;
+        slot.third_event_said = false;
+        return false;
+    }
+    if (CoopLiftPlayer::release::WaitsForEvent(true, input_.local_event)) {
+        // Row 448 (third games, as Director::LetGoFirst): our own event runs (a loading zone, door, warp): no carrier
+        // let-go asked inside it (the carrier's drop is a kLetGo call on its Lifter, the call that crashed the game
+        // in a scene exit), and the donor is not parked or deleted under the carry until the event ends or the
+        // scene goes. A drop already asked (third_going) is left as it is: ThirdHoldCall makes no carrier call at all in
+        // our event and goes on with it after.
+        if (!slot.third_event_said) {
+            slot.third_event_said = true;
+            Say("P" + std::to_string(PlayerOf(slot.number)) + "'s donor is " + what +
+                " while a carrier's Lifter holds it, in our own event: no let-go until it ends");
+        }
+        return true;
+    }
+    slot.third_event_said = false;
+    if (!slot.third_going) {
+        Say("P" + std::to_string(PlayerOf(slot.number)) + "'s donor is " + what +
+            " while a carrier's Lifter holds it: let go first");
+    }
+    slot.third_going = true;  // until the carrier's Lifter let go (ThirdHoldCall)
+    return true;
+}
+
+// Probes B1 and B2 (docs/native-puppets.md), LICHII_COOP_DEBUG_BODY=1 only: beside each 'body:' line, what
+// the game itself holds for the copy's body, read and never written. The actor's place is a field we write
+// ourselves; the controller set's request (flags at +0x228, the 3x4 at +0x1d0) and the character controller's
+// first 0x400 bytes are the game's, so a run can tell where the body really is and which field is its speed
+// (our own Link's are dumped beside the copy's: his walk is a speed we know).
+void Director::BodyProbe(Guest& guest, std::uint64_t actor, const std::string& who) const {
+    static const bool on = [] {
+        const char* v = std::getenv("LICHII_COOP_DEBUG_BODY");
+        return v != nullptr && std::string_view(v) == "1";
+    }();
+    if (!on) {
+        return;
+    }
+    constexpr std::uint64_t kComponents = 0x270;    // actor -> component table
+    constexpr std::uint64_t kPhysics = 0x50;        // table -> the physics component
+    constexpr std::uint64_t kSet = 0x20;            // physics -> the controller set
+    constexpr std::uint64_t kRequestPlace = 0x1d0;  // set: the 3x4 the setter queued
+    constexpr std::uint64_t kRequestFlags = 0x228;  // set: bits 0-1, a request waits
+    constexpr std::uint64_t kCharacter = 0x1c8;     // set -> its character controller
+    std::uint64_t parts = 0;
+    std::uint64_t physics = 0;
+    std::uint64_t set = 0;
+    if (!ReadValue(guest, actor + kComponents, parts) || parts == 0 ||
+        !ReadValue(guest, parts + kPhysics, physics) || physics == 0 ||
+        !ReadValue(guest, physics + kSet, set) || set == 0) {
+        Say(who + " body probe: no controller set (components " + Hex(parts) + ", physics " + Hex(physics) + ")");
+        return;
+    }
+    Vec3 place{};
+    std::array<float, 12> request{};
+    std::uint32_t flags = 0;
+    std::uint64_t character = 0;
+    ReadValue(guest, actor + addr::kActorPosition, place);
+    guest.Read(set + kRequestPlace, request.data(), sizeof(request));
+    ReadValue(guest, set + kRequestFlags, flags);
+    ReadValue(guest, set + kCharacter, character);
+    char buf[420];
+    std::snprintf(buf, sizeof(buf),
+                  " body probe: actor place %.3f %.3f %.3f; set %s flags %08x, 3x4 at +0x1d0 = %.3f %.3f %.3f %.3f | "
+                  "%.3f %.3f %.3f %.3f | %.3f %.3f %.3f %.3f; character controller %s",
+                  place[0], place[1], place[2], Hex(set).c_str(), flags, request[0], request[1], request[2],
+                  request[3], request[4], request[5], request[6], request[7], request[8], request[9], request[10],
+                  request[11], Hex(character).c_str());
+    Say(who + buf);
+    std::array<std::uint8_t, 0x400> bytes{};
+    if (character == 0 || !guest.Read(character, bytes.data(), bytes.size())) {
+        return;
+    }
+    // 32 lines of 32 bytes in words of 4: two dumps (at rest, walking) differ where the speed is.
+    for (std::size_t row = 0; row < bytes.size(); row += 32) {
+        std::string line = who + " body probe: cct+" + Hex(row) + ":";
+        for (std::size_t i = 0; i < 32; ++i) {
+            char hex[4];
+            std::snprintf(hex, sizeof(hex), "%s%02x", i % 4 == 0 ? " " : "", bytes[row + i]);
+            line += hex;
+        }
+        Say(line);
+    }
+}
+
+// Row 313 probe, LICHII_COOP_DEBUG_CLOTH=1 only, read and never written: the cloth the game simulates for an
+// actor, read the way its hair code reads it (main+0x4b8438..0x4b84b4, disassembled from dump/main.plain):
+// holder C = [[[[actor+0x270]+0x50]+0x20]+0x1c8]; if C != 0 and the s32 at C+0xd0 >= 1, the list
+// O = [[[C+0xd8]]] holds an s32 count at O+0x10 and entries at [O+0x18], 0x78 bytes each; the game sets bit 0
+// of each entry's u64 at +0x18 (and clears it where bit 3 is set). A puppet built without its cloth
+// (pack --no-cloth) has C == 0 while our own Link's is set; with the cloth the first entry's floats change
+// while the copy moves and settle while it stands.
+// Row 375 (coop_cloth.h): the game makes every cloth paused and only a Player's or an NPC's own set-up lets it run;
+// a copy has neither, so its cap, hair and tunic stood still. This clears the two paused bits of the copy's cloth
+// list, as the Player's set-up does (main+0x2e7063c), checked each frame until it is sure, then once a second.
+void Director::ClothRun(Slot& slot, Guest& guest) {
+    if (slot.actor == 0) {
+        return;
+    }
+    if (slot.cloth_actor != slot.actor) {
+        slot.cloth_actor = slot.actor;
+        slot.cloth_runs = 0;
+        slot.cloth_tick = 0;
+        slot.cloth_said = false;
+    }
+    if (slot.cloth_runs >= kClothSure && ++slot.cloth_tick < kClothCheckFrames) {
+        return;
+    }
+    slot.cloth_tick = 0;
+    const CoopCloth::Result r = CoopCloth::Resume(
+        [&guest](std::uint64_t a, void* out, std::size_t n) { return guest.Read(a, out, n); },
+        [&guest](std::uint64_t a, const void* in, std::size_t n) { return guest.Write(a, in, n); }, slot.actor);
+    if (r == CoopCloth::Result::resumed) {
+        slot.cloth_runs = 0;
+        if (!slot.cloth_said) {
+            slot.cloth_said = true;
+            Say("P" + std::to_string(slot.number) + " cloth runs (" + slot.actor_name + ")");
+        }
+    } else if (r == CoopCloth::Result::running || r == CoopCloth::Result::none) {
+        if (slot.cloth_runs < kClothSure) {
+            ++slot.cloth_runs;
+        }
+    }
+}
+
+bool Director::ClothProbeOn() {
+    static const bool on = [] {
+        const char* v = std::getenv("LICHII_COOP_DEBUG_CLOTH");
+        return v != nullptr && std::string_view(v) == "1";
+    }();
+    return on;
+}
+
+void Director::ClothProbe(Guest& guest, std::uint64_t actor, const std::string& who) const {
+    if (!ClothProbeOn() || actor == 0) {
+        return;
+    }
+    constexpr std::uint64_t kComponents = 0x270;  // actor -> component table
+    constexpr std::uint64_t kPhysics = 0x50;      // table -> the physics component
+    constexpr std::uint64_t kSet = 0x20;          // physics -> the controller set
+    constexpr std::uint64_t kHolder = 0x1c8;      // set -> the cloth holder (the hair code's C)
+    constexpr std::uint64_t kHolderCount = 0xd0;  // C: s32
+    constexpr std::uint64_t kHolderList = 0xd8;   // C -> -> -> O
+    constexpr std::uint64_t kListCount = 0x10;    // O: s32 entries
+    constexpr std::uint64_t kListEntries = 0x18;  // O -> entries
+    constexpr std::uint64_t kEntrySize = 0x78;
+    constexpr std::uint64_t kEntryFlags = 0x18;   // entry: u64, bit 0 set by the hair code
+    std::uint64_t parts = 0;
+    std::uint64_t physics = 0;
+    std::uint64_t set = 0;
+    std::uint64_t holder = 0;
+    ReadValue(guest, actor + kComponents, parts);
+    if (parts != 0) {
+        ReadValue(guest, parts + kPhysics, physics);
+    }
+    if (physics != 0) {
+        ReadValue(guest, physics + kSet, set);
+    }
+    if (set != 0) {
+        ReadValue(guest, set + kHolder, holder);
+    }
+    std::int32_t count = 0;
+    std::uint64_t list = 0;
+    std::int32_t entries = 0;
+    std::uint64_t first = 0;
+    if (holder != 0 && ReadValue(guest, holder + kHolderCount, count) && count >= 1) {
+        std::uint64_t p = 0;
+        if (ReadValue(guest, holder + kHolderList, p) && p != 0 && ReadValue(guest, p, p) && p != 0 &&
+            ReadValue(guest, p, list) && list != 0) {
+            ReadValue(guest, list + kListCount, entries);
+            ReadValue(guest, list + kListEntries, first);
+        }
+    }
+    std::string line = "cloth: " + who + " physics " + Hex(physics) + " set " + Hex(set) + " holder " +
+                       Hex(holder) + " n " + std::to_string(count) + " list " + Hex(list) + " entries " +
+                       std::to_string(entries);
+    std::array<float, kEntrySize / 4> words{};
+    std::uint64_t flags = 0;
+    if (entries >= 1 && first != 0 && guest.Read(first, words.data(), sizeof(words)) &&
+        ReadValue(guest, first + kEntryFlags, flags)) {
+        char buf[40];
+        std::snprintf(buf, sizeof(buf), " e0 flags %016llx:", static_cast<unsigned long long>(flags));
+        line += buf;
+        for (const float w : words) {
+            std::snprintf(buf, sizeof(buf), " %.4g", w);
+            line += buf;
+        }
+    }
+    // Row 375: the gates of the game's per-actor cloth update (main+0x146100 -> main+0x1465d0 and its twin
+    // main+0x166a08, both before the step main+0x148320; dump/main.plain). The update skips the actor when
+    // actor u8 +0x6a4 bit 6 is set or (u16 +0x464 & 0x1008) != 0; it turns the whole cloth list off (O u64 +0x48
+    // bit 0 = 0, so every entry goes to flags bit 2 with weight +0x20 = 0) when holder u8 +0x1d0 bit 0 or
+    // u16 +0x1f6 bit 9 is set, and marks a pass that steps with holder u16 +0x1f4 bit 9. O +0xa0..+0xa8 is the
+    // root velocity the step (main+0x39d9ef0) writes each frame.
+    std::uint16_t a464 = 0;
+    std::uint32_t a6a4 = 0;
+    ReadValue(guest, actor + 0x464, a464);
+    ReadValue(guest, actor + 0x6a4, a6a4);
+    std::uint8_t h1d0 = 0;
+    std::uint16_t h1f0 = 0;
+    std::uint16_t h1f2 = 0;
+    std::uint16_t h1f4 = 0;
+    std::uint16_t h1f6 = 0;
+    if (holder != 0) {
+        ReadValue(guest, holder + 0x1d0, h1d0);
+        ReadValue(guest, holder + 0x1f0, h1f0);
+        ReadValue(guest, holder + 0x1f2, h1f2);
+        ReadValue(guest, holder + 0x1f4, h1f4);
+        ReadValue(guest, holder + 0x1f6, h1f6);
+    }
+    std::uint64_t o48 = 0;
+    std::array<float, 3> vel{};
+    if (list != 0) {
+        ReadValue(guest, list + 0x48, o48);
+        guest.Read(list + 0xa0, vel.data(), sizeof(vel));
+    }
+    char gate[200];
+    std::snprintf(gate, sizeof(gate),
+                  " | gates a464 %04x a6a4 %08x h1d0 %02x h1f0 %04x h1f2 %04x h1f4 %04x h1f6 %04x o48 %016llx v %.3g %.3g %.3g",
+                  a464, a6a4, h1d0, h1f0, h1f2, h1f4, h1f6, static_cast<unsigned long long>(o48), vel[0], vel[1],
+                  vel[2]);
+    line += gate;
+    // Row 403 (CoopCloth::Root): where the step takes this list's root from, the root it wrote last step
+    // (translation O+0x7c/+0x8c/+0x9c), the origin it subtracts (O+0x128 while O u8 +0x4a bit 4 is clear,
+    // main+0x39d9fe4..0x39da05c) and the actor's place: a copy whose root stands still while its place moves
+    // shows which link of the chain it lacks.
+    if (list != 0) {
+        const CoopCloth::RootSource src = CoopCloth::Root(
+            [&guest](std::uint64_t a, void* out, std::size_t n) { return guest.Read(a, out, n); }, list);
+        std::array<float, 12> m{};
+        std::array<float, 3> origin{};
+        std::array<float, 3> place{};
+        guest.Read(list + CoopCloth::kListRoot, m.data(), sizeof(m));
+        guest.Read(list + 0x128, origin.data(), sizeof(origin));
+        ReadValue(guest, actor + addr::kActorPosition, place);
+        const auto off = [this](std::uint64_t p) { return p >= input_.main_base && p != 0 ? p - input_.main_base : p; };
+        char root[400];
+        std::snprintf(root, sizeof(root),
+                      " | root %s res %llx id %08x%s part %d sub %d provider %llx vt main+%llx get main+%llx t %.3f "
+                      "%.3f %.3f origin %.3f %.3f %.3f place %.3f %.3f %.3f",
+                      src.kind == CoopCloth::RootKind::provider   ? "provider"
+                      : src.kind == CoopCloth::RootKind::constant ? "CONSTANT"
+                                                                  : "unread",
+                      static_cast<unsigned long long>(src.resource), src.id, src.id_ok ? "" : "(part 0)", src.part,
+                      src.sub, static_cast<unsigned long long>(src.provider),
+                      static_cast<unsigned long long>(off(src.vtable)), static_cast<unsigned long long>(off(src.get)),
+                      m[3], m[7], m[11], origin[0], origin[1], origin[2], place[0], place[1], place[2]);
+        line += root;
+    }
+    // u32 +0x464 is the OR of the masks of the actor's requests (main+0x12ca24..0x12ca5c): a tree at +0x468 whose
+    // nodes are {left +0, right +8, parent|colour +0x10, key u32 +0x18, mask u32 +0x1c}, added by main+0x12e210
+    // (actor, key, mask), removed by main+0x20f7b0 (actor, key). Bit 0x800 of +0x464 is what main+0x12cb68 copies
+    // into the cloth holder's off bit (+0x1d0 bit 0). Listed in order, at most 12.
+    std::uint64_t root = 0;
+    ReadValue(guest, actor + 0x468, root);
+    std::vector<std::uint64_t> todo;
+    if (root != 0) {
+        todo.push_back(root);
+    }
+    int listed = 0;
+    while (!todo.empty() && listed < 12) {
+        const std::uint64_t node = todo.back();
+        todo.pop_back();
+        std::uint64_t left = 0;
+        std::uint64_t right = 0;
+        std::uint32_t key = 0;
+        std::uint32_t mask = 0;
+        if (!ReadValue(guest, node, left) || !ReadValue(guest, node + 8, right) || !ReadValue(guest, node + 0x18, key) ||
+            !ReadValue(guest, node + 0x1c, mask)) {
+            break;
+        }
+        char req[40];
+        std::snprintf(req, sizeof(req), " req %08x:%08x", key, mask);
+        line += req;
+        ++listed;
+        if (right != 0) {
+            todo.push_back(right);
+        }
+        if (left != 0) {
+            todo.push_back(left);
+        }
+    }
+    Say(line);
 }
 
 void Director::DrawAt(Slot& slot, Guest& guest, const Target& target, std::uint64_t now_ms) {
@@ -1962,26 +6766,184 @@ void Director::DrawAt(Slot& slot, Guest& guest, const Target& target, std::uint6
     const bool held = target.show == Show::hold;
     Vec3 at{};
     std::optional<Vec3> read;
-    if (g_watch_places.load(std::memory_order_relaxed) && slot.number != 0) {
+    // Row 312 round 8 (CoopLiftPlayer::LiftKeyed): only the slot drawing a player's liftable copy keeps that
+    // player's place record and is held; the fairy's Director (its Navi as slot n) and a real Player never are.
+    const bool lift_keyed = CoopLiftPlayer::LiftKeyed(slot.number, slot.native, slot.actor_name);
+    if (g_watch_places.load(std::memory_order_relaxed) && lift_keyed) {
         // Native puppets phase 3: where the game had the copy before this write; left to the game while our
         // Link holds it (SetGameHolds): no place, turn or setter call of ours then.
         Vec3 game{};
         std::optional<Vec3> game_read;
+        std::optional<Vec3> game_facing;  // lift-view-0131: the held copy's facing goes out in its LIFT_PLACE hold
         if (!slot.meter_skip && ReadValue(guest, slot.actor + addr::kActorPosition, game)) {
             game_read = game;
+            std::array<float, 9> rows{};
+            if (ReadValue(guest, slot.actor + addr::kActorRotation, rows)) {
+                game_facing = CoopLiftPlayer::FlatFacingOfRows(rows);
+            }
         }
-        const bool left = g_game_holds.load(std::memory_order_relaxed) == slot.number;
+        // Row 312 (lift-child-312): keyed by the player (PlayerOf): a young player shown by their look donor
+        // (kDonorBase + n: a crawl, a downed player, a native Link parked near our Link) is player n's copy to the
+        // lifter (its young check, LIFT_ASK's number, SetGameHolds). Before, the donor's place went in as 0x40 + n:
+        // no player of that number, never young, never asked.
+        const bool holds = g_game_holds.load(std::memory_order_relaxed) == PlayerOf(slot.number);
+        std::optional<Vec3> drawn_before;
         {
             std::lock_guard lock(g_places_mutex);
-            KeptPlace& k = g_places[slot.number];
-            k.game = game_read;
-            k.at_ms = now_ms;
+            KeptPlace& k = g_places[PlayerOf(slot.number)];
+            if (k.drawn_known) drawn_before = k.drawn;
         }
+        // Row 312 (coop_lift_player.h LiftYield): the game's own lift is left to the game from its first frame,
+        // keyed on our Link's own action verbs (round 5: rc17o's standing press moved the copy across, not up, and
+        // the lift is the sub slot's, so the main animation said 'Wait'). Only a copy the game can lift at all.
+        bool yields = false;
+        std::optional<CoopLiftPlayer::OurLift> our_lift;
+        std::optional<CoopLiftPlayer::HeldBy> game_held;
+        if (drawn_before) {
+            std::optional<Vec3> ours;
+            if (const auto body = OwnBody(guest)) ours = body->feet;
+            our_lift = OwnLift(guest);
+            // Round 6 (CoopLiftPlayer::NearestCopy): the other liftable copies where we drew them.
+            bool nearest = true;
+            if (ours) {
+                std::vector<Vec3> others;
+                {
+                    std::lock_guard lock(g_places_mutex);
+                    for (const auto& other : slots_) {
+                        if (&other == &slot || PlayerOf(other.number) == PlayerOf(slot.number) ||
+                            !CoopLiftPlayer::LiftKeyed(other.number, other.native, other.actor_name)) {
+                            continue;
+                        }
+                        const auto it = g_places.find(PlayerOf(other.number));
+                        // Drawn lately (as GamePlaces: 250 ms), so a copy gone from view does not count.
+                        if (it != g_places.end() && it->second.drawn_known && now_ms >= it->second.at_ms &&
+                            now_ms - it->second.at_ms <= 250) {
+                            others.push_back(it->second.drawn);
+                        }
+                    }
+                }
+                nearest = CoopLiftPlayer::NearestCopy(*drawn_before, others, *ours);
+            }
+            // Round 7: the game's own word: does our Link's Lifter hold THIS copy (its actor id)?
+            std::uint32_t copy_id = CoopLiftPlayer::held::kNoId;
+            if (own_held_ && ReadValue(guest, slot.actor + CoopLiftPlayer::held::kActorId, copy_id)) {
+                game_held = CoopLiftPlayer::HeldOf(*own_held_, copy_id);
+            }
+            // interactions-smooth P3: a lift its player's game is KNOWN to refuse is never left to the game (no rise).
+            const auto known_no = LiftKnownNo(PlayerOf(slot.number));
+            yields = slot.lift_yield.Frame(game_read, *drawn_before, ours, our_lift, own_lift_before_,
+                                           OurLinkLiftsNow(now_ms), holds, nearest, game_held,
+                                           known_no != coop::protocol::LiftRefusal::none);
+            const auto said = slot.lift_yield.KnownNo() ? known_no : coop::protocol::LiftRefusal::none;
+            if (said != slot.lift_known_no_said) {
+                slot.lift_known_no_said = said;
+                if (said != coop::protocol::LiftRefusal::none) {
+                    Say(who + " lift: our Link's lift would take it, but its game is known to refuse (" +
+                        CoopLiftPlayer::KnownRefusalText(said) + "): not left to the game, placed again (no rise, no ask)");
+                }
+            }
+            if (game_held && *game_held != slot.lift_held_said) {
+                // Row 400: our Lifter let go of this copy (its drop or throw, asked or not): the copy's AS follows
+                // its player's commands again (UnderPose following), from its command now, not the game's carry clip.
+                if (slot.lift_held_said == CoopLiftPlayer::HeldBy::this_copy) {
+                    slot.carry_follow = true;
+                    slot.anim_name.clear();
+                    Say(who + " lift: our Link's Lifter let go of this copy: its AS follows its player again");
+                    // carry-smooth-0121 (a): a THROW (our Link's main verb said Throw on this frame or within
+                    // kThrowLeftUs before it): the game's own throw flies the copy; left to it until it lands and is
+                    // handed back to its player's samples (show-delay late, still in our hands now): ReleaseLeft.
+                    const std::uint64_t steady = SteadyMs();
+                    if (own_throw_ms_ != 0 && steady - std::min(steady, own_throw_ms_) <=
+                                                  CoopLiftPlayer::kThrowLeftUs / 1000) {
+                        slot.release_left.Start(game_read, now_ms);
+                        if (slot.release_left.Active()) {
+                            Say(who + " lift: thrown by our Link: left to the game's own throw until it lands");
+                        }
+                    }
+                }
+                slot.lift_held_said = *game_held;
+                if (*game_held != CoopLiftPlayer::HeldBy::nothing) {
+                    Say(who + " lift: our Link's Lifter holds " +
+                        (*game_held == CoopLiftPlayer::HeldBy::this_copy ? std::string("this copy")
+                                                                          : std::string("another thing")));
+                }
+            }
+        }
+        {
+            // The game's place and whether it is left to the game go out together (the glue reads both at once).
+            std::lock_guard lock(g_places_mutex);
+            KeptPlace& k = g_places[PlayerOf(slot.number)];
+            k.game = game_read;
+            k.facing = game_facing;
+            k.at_ms = now_ms;
+            k.left = holds || yields;
+            k.held.reset();
+            if (game_held) k.held = *game_held == CoopLiftPlayer::HeldBy::this_copy;
+        }
+        if (yields != slot.lift_yield_said) {
+            slot.lift_yield_said = yields;
+            if (yields) {
+                const float moved = CoopLiftPlayer::Distance(*game_read, *drawn_before);
+                const float rise = (*game_read)[1] - (*drawn_before)[1];
+                Say(who + " lift: the game moved it " + std::to_string(moved).substr(0, 4) + " m (" +
+                    std::to_string(rise).substr(0, 5) + " m up) beside our Link, " +
+                    (our_lift ? std::string(CoopLiftPlayer::LiftText(*our_lift)) : std::string("verbs not read")) +
+                    ": left to the game for our lift");
+            } else if (!holds) {
+                Say(who + " lift: our Link's lift over, or not asked for: placed again (" +
+                    (our_lift ? std::string(CoopLiftPlayer::LiftText(*our_lift)) : std::string("verbs not read")) +
+                    ")");
+            }
+        }
+        // lift-model: not kept by the lift, but our Link's Lifter still holds it (a refused or freed lift,
+        // LiftYield's cap): the game lets go by its own drop first; the copy is placed once it did.
+        const bool letting_go = LetGoFirst(slot, guest, holds || yields, "placed again");
+        // carry-smooth-0121 (a): a copy our Link threw stays the game's (its own throw) until handed back.
+        bool thrown = false;
+        if (slot.release_left.Active()) {
+            if (holds || yields) {
+                slot.release_left.Reset();  // taken again (a new lift): the lift's own rules
+            } else {
+                thrown = slot.release_left.Frame(game_read, target.position, target.velocity, now_ms);
+                if (!thrown) {
+                    const float off = game_read ? CoopLiftPlayer::Distance(*game_read, target.position) : -1.0f;
+                    const auto why = slot.release_left.Ended();
+                    char buf[192];
+                    if (game_read && CoopLiftPlayer::ReleaseEases(why)) {
+                        // interactions-smooth P1: eased from the game's place to the samples (no sit, no jump).
+                        slot.smooth.EaseFrom(*game_read, CoopLiftPlayer::kHandEaseMs);
+                        std::snprintf(buf, sizeof(buf),
+                                      " lift: thrown copy eased %.2f m to its samples (%s; flown %.2f m)", off,
+                                      CoopLiftPlayer::ReleaseLeftText(why), slot.release_left.Flown());
+                    } else {
+                        std::snprintf(buf, sizeof(buf),
+                                      " lift: our thrown copy handed back to its samples (%s; flown %.2f m, %.2f m "
+                                      "from its samples)",
+                                      CoopLiftPlayer::ReleaseLeftText(why), slot.release_left.Flown(), off);
+                    }
+                    Say(who + buf);
+                }
+            }
+        }
+        const bool left = holds || yields || letting_go || ThirdHeld(slot) || thrown;  // (step 2: a carrier's Lifter)
         if (left) {
             slot.meter.Reset();
             slot.follow.Reset();
             slot.raw_follow.Reset();
             slot.turner.Reset();
+            // Row 402 (owner rc7: "the puppet spawns back where I originally picked them up and then slides fast
+            // across the ground to where I dropped them"): the smoother kept the place it last drew (the pick-up
+            // spot) through the whole carry, so the first frame after the let-go eased from there to the drop. It
+            // is drawn where the game has it now (in the hands, then where it let go), so the ease starts there.
+            if (game_read) slot.smooth.Set(*game_read);
+            // Row 430: the name tag follows the body: in the hands, or flying, where the game has it now.
+            if (game_read) NoteShown(this, slot.number, *game_read, now_ms);
+            // The game moves the body with our Link's hands: nothing is owed, and when he lets go the copy
+            // is warped to their place (the way it went in his hands is not "the game had it ... from ours").
+            slot.body_move = false;
+            slot.body_last.reset();
+            slot.body_rotation.reset();
+            slot.body_drive.Reset();
             return;
         }
     }
@@ -2011,6 +6973,27 @@ void Director::DrawAt(Slot& slot, Guest& guest, const Target& target, std::uint6
     } else {
         slot.follow.Reset();
         slot.raw_follow.Reset();
+    }
+    // N5 (coop_platform_carry.h): standing on one of our lifts, the place is carried by what that lift moved
+    // over their show delay (the place is that late; our lift is where theirs is now).
+    if (!held) {
+        const auto carried =
+            CoopPlatformCarry::TheStore().Carried(place, CoopShowDelay::Us(slot.number) / 1000, now_ms);
+        if (carried.has_value() != slot.lift_carried) {
+            slot.lift_carried = carried.has_value();
+            if (carried) {
+                char buf[120];
+                std::snprintf(buf, sizeof(buf), " lift carry: on our lift, carried %.3f m (show delay %llu ms)",
+                              CoopPuppetBody::Length(CoopPuppetBody::Sub(*carried, place)),
+                              static_cast<unsigned long long>(CoopShowDelay::Us(slot.number) / 1000));
+                Say(who + buf);
+            } else {
+                Say(who + " lift carry: off our lift");
+            }
+        }
+        if (carried) {
+            place = *carried;
+        }
     }
     // jitter-3: the rotation followed the same way (coop_follow.h Turner).
     Mat3 rotation = target.rotation;
@@ -2067,10 +7050,122 @@ void Director::DrawAt(Slot& slot, Guest& guest, const Target& target, std::uint6
                       cadence_.PeriodMs(), r->game_moved, r->game_moved_max);
         Say(who + buf);
     }
-    Pose(slot, guest, drawn, &rotation, now_ms);
-    if (g_watch_places.load(std::memory_order_relaxed) && slot.number != 0) {
+    if (slot.body) {
+        // Native puppets phase 1 (coop_puppet_body.h): the copy has a body. At rest nothing is written, so
+        // the body stays a still thing our Link can lean and stand on; a move goes through the game's own
+        // setter (Director::Move, asked for by body_move), never a bare write the physics undoes.
+        if (slot.body_parked) {
+            // carry-body-0121-2: back from a park: the next kBodySettleFrames frames each owe the setter on its
+            // place, so the last teleport the game takes is this one, never the park's (rc3 A 10452-10818).
+            slot.body_settle = kBodySettleFrames;
+        }
+        slot.body_parked.reset();
+        if (!slot.body_said) {
+            slot.body_said = true;
+            Say(who + " body: " + slot.actor_name +
+                (slot.vtable == input_.main_base + addr::kActorVtable
+                     ? std::string(" has a body; it is moved through the game's setter")
+                     : " has a body but is not the actor class the setter is known for (vtable " +
+                           Hex(slot.vtable) + "): its body is NOT moved"));
+        }
+        CoopPuppetBody::Input in;
+        in.body = read;
+        // Never inside the Link this game simulates: the place gives way to him before the rule sees it
+        // (the setter is a teleport, and a body teleported into his would trap or throw him).
+        in.place = drawn;
+        bool gave_way = false;  // sync-lag-0131-2: the body only; the picture stays on their place
+        if (const auto ours = OwnBody(guest)) {
+            float moved = 0.0f;
+            // Row 384/399: the copy of the player carrying our Link (ShowLifts: from the lift's yes to his own
+            // landing, held or thrown) is never his floor: its body steps aside (CoopPuppetBody::FloorOk).
+            in.place = CoopPuppetBody::Yield(
+                CoopPuppetBody::LinkBody(drawn, CoopPuppetBody::AdultName(slot.actor_name)), *ours, &moved,
+                CoopPuppetBody::FloorOk(g_our_carrier.load(std::memory_order_relaxed), PlayerOf(slot.number)));
+            if (moved > 0.0f) {
+                ++slot.body_yield;
+                gave_way = true;
+            }
+        }
+        if (target.velocity && !held) {
+            in.velocity = *target.velocity;
+        }
+        in.dt = static_cast<float>(cadence_.PeriodMs() / 1000.0);
+        in.jump = jump > 0.0f || !slot.body_last;
+        if (slot.body_rotation) {
+            for (std::size_t i = 0; i < rotation.size(); ++i) {
+                in.turned = std::max(in.turned, std::fabs(rotation[i] - (*slot.body_rotation)[i]));
+            }
+        } else {
+            in.turned = 1.0f;
+        }
+        // No speed is handed to the body yet (which field of the character controller takes one is not
+        // known: docs/native-puppets.md, probe B2), so every move is the setter's.
+        in.speed_channel = false;
+        if (read && slot.body_last) {
+            slot.body_moved_max =
+                std::max(slot.body_moved_max, CoopPuppetBody::Length(CoopPuppetBody::Sub(*read, *slot.body_last)));
+        }
+        const CoopPuppetBody::Command cmd = slot.body_drive.Step(in);
+        if (cmd.kind == CoopPuppetBody::Kind::rest) {
+            ++slot.body_rest;
+        } else {
+            ++slot.body_warp;
+            slot.body_last = cmd.place;
+            slot.body_rotation = rotation;
+            slot.body_move = true;
+        }
+        if (slot.body_settle > 0) {
+            --slot.body_settle;
+            slot.body_move = true;  // the place written last (a warp this frame or before): asked again
+        }
+        // sync-lag-0131-2 (row 380): the picture is their synced place EVERY frame, written here in the frame hook as
+        // 0.12.0 wrote its body-less copy (the actors of this frame have run, its draw has not: drawn this frame). rc1
+        // wrote only on frames the body was moved, and wrote the give-way place: at rest, while the game's queue
+        // held our teleport and near our Link the copy was drawn where the physics or the give-way had it.
+        // The setter takes its place from this transform, so on a frame it is owed the body's place (the give-way
+        // one) is written for it and the synced place written back right after the call (Finish, Pending::move).
+        if (slot.body_move && slot.body_last) {
+            Pose(slot, guest, *slot.body_last, slot.body_rotation ? &*slot.body_rotation : &rotation, now_ms);
+            slot.body_shown_at = drawn;
+            slot.body_shown_rotation = rotation;
+            if (*slot.body_last == drawn) slot.body_shown_at.reset();  // (nothing to write back)
+        } else {
+            // (giving way: the picture only, +0x31c/+0x328; the request fields would hand the body their place,
+            // inside our Link)
+            Pose(slot, guest, drawn, &rotation, now_ms, !gave_way);
+            slot.body_shown_at.reset();
+        }
+        if (slot.body_rest + slot.body_warp >= 300) {
+            // 'waited': frames the setter could not be called (the frame's call budget, kMaxCallsPerFrame,
+            // went to other copies): the picture is right, the body is a frame behind.
+            const std::uint32_t waited = slot.body_warp > slot.body_set ? slot.body_warp - slot.body_set : 0;
+            char buf[240];
+            std::snprintf(buf, sizeof(buf),
+                          " body: %u frames at rest, %u moved (%u setter calls made, %u waited a frame for one), "
+                          "%u gave way to our Link (drawn on their place: %u written back after the setter); the "
+                          "game had it up to %.3f m from our place",
+                          slot.body_rest, slot.body_warp, slot.body_set, waited, slot.body_yield,
+                          slot.body_shown_back, slot.body_moved_max);
+            Say(who + buf);
+            // Row 403: of those setter calls, the steps whose cloth reset was undone (the cap keeps its swing)
+            // and the ones the game reset (first call, a warp of over CoopCloth::kKeepMoveM).
+            Say(who + " body: cloth kept its motion on " + std::to_string(slot.cloth_kept) + " setter calls, reset on " +
+                std::to_string(slot.cloth_reset));
+            slot.cloth_kept = slot.cloth_reset = 0;
+            BodyProbe(guest, slot.actor, who);
+            if (const std::uint64_t player = CoopPose::FindPlayer(guest, input_.main_base)) {
+                BodyProbe(guest, player, who + " our own Link's");  // B2: his speed field, against the copy's
+            }
+            slot.body_rest = slot.body_warp = slot.body_set = slot.body_yield = slot.body_shown_back = 0;
+            slot.body_moved_max = 0.0f;
+        }
+    } else {
+        Pose(slot, guest, drawn, &rotation, now_ms);
+    }
+    NoteShown(this, slot.number, drawn, now_ms);  // row 430: the name tag's place (ShownPlace)
+    if (g_watch_places.load(std::memory_order_relaxed) && lift_keyed) {
         std::lock_guard lock(g_places_mutex);
-        KeptPlace& k = g_places[slot.number];
+        KeptPlace& k = g_places[PlayerOf(slot.number)];
         k.drawn = drawn;
         k.drawn_known = true;
     }
@@ -2097,7 +7192,7 @@ void Director::Tint(Slot& slot, Guest& guest, std::uint32_t color) {
 }
 
 void Director::Pose(Slot& slot, Guest& guest, const Vec3& position, const Mat3* rotation,
-                    std::uint64_t now_ms) {
+                    std::uint64_t now_ms, bool request) {
     if (anim_ && now_ms - slot.pose_log_ms >= 1000) {
         slot.pose_log_ms = now_ms;
         Vec3 at{};
@@ -2108,16 +7203,128 @@ void Director::Pose(Slot& slot, Guest& guest, const Vec3& position, const Mat3* 
             VecText(asked) + ", now to " + VecText(position));
     }
     WriteValue(guest, slot.actor + addr::kActorPosition, position);
-    WriteValue(guest, slot.actor + addr::kActorPositionRequest, position);
+    if (request) WriteValue(guest, slot.actor + addr::kActorPositionRequest, position);
     if (rotation != nullptr) {
         WriteValue(guest, slot.actor + addr::kActorRotation, *rotation);
-        WriteValue(guest, slot.actor + addr::kActorRotationRequest, *rotation);
+        if (request) WriteValue(guest, slot.actor + addr::kActorRotationRequest, *rotation);
     }
 }
 
 // The slot's taken actor becomes a stray: no longer the puppet, deleted until gone.
 // Only while it is still that actor (Resolve: the vtable it was taken with) and not
 // being deleted already (state 7-11): a freed or reused address is only let go.
+std::optional<Call> Director::LateStep(Slot& slot, Guest& guest) {
+    for (std::size_t i = 0; i < slot.late.size(); ++i) {
+        Slot::Late& l = slot.late[i];
+        if (input_.scene.empty()) {
+            continue;  // no scene read this frame (a load or a teleport): wait and see
+        }
+        if (input_.scene != l.scene) {
+            // A load or another scene: the game's load ends its requests and actors (as a puppet's); a freed
+            // request's memory is never read as one again.
+            WriteValue(guest, l.handle, std::uint64_t{0});
+            Say("P" + std::to_string(slot.number) + ": late request " + Hex(l.request) + " (" + l.name +
+                ") forgotten: the scene changed");
+            slot.late.erase(slot.late.begin() + static_cast<std::ptrdiff_t>(i));
+            return std::nullopt;
+        }
+        std::uint64_t request = 0;
+        if (!ReadValue(guest, l.handle, request) || request == 0) {
+            continue;  // nothing queued (yet): watched on
+        }
+        l.request = request;
+        std::uint32_t word = 0;
+        if (!ReadValue(guest, request, word)) continue;
+        const std::uint32_t state = word & 0xffff;
+        if (state == 5 || state == 6) {
+            WriteValue(guest, l.handle, std::uint64_t{0});
+            Say("P" + std::to_string(slot.number) + ": late request " + Hex(request) + " failed (state " +
+                std::to_string(state) + "): forgotten");
+            slot.late.erase(slot.late.begin() + static_cast<std::ptrdiff_t>(i));
+            return std::nullopt;
+        }
+        if (state != addr::kRequestReady && state != addr::kRequestDrop) continue;
+        Call c;
+        c.x[0] = request;
+        if (state == addr::kRequestReady) {
+            c.function = input_.main_base + addr::kTakeCreated;
+            c.x[1] = 1;
+            pending_ = Pending::late_take;
+        } else {
+            c.function = input_.main_base + addr::kDropCreate;
+            pending_ = Pending::late_drop;
+        }
+        late_index_ = i;
+        return c;
+    }
+    return std::nullopt;
+}
+
+// A late create's actor (Slot::Late) is this slot's copy when the slot has none taken and it is still the actor wanted
+// here; the slot's own newer create, if any, is then the late one (deleted if it lands). Else it is a stray.
+void Director::LateTaken(Slot& slot, Guest& guest, const Slot::Late& late, std::uint64_t actor,
+                         std::uint64_t now_ms) {
+    std::uint64_t vtable = 0;
+    if (!ReadValue(guest, actor, vtable)) return;
+    const Target* t = Wanted(slot.number);
+    const bool free = slot.taken == 0 && (slot.phase == Phase::idle || slot.phase == Phase::creating);
+    if (free && t != nullptr && t->actor == late.name && input_.scene == late.scene) {
+        if (slot.phase == Phase::creating && slot.handle != 0) {
+            slot.late.push_back({slot.handle, slot.request, slot.actor_name, slot.scene, now_ms});
+            Say("P" + std::to_string(slot.number) + ": its newer request in handle slot " + Hex(slot.handle) +
+                " is the late one now (deleted if it lands)");
+        }
+        slot.handle = 0;
+        slot.request = 0;
+        slot.take = slot.drop = false;
+        slot.actor_name = late.name;
+        slot.scene = late.scene;
+        TookActor(slot, actor, vtable);   // (the same take as one in time: rc9 review nit, the lift/carry marks)
+        slot.phase = Phase::creating;  // the next frame sees it present: live
+        slot.since_ms = now_ms;
+        slot.since_frame = frames_;
+        slot.made_wait_said = false;
+        Say("P" + std::to_string(slot.number) + ": late actor " + Hex(actor) + " kept as its copy");
+        return;
+    }
+    for (const auto& s : slot.strays) {
+        if (s.actor == actor) return;
+    }
+    slot.strays.push_back({actor, vtable, late.name, now_ms, 0});
+    Say("P" + std::to_string(slot.number) + ": late actor " + Hex(actor) + " (" + late.name +
+        ") is a stray (not the copy wanted here now): deleted with the game's call until it is gone");
+}
+
+void Director::TookActor(Slot& slot, std::uint64_t actor, std::uint64_t vtable) {
+    slot.taken = actor;
+    slot.vtable = vtable;
+    lift_taken_.insert(slot.actor_name);  // made once: a later drop is a load's, not the pack's
+    carry_made_ = carry_made_ || IsCarryActor(slot.actor_name);
+}
+
+void Director::CreateEndedByLoad(Slot& slot, Guest& guest, std::uint64_t now_ms) {
+    Say("P" + std::to_string(slot.number) + " " + slot.actor_name + ": asked in " + slot.scene +
+        ", not made before the scene changed to " + input_.scene + " after " + std::to_string(now_ms - slot.since_ms) +
+        " ms: the load ends its request; made again here at once (not a timeout)");
+    if (slot.taken != 0) {
+        Abandon(slot, guest, now_ms, "its scene changed while it was made");  // (only while still alive)
+    } else if (slot.handle != 0) {
+        if (slot.late.size() + 1 >= block::kHandleCount) {
+            // Row 953: said as the timeout's own drop says it (it was silent): if it lands, it stays untracked.
+            Say("P" + std::to_string(slot.number) + ": late request in handle slot " + Hex(slot.late.front().handle) +
+                " no longer watched (" + std::to_string(block::kHandleCount) + " handle slots)");
+            slot.late.erase(slot.late.begin());
+            CoopBodyCount::Add(CoopBodyCount::Field::leaked_late);
+        }
+        slot.late.push_back({slot.handle, slot.request, slot.actor_name, slot.scene, now_ms});
+    }
+    slot.handle = 0;
+    slot.request = 0;
+    slot.phase = Phase::idle;
+    slot.retry_ms = now_ms;
+    slot.take = slot.drop = false;  // never a take or drop on the old scene's request
+}
+
 void Director::Abandon(Slot& slot, Guest& guest, std::uint64_t now_ms, const char* why) {
     const std::uint64_t actor = slot.taken;
     if (actor == 0 || slot.vtable == 0) {
@@ -2128,7 +7335,13 @@ void Director::Abandon(Slot& slot, Guest& guest, std::uint64_t now_ms, const cha
                        ReadValue(guest, actor + addr::kActorState, state) && !Gone(state);
     slot.taken = 0;
     slot.actor = 0;
+    CoopNativeGuard::Clear(slot.number);  // native-veto: the slot has no actor from here (freed or a stray)
     if (!alive) {
+        return;
+    }
+    // Row 11 (B #188 nit): our own Link is never a stray, whatever its class or name (a freed copy's address reused).
+    if (actor == CoopPose::FindPlayer(guest, input_.main_base)) {
+        Say("P" + std::to_string(slot.number) + ": actor " + Hex(actor) + " is our own Link: not a stray, left alone");
         return;
     }
     for (const auto& s : slot.strays) {
@@ -2147,6 +7360,10 @@ std::string Director::StrayCheck(const Slot::Stray& s, Guest& guest) const {
     std::uint32_t state = 0;
     if (!ReadValue(guest, s.actor, vtable) || vtable != s.vtable) {
         return "freed or reused";
+    }
+    // Row 11 (B #188 nit): by pointer, not by class or name: our own Link is never deleted as a stray.
+    if (s.actor == CoopPose::FindPlayer(guest, input_.main_base)) {
+        return "our own Link now";
     }
     if (!ReadValue(guest, s.actor + addr::kActorState, state)) {
         return "not readable";
@@ -2176,6 +7393,9 @@ void Director::KeepStrays(Slot& slot, Guest& guest) {
         }
         Say("P" + std::to_string(slot.number) + ": stray actor " + Hex(s.actor) + " let go (" + why +
             ", " + std::to_string(s.deletes) + " delete calls)");
+        if (why.rfind("given up", 0) == 0) {
+            CoopBodyCount::Add(CoopBodyCount::Field::leaked_strays);  // row 953: still alive, left in the game
+        }
         return true;
     });
 }
@@ -2334,10 +7554,23 @@ Input Planner::Plan(std::uint64_t main_base, const std::optional<std::string>& s
     }
     in.main_base = main_base;
     in.scene = scene.value_or("");
+    in.local_event = local_event;
     if (in.scene != scene_) {
         scene_ = in.scene;
         scene_since_ms_ = now_ms;
+        if (!in.scene.empty()) NativeLookSceneLoaded();   // (a donor or model that came too late: tried again)
         debug_spot_.reset();
+    }
+    {
+        // design-nayru-puppet: a player who left: their held Link effects go (not given to the next of that number).
+        std::uint32_t bits = 0;
+        for (const auto& r : remotes) {
+            if (r.number >= 1 && r.number < 32) bits |= 1u << r.number;
+        }
+        for (std::uint8_t n = 1; n < 32; ++n) {
+            if ((remote_bits_ & ~bits) & (1u << n)) CoopLinkSound::ForgetPlayer(n);
+        }
+        remote_bits_ = bits;
     }
     if (in.scene.empty()) {
         return in;
@@ -2352,13 +7585,14 @@ Input Planner::Plan(std::uint64_t main_base, const std::optional<std::string>& s
             coop::host::name_of(r.anim);
         Show show = Show::show;
         const char* why = "";
-        switch (coop::host::visibility(in.scene, local_event, theirs, r.status, anim)) {
+        // Issue 86: a downed player's crawl is shown (DBNO's own crawl in the open); only a crawlspace hides.
+        switch (coop::host::visibility(in.scene, local_event, theirs, r.status, anim, r.downed)) {
         case coop::host::Visibility::hide:
             if (!coop::host::same_place(in.scene, theirs)) {
                 continue;  // not here: no puppet (one made is deleted)
             }
-            show = Show::hide;  // our cutscene: kept, out of sight
-            why = "our cutscene";
+            show = Show::hide;  // our cutscene or their crawlspace: kept, out of sight
+            why = local_event ? "our cutscene" : "crawlspace";
             break;
         case coop::host::Visibility::ride:
             // Issue 199: shown in its riding animation; CoopRide draws a
@@ -2378,13 +7612,127 @@ Input Planner::Plan(std::uint64_t main_base, const std::optional<std::string>& s
         Target t;
         t.number = r.number;
         t.color = r.color ? r.color : coop::protocol::slot_color(r.number);
+        // Row 11 animations: the real Player only while they move (NativeMoves); back to it after kNativeBackMs.
+        // rc4 tour: a hold, our cutscene or a ride only parks it (their donor stands in, NativeShown); it is kept
+        // (NativeKept), never deleted and made again for every short event (the Kakariko gate: ~20 a session).
+        const bool native_ok = NativeKept(r);
+        bool native = NativeShows(r, show, why);
+        const char* park_why = "";  // why the real Player is parked, when `why` (the show state) says none
+        if (!native) park_why = "the real Player is not the body shown here";
+        if (r.number >= 1 && r.number < 32) {
+            MovesHold& h = moves_hold_[r.number];
+            // Row 312 (lift-child-312): the real Player has no Lift prompt and no LiftableRef (native_copy.py: it is
+            // the game's Player, which the game never lifts), and the lifter watches only drawn copies. So a young
+            // player near our Link, with lifting on (a connected session, WatchGamePlaces) and a pack that lifts
+            // (its no-lift twins), is shown by their look donor, the young puppet that offers Lift; back to the
+            // real Player once they are out of reach and moving again (kNativeBackMs, below).
+            h.lift_near = LiftNear(h.lift_near, g_watch_places.load(std::memory_order_relaxed) &&
+                                                    !settings_.no_lift_actors.empty(), r, position);
+            const bool our_carrier = g_our_carrier.load(std::memory_order_relaxed) == r.number;
+            // Rows 435/436 (owner rc14: a carried Cucco fell through the carrier and was invisible on the other
+            // screen): a player that holds a thing (their sample is in the carry, or our copy of what they hold is
+            // known: SetObjectHolders, SetBombHolders) is their REAL Player here for the whole hold, also near our
+            // Link. Parked, its Lifter never took the thing (ObjectHoldCall: 'its real Player is parked', every
+            // hold in the rc14 logs), and the copy was teleported between its owner's places with its own AI and
+            // gravity running.
+            // Row 501 F3a: any held bomb copy in their hands (the stand-in too) while their donor takes no bones:
+            // parked -> stand-in -> no candidate -> parked was a circle that swapped the bomb's two ways at every
+            // stop and start (owner 0140b G2 97175-98335). Told to coop_spawn (HoldsBombAsRealPlayer), which makes
+            // a stand-in copy in those hands again as the game's Item_Bomb (object_hold::RemakeAsGameBomb).
+            const bool bomb_real = CoopLiftPlayer::object_hold::BombHolderReal(
+                g_bomb_in_hands[r.number].load(std::memory_order_relaxed) != 0, r.character != 0,
+                CoopPose::Comes(r.number, now_ms));
+            if (bomb_real) {
+                g_bomb_real.fetch_or(std::uint32_t{1} << r.number, std::memory_order_relaxed);
+            } else {
+                g_bomb_real.fetch_and(~(std::uint32_t{1} << r.number), std::memory_order_relaxed);
+            }
+            const bool object_holder =
+                (anim && CoopLiftPlayer::object_hold::HoldCommand(*anim)) ||
+                g_object_held[r.number].load(std::memory_order_relaxed) != 0 ||
+                g_bomb_held[r.number].load(std::memory_order_relaxed) != 0 || bomb_real;
+            // carry-fable S2: the player carrying OUR Link is shown by their COPY for the whole carry (row 419's rule
+            // reversed): our real Link rides the seat on that copy (Director::SeatRideCall), which takes their bones:
+            // the carry they play on their own screen.
+            // KILL SWITCH (CarrySeat): the seat ride is off by default, and the carrier then stays their REAL Player
+            // (row 419: its own Lifter holds our Link, ThirdHoldCall).
+            const bool seat_carrier = our_carrier && CarrySeat().has_value();
+            if ((h.lift_near && !object_holder && !our_carrier) || seat_carrier) {
+                native = false;
+                park_why = seat_carrier ? "carrying our Link" : "within lift reach of our Link";
+            }
+            // Row 431 (owner rc0130 7c3cbe93f: "puppet poses/animations only sync once I get really close"). Their
+            // real Player takes no bones that show (rows 435/436's writes on a holder read 'kept 60' every second
+            // of every carry while the owner's shot had its arms down: carry-fable-5, root cause B): it plays the
+            // game's own stand and walk from their move stick alone, facing its own way (NativeKeep writes the place
+            // only). Their look donor takes every bone and their rotation, but stood in only for an action or inside
+            // the lift ring above (kLiftNearM = 2 m), so only there did their pose match. While their body poses
+            // come (CoopPose::Comes: a connected player of this build) their donor is the body shown at ANY
+            // distance, as it already was for every action; the real Player stays kept, parked (NativeKept), and
+            // is the body shown only where it must be: while it holds (an object, a bomb, a player: below) and for
+            // a player whose poses do not come. Not a Character Select character: its puppet takes no pose either.
+            const bool lifter_bit = (g_third_lifters.load(std::memory_order_relaxed) & (1u << r.number)) != 0;
+            if (r.character == 0 && !object_holder && !our_carrier && !lifter_bit &&
+                CoopPose::Comes(r.number, now_ms)) {
+                native = false;
+                park_why = "their look donor shows their pose";
+            }
+            // lift-anim-0131: the player carrying our Link is shown by their look donor for the whole carry: it takes
+            // their bones (the game's own Ruto carry on their screen); their real Player copy takes none and walked
+            // arms down. Back to the real Player after the carry as after any hold (kNativeBackMs, below).
+            // Row 419 (owner: "the player should literally be lifted and thrown"): no longer. The player carrying our
+            // Link stays their REAL Player for the whole carry, as a third game's carrier: its own Lifter lifts, holds
+            // and throws our real Link (ThirdHoldCall, OurCarry), with the game's Ruto carry set (CarrierPoseCall).
+            // lift-model-b: a player carrying another in our scene stays their real Player for the whole carry
+            // (its Lifter is the one that can hold the carried player's liftable donor), whatever their animation.
+            const bool third_lifter = (!seat_carrier && (our_carrier || object_holder)) ||
+                                      (g_third_lifters.load(std::memory_order_relaxed) & (1u << r.number)) != 0;
+            if (third_lifter && native) {
+                h.native = true;
+                h.moving_since_ms = 0;
+            } else if (!native || !NativeMoves(r)) {  // (a hold counts as not moving: back after kNativeBackMs)
+                h.native = false;
+                h.moving_since_ms = 0;
+            } else if (!h.native && !h.seen) {
+                h.native = true;  // (the first plan of a player: nothing to hand over)
+            } else if (!h.native) {
+                if (h.moving_since_ms == 0) h.moving_since_ms = now_ms;
+                h.native = now_ms - h.moving_since_ms >= kNativeBackMs;
+            }
+            h.seen = true;
+            if (native && !h.native) park_why = "not moving, their look donor stands in";
+            native = native && h.native;
+        }
+        // (g4-charsel-step2-r: a PvP player's character is its real Player only when the pack has that copy's _Pvp twin)
+        const bool pvp = r.number >= 1 && r.number < 32 && (PvpCopies() & (1u << r.number)) != 0;
         // (Navi) A custom model the player wears goes first; else Character Select's pick and the colour.
         const std::optional<std::string> skin_actor = SkinActorFor(r.adult, r.skin, r.skin_sha256);
-        t.actor = skin_actor ? *skin_actor : ActorFor(r.adult, t.color, r.character, r.tunic_copy);
-        if (r.number >= 1 && r.number < 32 && (PvpCopies() & (1u << r.number)) != 0) {
-            t.actor = CoopPvpNative::PvpActor(t.actor);  // PvP on real bodies (phase 4)
+        t.actor = skin_actor ? *skin_actor : ActorFor(r.adult, t.color, r.character, r.tunic_copy, native_ok, pvp);
+        if (!skin_actor && CoopNativePlayer::IsPlayerActor(t.actor)) {
+            t.native_parked = !native;  // the real Player kept, parked; their donor shows it
+            t.donor = ActorFor(r.adult, t.color, r.character, r.tunic_copy, false, pvp);  // row 11 looks (row 469: its _Pvp twin's fails)
+            t.look_key = LookKey(r);
         }
-        if (!skin_actor && r.character != 0 && IsCharacterActor(t.actor)) {
+        // The copy's twins, in this order: its PvP copy, then a dropped lift's no-lift twin or the carry twin.
+        // rc17 (native-pvp-0130, review-c123-34): the look donor goes through the same twins as the copy. It stands in
+        // for the parked real Player (a swing, a roll, the shield, an item, Z-targeting, a ride, being carried), so
+        // with PvP on it is the _Pvp puppet (hit and locked on to as the twin is; LivePvpActor follows the shown
+        // body) and a carried player shows Ruto's carried pose, as their puppet does.
+        const auto twins = [&](std::string actor) {
+            if (pvp) actor = CoopPvpNative::PvpActor(actor);  // PvP on real bodies (phase 4)
+            if (std::find(failed_lifts_.begin(), failed_lifts_.end(), actor) != failed_lifts_.end()) {
+                return NoLiftActor(actor);  // its lift pieces are dropped here (Director::LiftDropped)
+            }
+            if (!carry_off_ && !IsNoLiftActor(actor) &&
+                std::binary_search(settings_.carry_actors.begin(), settings_.carry_actors.end(), CarryActor(actor))) {
+                return CarryActor(actor);  // row 7: Ruto's carried pose (Director::CarryFails: back to the copy)
+            }
+            return actor;
+        };
+        t.actor = twins(std::move(t.actor));
+        if (!t.donor.empty()) t.donor = twins(std::move(t.donor));
+        if (!skin_actor && r.character != 0 &&
+            (IsCharacterActor(t.actor) || CoopNativePlayer::IsNativeCharacter(t.actor))) {
             t.custom = (static_cast<std::uint64_t>(r.character) << 32) | (r.custom & 0xFFFFFFu);
         }
         t.position = r.position;
@@ -2395,8 +7743,10 @@ Input Planner::Plan(std::uint64_t main_base, const std::optional<std::string>& s
         }
         t.show = show;
         t.why = why;
+        t.park_why = native ? "" : park_why;
         t.anim = r.anim;
         t.anim_serial = r.anim_serial;
+        t.as_vars = r.as_vars;
         t.gear = r.gear;
         if (t.actor.find("_Skin_") != std::string::npos) {   // a skin's puppet (as Director::IsSkinActor)
             // (Navi) A skin puppet holds the skin's own gear (Dark Link's sword and shield), where it has a copy.
@@ -2417,11 +7767,24 @@ Input Planner::Plan(std::uint64_t main_base, const std::optional<std::string>& s
         if (!own_copy && settings_.look_neutral > settings_.look_copies) {
             DressInLook(t.gear, settings_.look_neutral, settings_.look_items);
         }
+        DressInTwins(t.gear, settings_.look_twins, settings_.blade_twins);   // (row 320; the Director may undo it)
         t.drawn = r.drawn;
         t.lit = r.lit;
         t.ocarina = r.ocarina;
-        if (show != Show::hide && CoopLinkSound::InHearing(position, r.position)) {
+        t.effects_heard = show != Show::hide && CoopLinkSound::InHearing(position, r.position);
+        // design-ocarina-songs-heard: their songs start under the Link-sound rule, and stop when hidden or past 40 m.
+        t.ocarina_sounds = r.ocarina_sounds;
+        t.ocarina_heard = t.effects_heard;
+        t.ocarina_silence =
+            show == Show::hide || !CoopPuppetSound::Within(position, r.position, CoopPuppetSound::kLongKillDistance);
+        if (t.effects_heard) {
             t.sounds = r.sounds;  // too far, or out of sight: not heard
+        } else {
+            for (const auto& s : r.sounds) {
+                if (s.effect && s.end) {
+                    t.sounds.push_back(s);  // an effect's end always: one started while near stops
+                }
+            }
         }
         in.targets.push_back(std::move(t));
     }
@@ -2433,7 +7796,7 @@ Input Planner::Plan(std::uint64_t main_base, const std::optional<std::string>& s
         }
         Target t;
         t.number = 0;
-        t.actor = ActorFor(false, own_color);
+        t.actor = ActorFor(false, own_color, 0, std::nullopt, false);  // (nothing gives it input of its own)
         t.position = *debug_spot_;
         t.gear = own_gear;
         t.drawn = own_drawn;
@@ -2508,6 +7871,87 @@ std::string QuietActor(std::string_view actor) {
     return std::string(actor);
 }
 
+namespace {
+constexpr std::string_view kNoLiftSuffix = "_NoLift";
+constexpr std::string_view kPvpTail = "_Pvp";
+}  // namespace
+
+bool IsNoLiftActor(std::string_view actor) {
+    if (actor.ends_with(kPvpTail)) {
+        actor.remove_suffix(kPvpTail.size());
+    }
+    return actor.size() > kNoLiftSuffix.size() && actor.ends_with(kNoLiftSuffix);
+}
+
+std::string NoLiftActor(std::string_view actor) {
+    if (IsNoLiftActor(actor)) {
+        return std::string(actor);
+    }
+    if (actor.size() > kPvpTail.size() && actor.ends_with(kPvpTail)) {
+        return std::string(actor.substr(0, actor.size() - kPvpTail.size())) + std::string(kNoLiftSuffix) +
+               std::string(kPvpTail);
+    }
+    return std::string(actor) + std::string(kNoLiftSuffix);
+}
+
+std::vector<std::string> PackNoLiftActors(std::string_view manifest) {
+    std::vector<std::string> out;
+    constexpr std::string_view kHead = "\"CoopPuppet_";
+    for (std::size_t at = manifest.find(kHead); at != std::string_view::npos; at = manifest.find(kHead, at + 1)) {
+        const std::size_t end = manifest.find('"', at + 1);
+        if (end == std::string_view::npos) {
+            break;
+        }
+        const std::string_view name = manifest.substr(at + 1, end - at - 1);
+        if (IsNoLiftActor(name)) {
+            out.emplace_back(name);
+        }
+    }
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    return out;
+}
+
+namespace {
+constexpr std::string_view kCarrySuffix = "_Carry";
+}  // namespace
+
+bool IsCarryActor(std::string_view actor) {
+    if (actor.ends_with(kPvpTail)) {
+        actor.remove_suffix(kPvpTail.size());
+    }
+    return actor.size() > kCarrySuffix.size() && actor.ends_with(kCarrySuffix);
+}
+
+std::string CarryActor(std::string_view actor) {
+    if (IsCarryActor(actor)) {
+        return std::string(actor);
+    }
+    if (actor.size() > kPvpTail.size() && actor.ends_with(kPvpTail)) {
+        return std::string(actor.substr(0, actor.size() - kPvpTail.size())) + std::string(kCarrySuffix) +
+               std::string(kPvpTail);
+    }
+    return std::string(actor) + std::string(kCarrySuffix);
+}
+
+std::vector<std::string> PackCarryActors(std::string_view manifest) {
+    std::vector<std::string> out;
+    constexpr std::string_view kHead = "\"CoopPuppet_";
+    for (std::size_t at = manifest.find(kHead); at != std::string_view::npos; at = manifest.find(kHead, at + 1)) {
+        const std::size_t end = manifest.find('"', at + 1);
+        if (end == std::string_view::npos) {
+            break;
+        }
+        const std::string_view name = manifest.substr(at + 1, end - at - 1);
+        if (IsCarryActor(name)) {
+            out.emplace_back(name);
+        }
+    }
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    return out;
+}
+
 std::string LookItemName(std::string_view item, std::size_t copy) {
     return std::string(item) + "_Look" + std::to_string(copy);
 }
@@ -2533,6 +7977,63 @@ void DressInBlades(Gear& gear, std::size_t number, const std::vector<std::string
             piece = BladeItemName(*piece, number);
         }
     }
+}
+
+std::string TwinName(std::string_view copy) { return std::string(copy) + std::string(kTwinSuffix); }
+
+std::optional<std::string> TwinOf(std::string_view name) {
+    if (name.size() <= kTwinSuffix.size() || name.substr(name.size() - kTwinSuffix.size()) != kTwinSuffix) {
+        return std::nullopt;
+    }
+    std::string_view copy = name.substr(0, name.size() - kTwinSuffix.size());
+    std::size_t d = copy.size();
+    while (d > 0 && copy[d - 1] >= '0' && copy[d - 1] <= '9') --d;
+    if (d == copy.size()) return std::nullopt;   // (a copy name ends in its number)
+    const std::string_view head = copy.substr(0, d);
+    for (const std::string_view kind : {std::string_view("_Look"), std::string_view("_Blade")}) {
+        if (head.size() > kind.size() && head.substr(head.size() - kind.size()) == kind) return std::string(copy);
+    }
+    return std::nullopt;
+}
+
+void DressInTwins(Gear& gear, const std::vector<std::string>& look, const std::vector<std::string>& blade) {
+    if (look.empty() && blade.empty()) return;
+    for (auto& piece : gear) {
+        if (!piece || piece->empty() || TwinOf(*piece)) continue;
+        // `<item>_Look<k>` or `<item>_Blade<n>`, its item among the twins of that kind
+        std::size_t d = piece->size();
+        while (d > 0 && (*piece)[d - 1] >= '0' && (*piece)[d - 1] <= '9') --d;
+        if (d == piece->size()) continue;
+        const std::string_view head = std::string_view(*piece).substr(0, d);
+        for (const auto& [kind, items] : {std::pair<std::string_view, const std::vector<std::string>*>{"_Look", &look},
+                                          std::pair<std::string_view, const std::vector<std::string>*>{"_Blade", &blade}}) {
+            if (head.size() <= kind.size() || head.substr(head.size() - kind.size()) != kind) continue;
+            const std::string_view item = head.substr(0, head.size() - kind.size());
+            if (std::find(items->begin(), items->end(), item) != items->end()) {
+                piece = TwinName(*piece);
+            }
+            break;
+        }
+    }
+}
+
+static std::vector<std::string> ManifestList(std::string_view body, std::string_view key) {
+    std::vector<std::string> out;
+    const std::string quoted = "\"" + std::string(key) + "\"";
+    const auto a = body.find(quoted);
+    const auto lb = a == std::string_view::npos ? a : body.find('[', a);
+    const auto rb = lb == std::string_view::npos ? lb : body.find(']', lb);
+    if (rb == std::string_view::npos) return out;
+    std::string_view list = body.substr(lb + 1, rb - lb - 1);
+    while (true) {
+        const auto q0 = list.find('"');
+        if (q0 == std::string_view::npos) break;
+        const auto q1 = list.find('"', q0 + 1);
+        if (q1 == std::string_view::npos) break;
+        if (q1 > q0 + 1) out.emplace_back(list.substr(q0 + 1, q1 - q0 - 1));
+        list.remove_prefix(q1 + 1);
+    }
+    return out;
 }
 
 LookItems PackLookItems(std::string_view manifest, std::string_view key) {
@@ -2592,6 +8093,11 @@ LookItems PackLookItems(std::string_view manifest, std::string_view key) {
     }
     if (!out.actors.empty()) {
         out.copies = copies;
+        for (auto& twin : ManifestList(body, "twins")) {   // (row 320: only items the pack has copies of)
+            if (std::find(out.actors.begin(), out.actors.end(), twin) != out.actors.end()) {
+                out.twins.push_back(std::move(twin));
+            }
+        }
     }
     return out;
 }
@@ -2665,6 +8171,12 @@ bool IsCharacterActor(std::string_view actor) {
         if (rest.size() > 4 && rest.substr(rest.size() - 4) == "_Pvp") {
             rest.remove_suffix(4);
         }
+        // (its no-lift twin, NoLiftActor, and its carry twin, CarryActor, too)
+        if (rest.size() > kNoLiftSuffix.size() && rest.ends_with(kNoLiftSuffix)) {
+            rest.remove_suffix(kNoLiftSuffix.size());
+        } else if (rest.size() > kCarrySuffix.size() && rest.ends_with(kCarrySuffix)) {
+            rest.remove_suffix(kCarrySuffix.size());
+        }
         return rest.size() == 5 && rest[0] == '_' && rest[1] == 'C' && rest[2] >= '0' && rest[2] <= '9' &&
                rest[3] >= '0' && rest[3] <= '9' && rest[4] >= '0' && rest[4] <= '9';
     }
@@ -2680,12 +8192,48 @@ std::vector<std::string> PackCharacterActors(std::string_view manifest) {
             break;
         }
         const std::string_view name = manifest.substr(at + 1, end - at - 1);
-        if (IsCharacterActor(name)) {
+        if (IsCharacterActor(name) && !IsNoLiftActor(name) && !IsCarryActor(name)) {  // (a twin: the same character's)
             out.emplace_back(name);
         }
     }
     std::sort(out.begin(), out.end());
     out.erase(std::unique(out.begin(), out.end()), out.end());
+    return out;
+}
+
+std::map<std::string, std::string, std::less<>> PackSoundLists(std::string_view manifest) {
+    // "sound_lists": {"CoopPuppet_Adult_C005": "Player_Adult_V07", ...} (json.dumps: no '"' or '}' in a name).
+    std::map<std::string, std::string, std::less<>> out;
+    const auto at = manifest.find("\"sound_lists\"");
+    if (at == std::string_view::npos) {
+        return out;
+    }
+    const auto open = manifest.find_first_not_of(" \t\r\n:", at + 13);
+    if (open == std::string_view::npos || manifest[open] != '{') {
+        return out;
+    }
+    const auto close = manifest.find('}', open);
+    if (close == std::string_view::npos) {
+        return out;
+    }
+    std::string_view body = manifest.substr(open + 1, close - open - 1);
+    const auto text = [&body](std::string_view& value) {
+        const auto a = body.find('"');
+        const auto b = a == std::string_view::npos ? a : body.find('"', a + 1);
+        if (b == std::string_view::npos) {
+            return false;
+        }
+        value = body.substr(a + 1, b - a - 1);
+        body.remove_prefix(b + 1);
+        return true;
+    };
+    std::string_view actor;
+    std::string_view list;
+    while (text(actor) && text(list)) {
+        if (actor.rfind("CoopPuppet_", 0) == 0 && !list.empty() && list.size() <= 64) {
+            out.emplace(std::string(actor), std::string(list));
+        }
+    }
     return out;
 }
 
@@ -2911,24 +8459,129 @@ std::optional<std::string> Planner::SkinActorFor(bool adult, const std::string& 
     return std::nullopt;
 }
 
+bool Director::RemoteNative(const Slot& slot) {
+    return slot.native && slot.number >= 1 && slot.number <= coop::protocol::kMaxPlayers;
+}
+
+std::string Director::NativeProofKey(const std::string& actor) {
+    // Link's real Player (CoopNative_<Age>, its _Pvp twin): one key for both ages (row 724 held both at an age
+    // change); a Character Select character's real Player (IsNativeCharacter): its own, it is its own model project.
+    return CoopNativePlayer::IsNativeCharacter(actor) ? actor : std::string{};
+}
+
+bool Director::NativeProven(const Slot& slot) const {
+    return slot.number < native_proven_.size() && native_proven_[slot.number].count(NativeProofKey(slot.actor_name)) != 0;
+}
+
+bool Planner::NativeShows(const Remote& r, Show show, const char* why) {
+    if (show != Show::show || (why != nullptr && std::string_view(why) == "riding")) return false;
+    if (g_watch_places.load(std::memory_order_relaxed) &&
+        (g_game_holds.load(std::memory_order_relaxed) == r.number ||
+         (r.number < 32 && (g_third_lifted.load(std::memory_order_relaxed) & (1u << r.number)) != 0))) {
+        // lift-model-b: or another player carries them in our scene (SetThirdCarries): their liftable donor too.
+        // Our Link holds that copy (phase 3): parked, their look donor (the lifted puppet) stands in. Row 312: only
+        // parked, kept (NativeKept): before, a held player lost the real Player, so the director deleted the
+        // donor our Link was carrying and re-made slot n as a puppet: the carry dropped the frame it began.
+        return false;
+    }
+    return NativeKept(r);
+}
+
+bool Planner::LiftNear(bool was, bool lifting, const Remote& r, const std::optional<Vec3>& ours) {
+    if (!lifting || !r.young || !ours) return false;
+    const float dx = r.position[0] - (*ours)[0], dy = r.position[1] - (*ours)[1], dz = r.position[2] - (*ours)[2];
+    if (std::fabs(dy) > kLiftNearUpM) return false;
+    const float reach = was ? kLiftLeaveM : kLiftNearM;
+    return dx * dx + dz * dz <= reach * reach;
+}
+
+bool Planner::NativeKept(const Remote& r) {
+    if (r.number < 1 || r.number >= 32 || (NativeAllowed() & (1u << r.number)) == 0) return false;
+    // (G4: a character pick is kept too; Planner::ActorFor gives its real Player CoopNative_<Age>_C<nnn> when the pack
+    // has it and it did not fail here, else the character's puppet as before: Link's real Player never wears a mesh)
+    if (NativeLookRefused(r.number, LookKey(r))) return false;  // this look did not fit the real Player
+    // PvP on real bodies: the native copy's own _Pvp twin (CoopNative_<Age>_Pvp) when the pack has it; an older pack
+    // keeps that player on the puppet's _Pvp copy. (rc17: PvP is on by default, so before this every session's
+    // copies were puppets: 31fbd403e kept PvP copies off the real Player while both were off by default.)
+    if ((PvpCopies() & (1u << r.number)) != 0 && !NativePvpCopies()) return false;
+    return true;  // (held by our Link: kept, only parked: NativeShows)
+}
+
+bool Planner::NativeMoves(const Remote& r) {
+    if (!r.anim) return true;
+    return IsNativeMoveCommand(r.anim->name);
+}
+
+bool Planner::IsNativeMoveCommand(std::string_view name) {
+    // The commands the game's Player plays by itself from the stick and where it stands (coop_puppet.h).
+    for (const std::string_view m : kNativeMoveCommands) {
+        if (name == m) return true;
+    }
+    return name.empty();
+}
+
+std::uint64_t Planner::LookKey(const Remote& r) {
+    std::uint64_t h = 1469598103934665603ull;  // FNV-1a
+    const auto byte = [&h](std::uint8_t b) { h = (h ^ b) * 1099511628211ull; };
+    const auto text = [&](const std::optional<std::string>& s) {
+        byte(s ? 1 : 0);
+        if (s) {
+            for (char c : *s) byte(static_cast<std::uint8_t>(c));
+            byte(0);
+        }
+    };
+    byte(r.adult ? 1 : 0);
+    byte(static_cast<std::uint8_t>(r.character));  // (G4: each character's real Player is a look of its own)
+    byte(static_cast<std::uint8_t>(r.character >> 8));
+    byte(r.color ? 1 : 0);
+    for (int i = 0; i < 4; ++i) byte(static_cast<std::uint8_t>(r.color.value_or(0) >> (8 * i)));
+    text(r.tunic_copy);
+    byte(r.look_copy ? 1 : 0);
+    for (int i = 0; i < 8; ++i) byte(static_cast<std::uint8_t>(r.look_copy.value_or(0) >> (8 * i)));
+    for (const auto& g : r.gear) text(g);
+    return h;
+}
+
 std::string Planner::ActorFor(bool adult, std::optional<std::uint32_t> color, std::uint16_t character,
-                              const std::optional<std::string>& tunic_copy) const {
+                              const std::optional<std::string>& tunic_copy, bool native, bool pvp) const {
     if (!settings_.actor.empty()) {
         return settings_.actor;
-    }
-    if (settings_.native_player) {
-        return CoopNativePlayer::ActorFor(adult);
     }
     // Issue 150: in a scene with stealth guards, the quiet copy (PlannerSettings::quiet_scenes).
     // Everywhere when the runtime cannot make a perceived puppet safe (PlannerSettings::quiet_everywhere).
     const bool quiet = settings_.quiet_everywhere ||
                        std::find(settings_.quiet_scenes.begin(), settings_.quiet_scenes.end(), scene_) !=
                            settings_.quiet_scenes.end();
+    // Row 11: the real Player only where guards cannot see it (a real Player is never a quiet copy).
+    // Row 469 step 9: with PvP on for them (`pvp`) the copy really made is the name's _Pvp twin (Plan's twins), and
+    // that is the name a refusal puts on the failed list (Director::TunicFails): either failing falls back.
+    const auto works = [this, pvp](const std::string& name) {
+        const auto failed = [this](const std::string& n) {
+            return std::find(failed_tunics_.begin(), failed_tunics_.end(), n) != failed_tunics_.end();
+        };
+        return !failed(name) && !(pvp && failed(CoopPvpNative::PvpActor(name)));
+    };
+    if (settings_.native_player && native && !quiet) {
+        if (character == 0) {
+            return CoopNativePlayer::RemoteActorFor(adult);  // G2: the pack's CoopNative_<Age>
+        }
+        // G4: their character's real Player when this pack made it (and it did not fail here: Director::NativeFails);
+        // else the character's puppet below, as before G4 (never Link's real Player for another mesh).
+        // g4-charsel-step2-r: with PvP on for them (`pvp`) the body shown is its twin CoopNative_<Age>_C<nnn>_Pvp
+        // (Plan's twins: CoopPvpNative::PvpActor), so that twin is the one the pack must list and that must work; a
+        // pack without it shows the character's puppet (its _Pvp copy), as an older pack does for Link.
+        if (const auto file = settings_.character_files.find(character); file != settings_.character_files.end()) {
+            const std::string name = CoopNativePlayer::NativeCharacterFor(adult, file->second);
+            const std::string shown = pvp ? CoopPvpNative::PvpActor(name) : name;
+            if (!name.empty() &&
+                std::binary_search(settings_.native_characters.begin(), settings_.native_characters.end(), shown) &&
+                works(shown)) {
+                return name;
+            }
+        }
+    }
     const auto named = [quiet](std::string name) { return quiet ? QuietActor(name) : name; };
     const std::string plain = adult ? "CoopPuppet_Adult" : "CoopPuppet_Child";
-    const auto works = [this](const std::string& name) {
-        return std::find(failed_tunics_.begin(), failed_tunics_.end(), name) == failed_tunics_.end();
-    };
     // The character they picked in the Character Select mod, when this pack has its puppet (and it did not
     // fail, as a colour's): before the colours, since the character's own model has its own clothes.
     // The number is the sender's pick, the mod's id of the character; this pack's own map gives its file.
@@ -2963,11 +8616,151 @@ std::string Planner::ActorFor(bool adult, std::optional<std::uint32_t> color, st
     return named(plain);
 }
 
+// Row 317 safety net (lift-create-0121-2). 0.13.0 rc1: every create of a young copy with the lift pieces was
+// dropped by the game (state 4, reports/puppets-missing-0121.md), so the other player's Link never showed. Should a
+// pack's lifting copy still be dropped, its no-lift twin (built beside it with liftable=None) is used after
+// kLiftDropsFallback drops in a row, before the actor was ever taken: other players' Links never go missing for it.
+void Director::LiftDropped(const std::string& actor, const std::string& who) {
+    if (IsNoLiftActor(actor) || lift_taken_.count(actor) != 0 ||
+        !std::binary_search(no_lift_actors_.begin(), no_lift_actors_.end(), NoLiftActor(actor))) {
+        return;
+    }
+    if (++lift_drops_[actor] != kLiftDropsFallback) {
+        return;
+    }
+    bool first = false;
+    {
+        std::lock_guard lock(tunic_mutex_);
+        first = lift_failed_.insert(actor).second;
+    }
+    if (first) {
+        Say(who + ": young puppet: lift pieces dropped " + std::to_string(kLiftDropsFallback) + "x -> no-lift twin (" +
+            actor + " -> " + NoLiftActor(actor) + "; lifting this player is off for the session)");
+    }
+}
+
+// Row 7 (puppet-carry-0121). 0.13.0 rc1 put Ruto's carried pose on every young copy and the game dropped each one's
+// create: its retargeted clips had no skeleton (now in the pack, asb_carry.RUTO_SKELETON). The pose is on twins of
+// their own now, and should the game still not make one (before any was made), every player is shown on the plain
+// copy for the rest of the session: nobody goes missing for it, and a carried Link plays Link's own Eaten.
+void Director::CarryFails(const std::string& actor, const std::string& who, const std::string& why) {
+    if (!IsCarryActor(actor) || carry_made_ || carry_off_.exchange(true)) {
+        return;
+    }
+    Say(who + ": young puppet: carry twin " + actor + " " + why + " -> the plain copies (a carried player plays " +
+        "Link's own Eaten) for the session");
+}
+
 void Director::TunicFails(const std::string& actor, const std::string& why) {
     std::lock_guard lock(tunic_mutex_);
     if (tunic_failed_.insert(actor).second) {
         Say(actor + " " + why + (IsSkinActor(actor) ? "; that player shows as Link in their colour from now on"
                                                      : "; that colour shows as the plain puppet from now on"));
+    }
+}
+
+// G4: a character's real Player that fails (not made, refused, a failed probe, does not follow) ends only that copy:
+// it goes on the failed list the planner reads (FailedTunics -> Planner::ActorFor's works), so that character is its
+// puppet from now on and every other real Player stays. Link's real Player failing ends them all, as before.
+// Row 405 (coop_native_keep.h): a live real Player, read at `at`, kept on its player's place: nudged on the ground
+// plane past the dead band; past kNativeFarM the nudge goes on and it is put there only after kFarWaitMs past it,
+// or at once past kFarNowM (design-native-keep-patience-0142). `want` is their place taken to
+// this frame by its velocity, as their puppet is drawn (coop_follow.h: at most kAheadMaxMs ahead). A nudge writes
+// the place only (its own facing stays) and owes the game's setter like any move.
+void Director::NativeKeep(Slot& slot, Guest& guest, const Vec3& at, const Target& t, std::uint64_t now_ms) {
+    // PLAYER CARRY (carry-fable-6; owner rc0130-cand 897ffd877: "When being held, the puppet doesn't move but the
+    // nametag does ... Jumping updates the puppet position on the held player's screen. Moving around does not").
+    // carry-hold-rc13 left a real Player whose Lifter holds a carried player (our real Link, or a third game's donor)
+    // to its own stick and the game: no put of ours, for fear the game drops what a moved holder holds. Its stick
+    // does not move it in a carry (owner A 5378..5900: it read (-119.15, 96.71, 59.56) to the centimetre for 300+
+    // frames while its player walked 8.3 m, moved there only by the jump's put below, stood again, then 21 m by the
+    // next jump's), and those two puts, 8.3 m and 21 m in one frame, did not end the hold (it held 900 frames, to the
+    // throw; the drops of rc13 were the Liftable's offered bit, fixed in 5944f68d8). So for the whole of a player
+    // carry it is put on its player's place and facing every frame, on the ground as in the air: it, what its Lifter
+    // holds and the facing its Lifter throws along are its player's 1:1. Gravity: its own on the ground, 0 in the
+    // air (NativeGravity, as before). This is the one writer of that holder's place and facing.
+    Vec3 want = t.position;
+    if (t.velocity && input_.made_ms != 0 && now_ms > input_.made_ms) {
+        const double ahead_s =
+            static_cast<double>(std::min<std::uint64_t>(now_ms - input_.made_ms, CoopFollow::kAheadMaxMs)) / 1000.0;
+        for (std::size_t i = 0; i < 3; ++i) want[i] += (*t.velocity)[i] * static_cast<float>(ahead_s);
+    }
+    // JUMP (CoopNativeKeep::InAir; owner rc0130-cand 7c3cbe93f "when I jump on my screen, the puppet doesn't jump"):
+    // a real Player that holds something is shown whatever its player plays, with no button and a keep on the ground
+    // plane only (none in a player carry), so it stayed on the floor through its player's jump, ledge hop or fall.
+    // While their command is an air one (a real Player is live through one only as a holder: Planner third_lifter;
+    // any other is parked at once), or it holds and is far off their height: put on their whole place each frame
+    // (gravity 0 in NativeGravity), so it and what its Lifter holds rise, fall and land with them. This is the one
+    // writer of a holder's place in the air; on the ground the rules below stand for an object's holder, and a
+    // player's holder is put the same way there (above).
+    const bool holding = (slot.third_carried != 0 && slot.third_last_held) ||
+                         (slot.object_actor != 0 && slot.object_last_held);
+    const float dy = want[1] - at[1];
+    const bool air = CoopNativeKeep::InAir(slot.native_air, t.anim && CoopNativeKeep::AirCommand(t.anim->name),
+                                           holding, dy, t.velocity ? (*t.velocity)[1] : 0.0f);
+    if (air != slot.native_air) {
+        slot.native_air = air;
+        char buf[160];
+        std::snprintf(buf, sizeof(buf),
+                      air ? " real Player in the air with its player (%.2f m off their height): put on their place "
+                            "each frame, gravity 0"
+                          : " real Player down with its player again (%.2f m off): its own gravity",
+                      static_cast<double>(dy));
+        Say("P" + std::to_string(slot.number) + buf);
+    }
+    const bool player_carry = slot.third_carried != 0 && slot.third_last_held;
+    if (CoopNativeKeep::WholePut(air, player_carry)) {
+        // (their facing too: in the air its own stick turns it little or not at all, and the ground keep's facing
+        // rule never runs here; the put-at-once below writes both the same way)
+        Pose(slot, guest, want, &t.rotation, now_ms);
+        slot.body_move = true;
+        // (a player carry on the ground: the ground keep starts from a fresh frame after it, no nudge from now)
+        slot.native_keep_ms = air ? now_ms : 0;
+        slot.native_far_ms = 0.0;
+        slot.native_far = 0;
+        if (air) slot.native_keep_meter.Air(dy);
+        if (player_carry) slot.native_keep_meter.Carry(CoopNativeKeep::Distance(at, want));
+        if (const auto line = slot.native_keep_meter.Step(CoopNativeKeep::Keep{}, now_ms)) {
+            Say("P" + std::to_string(slot.number) + " " + *line);
+        }
+        return;
+    }
+    const double dt_ms = slot.native_keep_ms != 0 && now_ms > slot.native_keep_ms
+                             ? static_cast<double>(now_ms - slot.native_keep_ms)
+                             : 0.0;
+    slot.native_keep_ms = now_ms;
+    const CoopNativeKeep::Keep k = CoopNativeKeep::Step(at, want, dt_ms, kNativeFarM, slot.native_far_ms);
+    slot.native_far_ms = k.far_ms;
+    if (k.kind == CoopNativeKeep::Kind::snap) {
+        Pose(slot, guest, t.position, &t.rotation, now_ms);
+        slot.body_move = true;
+        if (++slot.native_far >= kNativeFarPuts) {
+            NativeFails(slot, "does not follow its player's input");
+        }
+    } else {
+        // (a wait past kNativeFarM is no frame under it: the put-backs in a row go on counting)
+        if (k.far_ms <= 0.0) slot.native_far = 0;
+        if (k.kind == CoopNativeKeep::Kind::nudge) {
+            Pose(slot, guest, k.to, nullptr, now_ms);
+            slot.body_move = true;
+        }
+    }
+    if (const auto line = slot.native_keep_meter.Step(k, now_ms)) {
+        Say("P" + std::to_string(slot.number) + " " + *line);
+    }
+}
+
+void Director::NativeFails(const Slot& slot, const std::string& why) {
+    if (!CoopNativePlayer::IsNativeCharacter(slot.actor_name)) {
+        NativeFailed(slot.number, why);
+        return;
+    }
+    // (its timeouts were that copy's: Link's real Player of this player counts its own from 0, kNativeTimeouts)
+    if (slot.number < native_timeouts_.size()) native_timeouts_[slot.number] = 0;
+    std::lock_guard lock(tunic_mutex_);
+    if (tunic_failed_.insert(slot.actor_name).second) {
+        Say("P" + std::to_string(slot.number) + " " + slot.actor_name + " " + why +
+            "; that character shows as its puppet from now on (the other real Players stay)");
     }
 }
 
@@ -2977,11 +8770,18 @@ std::once_flag g_once;
 std::atomic<bool> g_configured = false;
 std::unique_ptr<Director> g_director;
 std::unique_ptr<Planner> g_planner;  // the present thread only
+// design-forms-native-463 P1 (b): SetFormed's players (CoopFormCopiesGame::HideLinkOf), and those said hidden.
+std::mutex g_formed_mutex;
+std::set<std::uint8_t> g_formed;      // (g_formed_mutex)
+std::set<std::uint8_t> g_formed_said;  // the present thread only
+// Seen lines (#86): why each remote player was last hidden or held here ("" shown). The present thread only.
+std::map<std::uint8_t, std::string> g_seen_away;
 
 // Each remote player's newest animation, from the network thread.
 struct Received {
     Anim anim;
     std::uint32_t serial = 0;
+    std::optional<coop::protocol::AsVars> as_vars;  // row 307
 };
 std::mutex g_anim_mutex;
 // One entry per player number, 0 (unused) to kMaxPlayers (up to 16 players).
@@ -2993,9 +8793,15 @@ std::array<Gear, kNumbers> g_gear;                         // the same; guarded
 std::array<std::optional<std::uint8_t>, kNumbers> g_drawn;  // the same; guarded
 std::array<std::optional<std::uint8_t>, kNumbers> g_lit;    // the same; guarded (issue 248)
 std::array<std::optional<std::uint32_t>, kNumbers> g_color; // the same; guarded
+std::array<bool, kNumbers> g_equip_heard{};   // their PLAYER_EQUIP came (g_color says their colour); guarded
 std::optional<std::uint32_t> g_own_color;                    // ours; guarded
 std::array<CoopPuppetSound::Wanted, kNumbers> g_ocarina;  // the same; guarded (issue 152)
+std::array<std::vector<CoopPuppetSound::LongEvent>, kNumbers> g_ocarina_sounds;  // the same; guarded (OCARINA_SOUND)
 std::array<std::vector<CoopLinkSound::Sound>, kNumbers> g_sounds;  // the same; guarded (LINK_SOUND)
+CoopEmote::Holds g_emotes;                                  // guarded (EMOTE, coop_emote.h)
+std::array<std::uint32_t, kNumbers> g_emote_serials{};      // goes up with each EMOTE; guarded
+std::array<std::uint32_t, kNumbers> g_emote_logged{};       // the serial last logged as played; guarded, reset with a new session
+constexpr std::uint32_t kEmoteSerialBase = 0x80000000u;     // apart from the samples' serials
 
 } // namespace
 
@@ -3015,9 +8821,19 @@ std::optional<std::string> TunicCopyOf(std::uint8_t number) {
     return it == g_tunic_copies.end() ? std::nullopt : std::optional<std::string>(it->second);
 }
 
+std::optional<std::string> ArmorOf(std::uint8_t number) {
+    std::lock_guard lock(g_anim_mutex);
+    return number < g_gear.size() ? g_gear[number][kGearArmor] : std::nullopt;
+}
+
 std::optional<std::uint32_t> PlayerColor(std::uint8_t number) {
     std::lock_guard lock(g_anim_mutex);
     return number < g_color.size() ? g_color[number] : std::nullopt;
+}
+
+bool EquipHeard(std::uint8_t number) {
+    std::lock_guard lock(g_anim_mutex);
+    return number < g_equip_heard.size() && g_equip_heard[number];
 }
 
 void SetOwnColor(std::optional<std::uint32_t> rgb) {
@@ -3040,6 +8856,13 @@ void OnEvent(const coop::net::Event& event) {
         return;
     }
     using coop::net::EventKind;
+    if (g_director && (event.kind == EventKind::disconnected || event.kind == EventKind::welcomed ||
+                       event.kind == EventKind::reconnected)) {
+        g_director->ResetNativeTimeouts(~0u);   // a new session: every player's count from 0
+    } else if (g_director && (event.kind == EventKind::player_joined || event.kind == EventKind::player_left) &&
+               event.player < 32) {
+        g_director->ResetNativeTimeouts(1u << event.player);   // that player's session starts again
+    }
     if (event.kind == EventKind::disconnected) {
         std::lock_guard lock(g_anim_mutex);
         g_anims = {};
@@ -3047,8 +8870,13 @@ void OnEvent(const coop::net::Event& event) {
         g_drawn = {};
         g_lit = {};
         g_color = {};
+        g_equip_heard = {};
         g_ocarina = {};
+        g_ocarina_sounds = {};
         g_sounds = {};
+        g_emotes.ClearAll();
+        g_emote_serials = {};
+        g_emote_logged = {};
     } else if (event.kind == EventKind::player_left && event.player < g_anims.size()) {
         std::lock_guard lock(g_anim_mutex);
         g_anims[event.player].Clear();
@@ -3056,8 +8884,11 @@ void OnEvent(const coop::net::Event& event) {
         g_drawn[event.player].reset();
         g_lit[event.player].reset();
         g_color[event.player].reset();
+        g_equip_heard[event.player] = false;
         g_ocarina[event.player] = {};
+        g_ocarina_sounds[event.player].clear();
         g_sounds[event.player].clear();
+        g_emotes.Clear(event.player);
     } else if (event.kind == EventKind::player_equip && event.player != 0 &&
                event.player < g_gear.size()) {
         const auto& e = event.equipment;
@@ -3073,6 +8904,7 @@ void OnEvent(const coop::net::Event& event) {
         g_drawn[event.player] = e.drawn;
         g_lit[event.player] = e.lit;
         g_color[event.player] = e.color;
+        g_equip_heard[event.player] = true;
     } else if (const auto* note = std::get_if<coop::protocol::OcarinaNote>(&event.message);
                event.kind == EventKind::message && note != nullptr) {
         if (note->player_number == 0 || note->player_number >= g_ocarina.size()) {
@@ -3084,7 +8916,40 @@ void OnEvent(const coop::net::Event& event) {
                 .count());
         std::lock_guard lock(g_anim_mutex);
         auto& w = g_ocarina[note->player_number];
-        w = CoopPuppetSound::Wanted{note->note, w.serial + 1, now_ms};
+        w = CoopPuppetSound::Wanted{note->note, w.serial + 1, now_ms};  // (at rest: phase 4's bend starts again)
+    } else if (const auto* bend = std::get_if<coop::protocol::OcarinaBend>(&event.message);
+               event.kind == EventKind::message && bend != nullptr) {
+        // design-ocarina-songs-heard phase 4: the bend of the note that player holds; the note keeps its serial (not
+        // started again). A bend with no note held is dropped: the next note starts at rest anyway.
+        if (bend->player_number == 0 || bend->player_number >= g_ocarina.size()) {
+            return;
+        }
+        std::lock_guard lock(g_anim_mutex);
+        auto& w = g_ocarina[bend->player_number];
+        if (w.note != 0) {
+            w.pitch = bend->pitch;
+            w.vibrato = bend->vibrato;
+        }
+    } else if (const auto* song = std::get_if<coop::protocol::OcarinaSound>(&event.message);
+               event.kind == EventKind::message && song != nullptr) {
+        // design-ocarina-songs-heard: a player's song played back. Only another game's player (a local co-op
+        // player's is heard from this game itself), never a formed player's (their form's copy is shown).
+        const std::uint8_t n = song->player_number;
+        if (n == 0 || n > coop::protocol::kMaxPlayers || n >= g_ocarina_sounds.size()) {
+            return;
+        }
+        {
+            std::lock_guard lock(g_formed_mutex);
+            if (g_formed.contains(n)) return;
+        }
+        const auto now_ms = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch())
+                .count());
+        std::lock_guard lock(g_anim_mutex);
+        auto& queue = g_ocarina_sounds[n];
+        if (queue.size() >= CoopPuppetSound::kLongQueueMax) queue.erase(queue.begin());
+        queue.push_back(CoopPuppetSound::LongEvent{song->id, song->what, now_ms});
     } else if (const auto* sound = std::get_if<coop::protocol::LinkSound>(&event.message);
                event.kind == EventKind::message && sound != nullptr) {
         if (sound->player_number == 0 || sound->player_number >= g_sounds.size()) {
@@ -3094,14 +8959,49 @@ void OnEvent(const coop::net::Event& event) {
             std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now().time_since_epoch())
                 .count());
-        std::lock_guard lock(g_anim_mutex);
-        auto& queue = g_sounds[sound->player_number];
-        if (queue.size() >= CoopLinkSound::kHeardMax) {
-            queue.erase(queue.begin());  // the newest are kept
+        QueueSound(sound->player_number, CoopLinkSound::Sound{sound->name, now_ms, false, false});
+    } else if (const auto* effect = std::get_if<coop::protocol::LinkEffect>(&event.message);
+               event.kind == EventKind::message && effect != nullptr) {
+        // LINK_EFFECT (row 310): the same queue as the sounds, marked, played on the puppet's effect user.
+        if (effect->player_number == 0 || effect->player_number >= g_sounds.size()) {
+            return;
         }
-        queue.push_back(CoopLinkSound::Sound{sound->name, now_ms});
+        const auto now_ms = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch())
+                .count());
+        const bool end = (effect->flags & coop::protocol::kLinkEffectEnd) != 0;
+        if (effect->piece != coop::protocol::kLinkEffectNavi) {  // row 316: her Navi's keys are not her Link's casts
+            CoopLinkSound::NoteEffect(effect->player_number, effect->name, end, now_ms);
+        }
+        QueueSound(effect->player_number, CoopLinkSound::Sound{effect->name, now_ms, true, end, effect->piece});
+    } else if (const auto* emote = std::get_if<coop::protocol::Emote>(&event.message);
+               event.kind == EventKind::message && emote != nullptr) {
+        // EMOTE (coop_emote.h): the puppet holds the emote's animation (Collect); a call is said by its Navi (coop_emote_body.h). An id this
+        // build does not know is ignored.
+        if (emote->player_number == 0 || emote->player_number >= g_sounds.size()) {
+            return;
+        }
+        const auto now_ms = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch())
+                .count());
+        std::lock_guard lock(g_anim_mutex);
+        if (!g_emotes.Start(emote->player_number, emote->id, now_ms)) {
+            return;
+        }
+        ++g_emote_serials[emote->player_number];
+        const CoopEmote::Def* def = CoopEmote::ById(emote->id);
+        if (g_director) {
+            g_director->Note("P" + std::to_string(emote->player_number) + " EMOTE received: '" +
+                            (def != nullptr ? def->name : "?") + "'");
+        }
     } else if (event.kind == EventKind::message) {
         const auto* sample = std::get_if<coop::protocol::PlayerSample>(&event.message);
+        // fix-twinrova-0140 (coop_boss_shield.h): each player's Mirror Shield state, for our battle manager's query.
+        if (sample != nullptr) {
+            CoopBossShield::TheTable().Set(sample->player_number, sample->shield_state);
+        }
         if (sample == nullptr || !sample->animation || sample->player_number == 0 ||
             sample->player_number >= g_anims.size()) {
             return;
@@ -3110,17 +9010,25 @@ void OnEvent(const coop::net::Event& event) {
         const std::uint32_t serial = ++g_anim_serials[sample->player_number];
         g_anims[sample->player_number].Push(
             sample->time.server_time_us,
-            Received{{sample->animation->name, sample->animation->frame, sample->animation->rate}, serial});
+            Received{{sample->animation->name, sample->animation->frame, sample->animation->rate}, serial,
+                     sample->as_vars});
     }
 }
 
 void Configure(PlannerSettings settings, bool verbose, Director::Log log) {
     std::call_once(g_once, [&] {
         g_director = std::make_unique<Director>(std::move(log), verbose, settings.debug_anim);
+        g_main_director.store(g_director.get(), std::memory_order_relaxed);  // row 430 (ShownPlace)
         g_director->SetPoseCopy(true);
+        g_director->SetAsVarsProbe(settings.as_vars_probe);
+        g_director->SetDebugVoice(settings.debug_voice);
         g_director->SetCharacterApply(settings.character_apply, settings.character_apply_head);
+        g_director->SetSoundLists(settings.sound_lists);
         g_director->SetNullReadsZero(settings.null_reads_zero);
         g_director->SetPerceived(settings.perceived && !settings.quiet_everywhere);
+        g_director->SetBodyActors(settings.body_actors);
+        g_director->SetNoLiftActors(settings.no_lift_actors);
+        g_director->SetCarryActors(settings.carry_actors);
         // docs/puppet.md, "Colour". LICHII_COOP_PUPPET_TINT: 0 to 1, or off.
         // The model tint darkens the whole Link (reports puppet-colors-2): off
         // unless asked for; the colour is the tunic (PlannerSettings::tunics).
@@ -3148,6 +9056,15 @@ void WatchGamePlaces(bool on) {
     g_watch_places.store(on);
     if (!on) {
         g_game_holds.store(0);
+        g_third_lifters.store(0);
+        g_third_lifted.store(0);
+        g_our_carrier.store(0);
+        for (auto& h : g_third_held_by) h.store(0);
+        for (auto& h : g_carrier_here) h.store(0);  // row 511 G1
+        for (auto& h : g_object_held) h.store(0);  // row 414 (g_object_native: each holder lets go, ObjectHoldCall)
+        for (auto& h : g_bomb_held) h.store(0);    // row 414 step 2
+        for (auto& h : g_bomb_in_hands) h.store(0);  // row 501 F3a
+        g_bomb_real.store(0);
         std::lock_guard lock(g_places_mutex);
         g_places.clear();
     }
@@ -3157,8 +9074,212 @@ void SetGameHolds(std::uint8_t number) {
     g_game_holds.store(g_watch_places.load() ? number : 0);
 }
 
+void SetOurLinkLifts(bool lifts) {
+    g_our_lifts_ms.store(lifts ? std::max<std::uint64_t>(SteadyMs(), 1) : 0, std::memory_order_relaxed);
+}
+
+std::optional<std::int32_t> OurLinkMainVerb() {
+    const std::int32_t verb = g_our_main_verb.load(std::memory_order_relaxed);
+    const std::uint64_t at = g_our_lift_ms.load(std::memory_order_relaxed);
+    const std::uint64_t now = SteadyMs();
+    if (verb < 0 || at == 0 || (now > at && now - at > kOurLiftStaleMs)) return std::nullopt;
+    return verb;
+}
+
+std::optional<CoopLiftPlayer::OurLift> OurLinkLift() {
+    const int lift = g_our_lift.load(std::memory_order_relaxed);
+    const std::uint64_t at = g_our_lift_ms.load(std::memory_order_relaxed);
+    const std::uint64_t now = SteadyMs();
+    if (lift < 0 || at == 0 || (now > at && now - at > kOurLiftStaleMs)) {
+        return std::nullopt;
+    }
+    return static_cast<CoopLiftPlayer::OurLift>(lift);
+}
+
 std::uint8_t GameHolds() {
     return g_game_holds.load();
+}
+
+OurLinkRead OurLinkLiftRead() {
+    // Row 507 B (review-design-0137-rr N1): the lift and the throw from ONE director read, so a Put/LiftDrop that
+    // clears the throw latch is never a 46 whose throw word went stale apart from its verb. A read that changed
+    // under us (the director stored a new one): taken again.
+    OurLinkRead r;
+    for (int tries = 0; tries < 3; ++tries) {
+        const std::uint64_t at = g_our_lift_ms.load(std::memory_order_acquire);
+        const int lift = g_our_lift.load(std::memory_order_relaxed);
+        const bool throws = g_our_throw.load(std::memory_order_relaxed);
+        if (g_our_lift_ms.load(std::memory_order_acquire) != at) continue;
+        const std::uint64_t now = SteadyMs();
+        if (lift < 0 || at == 0 || (now > at && now - at > kOurLiftStaleMs)) return OurLinkRead{};
+        r.lift = static_cast<CoopLiftPlayer::OurLift>(lift);
+        r.throws = throws;
+        return r;
+    }
+    return OurLinkRead{};  // (never settled: not read this frame)
+}
+
+bool OurLinkThrows() {
+    const std::uint64_t at = g_our_lift_ms.load(std::memory_order_relaxed);
+    const std::uint64_t now = SteadyMs();
+    return at != 0 && (now <= at || now - at <= kOurLiftStaleMs) && g_our_throw.load(std::memory_order_relaxed);
+}
+
+void SetThirdCarries(std::uint32_t lifters, std::uint32_t lifted) {
+    const bool on = g_watch_places.load();
+    g_third_lifters.store(on ? lifters : 0, std::memory_order_relaxed);
+    g_third_lifted.store(on ? lifted : 0, std::memory_order_relaxed);
+}
+
+bool PlayerLifted(std::uint8_t player) {
+    return player != 0 &&
+           (CoopPose::AsShown(player) || g_game_holds.load(std::memory_order_relaxed) == player ||
+            (player < 32 && (g_third_lifted.load(std::memory_order_relaxed) & (1u << player)) != 0));
+}
+
+void SetOurCarrier(std::uint8_t number) {
+    g_our_carrier.store(g_watch_places.load() ? number : 0, std::memory_order_relaxed);
+}
+
+void SetOurCarry(OurCarry carry) {
+    g_our_carry.store(g_watch_places.load() ? static_cast<std::uint8_t>(carry) : 0, std::memory_order_relaxed);
+    if (carry == OurCarry::none) g_our_lifter_holds.store(false, std::memory_order_relaxed);
+    if (carry != OurCarry::thrown) {
+        g_our_got_off.store(false, std::memory_order_relaxed);
+        g_our_thrown_state.store(0, std::memory_order_relaxed);  // row 460: unseen
+    }
+}
+
+void SetOurThrowVelocity(const std::array<float, 3>& velocity) {
+    for (std::size_t i = 0; i < 3; ++i) g_our_throw_velocity[i].store(velocity[i], std::memory_order_relaxed);
+}
+
+void SetOurThrowFrom(const std::optional<std::array<float, 3>>& from) {
+    if (from) {
+        for (std::size_t i = 0; i < 3; ++i) g_our_throw_from[i].store((*from)[i], std::memory_order_relaxed);
+    }
+    g_our_throw_from_set.store(from.has_value(), std::memory_order_release);
+}
+
+bool OurLinkGotOff() {
+    return g_our_got_off.load(std::memory_order_relaxed);
+}
+
+std::uint8_t OurLinkThrownState() {
+    return g_our_thrown_state.load(std::memory_order_relaxed);
+}
+
+std::optional<std::int32_t> CarrySeat() {
+    int seat = g_carry_seat.load(std::memory_order_relaxed);
+    if (seat == -2) {
+        seat = CoopLiftPlayer::seat::SeatOfEnv(std::getenv("LICHII_COOP_CARRY_SEAT")).value_or(-1);
+        g_carry_seat.store(seat, std::memory_order_relaxed);
+    }
+    return seat < 0 ? std::nullopt : std::optional<std::int32_t>(seat);
+}
+
+void SetCarrySeat(std::optional<std::int32_t> seat) {
+    g_carry_seat.store(seat.value_or(-1), std::memory_order_relaxed);
+}
+
+bool OurLinkLifterHeld() {
+    return g_our_lifter_holds.load(std::memory_order_relaxed);
+}
+
+CoopLiftPlayer::CarrierHere CarrierHere(std::uint8_t player) {
+    if (player >= g_carrier_here.size()) return CoopLiftPlayer::CarrierHere::none;
+    return static_cast<CoopLiftPlayer::CarrierHere>(g_carrier_here[player].load(std::memory_order_relaxed));
+}
+
+void SetLiftKnownNo(std::uint8_t player, coop::protocol::LiftRefusal why) {
+    if (player >= g_lift_known_no.size()) return;
+    g_lift_known_no[player].store(static_cast<std::uint8_t>(why), std::memory_order_relaxed);
+}
+
+coop::protocol::LiftRefusal LiftKnownNo(std::uint8_t player) {
+    if (player >= g_lift_known_no.size()) return coop::protocol::LiftRefusal::none;
+    return static_cast<coop::protocol::LiftRefusal>(g_lift_known_no[player].load(std::memory_order_relaxed));
+}
+
+std::uint32_t OurCarrierWaitFrames() {
+    return g_our_carrier_wait.load(std::memory_order_relaxed);
+}
+
+bool OurLinkHeldInHands() {
+    return static_cast<OurCarry>(g_our_carry.load(std::memory_order_relaxed)) == OurCarry::held &&
+           g_our_lifter_holds.load(std::memory_order_relaxed);
+}
+
+void NoteHeldPreAbyssSkipped() {
+    g_held_preabyss.fetch_add(1, std::memory_order_relaxed);
+}
+
+std::uint32_t HeldPreAbyssSkipped() {
+    return g_held_preabyss.load(std::memory_order_relaxed);
+}
+
+std::uint32_t TakeHeldPreAbyssSkipped() {
+    return g_held_preabyss.exchange(0, std::memory_order_relaxed);
+}
+
+std::uint32_t ThirdLifters() {
+    return g_third_lifters.load(std::memory_order_relaxed);
+}
+
+std::uint32_t ThirdLifted() {
+    return g_third_lifted.load(std::memory_order_relaxed);
+}
+
+void SetObjectHolders(const std::array<std::uint64_t, 32>& held) {
+    const bool on = g_watch_places.load();
+    for (std::size_t n = 0; n < held.size(); ++n) {
+        g_object_held[n].store(on ? held[n] : 0, std::memory_order_relaxed);
+    }
+}
+
+void SetBombHolders(const std::array<std::uint64_t, 32>& held, const std::array<std::uint64_t, 32>& in_hands) {
+    const bool on = g_watch_places.load();
+    for (std::size_t n = 0; n < held.size(); ++n) {
+        g_bomb_held[n].store(on ? held[n] : 0, std::memory_order_relaxed);
+        g_bomb_in_hands[n].store(on ? in_hands[n] : 0, std::memory_order_relaxed);
+    }
+}
+
+bool HoldsBombAsRealPlayer(std::uint8_t player) {
+    return player < 32 && g_watch_places.load(std::memory_order_relaxed) &&
+           (g_bomb_real.load(std::memory_order_relaxed) & (std::uint32_t{1} << player)) != 0;
+}
+
+bool ObjectHoldReady(std::uint8_t player) {
+    return player < 32 && g_watch_places.load(std::memory_order_relaxed) &&
+           (g_hold_ready.load(std::memory_order_relaxed) & (std::uint32_t{1} << player)) != 0;
+}
+
+std::array<std::uint64_t, 32> NativelyHeldObjects() {
+    std::array<std::uint64_t, 32> out{};
+    for (std::size_t n = 0; n < out.size(); ++n) {
+        out[n] = g_object_native[n].load(std::memory_order_relaxed);
+    }
+    return out;
+}
+
+void SetThirdHolders(const std::array<std::uint8_t, 32>& held_by) {
+    const bool on = g_watch_places.load();
+    for (std::size_t n = 0; n < held_by.size(); ++n) {
+        g_third_held_by[n].store(on ? held_by[n] : 0, std::memory_order_relaxed);
+    }
+}
+
+std::uint8_t CarriedForTag(std::uint8_t carrier) {
+    if (carrier == 0 || carrier >= g_third_held_by.size()) return 0;
+    if (g_our_carrier.load(std::memory_order_relaxed) == carrier &&
+        static_cast<OurCarry>(g_our_carry.load(std::memory_order_relaxed)) == OurCarry::held) {
+        return kTagCarriesUs;
+    }
+    for (std::size_t n = 1; n < g_third_held_by.size(); ++n) {
+        if (g_third_held_by[n].load(std::memory_order_relaxed) == carrier + 1) return static_cast<std::uint8_t>(n);
+    }
+    return 0;
 }
 
 namespace {
@@ -3173,6 +9294,97 @@ std::uint32_t PvpCopies() {
     return g_pvp_copies.load(std::memory_order_relaxed);
 }
 
+std::atomic<bool> g_native_pvp_copies{false};
+
+void SetNativePvpCopies(bool on) {
+    g_native_pvp_copies.store(on, std::memory_order_relaxed);
+}
+
+bool NativePvpCopies() {
+    return g_native_pvp_copies.load(std::memory_order_relaxed);
+}
+
+std::atomic<bool> g_native_own_steps{false};
+
+void SetNativeOwnSteps(bool on) {
+    g_native_own_steps.store(on, std::memory_order_relaxed);
+}
+
+bool NativeOwnSteps() {
+    return g_native_own_steps.load(std::memory_order_relaxed);
+}
+
+std::atomic<std::uint32_t> g_native_allowed{0};
+std::atomic<void (*)(std::uint8_t, const std::string&)> g_native_fail{nullptr};
+
+void SetNativeAllowed(std::uint32_t mask) {
+    g_native_allowed.store(mask, std::memory_order_relaxed);
+}
+
+std::uint32_t NativeAllowed() {
+    return g_native_allowed.load(std::memory_order_relaxed);
+}
+
+void SetNativeFail(void (*fail)(std::uint8_t, const std::string&)) {
+    g_native_fail.store(fail);
+}
+
+void NativeFailed(std::uint8_t number, const std::string& why) {
+    g_native_allowed.store(0, std::memory_order_relaxed);  // at once: the next plan is plain
+    if (auto* fail = g_native_fail.load()) fail(number, why);
+}
+
+// Row 11 looks: per player, the look the real Player could not wear (0: none refused). Each its own atomic: the
+// planner reads them on its thread, the copier writes them on the calc thread.
+std::array<std::atomic<std::uint64_t>, 32> g_look_refused{};
+// The same for a wait that ran out (transient): cleared on our next scene load too.
+std::array<std::atomic<std::uint64_t>, 32> g_look_waited{};
+
+void NativeLookFailed(std::uint8_t number, std::uint64_t look_key, bool transient) {
+    // (not SetNativeFail's routine: that one ends every player's real Player for the session)
+    if (number < 1 || number >= g_look_refused.size()) return;
+    (transient ? g_look_waited : g_look_refused)[number].store(look_key, std::memory_order_relaxed);
+}
+
+void ForgetNative(std::uint8_t number) {
+    if (number < 1 || number >= g_look_refused.size()) return;
+    g_look_refused[number].store(0, std::memory_order_relaxed);
+    g_look_waited[number].store(0, std::memory_order_relaxed);
+}
+
+void NativeLookSceneLoaded() {
+    for (auto& waited : g_look_waited) waited.store(0, std::memory_order_relaxed);
+}
+
+bool NativeLookRefused(std::uint8_t number, std::uint64_t look_key) {
+    if (number < 1 || number >= g_look_refused.size()) return false;
+    if (std::uint64_t waited = g_look_waited[number].load(std::memory_order_relaxed); waited != 0) {
+        if (waited == look_key) return true;
+        g_look_waited[number].compare_exchange_strong(waited, 0, std::memory_order_relaxed);   // (another look)
+    }
+    std::uint64_t refused = g_look_refused[number].load(std::memory_order_relaxed);
+    if (refused == 0) return false;
+    if (refused == look_key) return true;
+    // Their look changed: the real Player is tried with it (once more per look).
+    g_look_refused[number].compare_exchange_strong(refused, 0, std::memory_order_relaxed);
+    return false;
+}
+
+std::optional<Vec3> ShownPlace(std::uint8_t player) {
+    if (player >= g_shown.size()) return std::nullopt;
+    std::lock_guard lock(g_shown_mutex);
+    return FreshShown(g_shown[player], SteadyMs());
+}
+
+std::optional<Vec3> ShownBodyPlace(std::uint8_t player) {
+    if (player == 0 || player >= g_aim_shown.size()) return std::nullopt;
+    {
+        std::lock_guard lock(g_aim_mutex);
+        if (const auto at = FreshShown(g_aim_shown[player], SteadyMs())) return at;
+    }
+    return ShownPlace(player);
+}
+
 std::vector<GamePlace> GamePlaces() {
     std::vector<GamePlace> out;
     if (!g_watch_places.load()) {
@@ -3184,7 +9396,7 @@ std::vector<GamePlace> GamePlaces() {
     std::lock_guard lock(g_places_mutex);
     for (const auto& [number, k] : g_places) {
         if (k.drawn_known && now - k.at_ms <= 250) {
-            out.push_back(GamePlace{number, k.drawn, k.game});
+            out.push_back(GamePlace{number, k.drawn, k.game, k.left, k.held, k.facing});
         }
     }
     return out;
@@ -3194,73 +9406,156 @@ std::uint32_t LivePuppets() {
     return g_configured && g_director ? g_director->LiveMask() : 0;
 }
 
+std::uint32_t NoCopyPuppets() {
+    return g_configured && g_director ? g_director->NoCopyMask() : 0;
+}
+
+bool PuppetsOn() {
+    return g_configured && g_director;
+}
+
 std::vector<Director::DressView> DressTargets() {
     return g_configured && g_director ? g_director->DressTargets() : std::vector<Director::DressView>{};
+}
+
+std::vector<Director::LookView> NativeLooks() {
+    return g_configured && g_director ? g_director->NativeLooks() : std::vector<Director::LookView>{};
+}
+
+void NativeDressed(std::uint8_t number, std::uint64_t actor) {
+    if (g_configured && g_director) g_director->SetNativeDressed(number, actor);
+}
+
+void NativeUndressed(std::uint8_t number, std::uint32_t handles) {
+    if (g_configured && g_director) g_director->SetNativeUndressed(number, handles);
+}
+
+namespace {
+
+using ShowTimes = std::array<std::uint64_t, coop::protocol::kMaxPlayers + 1>;
+
+// Collect's presence half: every remote player presence shows at `server_now_us`, each one's own shown time in
+// `show_us`. Called with the presence lock held (Collect: with_presence), never with g_anim_mutex.
+std::vector<Remote> CollectShown(coop::presence::Presence& p, std::uint64_t server_now_us, ShowTimes& show_us) {
+    std::vector<Remote> remotes;
+    // jitter-3: the animation at the place's own time; report 37: that time is each
+    // player's own (its delay follows its samples' ages: coop/presence show_delay.hpp).
+    for (const std::uint8_t n : p.players()) {
+        // The same time as the markers' collect() this frame.
+        const auto pose = p.shown(n, server_now_us);
+        if (!pose) {
+            continue;
+        }
+        if (n < show_us.size()) {
+            show_us[n] = pose->at_us;
+            CoopShowDelay::Set(n, server_now_us > pose->at_us ? server_now_us - pose->at_us : 0);
+        }
+        Remote r;
+        r.number = n;
+        r.position = pose->position;
+        r.velocity = pose->velocity;
+        r.rotation = pose->rotation;
+        r.fade = pose->fade;
+        if (const auto* player = p.player(n)) {
+            r.scene = player->scene();
+            r.status = player->flags();
+            r.adult = player->age() == coop::protocol::Age::adult;
+            r.young = player->age() == coop::protocol::Age::child;
+        }
+        remotes.push_back(std::move(r));
+    }
+    return remotes;
+}
+
+// Collect's other half: each player's animation, emote, gear and look. It reads only; the received sounds are not
+// handed out here (TakeSounds, Publish's alone), so any number of Collect callers a frame leave them to the puppets.
+void CollectDressed(std::vector<Remote>& remotes, const ShowTimes& show_us) {
+    std::lock_guard lock(g_anim_mutex);
+    for (auto& r : remotes) {
+        if (r.number < g_anims.size()) {
+            if (const Received* a = g_anims[r.number].At(show_us[r.number])) {
+                r.anim = a->anim;
+                r.anim_serial = a->serial;
+                r.as_vars = a->as_vars;
+            }
+            // An emote in hand (coop_emote.h): its AS command, at a serial of its own so it plays once.
+            const auto emote_now_ms = static_cast<std::uint64_t>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch())
+                    .count());
+            if (const CoopEmote::Def* e =
+                    g_emotes.Apply(r.number, r.anim ? std::string_view(r.anim->name) : std::string_view(),
+                                   emote_now_ms)) {
+                r.anim = Anim{e->command, 0.0f, 1.0f};
+                r.anim_serial = kEmoteSerialBase + g_emote_serials[r.number];
+            }
+        }
+        if (r.number < g_gear.size()) {
+            r.gear = g_gear[r.number];
+            r.drawn = g_drawn[r.number];
+            r.lit = g_lit[r.number];
+            r.color = g_color[r.number];
+            r.tunic_copy = TunicCopyOf(r.number);
+            r.ocarina = g_ocarina[r.number];
+        }
+        r.look_copy = CoopLookShare::CopyOf(r.number);
+        // (Navi) The skin the player wears, from the mod-data channel ("coop" / "skin").
+        if (const auto value = CoopModData::Of(r.number, CoopModData::kCoopModId, CoopModData::kSkinKey)) {
+            if (const auto skin = CoopModData::SkinOf(*value)) {
+                r.skin = skin->first;
+                r.skin_sha256 = skin->second;
+            }
+        }
+        r.character = CoopLookShare::CharacterOf(r.number);
+        r.custom = CoopLookShare::CustomOf(r.number);
+    }
+}
+
+}  // namespace
+
+std::vector<Remote> CollectFrom(coop::presence::Presence& presence, std::uint64_t server_now_us) {
+    ShowTimes show_us{};
+    std::vector<Remote> remotes = CollectShown(presence, server_now_us, show_us);
+    CollectDressed(remotes, show_us);
+    return remotes;
 }
 
 std::vector<Remote> Collect(coop::host::Session* session, std::uint64_t server_now_us) {
     std::vector<Remote> remotes;
     if (session != nullptr && server_now_us != 0) {
-        // jitter-3: the animation at the place's own time; report 37: that time is each
-        // player's own (its delay follows its samples' ages: coop/presence show_delay.hpp).
-        std::array<std::uint64_t, coop::protocol::kMaxPlayers + 1> show_us{};
-        session->with_presence([&](coop::presence::Presence& p) {
-            for (const std::uint8_t n : p.players()) {
-                // The same time as the markers' collect() this frame.
-                const auto pose = p.shown(n, server_now_us);
-                if (!pose) {
-                    continue;
-                }
-                if (n < show_us.size()) {
-                    show_us[n] = pose->at_us;
-                    CoopShowDelay::Set(n, server_now_us > pose->at_us ? server_now_us - pose->at_us : 0);
-                }
-                Remote r;
-                r.number = n;
-                r.position = pose->position;
-                r.velocity = pose->velocity;
-                r.rotation = pose->rotation;
-                r.fade = pose->fade;
-                if (const auto* player = p.player(n)) {
-                    r.scene = player->scene();
-                    r.status = player->flags();
-                    r.adult = player->age() == coop::protocol::Age::adult;
-                    r.young = player->age() == coop::protocol::Age::child;
-                }
-                remotes.push_back(std::move(r));
-            }
-        });
-        std::lock_guard lock(g_anim_mutex);
-        for (auto& r : remotes) {
-            if (r.number < g_anims.size()) {
-                if (const Received* a = g_anims[r.number].At(show_us[r.number])) {
-                    r.anim = a->anim;
-                    r.anim_serial = a->serial;
-                }
-            }
-            if (r.number < g_gear.size()) {
-                r.gear = g_gear[r.number];
-                r.drawn = g_drawn[r.number];
-                r.lit = g_lit[r.number];
-                r.color = g_color[r.number];
-                r.tunic_copy = TunicCopyOf(r.number);
-                r.ocarina = g_ocarina[r.number];
-                r.sounds = std::exchange(g_sounds[r.number], {});
-            }
-            r.look_copy = CoopLookShare::CopyOf(r.number);
-            // The skin the player wears, from the mod-data channel ("coop" / "skin").
-            if (const auto value = CoopModData::Of(r.number, "coop", "skin")) {
-                if (const auto skin = CoopModData::SkinOf(*value)) {
-                    r.skin = skin->first;
-                    r.skin_sha256 = skin->second;
-                }
-            }
-            r.character = CoopLookShare::CharacterOf(r.number);
-            r.custom = CoopLookShare::CustomOf(r.number);
-        }
+        ShowTimes show_us{};
+        session->with_presence(
+            [&](coop::presence::Presence& p) { remotes = CollectShown(p, server_now_us, show_us); });
+        CollectDressed(remotes, show_us);   // after the presence lock, as before
     }
     return remotes;
 }
+
+void QueueSound(std::uint8_t number, CoopLinkSound::Sound sound) {
+    if (number == 0 || number >= g_sounds.size()) {
+        return;
+    }
+    std::lock_guard lock(g_anim_mutex);
+    auto& queue = g_sounds[number];
+    CoopLinkSound::MakeRoom(queue, 2 * CoopLinkSound::kHeardMax);  // the newest kept, and every effect's end
+    queue.push_back(std::move(sound));
+}
+
+void TakeSounds(std::vector<Remote>& remotes) {
+    std::lock_guard lock(g_anim_mutex);
+    for (auto& r : remotes) {
+        if (r.number < g_sounds.size()) {
+            r.sounds = std::exchange(g_sounds[r.number], {});
+            r.ocarina_sounds = std::exchange(g_ocarina_sounds[r.number], {});
+        }
+    }
+}
+
+namespace {
+std::atomic<std::uint32_t> g_downed_players{0};  // SetDownedPlayers
+}  // namespace
+
+void SetDownedPlayers(std::uint32_t bits) { g_downed_players.store(bits, std::memory_order_relaxed); }
 
 void Publish(std::uint64_t main_base, const std::optional<std::string>& scene,
              const std::optional<Vec3>& position, bool local_event,
@@ -3269,6 +9564,23 @@ void Publish(std::uint64_t main_base, const std::optional<std::string>& scene,
         return;  // puppets are off
     }
     std::vector<Remote> remotes = Collect(session, server_now_us);
+    {
+        const std::uint32_t downed = g_downed_players.load(std::memory_order_relaxed);
+        for (auto& r : remotes) r.downed = r.number < 32 && (downed & (1u << r.number)) != 0;
+    }
+    TakeSounds(remotes);  // the one hand-out of the received sounds: every other Collect caller leaves them
+    {
+        // One log line when a puppet starts playing an emote (its serial is the emote's own: kEmoteSerialBase up).
+        std::lock_guard lock(g_anim_mutex);
+        for (const auto& r : remotes) {
+            if (r.number < g_emote_logged.size() && r.anim && r.anim_serial >= kEmoteSerialBase &&
+                r.anim_serial != g_emote_logged[r.number]) {
+                g_emote_logged[r.number] = r.anim_serial;
+                g_director->Note("P" + std::to_string(r.number) + " EMOTE played on the puppet: AS '" +
+                                r.anim->name + "'");
+            }
+        }
+    }
     Gear own_gear;
     std::optional<std::uint8_t> own_drawn;
     std::optional<std::uint32_t> own_color;
@@ -3287,22 +9599,104 @@ void Publish(std::uint64_t main_base, const std::optional<std::string>& scene,
     if (g_everyone_link_set) {
         g_planner->SetEveryoneLink(g_everyone_link);
     }
+    g_planner->SetFailedLifts(g_director->FailedLifts());
+    g_planner->SetCarryOff(g_director->CarryOff());
     auto input = g_planner->Plan(main_base, scene, position, local_event, remotes, now_ms, own_gear, own_drawn, own_color);
     if (main_base != 0) CoopLocalGame::AddTargets(input);   // local co-op's players (coop_local_game.h)
+    {
+        // design-forms-native-463 P1 (b): a formed player's every body hidden (the enemy copy is them here).
+        std::set<std::uint8_t> formed;
+        {
+            std::lock_guard lock(g_formed_mutex);
+            if (session != nullptr) formed = g_formed;
+        }
+        const std::set<std::uint8_t> hidden = HideFormed(input, formed);
+        for (const std::uint8_t n : hidden) {
+            if (g_formed_said.insert(n).second) {
+                std::string slots = std::to_string(n) + ", donor " + std::to_string(kDonorBase + n);
+                for (const auto& t : input.targets) {
+                    if (PlayerOf(t.number) == n && t.number != n) slots += ", " + std::to_string(t.number);
+                }
+                g_director->Note("form copy: player " + std::to_string(n) + " hidden (slots " + slots +
+                                 ", their fresh / _Pvp spares follow the hidden target; their Foe is their hit body "
+                                 "with PvP on, design-form-damage D3)");
+            }
+        }
+        std::erase_if(g_formed_said, [&](std::uint8_t n) {
+            if (hidden.contains(n)) return false;
+            g_director->Note("form copy: player " + std::to_string(n) + " shown again (their form's copy is gone)");
+            return true;
+        });
+    }
+    {
+        // Seen lines (#86): a player hidden for being in another area or for our cutscene, held for theirs, and
+        // shown again, as the Planner decided it (coop::host::visibility, the targets' show). Never while either
+        // scene is unknown (a load) or the player has no target yet; no "shown" when one first appears.
+        std::set<std::uint8_t> present;
+        for (const auto& r : remotes) {
+            if (r.number == 0 || r.number >= kDonorBase) continue;
+            present.insert(r.number);
+            if (!scene || scene->empty() || !r.scene || r.scene->empty()) continue;
+            std::string why;  // "": shown
+            if (!coop::host::same_place(std::optional<std::string_view>(*scene),
+                                        std::optional<std::string_view>(*r.scene))) {
+                why = "other area";
+            } else {
+                const auto t = std::find_if(input.targets.begin(), input.targets.end(),
+                                            [&](const Target& t) { return t.number == r.number; });
+                if (t == input.targets.end()) continue;  // (faded out or not planned yet: no change)
+                // Hidden: the Planner's why ("our cutscene", "crawlspace", or HideFormed's kFormHiddenWhy: before,
+                // every hide read "our cutscene", so a formed player or a crawl gave a false proof of that row).
+                why = t->show == Show::hide ? (*t->why ? t->why : "our cutscene")
+                      : t->show == Show::hold ? "their cutscene" : "";
+            }
+            const auto it = g_seen_away.find(r.number);
+            const std::string line =
+                CoopSeen::HideChange(it != g_seen_away.end() ? &it->second : nullptr, why, r.number);
+            g_seen_away[r.number] = why;
+            if (!line.empty()) g_director->Seen(line);
+        }
+        std::erase_if(g_seen_away, [&](const auto& e) { return !present.contains(e.first); });  // left: no line
+    }
     input.made_ms = now_ms;
     StampDrawing(input, now_ms);
+    g_director->SetCoopSession(session != nullptr);   // row 504 round 2: its end clears the heal keeper's session
     g_director->SetInput(std::move(input));
 }
 
+std::set<std::uint8_t> HideFormed(Input& input, const std::set<std::uint8_t>& formed) {
+    std::set<std::uint8_t> hidden;
+    if (formed.empty()) return hidden;
+    for (Target& t : input.targets) {
+        const std::uint8_t player = PlayerOf(t.number);
+        if (!formed.contains(player)) continue;
+        hidden.insert(player);
+        t.show = Show::hide;
+        t.why = kFormHiddenWhy;
+        if (!t.donor.empty()) {
+            // Their real Player: parked out of sight, not drawn, no input (Director::NativeParked); its donor stands in
+            // as a copy of this target, so it is hidden too.
+            t.native_parked = true;
+            t.park_why = kFormHiddenWhy;
+        }
+    }
+    return hidden;
+}
+
+void SetFormed(std::set<std::uint8_t> formed) {
+    std::lock_guard lock(g_formed_mutex);
+    g_formed = std::move(formed);
+}
+
 void StampDrawing(Input& input, std::uint64_t now_ms) {
-    // The camera as the hook's markers judge it (kCameraStale there). Called
-    // by the puppets and the fairies in the same frame: the second call finds
-    // the run already begun and gives the same answer.
+    // The camera as the hook's markers judge it (CoopCamera::Fresh; row 394: a frame hitch is no lost camera, so
+    // the puppets do not settle again). Called by the puppets and the fairies in the same frame: the second call
+    // finds the run already begun and gives the same answer.
     static bool camera_seen = false;           // the present thread only
     static std::uint64_t drawn_since_ms = 0;
-    const auto camera = CoopCamera::Latest();
-    const bool drawn = camera && std::chrono::steady_clock::now() - camera->at <
-                                     std::chrono::milliseconds(250);
+    static CoopFresh::Serial fresh;            // the present thread only
+    const bool drawn = CoopCamera::Fresh(fresh, CoopCamera::Latest(), std::chrono::steady_clock::now(),
+                                         CoopFresh::Presents());
     if (!drawn) {
         drawn_since_ms = 0;
     } else if (drawn_since_ms == 0) {

@@ -2,6 +2,7 @@
 #include "coop_svc.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -27,6 +28,7 @@
 #include "coop_hold.h"
 #include "coop_sites.h"
 #include "coop_puppet.h"
+#include "coop_core_switches.h"
 #include "coop_puppet_config.h"
 
 namespace CoopSvc {
@@ -57,8 +59,8 @@ bool EnvOn(const char* name) {
 }
 
 bool Wanted() {
-    return EnvOn("LICHII_COOP_PUPPET") || EnvOn("LICHII_COOP_DEBUG_PUPPET") ||
-           EnvOn("LICHII_COOP_SPAWN") || EnvOn("LICHII_COOP_LIVE_EVENTS");
+    return CoopCoreSwitches::Puppets() || EnvOn("LICHII_COOP_DEBUG_PUPPET") ||
+           CoopCoreSwitches::Spawn() || EnvOn("LICHII_COOP_LIVE_EVENTS");
 }
 
 std::uint32_t Word(const std::vector<std::uint8_t>& bytes, std::size_t at) {
@@ -87,6 +89,23 @@ public:
             return false;
         }
         return memory_.WriteBlockUnsafe(address, in, size);
+    }
+    bool Fetch32(std::uint64_t address, std::uint32_t set, std::uint32_t clear, std::uint32_t* before) override {
+        if ((address & 3) != 0 || !memory_.IsValidVirtualAddressRange(address, sizeof(std::uint32_t))) {
+            return false;
+        }
+        auto* word = reinterpret_cast<std::uint32_t*>(memory_.GetPointerSilent(address));
+        if (word == nullptr) {
+            return false;
+        }
+        std::atomic_ref<std::uint32_t> a(*word);
+        std::uint32_t old = a.load(std::memory_order_relaxed);
+        while (!a.compare_exchange_weak(old, (old | set) & ~clear, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+        }
+        if (before != nullptr) {
+            *before = old;
+        }
+        return true;
     }
 
 private:
@@ -216,7 +235,7 @@ void PatchMain(std::uint64_t title_id, std::string_view module, std::string_view
                      CoopCounters::kCaveOffset, CoopCounters::kStartOffset);
         }
     }
-    if (EnvOn("LICHII_COOP_PUPPET") || EnvOn("LICHII_COOP_DEBUG_PUPPET")) {
+    if (CoopCoreSwitches::Puppets() || EnvOn("LICHII_COOP_DEBUG_PUPPET")) {
         CoopPuppetConfig::Configure();  // the cave may be here for the other callers alone
     }
 }
@@ -236,7 +255,12 @@ bool Call(Core::System& system, std::uint32_t imm, std::array<std::uint64_t, 8>&
             .count());
     const std::uint64_t buffer = args[0];
     // The puppet director, then the others by order (coop_callers.h).
-    const auto call = CoopCallers::Next(guest, args[2] != 0, args[1], now_ms);
+    auto call = CoopCallers::Next(guest, args[2] != 0, args[1], now_ms);
+    // Looks G3: a call with Call::hold_one needs its byte held around the game call itself (CoopCallers::HoldOne),
+    // which this cave makes after we return: it is answered as the game refusing it (x0 0), never made here.
+    while (call && call->hold_one != 0) {
+        call = CoopCallers::Next(guest, true, 0, now_ms);
+    }
     if (!call) {
         args[0] = 0;
         return true;

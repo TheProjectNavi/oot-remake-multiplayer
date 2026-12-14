@@ -17,6 +17,7 @@
 
 #include <enet/enet.h>
 
+#include "coop/net/enet_path.hpp"
 #include "coop/net/enet_waiting.hpp"
 #include "coop/protocol/codec.hpp"
 #include "coop/protocol/join_password.hpp"
@@ -43,6 +44,7 @@ ServerOptions server_options() {
   options.port = 0;  // any free port
   options.bind = 0x7F000001u;  // 127.0.0.1 only: a test listens on no other address
   options.session.join_password = kTestPassword;
+  options.session.seed_gate = false;  // (these raw games send no MOD_LIST; the gate's own tests are in session_test)
   return options;
 }
 
@@ -54,6 +56,7 @@ struct Client {
   ENetPeer* peer = nullptr;
   bool connected = false;
   bool disconnected = false;
+  enet_uint32 disconnect_data = 0;  // the server's disconnect code (coop/net/enet_path.hpp)
   std::vector<Received> inbox;
   std::string password = kTestPassword;
   std::optional<KeyPair> keys;
@@ -103,7 +106,7 @@ struct Client {
     ENetEvent ev;
     while (enet_host_service(host, &ev, 0) > 0) {
       if (ev.type == ENET_EVENT_TYPE_CONNECT) connected = true;
-      if (ev.type == ENET_EVENT_TYPE_DISCONNECT) disconnected = true;
+      if (ev.type == ENET_EVENT_TYPE_DISCONNECT) disconnected = true, disconnect_data = ev.data;
       if (ev.type == ENET_EVENT_TYPE_RECEIVE) {
         Message m;
         std::span<const std::uint8_t> b(ev.packet->data, ev.packet->dataLength);
@@ -168,7 +171,18 @@ Hello hello_from(const std::string& nickname) {
 struct SimClock {
   std::uint64_t ms = 100'000;  // ENet reads a time of 0 as "not set"
   void step() { ++ms; }
-  void enet() const { enet_time_set(static_cast<enet_uint32>(ms)); }
+  // ENet's clock runs on by the real time inside each call, and ENet stamps what it sends late in the call (its
+  // flush). Set back to `ms` at the next call, it took every answer that came sooner than that as older than its
+  // send and threw it away (protocol.c enet_protocol_handle_acknowledge: serviceTime < receivedSentTime); on a slow
+  // runner (asan, ctest -j) that was every ack, until ENet timed the peers out (Build full 42dea6a39: small path,
+  // other_drops 1 for all three joiners). So ENet's clock is `ms` plus all it ran on inside its calls so far
+  // (after() each call), and never goes back; the games' own clock (us()) stays the stepped `ms`.
+  std::uint64_t enet_ahead = 0;
+  void enet() const { enet_time_set(static_cast<enet_uint32>(ms + enet_ahead)); }
+  void after() {
+    const std::uint64_t seen = enet_time_get();
+    if (seen > ms + enet_ahead) enet_ahead = seen - ms;
+  }
   std::function<std::uint64_t()> us() const {
     return [this] { return ms * 1000u; };
   }
@@ -183,9 +197,11 @@ bool pump_until(EnetServer& server, std::vector<Client*> clients,
       clock->step();
       clock->enet();
       server.service(0);
+      clock->after();
       for (Client* c : clients) {
         clock->enet();
         c->pump();
+        clock->after();
       }
       if (done()) return true;
     }
@@ -578,8 +594,10 @@ TEST_CASE("loopback: a dropped client showing its rejoin token is back in within
     clock.step();
     clock.enet();
     server.service(0);
+    clock.after();
     clock.enet();
     zelda.pump();
+    clock.after();
   }
   // Issue 163: a second later, a connection without the token (a restarted
   // build, or another player behind the same address) is still refused.
@@ -722,7 +740,7 @@ PlayerPose link_pose(std::uint32_t sequence) {
   for (std::uint16_t b = 0; b < 200; ++b) {
     PoseBone bone;
     bone.bone = b;
-    bone.rotation = std::array<std::int16_t, 4>{1, 2, 3, static_cast<std::int16_t>(b)};
+    bone.rotation = static_cast<std::uint32_t>(b % 1023);
     bone.translation = std::array<std::int16_t, 3>{4, 5, 6};
     pose.bones.push_back(bone);
   }
@@ -821,6 +839,7 @@ HostServiceConfig service_config(std::vector<std::string>* log) {
   config.port = 0;  // any free port
   config.bind = 0x7F000001u;  // 127.0.0.1 only: a test listens on no other address
   config.session.join_password = kTestPassword;
+  config.session.seed_gate = false;  // (as server_options)
   if (log != nullptr) config.log = [log](const std::string& line) { log->push_back(line); };
   return config;
 }
@@ -920,6 +939,63 @@ TEST_CASE("host service: no join password, no session") {
   CHECK(why.find("a join password is needed") != std::string::npos);
   CHECK(service.port() == 0);
   CHECK(service.add_answer("ABCDE") == coop::server::nat::CodeError::kNotACode);
+}
+
+// defaults-0130 (review-c123-32): the host's own stop tells its guests (kDisconnectHostEnded), so they stop and make no
+// rejoin tries. In the real order (Menu::RunHost): the hosting game says goodbye first, the session hands the host to
+// the longest-joined guest, then stop: every guest still in is told, that one too.
+namespace {
+
+void join(HostService& service, Client& c, const char* name, std::vector<Client*> all) {
+  c.connect(service.port());
+  all.push_back(&c);
+  REQUIRE(pump_service(service, all, [&] { return c.connected; }));
+  c.send(hello_from(name), kChannelSession);
+  REQUIRE(pump_service(service, all, [&] { return c.find<Welcome>() != nullptr; }));
+}
+
+void stop_as_the_host_menu_does(HostService& service, Client& host_game, std::vector<Client*> guests) {
+  const std::size_t before = service.status().players;
+  enet_peer_disconnect(host_game.peer, 0);   // (our own game's goodbye: hooks_.disconnect)
+  std::vector<Client*> all = guests;
+  all.push_back(&host_game);
+  REQUIRE(pump_service(service, all, [&] { return service.status().players == before - 1; }));
+  service.stop();
+}
+
+}  // namespace
+
+TEST_CASE("host service: stop after the host's own game left tells every guest the host ended the session") {
+  for (const int guests : {1, 2}) {
+    CAPTURE(guests);
+    EnetLife enet;
+    std::vector<std::string> log;
+    HostService service(service_config(&log));
+    std::string why;
+    REQUIRE(service.start(why));
+    Client host_game, zelda, saria;
+    join(service, host_game, "Link", {});
+    join(service, zelda, "Zelda", {&host_game});
+    if (guests == 2) join(service, saria, "Saria", {&host_game, &zelda});
+    std::vector<Client*> in = {&zelda};
+    if (guests == 2) in.push_back(&saria);
+    REQUIRE(service.status().players == static_cast<std::size_t>(guests + 1));
+
+    stop_as_the_host_menu_does(service, host_game, in);
+    CHECK(said(log, "told " + std::to_string(guests) + " connection(s) the host ended the session"));
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    const auto all_told = [&] {
+      for (Client* c : in) if (!c->disconnected) return false;
+      return true;
+    };
+    while (!all_told() && std::chrono::steady_clock::now() < deadline) {
+      for (Client* c : in) c->pump();
+    }
+    for (Client* c : in) {
+      CHECK(c->disconnected);
+      CHECK(c->disconnect_data == coop::net::kDisconnectHostEnded);
+    }
+  }
 }
 
 TEST_CASE("host service: a wrong password is refused") {
@@ -1047,6 +1123,7 @@ TEST_CASE("loopback: the test delay holds packets each way and keeps their order
   clock.step();
   clock.enet();
   a.pump();
+  clock.after();
   server.service(0);
   CHECK(server.held_packets() >= 1);  // the sample, held on its way in
   REQUIRE(pump_until(server, {&a, &b}, [&] { return b.find<PlayerSample>() != nullptr; }, &clock));
@@ -1059,6 +1136,7 @@ TEST_CASE("loopback: the test delay holds packets each way and keeps their order
   clock.step();
   clock.enet();
   a.pump();
+  clock.after();
   enet_peer_disconnect(a.peer, 0);
   REQUIRE(pump_until(server, {&a, &b}, [&] { return b.find<PlayerLeft>() != nullptr; }, &clock));
   std::size_t chat_at = 0;
@@ -1091,28 +1169,82 @@ TEST_CASE("loopback: with test jitter every reliable line still arrives in order
   b.send(hello_from("Zelda"), kChannelSession);
   REQUIRE(pump_until(server, {&a, &b}, [&] { return b.find<Welcome>() != nullptr; }, &clock));
 
+  // TEST_PAYLOAD on the session channel: a reliable line with no rule of its own (CHAT has the chat rate, kChatLines).
   constexpr int kLines = 8;
   for (int i = 0; i < kLines; ++i) {
-    a.send(Chat{0, "line " + std::to_string(i)}, kChannelSession);
+    a.send(TestPayload{static_cast<std::uint32_t>(i), {}}, kChannelSession);
     for (int s = 0; s < 3; ++s) {  // a few ms apart, inside the jitter
       clock.step();
       clock.enet();
       server.service(0);
+      clock.after();
       clock.enet();
       a.pump();
+      clock.after();
       b.pump();
     }
   }
   auto lines = [&] {
-    std::vector<std::string> out;
+    std::vector<std::uint32_t> out;
     for (const Received& r : b.inbox) {
-      if (const auto* c = std::get_if<Chat>(&r.message)) out.push_back(c->text);
+      if (const auto* p = std::get_if<TestPayload>(&r.message)) out.push_back(p->sequence);
     }
     return out;
   };
   REQUIRE(pump_until(server, {&a, &b}, [&] { return lines().size() == kLines; }, &clock));
-  const std::vector<std::string> got = lines();
-  for (int i = 0; i < kLines; ++i) CHECK(got[static_cast<std::size_t>(i)] == "line " + std::to_string(i));
+  const std::vector<std::uint32_t> got = lines();
+  for (int i = 0; i < kLines; ++i) CHECK(got[static_cast<std::size_t>(i)] == static_cast<std::uint32_t>(i));
+}
+
+// TEST ONLY loss (server/test_delay.hpp): dropping a sealed message on an
+// unreliable channel before ENet acts as a lost packet; the samples after it
+// still open and arrive, and a reliable line after them is never lost.
+TEST_CASE("loopback: test loss drops only unreliable samples, and what passes still opens") {
+  EnetLife enet;
+  SimClock clock;
+  clock.enet();
+  ServerOptions options = server_options();
+  options.now_us = clock.us();
+  options.test_delay = TestDelay{0, 0, 3, 50, 0};
+  EnetServer server(options);
+  REQUIRE(server.start());
+
+  Client a;
+  Client b;
+  a.connect(server.port());
+  b.connect(server.port());
+  REQUIRE(pump_until(server, {&a, &b}, [&] { return a.connected && b.connected; }, &clock));
+  a.send(hello_from("Link"), kChannelSession);
+  REQUIRE(pump_until(server, {&a, &b}, [&] { return a.find<Welcome>() != nullptr; }, &clock));
+  b.send(hello_from("Zelda"), kChannelSession);
+  REQUIRE(pump_until(server, {&a, &b}, [&] { return b.find<Welcome>() != nullptr; }, &clock));
+
+  constexpr int kSamples = 40;
+  for (int i = 0; i < kSamples; ++i) {
+    PlayerSample sample;
+    sample.time = {static_cast<std::uint32_t>(1000 + i * 20), 1};
+    sample.position = Vec3{1.0f + static_cast<float>(i), 2.0f, 3.0f};
+    a.send(sample, kChannelPlayerSamples);
+    for (int s = 0; s < 20; ++s) {
+      clock.step();
+      clock.enet();
+      server.service(0);
+      clock.after();
+      clock.enet();
+      a.pump();
+      clock.after();
+      b.pump();
+    }
+  }
+  a.send(Chat{0, "after the samples"}, kChannelSession);
+  REQUIRE(pump_until(server, {&a, &b}, [&] { return b.find<Chat>() != nullptr; }, &clock));
+  std::size_t samples = 0;
+  for (const Received& r : b.inbox) {
+    if (std::holds_alternative<PlayerSample>(r.message)) ++samples;
+  }
+  // Half lost on the way in, half of the rest on the way out: about a quarter arrive.
+  CHECK(samples > 0);
+  CHECK(samples < static_cast<std::size_t>(kSamples));
 }
 
 TEST_CASE("loopback: with host approval a joiner waits, sealed, until the host lets it in or says no") {
@@ -1214,17 +1346,18 @@ TEST_CASE("loopback: what waits for a player that stops reading is counted, and 
   CHECK(server.queues().peers == 2);
 
   // b stops reading (its game hangs): what the server relays to it reliably waits, unacknowledged.
-  for (int i = 0; i < 20; ++i) a.send(Chat{0, "line " + std::to_string(i)}, kChannelSession);
+  // (TEST_PAYLOAD: a reliable line with no rule of its own; CHAT has the chat rate, kChatLines.)
+  for (int i = 0; i < 20; ++i) a.send(TestPayload{static_cast<std::uint32_t>(i), std::vector<std::uint8_t>(8, 'x')}, kChannelSession);
   REQUIRE(pump_until(server, {&a}, [&] { return server.queues().largest_outgoing > 200; }));
   const std::size_t held = server.queues().largest_outgoing;
   CHECK(server.queues().backlog_drops == 0);   // far under kMaxOutgoingBytes: b stays in
 
-  // b reads again: the chat comes through and the backlog goes.
+  // b reads again: the lines come through and the backlog goes.
   REQUIRE(pump_until(server, {&a, &b}, [&] {
-    const auto chats = std::count_if(b.inbox.begin(), b.inbox.end(), [](const Received& r) {
-      return std::holds_alternative<Chat>(r.message);
+    const auto lines = std::count_if(b.inbox.begin(), b.inbox.end(), [](const Received& r) {
+      return std::holds_alternative<TestPayload>(r.message);
     });
-    return chats == 20 && server.queues().largest_outgoing < held;
+    return lines == 20 && server.queues().largest_outgoing < held;
   }));
   CHECK(server.queues().backlog_drops == 0);
   CHECK(server.session().player_count() == 2);
@@ -1309,4 +1442,74 @@ TEST_CASE("session: sizes of an empty session are all 0, and the host's memory l
   CHECK(line == "server: 2 connections, deferred 3 (4096 B), objects 17 (listed 30), flags 900, dead 5, grass 6, "
                 "world 8 in 1 scenes, actions 0; enet: 2 peers, out 2048 B (largest 1500), in 64 B, unreliable not "
                 "queued 9, dropped for backlog 1");
+}
+
+// fix-net-silent-drops-0143: a reliable message ENet would not take was gone without a word, leaving a hole in what
+// its player holds. Now it is counted by type and that player is dropped with kDisconnectSendRefused, so its rejoin
+// brings the whole state; the host's line names it.
+TEST_CASE("loopback: a reliable message ENet refuses is counted, and its player is dropped to rejoin (fix-net-silent-drops-0143)") {
+  EnetLife enet;
+  ServerOptions options = server_options();
+  EnetServer server(options);
+  REQUIRE(server.start());
+  const std::uint16_t port = server.port();
+  Client a;
+  Client b;
+  a.connect(port);
+  REQUIRE(pump_until(server, {&a}, [&] { return a.connected; }));
+  a.send(hello_from("Link"), kChannelSession);
+  REQUIRE(pump_until(server, {&a}, [&] { return a.find<Welcome>() != nullptr; }));
+  b.connect(port);
+  REQUIRE(pump_until(server, {&a, &b}, [&] { return b.connected; }));
+  b.send(hello_from("Zelda"), kChannelSession);
+  REQUIRE(pump_until(server, {&a, &b}, [&] { return b.find<Welcome>() != nullptr; }));
+  CHECK(server.refused_sends().reliable == 0);
+
+  server.test_refuse_type(static_cast<std::uint16_t>(MessageType::test_payload));
+  a.send(TestPayload{1, std::vector<std::uint8_t>(8, 'x')}, kChannelSession);
+  REQUIRE(pump_until(server, {&a, &b}, [&] { return b.disconnected; }));
+  CHECK(b.disconnect_data == coop::net::kDisconnectSendRefused);
+  const EnetServer::RefusedSends& refused = server.refused_sends();
+  CHECK(refused.reliable == 1);
+  CHECK(refused.unreliable == 0);
+  CHECK(refused.drops == 1);
+  CHECK(refused.by_type.at(static_cast<std::uint16_t>(MessageType::test_payload)) == 1);
+  CHECK(server.session().player_count() == 1);
+  CHECK_FALSE(a.disconnected);
+  const std::string line = refused_sends_line(refused);
+  CHECK(line.rfind("messages the server could not send: reliable 1, unreliable 0 (", 0) == 0);
+  CHECK(line.find(" 1); players dropped to rejoin 1") != std::string::npos);
+}
+
+TEST_CASE("loopback: an unreliable message ENet refuses is only counted (fix-net-silent-drops-0143)") {
+  EnetLife enet;
+  ServerOptions options = server_options();
+  EnetServer server(options);
+  REQUIRE(server.start());
+  const std::uint16_t port = server.port();
+  Client a;
+  Client b;
+  a.connect(port);
+  REQUIRE(pump_until(server, {&a}, [&] { return a.connected; }));
+  a.send(hello_from("Link"), kChannelSession);
+  REQUIRE(pump_until(server, {&a}, [&] { return a.find<Welcome>() != nullptr; }));
+  b.connect(port);
+  REQUIRE(pump_until(server, {&a, &b}, [&] { return b.connected; }));
+  b.send(hello_from("Zelda"), kChannelSession);
+  REQUIRE(pump_until(server, {&a, &b}, [&] { return b.find<Welcome>() != nullptr; }));
+
+  server.test_refuse_type(static_cast<std::uint16_t>(MessageType::player_sample));
+  PlayerSample sample;
+  sample.time = {1000, 1};
+  sample.position = Vec3{4.0f, 5.0f, 6.0f};
+  a.send(sample, kChannelPlayerSamples);
+  REQUIRE(pump_until(server, {&a, &b}, [&] { return server.refused_sends().unreliable >= 1; }));
+  // A while longer: nobody is dropped for it.
+  const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
+  pump_until(server, {&a, &b}, [&] { return std::chrono::steady_clock::now() >= until; });
+  CHECK(server.refused_sends().reliable == 0);
+  CHECK(server.refused_sends().drops == 0);
+  CHECK(server.refused_sends().by_type.at(static_cast<std::uint16_t>(MessageType::player_sample)) >= 1);
+  CHECK_FALSE(b.disconnected);
+  CHECK(server.session().player_count() == 2);
 }

@@ -8,10 +8,16 @@
 #include <optional>
 #include <random>
 #include <string>
+#include <system_error>
 #include <vector>
+
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 #include "coop/host/save_transfer.hpp"
 #include "coop/protocol/codec.hpp"
+#include "../test_temp.h"
 
 namespace save = coop::host::save;
 namespace proto = coop::protocol;
@@ -34,7 +40,7 @@ save::SaveSlot Slot(std::uint32_t seed) {
 // A fresh folder under the temp folder, removed at the end of the test.
 struct TempDir {
   fs::path path;
-  explicit TempDir(const char* name) : path(fs::temp_directory_path() / name) {
+  explicit TempDir(const char* name) : path(ModTestDir(name)) {
     fs::remove_all(path);
     fs::create_directories(path);
   }
@@ -230,7 +236,7 @@ TEST_CASE("save transfer: a half-received save is never written, a slot is writt
   // A stale .part folder (a write cut off earlier) is not loadable, and is replaced.
   WriteFile(coop / "slot_00.part" / "progress.sav", {1});
   CHECK_FALSE(save::newest_slot(coop).has_value());
-  CHECK(save::write_coop_save(coop, *slot, own) == save::WriteResult::written);
+  CHECK(save::write_coop_save(coop, *slot, own, save::OwnSource{}) == save::WriteResult::written);
   CHECK(ReadFile(coop / "slot_00" / "progress.sav") == slot->files[0].bytes);
   CHECK(ReadFile(coop / "slot_02" / "progress.sav") == slot->files[0].bytes);  // the own folder's slot name too
   CHECK_FALSE(fs::exists(coop / "slot_00.part"));
@@ -279,8 +285,8 @@ TEST_CASE("save transfer: a host's save sent again replaces the co-op slot whole
   const fs::path own = dir.path / "0400486024DEC000";
   const fs::path coop = save::coop_dir_of(own);
   const auto first = Slot(20), second = Slot(30);
-  CHECK(save::write_coop_save(coop, first, own) == save::WriteResult::written);
-  CHECK(save::write_coop_save(coop, second, own) == save::WriteResult::written);
+  CHECK(save::write_coop_save(coop, first, own, save::OwnSource{}) == save::WriteResult::written);
+  CHECK(save::write_coop_save(coop, second, own, save::OwnSource{}) == save::WriteResult::written);
   CHECK(ReadFile(coop / "slot_00" / "progress.sav") == second.files[0].bytes);
   CHECK(ReadFile(coop / "slot_00" / "caption.sav") == second.files[1].bytes);
   CHECK_FALSE(fs::exists(coop / "slot_00.old"));
@@ -288,7 +294,7 @@ TEST_CASE("save transfer: a host's save sent again replaces the co-op slot whole
   // A stale .old from a cut-off write is never loadable and is replaced.
   WriteFile(coop / "slot_00.old" / "progress.sav", {1});
   CHECK(save::newest_slot(coop) == coop / "slot_00");
-  CHECK(save::write_coop_save(coop, first, own) == save::WriteResult::written);
+  CHECK(save::write_coop_save(coop, first, own, save::OwnSource{}) == save::WriteResult::written);
   CHECK(ReadFile(coop / "slot_00" / "progress.sav") == first.files[0].bytes);
   CHECK_FALSE(fs::exists(coop / "slot_00.old"));
 }
@@ -411,6 +417,120 @@ TEST_CASE("save transfer: a guest gives up once after its last ask, and Loading 
   CHECK(N::kGaveUp == "The host's save did not come: play on, or join again to get it.");
 }
 
+namespace {
+// What coop_save.cpp OnEvent does with each part: note_part, then add, then note_dropped when nothing was kept.
+save::Assembler::Result Feed(save::GuestSession& g, const std::vector<proto::SavePart>& parts, std::uint8_t from,
+                             std::uint64_t now_us) {
+  save::Assembler::Result last{};
+  for (const auto& p : parts) {
+    save::note_part(g, p.transfer_id, now_us);
+    last = g.assembler.add(Relayed(p, from), 1);
+    if (last == save::Assembler::Result::bad_crc || last == save::Assembler::Result::refused) save::note_dropped(g);
+  }
+  return last;
+}
+
+std::vector<proto::SavePart> Damaged(std::uint32_t transfer_id, std::uint32_t seed) {
+  auto parts = save::split(save::pack(Slot(seed)), transfer_id, proto::SaveReason::join, 2);
+  parts[1].data[10] ^= 0xFF;
+  return parts;
+}
+}  // namespace
+
+TEST_CASE("save transfer: a guest whose save came damaged asks again by itself and gets in (fix-save-damaged-stuck)") {
+  // Before: note_part moved last_part_us past asked_us and the bad CRC left nothing in the assembler, so neither
+  // "nothing came" nor "stopped part way" held: no re-ask, no give-up, save_coming true for ever (Resync: "already
+  // on its way"), the guest at the title for ever.
+  const std::uint64_t s = 1'000'000;
+  save::GuestSession g;
+  g.asked = true;
+  g.asked_us = 10 * s;
+  g.asks = 1;
+  REQUIRE(Feed(g, Damaged(3, 5), 1, 11 * s) == save::Assembler::Result::bad_crc);
+  CHECK(g.assembler.received() == 0);
+  CHECK(g.dropped);
+  CHECK(save::save_coming(g, 11 * s, 10 * s));   // asked again soon: still coming
+  CHECK_FALSE(save::reask_due(g, 10 * s + save::kGuestReaskUs - 1));
+  REQUIRE(save::reask_due(g, 10 * s + save::kGuestReaskUs));
+  // the ask goes out (coop_save.cpp OnFrame), the host sends the save again, whole
+  g.asked_us = 10 * s + save::kGuestReaskUs;
+  g.asks = 2;
+  g.dropped = false;
+  const Bytes packed = save::pack(Slot(5));
+  const auto good = save::split(packed, 4, proto::SaveReason::join, 2);
+  REQUIRE(Feed(g, good, 1, g.asked_us + s) == save::Assembler::Result::complete);
+  CHECK(g.assembler.take() == packed);
+}
+
+TEST_CASE("save transfer: a save damaged on every ask ends in the give-up, and Resync can ask again") {
+  const std::uint64_t s = 1'000'000;
+  save::GuestSession g;
+  std::uint64_t now = 10 * s;
+  g.asked = true;
+  g.asked_us = now;
+  g.asks = 1;
+  for (std::uint32_t t = 1;; ++t) {
+    REQUIRE(Feed(g, Damaged(t, 5), 1, now + s) == save::Assembler::Result::bad_crc);
+    CHECK_FALSE(save::give_up_due(g, now + save::kGuestReaskUs - 1));
+    CHECK_FALSE(save::reask_due(g, now + save::kGuestReaskUs - 1));
+    now += save::kGuestReaskUs;
+    if (g.asks == save::kGuestMaxAsks) break;
+    REQUIRE(save::reask_due(g, now));
+    CHECK_FALSE(save::give_up_due(g, now));
+    g.asked_us = now;
+    ++g.asks;
+    g.dropped = false;
+  }
+  CHECK_FALSE(save::reask_due(g, now));   // no asks left
+  REQUIRE(save::give_up_due(g, now));     // GuestNotices::on_gave_up: kGaveUp in the chat
+  g.gave_up = true;
+  CHECK_FALSE(save::give_up_due(g, now + 100 * s));   // said once
+  CHECK_FALSE(save::save_coming(g, now, 10 * s));      // nothing on its way: the Resync row asks again
+  CHECK(save::resync_check(true, true, save::save_coming(g, now, 10 * s)) == save::ResyncCheck::go);
+}
+
+TEST_CASE("save transfer: a refused first part (the old host just after a host change) is asked again") {
+  const std::uint64_t s = 1'000'000;
+  save::GuestSession g;
+  g.asked = true;
+  g.asked_us = 10 * s;
+  g.asks = 1;
+  const auto parts = save::split(save::pack(Slot(5)), 3, proto::SaveReason::join, 2);
+  REQUIRE(Feed(g, {parts[0]}, 2, 11 * s) == save::Assembler::Result::refused);   // from player 2, not the host 1
+  CHECK(g.dropped);
+  REQUIRE(save::reask_due(g, 10 * s + save::kGuestReaskUs));
+  // a refused part while the host's own transfer comes in is no drop: the transfer goes on
+  save::GuestSession mid;
+  mid.asked = true;
+  mid.asked_us = 10 * s;
+  mid.asks = 1;
+  REQUIRE(Feed(mid, {parts[0]}, 1, 11 * s) == save::Assembler::Result::partial);
+  REQUIRE(Feed(mid, {parts[1]}, 2, 12 * s) == save::Assembler::Result::refused);
+  CHECK_FALSE(mid.dropped);
+  CHECK_FALSE(save::reask_due(mid, 12 * s + save::kGuestReaskUs - 1));
+  CHECK(save::reask_due(mid, 12 * s + save::kGuestReaskUs));   // (it stalled: the old rule)
+}
+
+TEST_CASE("save transfer: a guest keeping its own saves is never told its load came too early once the save is in") {
+  // smoke-load-0130: race mode / LICHII_COOP_TEST_OWN_SAVE: the host's save comes whole but is not written
+  // (coop_save.cpp WriteSlot); the guest then loads its own file: no kTooEarly.
+  using N = save::GuestNotices;
+  N n;
+  CHECK(n.on_in_game(false).empty());
+  const auto parts = save::split(save::pack(Slot(5)), 3, proto::SaveReason::join, 2);
+  REQUIRE(parts.size() > 1);
+  CHECK(n.on_part(parts[0].transfer_id, parts.size()) == N::kLoading);
+  CHECK(n.loading());
+  n.on_kept_own();
+  CHECK_FALSE(n.loading());
+  CHECK(n.on_in_game(true).empty());
+  // before it is in, a load is still too early
+  N early;
+  CHECK(early.on_in_game(false).empty());
+  CHECK(early.on_part(parts[0].transfer_id, parts.size()) == N::kLoading);
+  CHECK(early.on_in_game(true) == N::kTooEarly);
+}
+
 TEST_CASE("save transfer: after giving up, a new transfer from the host can give up again") {
   using N = save::GuestNotices;
   const std::uint64_t s = 1'000'000;
@@ -486,15 +606,15 @@ TEST_CASE("save transfer: the host's slot goes only into the co-op folder, never
   const save::SaveSlot host{{{"progress.sav", {9, 9}}, {"caption.sav", {8}}}};
 
   // Refused: the player's own folder, or the two swapped.
-  CHECK(save::write_coop_save(own, host, own) == save::WriteResult::not_coop);
-  CHECK(save::write_coop_save(own, host, coop) == save::WriteResult::not_coop);
+  CHECK(save::write_coop_save(own, host, own, save::OwnSource{}) == save::WriteResult::not_coop);
+  CHECK(save::write_coop_save(own, host, coop, save::OwnSource{}) == save::WriteResult::not_coop);
   CHECK(ReadFile(own / "slot_00" / "progress.sav") == own_progress);
   CHECK_FALSE(fs::exists(own / "slot_00" / "caption.sav"));
 
   // Written: slot_00 of the co-op folder, the player's settings copied in.
   WriteFile(coop / "slot_04" / "progress.sav", {1});  // the guest's own co-op autosave
   WriteFile(coop / "option.sav", {5});                // the co-op folder's settings stay
-  CHECK(save::write_coop_save(coop, host, own) == save::WriteResult::written);
+  CHECK(save::write_coop_save(coop, host, own, save::OwnSource{}) == save::WriteResult::written);
   CHECK(ReadFile(coop / "slot_00" / "progress.sav") == Bytes{9, 9});
   CHECK(ReadFile(coop / "slot_00" / "caption.sav") == Bytes{8});
   CHECK(ReadFile(coop / "slot_04" / "progress.sav") == Bytes{9, 9});  // every co-op slot is the host's
@@ -583,9 +703,79 @@ TEST_CASE("save transfer: a new session with a file still loaded chooses again w
   CHECK_FALSE(rejoined_in_game(false, true, true, true));   // nothing chosen yet: the first choice decides
 }
 
+TEST_CASE("save transfer: a role change in the same client ends the choice (row 273)") {
+  using save::role_changed;
+  CHECK(role_changed(true, true, false, true));         // a guest hosts now (host migration, or first back)
+  CHECK(role_changed(true, true, true, false));         // the old host came back after another game: a guest now
+  CHECK_FALSE(role_changed(true, true, false, false));  // a reconnect that keeps the role is no end
+  CHECK_FALSE(role_changed(true, true, true, true));
+  CHECK_FALSE(role_changed(true, false, false, true));  // reconnecting (no host known yet): nothing read
+  CHECK_FALSE(role_changed(false, true, false, true));  // nothing chosen yet: the first choice decides
+}
+
+TEST_CASE("save transfer: back on the own folder on the title unless a live session holds it (row 273)") {
+  using save::home_due;
+  CHECK(home_due(true, true, false, false));         // a lone host, or the session ended (Leave, solo)
+  CHECK_FALSE(home_due(true, true, false, true));    // a live guest, or a new host whose group stayed: kept
+  CHECK_FALSE(home_due(true, true, true, false));    // never under a game being played
+  CHECK_FALSE(home_due(true, false, false, false));  // the title's menu not up (a file being picked or loaded)
+  CHECK_FALSE(home_due(false, true, false, false));  // already on its own folder
+}
+
+TEST_CASE("save transfer: a new host keeps the group's save only with others staying (row 273)") {
+  using save::keeps_group_save;
+  CHECK(keeps_group_save(true, true));          // host migration, a guest stays: the group's game goes on
+  CHECK_FALSE(keeps_group_save(true, false));   // alone (a lone rejoiner): its own saves
+  CHECK_FALSE(keeps_group_save(false, true));   // not on the co-op folder: nothing to keep
+}
+
+TEST_CASE("save transfer: row 273's cases end on the folder of the role the game has") {
+  using save::FolderChoice;
+  // What CoopSave's SwitchFrame holds after its choice: a guest of the session (g_use) or a new host that kept the
+  // group's save (g_group_save).
+  const auto held = [](bool decided, bool use, bool group) { return decided && (use || group); };
+  // NS-leave-solo: a guest on the title (co-op folder), the host's game killed and the server restarted; the guest
+  // reconnects ALONE with the same client and is the first back, so it hosts (keeping its number 2). Before, a
+  // reconnect was never an end: it stayed on the co-op folder as a host until the game restarted.
+  bool over = save::role_changed(true, true, false, true);
+  CHECK(over);
+  CHECK(save::decide_again(true, over, false));
+  CHECK(save::folder_choice(std::nullopt, true, true, true, false) == FolderChoice::own);
+  bool group = save::keeps_group_save(true, false);
+  CHECK_FALSE(group);
+  CHECK(save::home_due(true, true, false, held(true, false, group)));   // own saves
+  // Host migration on the title, a guest staying: chosen again as the host, but the folder is unchanged (the group's
+  // save), also across later titles in the session.
+  over = save::role_changed(true, true, false, true);
+  CHECK(save::decide_again(true, over, false));
+  group = save::keeps_group_save(true, true);
+  CHECK(group);
+  CHECK_FALSE(save::home_due(true, true, false, held(true, false, group)));
+  // Host migration while the guest plays the host's save, a guest staying: no switch under the game, the session
+  // chooses again at once (DecideInGame), and on the next title the group's save stays.
+  over = save::role_changed(true, true, false, true);
+  CHECK_FALSE(save::decide_again(true, over, true));
+  CHECK(save::rejoined_in_game(true, over, true, true));
+  CHECK_FALSE(save::home_due(true, true, false, held(true, false, save::keeps_group_save(true, true))));
+  // The same with nobody staying: home on the next title.
+  CHECK(save::home_due(true, true, false, held(true, false, save::keeps_group_save(true, false))));
+  // The session ended (Leave, the server gone) on the co-op folder: nothing decided, home on the title (solo).
+  CHECK(save::home_due(true, true, false, held(false, false, false)));
+  // A server restart where another game came back first: the old host is a guest now, on the title it asks for
+  // the new host's save (folder_choice's coop), in the game it asks and switches on the title (coop_later).
+  over = save::role_changed(true, true, true, false);
+  CHECK(save::decide_again(true, over, false));
+  CHECK(save::folder_choice(std::nullopt, true, true, false, false) == FolderChoice::coop);
+  CHECK(save::folder_choice(std::nullopt, true, true, false, true) == FolderChoice::coop_later);
+  // A reconnect to the same server (a timeout) with the same role: the guest keeps the host's save.
+  over = save::role_changed(true, true, false, false);
+  CHECK_FALSE(save::decide_again(true, over, false));
+  CHECK_FALSE(save::home_due(true, true, false, held(true, true, false)));
+}
+
 TEST_CASE("save transfer: a co-op folder is emptied of slots before the host's save comes (issue 167)") {
   namespace fs = std::filesystem;
-  const fs::path base = fs::temp_directory_path() / "coop-clear-slots-test";
+  const fs::path base = ModTestDir("coop-clear-slots-test");
   std::error_code ec;
   fs::remove_all(base, ec);
   const fs::path coop = base / "0123-coop", own = base / "0123";
@@ -923,6 +1113,8 @@ TEST_CASE("save transfer: Resync from host goes only for a guest that can switch
   CHECK(save::resync_check(false, true, false) == ResyncCheck::not_guest);  // the host, solo, not connected
   CHECK(save::resync_check(true, false, false) == ResyncCheck::no_switch);  // the emulator's fixed folder
   CHECK(save::resync_check(true, true, true) == ResyncCheck::coming);       // a transfer on its way
+  // row 620: a fixed folder is the reason even when the game is not a live guest (it never decides a session)
+  CHECK(save::resync_check(false, false, false) == ResyncCheck::no_switch);
   // After a go, the guest's session starts again as on joining: it asks at once and the save waits for the title.
   save::GuestSession g;
   CHECK_FALSE(g.asked);
@@ -953,13 +1145,101 @@ TEST_CASE("save transfer: the first multiplayer saves are a whole copy, never a 
   CHECK(std::string(std::istreambuf_iterator<char>(kept), {}) == "played");
 }
 
-TEST_CASE("save transfer: a copy with nothing to copy from leaves no folder") {
+TEST_CASE("save transfer: no solo saves yet starts empty multiplayer saves (row 433)") {
   TempDir t("coop_copy_dir_whole_missing_test");
   std::string why;
-  CHECK_FALSE(save::copy_dir_whole(t.path / "none", t.path / "none-mp", &why));
-  CHECK_FALSE(why.empty());
-  CHECK_FALSE(fs::exists(t.path / "none-mp"));
+  std::error_code code;
+  REQUIRE(save::copy_dir_whole(t.path / "none", t.path / "none-mp", &why, &code));
+  CHECK(fs::is_directory(t.path / "none-mp"));
+  CHECK(fs::is_empty(t.path / "none-mp"));
   CHECK_FALSE(fs::exists(t.path / "none-mp.part"));
+  CHECK_FALSE(fs::exists(t.path / "none"));  // nothing made in the solo place
+  // A wrong path (its save root missing too) is a failure naming it, never an empty set that would stick.
+  why.clear();
+  CHECK_FALSE(save::copy_dir_whole(t.path / "noroot" / "none", t.path / "noroot" / "none-mp", &why, &code));
+  CHECK(why.find("noroot") != std::string::npos);
+  CHECK(code == std::errc::no_such_file_or_directory);
+  CHECK_FALSE(fs::exists(t.path / "noroot"));
+}
+
+TEST_CASE("save transfer: a file where the solo folder should be is not copied, and says so (row 433)") {
+  TempDir t("coop_copy_dir_whole_file_test");
+  { std::ofstream(t.path / "account", std::ios::binary) << "not a folder"; }
+  std::string why;
+  std::error_code code;
+  CHECK_FALSE(save::copy_dir_whole(t.path / "account", t.path / "account-mp", &why, &code));
+  CHECK(why.find("account") != std::string::npos);  // the path named
+  CHECK(code == std::errc::not_a_directory);
+  CHECK_FALSE(fs::exists(t.path / "account-mp"));
+  CHECK_FALSE(fs::exists(t.path / "account-mp.part"));
+}
+
+TEST_CASE("save transfer: a copy into an earlier try's .part file, nested folders and an empty folder (row 433)") {
+  TempDir t("coop_copy_dir_whole_part_test");
+  const fs::path solo = t.path / "account";
+  fs::create_directories(solo / "slot_01" / "deep");
+  fs::create_directories(solo / "empty");
+  { std::ofstream(solo / "slot_01" / "deep" / "a.bin", std::ios::binary) << std::string("\0\1\2x", 4); }
+  { std::ofstream(solo / "slot_01" / "empty.sav", std::ios::binary); }  // a 0-byte file (review: inserts nothing)
+  { std::ofstream(t.path / "account-mp.part", std::ios::binary) << "a file, not a folder"; }  // an earlier try's
+  std::string why;
+  REQUIRE(save::copy_dir_whole(solo, t.path / "account-mp", &why));
+  CHECK(fs::is_directory(t.path / "account-mp" / "empty"));
+  CHECK(fs::is_regular_file(t.path / "account-mp" / "slot_01" / "empty.sav"));
+  CHECK(fs::file_size(t.path / "account-mp" / "slot_01" / "empty.sav") == 0);
+  std::ifstream in(t.path / "account-mp" / "slot_01" / "deep" / "a.bin", std::ios::binary);
+  CHECK(std::string(std::istreambuf_iterator<char>(in), {}) == std::string("\0\1\2x", 4));
+  CHECK_FALSE(fs::exists(t.path / "account-mp.part"));
+}
+
+#ifndef _WIN32
+TEST_CASE("save transfer: links are copied as what they point to, a broken one left out (row 433)") {
+  TempDir t("coop_copy_dir_whole_link_test");
+  const fs::path solo = t.path / "account";
+  fs::create_directories(solo);
+  { std::ofstream(t.path / "elsewhere.sav", std::ios::binary) << "linked"; }
+  fs::create_symlink(t.path / "elsewhere.sav", solo / "option.sav");
+  fs::create_symlink(t.path / "gone", solo / "broken");
+  fs::create_directory_symlink(solo, solo / "loop");  // a folder link (to itself): left out, never followed
+  std::string why;
+  REQUIRE(save::copy_dir_whole(solo, t.path / "account-mp", &why));
+  CHECK(fs::is_regular_file(fs::symlink_status(t.path / "account-mp" / "option.sav")));
+  std::ifstream in(t.path / "account-mp" / "option.sav", std::ios::binary);
+  CHECK(std::string(std::istreambuf_iterator<char>(in), {}) == "linked");
+  CHECK_FALSE(fs::exists(fs::symlink_status(t.path / "account-mp" / "broken")));
+  CHECK_FALSE(fs::exists(fs::symlink_status(t.path / "account-mp" / "loop")));
+}
+
+TEST_CASE("save transfer: a source file that cannot be read fails with its path, leaving no half folder (row 433)") {
+  if (::geteuid() == 0) return;  // (root reads everything)
+  TempDir t("coop_copy_dir_whole_unreadable_test");
+  const fs::path solo = t.path / "account";
+  fs::create_directories(solo);
+  { std::ofstream(solo / "progress.sav", std::ios::binary) << "x"; }
+  fs::permissions(solo / "progress.sav", fs::perms::none);
+  std::string why;
+  std::error_code code;
+  CHECK_FALSE(save::copy_dir_whole(solo, t.path / "account-mp", &why, &code));
+  CHECK(why.find("progress.sav") != std::string::npos);
+  CHECK(static_cast<bool>(code));  // (the system's error, EACCES here)
+  CHECK_FALSE(fs::exists(t.path / "account-mp"));
+  CHECK_FALSE(fs::exists(t.path / "account-mp.part"));
+  fs::permissions(solo / "progress.sav", fs::perms::owner_all);
+}
+#endif
+
+TEST_CASE("save transfer: Longshot's save paths are this system's paths (row 433)") {
+#ifdef _WIN32
+  CHECK(save::longshot_path("C:\\kit\\user\\save\\0001") == fs::path("C:\\kit\\user\\save\\0001"));
+#else
+  // Longshot's nn_fs.c makes "<user dir>\save\<uid>" on Linux too: one name for std::filesystem until turned.
+  const fs::path p = save::longshot_path("/home/p/.local/share/longshot\\save\\0000000000000001");
+  CHECK(p == fs::path("/home/p/.local/share/longshot/save/0000000000000001"));
+  CHECK(p.filename() == "0000000000000001");
+  CHECK(save::coop_dir_of(p) == fs::path("/home/p/.local/share/longshot/save/0000000000000001-coop"));
+  CHECK(save::longshot_path("/run/media/p/Quickie/OoTR Rando/kit/data/game/user\\save\\1") ==
+        fs::path("/run/media/p/Quickie/OoTR Rando/kit/data/game/user/save/1"));
+#endif
 }
 
 TEST_CASE("save transfer: an ask while the host plays a file waits for the save its game is asked for (case 1)") {
@@ -1034,6 +1314,34 @@ TEST_CASE("save transfer: an ask while the host plays a file waits for the save 
     p.retry(sends.front());
     CHECK(p.due(saved, 3'000) == std::vector<Send>{{2, proto::SaveReason::join, false, true}});
   }
+  SUBCASE("row 583: refused for the cooldown after its own save, past the window: that save at once, as fresh") {
+    save::Planner p;
+    const auto door = ask - std::chrono::seconds(2);   // the game saved at a door 2 s before the ask
+    CHECK(p.on_ask(2, 1'000, ask));
+    CHECK(p.take_save_request());
+    CHECK(p.due(door, 2'000).empty());                 // (no word from the hook yet: it waits)
+    p.end_round_cooldown(ask + std::chrono::milliseconds(250));
+    CHECK(p.due(door, 260'000) == std::vector<Send>{{2, proto::SaveReason::join, false, true}});
+    CHECK(p.last_round_ended() == save::Planner::RoundEnd::cooled);
+    CHECK_FALSE(p.round_open());
+    CHECK(p.idle());
+  }
+  SUBCASE("row 583: the cooldown outlasts the window but the save on disk is old: at once, not fresh") {
+    save::Planner p;
+    CHECK(p.on_ask(2, 1'000, ask));
+    p.end_round_cooldown(ask);
+    CHECK(p.due(t0, 2'000) == std::vector<Send>{{2, proto::SaveReason::join, false, false}});
+    CHECK(p.last_round_ended() == save::Planner::RoundEnd::cooled);
+  }
+  SUBCASE("row 583: a cooldown word with no round open does nothing, a round after it waits again") {
+    save::Planner p;
+    p.end_round_cooldown(ask);
+    CHECK_FALSE(p.round_open());
+    CHECK(p.on_ask(2, 1'000, ask));
+    CHECK(p.due(t0, 2'000).empty());
+    CHECK(p.due(t0, 1'000 + kLimit) == std::vector<Send>{{2, proto::SaveReason::join, false, false}});
+    CHECK(p.last_round_ended() == save::Planner::RoundEnd::limit);   // (the plain limit: the host's warning stays)
+  }
   SUBCASE("the host loads a save during the round: the save after the load goes to everyone") {
     save::Planner p;
     CHECK(p.on_ask(2, 1'000, ask));
@@ -1044,14 +1352,212 @@ TEST_CASE("save transfer: an ask while the host plays a file waits for the save 
   }
 }
 
+TEST_CASE("save transfer: the round waits on the host game's own save while it will save soon (rows 600, 620)") {
+  using Send = save::Planner::Send;
+  using End = save::Planner::RoundEnd;
+  constexpr std::uint64_t kLimit = save::Planner::kFreshSaveUs;
+  constexpr std::uint64_t kCap = save::Planner::kFreshSaveCapUs;
+  static_assert(kCap == 25'000'000);
+  static_assert(kCap < 2 * save::kGuestReaskUs);   // the guest's 2nd re-ask (30 s) comes after the cap's send
+  static_assert(kCap < save::kGuestMaxAsks * save::kGuestReaskUs);   // under the guest's give-up
+  const auto t0 = fs::file_time_type::clock::now();
+  const auto ask = t0 + std::chrono::seconds(60);
+  const auto saved = ask + std::chrono::seconds(20);
+  constexpr std::uint64_t kAsk = 1'000;
+
+  SUBCASE("extended (the gate took the ask): the save written at 20 s goes, fresh") {
+    save::Planner p;
+    CHECK(p.on_ask(2, kAsk, ask));
+    CHECK(p.take_save_request());
+    p.extend_round();
+    CHECK(p.due(t0, kAsk + kLimit).empty());          // past the first 6 s: still waits
+    CHECK(p.due(t0, kAsk + 19'000'000).empty());
+    CHECK(p.due(saved, kAsk + 20'000'000) == std::vector<Send>{{2, proto::SaveReason::join, false, true}});
+    CHECK(p.last_round_ended() == End::saved);
+    CHECK(p.last_round_waited_us() == 20'000'000);
+    CHECK(p.idle());
+  }
+  SUBCASE("extended and no save: the disk save at the cap, not before") {
+    save::Planner p;
+    CHECK(p.on_ask(2, kAsk, ask));
+    p.extend_round();
+    CHECK(p.due(t0, kAsk + kCap - 1).empty());
+    CHECK(p.due(t0, kAsk + kCap) == std::vector<Send>{{2, proto::SaveReason::join, false, false}});
+    CHECK(p.last_round_ended() == End::cap);
+  }
+  SUBCASE("not extended (off bits, a plain refusal): 6 s as before") {
+    save::Planner p;
+    CHECK(p.on_ask(2, kAsk, ask));
+    CHECK(p.due(t0, kAsk + kLimit - 1).empty());
+    CHECK(p.due(t0, kAsk + kLimit) == std::vector<Send>{{2, proto::SaveReason::join, false, false}});
+    CHECK(p.last_round_ended() == End::limit);
+  }
+  SUBCASE("the game's autosave-off Bool: at once, the disk save (not fresh), even if extended before") {
+    save::Planner p;
+    CHECK(p.on_ask(2, kAsk, ask));
+    p.extend_round();
+    p.end_round_off();
+    CHECK(p.due(t0, kAsk + 250'000) == std::vector<Send>{{2, proto::SaveReason::join, false, false}});
+    CHECK(p.last_round_ended() == End::off);
+    CHECK_FALSE(p.round_open());
+  }
+  SUBCASE("notes with no round open do nothing, the next round is a plain 6 s one") {
+    save::Planner p;
+    p.extend_round();
+    p.end_round_off();
+    CHECK(p.on_ask(2, kAsk, ask));
+    CHECK(p.due(t0, kAsk + 1'000).empty());
+    CHECK(p.due(t0, kAsk + kLimit) == std::vector<Send>{{2, proto::SaveReason::join, false, false}});
+    CHECK(p.last_round_ended() == End::limit);
+  }
+  SUBCASE("the asker left: forget clears the extended round") {
+    save::Planner p;
+    CHECK(p.on_ask(2, kAsk, ask));
+    p.extend_round();
+    p.forget(2);
+    CHECK_FALSE(p.round_open());
+    CHECK(p.due(saved, kAsk + 20'000'000).empty());
+    CHECK(p.on_ask(2, kAsk + 21'000'000, saved));   // a new round: not extended
+    CHECK(p.due(t0, kAsk + 21'000'000 + kLimit) == std::vector<Send>{{2, proto::SaveReason::join, false, false}});
+  }
+  SUBCASE("the guest's re-ask at 15 s joins the open extended round: one send") {
+    save::Planner p;
+    CHECK(p.on_ask(2, kAsk, ask));
+    CHECK(p.take_save_request());
+    p.extend_round();
+    CHECK(p.due(t0, kAsk + 14'000'000).empty());
+    CHECK(p.on_ask(2, kAsk + save::kGuestReaskUs, ask + std::chrono::seconds(15)));   // (taken: > kReaskUs)
+    CHECK(p.round_open());
+    CHECK_FALSE(p.take_save_request());   // (no second request)
+    CHECK(p.due(saved, kAsk + 20'000'000) == std::vector<Send>{{2, proto::SaveReason::join, false, true}});
+    CHECK(p.idle());
+  }
+  SUBCASE("a cap send at 25 s: the guest's parts are in, so its 30 s re-ask never comes (no second send)") {
+    save::Planner p;
+    CHECK(p.on_ask(2, kAsk, ask));
+    p.extend_round();
+    save::GuestSession g;
+    g.asked = true;
+    g.asked_us = kAsk;
+    g.asks = 1;
+    CHECK(p.on_ask(2, kAsk + save::kGuestReaskUs, ask + std::chrono::seconds(15)));   // the guest's 1st re-ask
+    g.asked_us = kAsk + save::kGuestReaskUs;
+    g.asks = 2;
+    REQUIRE(p.due(t0, kAsk + kCap).size() == 1);   // the cap's send
+    save::note_part(g, 7, kAsk + kCap + 100'000);  // its first part comes
+    CHECK_FALSE(save::reask_due(g, kAsk + 2 * save::kGuestReaskUs));   // 30 s: no re-ask, no new round
+    CHECK_FALSE(save::give_up_due(g, kAsk + 2 * save::kGuestReaskUs));
+  }
+}
+
+TEST_CASE("save transfer: which gate step refused the host game's autosave, in the gate's order (row 620)") {
+  using R = save::Planner::Refusal;
+  CHECK(save::Planner::refusal(0x4, true, 1.0f) == R::off_bits);
+  CHECK(save::Planner::refusal(0x8, false, 0.0f) == R::off_bits);
+  CHECK(save::Planner::refusal(0x2, true, 1.0f) == R::off);          // (bit 1 is not the gate's: row 620's 0x2)
+  CHECK(save::Planner::refusal(0x2, false, 1.0f) == R::cooldown);
+  CHECK(save::Planner::refusal(0x2, false, 0.0f) == R::player);
+  CHECK(save::Planner::refusal(0, false, std::numeric_limits<float>::epsilon()) == R::player);   // (above epsilon only)
+}
+
+// Review note 3 (review-build-save-ask-wait-0141): the guest's line comes the same way whether the host's round was
+// extended for a talk or a cutscene (Planner::extend_round, up to kFreshSaveCapUs) or not (off bits, the 6 s limit with
+// a slow first part, a host still loading): the guest's notices hear neither, so the words must be true for both.
+TEST_CASE("save transfer: the guest's waiting line is true whether or not the host's round was extended") {
+  using N = save::GuestNotices;
+  const std::string words(N::kWaiting);
+  CHECK(words.find("talk") == std::string::npos);       // (an extended round's cause only)
+  CHECK(words.find("cutscene") == std::string::npos);
+  CHECK(words.find("host's save") != std::string::npos);
+  for (const std::uint64_t first_part_after : {N::kWaitingUs + 1, save::Planner::kFreshSaveCapUs}) {
+    N n;   // (the 6 s limit with a slow first part, then a round extended to its cap: one line each, the same)
+    n.on_asked(0);
+    CHECK(n.on_wait(N::kWaitingUs) == N::kWaiting);
+    CHECK(n.on_part(9, 40) == N::kLoading);
+    CHECK(n.on_wait(first_part_after).empty());
+  }
+}
+
+TEST_CASE("save transfer: the guest's waiting line comes once, 7 s after the first ask with nothing in (rows 600, 620)") {
+  using N = save::GuestNotices;
+  constexpr std::uint64_t kAsk = 1'000;
+  SUBCASE("once, 7 s after the first ask, a re-ask does not start it again") {
+    N n;
+    CHECK(n.on_wait(kAsk + N::kWaitingUs).empty());   // (not asked yet)
+    n.on_asked(kAsk);
+    CHECK(n.on_wait(kAsk + N::kWaitingUs - 1).empty());
+    CHECK(n.on_wait(kAsk + N::kWaitingUs) == N::kWaiting);
+    CHECK(n.on_wait(kAsk + N::kWaitingUs + 1).empty());
+    n.on_asked(kAsk + 15'000'000);
+    CHECK(n.on_wait(kAsk + 30'000'000).empty());
+  }
+  SUBCASE("a re-ask keeps the first ask's clock") {
+    N n;
+    n.on_asked(kAsk);
+    n.on_asked(kAsk + 5'000'000);
+    CHECK(n.on_wait(kAsk + N::kWaitingUs) == N::kWaiting);
+  }
+  SUBCASE("never after a part came") {
+    N n;
+    n.on_asked(kAsk);
+    CHECK(n.on_part(7, 40) == N::kLoading);
+    CHECK(n.on_wait(kAsk + N::kWaitingUs).empty());
+  }
+  SUBCASE("never after no save, a failed transfer, a kept own save, giving up or Success") {
+    for (int i = 0; i < 5; ++i) {
+      N n;
+      n.on_asked(kAsk);
+      if (i == 0) n.on_no_save();
+      if (i == 1) n.on_failed();
+      if (i == 2) n.on_kept_own();
+      if (i == 3) CHECK(n.on_gave_up() == N::kGaveUp);
+      if (i == 4) CHECK(n.on_ready(false) == N::kSuccessTitle);
+      CHECK(n.on_wait(kAsk + N::kWaitingUs).empty());
+    }
+  }
+  SUBCASE("quiet where another line already says the save is coming (joined playing, the title's ask, Resync)") {
+    N n{true};
+    n.quiet_wait();
+    n.on_asked(kAsk);
+    CHECK(n.on_wait(kAsk + N::kWaitingUs).empty());
+  }
+}
+
+TEST_CASE("save transfer: how long the host game's autosave cooldown still lasts, from two reads (row 583)") {
+  using save::Planner;
+  // 400 read, then 392.5 250 ms later (30 a second): 392.5 / 30 = 13.08 s more
+  const auto left = Planner::cooldown_left_us(400.0f, 1'000'000, 392.5f, 1'250'000);
+  REQUIRE(left.has_value());
+  CHECK(*left > 13'083'333 - 1'000);
+  CHECK(*left < 13'083'333 + 1'000);
+  // counting in seconds: 0.25 fell in 250 ms, 3.75 more
+  const auto secs = Planner::cooldown_left_us(4.0f, 0, 3.75f, 250'000);
+  REQUIRE(secs.has_value());
+  CHECK(*secs > 3'749'000);
+  CHECK(*secs < 3'751'000);
+  CHECK_FALSE(Planner::cooldown_left_us(400.0f, 0, 400.0f, 250'000));   // did not fall (the game paused)
+  CHECK_FALSE(Planner::cooldown_left_us(400.0f, 0, 410.0f, 250'000));   // set again (a new save): read again
+  CHECK_FALSE(Planner::cooldown_left_us(400.0f, 250'000, 390.0f, 250'000));   // the same moment
+  CHECK_FALSE(Planner::cooldown_left_us(1.0f, 0, 0.0f, 250'000));         // over
+}
+
 TEST_CASE("save transfer: a rejoin with the game on an earlier host's save goes back to its own folder on the title") {
   // (AskAtTitle while the co-op folder holds the OLDER host's save: never offered by the title)
-  CHECK(save::old_coop_first(true, false, true, false, true));
-  CHECK_FALSE(save::old_coop_first(true, false, false, true, true));   // a file played: nothing under it
-  CHECK_FALSE(save::old_coop_first(true, true, true, false, true));    // the new save is in: written and switched
-  CHECK_FALSE(save::old_coop_first(true, false, true, false, false));  // on its own folder already (a first join)
-  CHECK_FALSE(save::old_coop_first(false, false, true, false, true));  // nothing asked (solo, the host)
-  CHECK_FALSE(save::old_coop_first(true, false, false, false, true));  // a pick loading (suspended): after it
+  CHECK(save::old_coop_first(true, true, false, true));
+  CHECK_FALSE(save::old_coop_first(true, false, true, true));   // a file played: nothing under it
+  CHECK_FALSE(save::old_coop_first(true, true, false, false));  // on its own folder already (a first join)
+  CHECK_FALSE(save::old_coop_first(false, true, false, true));  // nothing asked (solo, the host)
+  CHECK_FALSE(save::old_coop_first(true, false, false, true));  // a pick loading (suspended): after it
+}
+
+TEST_CASE("save transfer: a new host's save for the co-op folder already mounted leaves it first (Longshot 3.1)") {
+  // rejoin-host-273-2: Longshot 3.1 stages the mounted folder in a work copy; a remount of the same folder copies
+  // nothing again. So with the new save in, a guest on the co-op folder still goes to its own folder first, and the
+  // switch back to the co-op folder copies the save just written (the host loaded a save, Resync during play).
+  CHECK(save::old_coop_first(true, true, false, true));
+  // ... and still never under a file played, nor during a pick's load: on the title's menu after it
+  CHECK_FALSE(save::old_coop_first(true, false, true, true));
+  CHECK_FALSE(save::old_coop_first(true, false, false, true));
 }
 
 TEST_CASE("save transfer: a failed write or switch ends the ask, so Resync is not 'already on its way' for good") {
@@ -1087,4 +1593,80 @@ TEST_CASE("save transfer: every state that ends the ask also ends 'coming'") {
   CHECK_FALSE(save::save_coming(g, 5 * s, 10 * s));
   save::note_part(g, 7, 6 * s);   // a new transfer clears gave_up again
   CHECK_FALSE(g.gave_up);
+}
+
+TEST_CASE("save transfer: the slot last played is kept through the title (the host asked there sends it)") {
+  save::PlayedSlot p;
+  const fs::path a = "save/slot_00";
+  p.on_open(a, true, 1);   // the game saved into slot_00
+  p.on_title();
+  CHECK_FALSE(p.slot());
+  CHECK(p.last() == a);
+}
+
+TEST_CASE("save transfer: a guest that leaves is back on its own saves at once, never under a game played") {
+  // remount-leave (owner 2026-11-25): every way a guest's session ends. A guest frame as CoopSave runs it: a session
+  // that is over ends the choice on the title (decide_again) or keeps it with a file loaded (g_ended); then HomeFrame
+  // remounts the own folder (RemountLocked: the title re-reads its list) when home_due says so. With no session at all
+  // (the menu's Leave: CoopSave::SoloFrame) every frame is `over`.
+  struct Guest {
+    bool decided = true, use = true, ended = false, on_coop = true;
+    int remounts = 0;
+    void frame(bool over, bool title_menu, bool in_game) {
+      if (over) {
+        if (save::decide_again(decided, true, in_game)) {
+          decided = use = ended = false;
+        } else if (decided) {
+          ended = true;
+        }
+      }
+      if (save::home_due(on_coop, title_menu, in_game, decided && use)) {
+        on_coop = false;
+        ++remounts;
+      }
+    }
+  };
+  // Leave from the menu on the title (and a leave with the title's load list open, which the title re-reads quietly).
+  Guest g;
+  g.frame(true, true, false);
+  CHECK_FALSE(g.on_coop);
+  CHECK(g.remounts == 1);
+  g.frame(true, true, false);
+  CHECK(g.remounts == 1);   // once
+  // Leave while a file is picked or loading (the title's menu not up): home when the menu is back, not before.
+  g = Guest{};
+  g.frame(true, false, false);
+  CHECK(g.on_coop);
+  g.frame(true, true, false);
+  CHECK_FALSE(g.on_coop);
+  // Leave IN GAME: the choice is kept and the folder untouched for every frame of play (the autosave, the save prompt,
+  // Game Over's save go to the co-op folder it plays from, never its own slots); home on the next title (Save and
+  // quit, a soft reset, Game Over's Quit). Before, with no session the frame never ran again: the co-op folder stayed
+  // until the next session.
+  g = Guest{};
+  for (int i = 0; i < 3; ++i) g.frame(true, false, true);
+  CHECK(g.on_coop);
+  CHECK(g.ended);
+  CHECK(g.decided);
+  g.frame(true, true, false);
+  CHECK_FALSE(g.on_coop);
+  CHECK_FALSE(g.decided);
+  // Kicked or banned (the client's refused state), a join refused after the co-op folder was mounted (a later
+  // REFUSED), the client stopped: `over` in SwitchFrame, the same steps.
+  CHECK(save::decide_again(true, true, false));
+  // A drop or a timeout: the client retries (a reconnect is no end, the server may be restarting): kept, as is a
+  // live guest.
+  g = Guest{};
+  g.frame(false, true, false);
+  CHECK(g.on_coop);
+  // The host quits and this guest hosts now: alone it goes home, with others staying it keeps the group's save
+  // (row 273, rejoin-host-273-3).
+  CHECK(save::role_changed(true, true, false, true));
+  CHECK(save::home_due(true, true, false, save::keeps_group_save(true, false)));     // (decided as host: held = group)
+  CHECK_FALSE(save::home_due(true, true, false, save::keeps_group_save(true, true)));
+  // Already on its own folder (a guest that left before the host's save came in): nothing to remount.
+  g = Guest{};
+  g.on_coop = false;
+  g.frame(true, true, false);
+  CHECK(g.remounts == 0);
 }

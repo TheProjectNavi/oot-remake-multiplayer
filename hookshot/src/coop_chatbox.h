@@ -13,6 +13,8 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 namespace CoopChatBox {
 
@@ -24,12 +26,27 @@ inline constexpr std::uint32_t kKeyOpen = 'T';
 inline constexpr std::uint32_t kKeyReturn = 0x0D;
 inline constexpr std::uint32_t kKeyEscape = 0x1B;
 inline constexpr std::uint32_t kKeyBack = 0x08;
+// design-chat-global-private-0143 P3 (only with the chat log on: SetChannels): Tab picks who the line goes to, Up /
+// Down move the open box's reading place (phase 4 shows it). All lanes hand these keys over (design 2, N3).
+inline constexpr std::uint32_t kKeyTab = 0x09;
+inline constexpr std::uint32_t kKeyUp = 0x26;
+inline constexpr std::uint32_t kKeyDown = 0x28;
 
 // The key that opens the box, from LICHII_COOP_CHAT_KEY (for a player who
 // bound T to a game button in Hookshot's controls): a letter or a digit,
 // F1 to F12, or "off" (0: no key opens it). Any case. Nothing for anything
 // else (the caller keeps T and says so).
 std::optional<std::uint32_t> ParseOpenKey(std::string_view text);
+
+// The character a press of `vk` types with no Shift (a letter in lower case, a digit, Space), as Windows'
+// TranslateMessage makes it from the press; 0 for a key that types none. The play-test bridge's `key` sends it after
+// the press, as a real key does (row 356: the opening T's character never came, and the box dropped the first 't'
+// typed instead).
+inline std::uint32_t KeyChar(std::uint32_t vk) {
+    if (vk >= 'A' && vk <= 'Z') return vk + ('a' - 'A');
+    if ((vk >= '0' && vk <= '9') || vk == 0x20) return vk;
+    return 0;
+}
 
 // `cp` as UTF-8 ("" for a surrogate or a value past U+10FFFF).
 std::string Utf8(std::uint32_t cp);
@@ -58,17 +75,44 @@ public:
     // The key that opens the box (kKeyOpen unless set; 0: none).
     void SetOpenKey(std::uint32_t vk) { open_key_ = vk; }
     std::uint32_t open_key() const { return open_key_; }
+    // ui-known-0130: the box's line cannot show now (the game's menu is in front of the game's windows that show it,
+    // or the title is up). Meanwhile the open key is the game's (not taken), and a box open when it comes closes as
+    // Esc closes it: a box nobody sees would take every key behind the menu. True when this call closed the box.
+    bool SetHidden(bool hidden);
+    bool hidden() const { return hidden_; }
+
+    // design-chat-global-private-0143 P3. The FLAG RULE: off (the default), Tab / Up / Down do nothing (taken while
+    // the box is open, as every key, but nothing changes: 0.14.2's box). On (the chat log shows): Tab steps the
+    // recipient through All, then each of SetTargets' players by number, round; Up / Down move scroll() (rows back
+    // from the newest, never below 0; again on each key repeat). The box opens on All at the newest; a send jumps to
+    // the newest.
+    void SetChannels(bool on) { channels_ = on; }
+    // Who may get a private line now (CoopHook::WhisperTargets: by number, our own game's seats left out).
+    void SetTargets(std::vector<std::uint8_t> targets) { targets_ = std::move(targets); }
+    // 0: everyone (All); else the player the line goes to as a private line.
+    std::uint8_t peer() const { return peer_; }
+    bool whisper() const { return peer_ != 0; }
+    int scroll() const { return scroll_; }
+    // The recipient left: back to All. True when there was one.
+    bool DropPeer() { return std::exchange(peer_, std::uint8_t{0}) != 0; }
+    // Whether the others may show our typing mark: the box open with text, to everyone (never for a private line).
+    bool TypingToAll() const { return open_ && !text_.empty() && peer_ == 0; }
 
 private:
     void Close();
 
     bool open_ = false;
+    bool hidden_ = false;
     bool failed_ = false;
     std::uint32_t open_key_ = kKeyOpen;
     bool skip_open_char_ = false;  // the opening key's own character, right after it opened the box
     bool wait_release_ = false;
     std::optional<std::string> pending_;
     std::string text_;
+    bool channels_ = false;
+    std::vector<std::uint8_t> targets_;
+    std::uint8_t peer_ = 0;
+    int scroll_ = 0;
 };
 
 }  // namespace CoopChatBox

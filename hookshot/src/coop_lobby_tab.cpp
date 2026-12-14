@@ -7,6 +7,7 @@
 
 #include "coop_i18n.h"
 #include "coop_list_pages.h"
+#include "coop_menu_tint.h"
 
 namespace CoopLobbyTab {
 
@@ -18,21 +19,7 @@ using CoopPauseMenu::RowKind;
 
 constexpr std::uint8_t kVoice = proto::lobby_mute::voice;
 constexpr std::uint8_t kChat = proto::lobby_mute::chat;
-// The list shows an "Open place" row for each free place up to this many
-// players; past it one line says how many more can join.
-constexpr int kMostSlotRows = 4;
-
-// "3.5", not "3 and a half": a number reads the same in every language's table
-// (coop_i18n.h); the word after it ("hearts") is the table's.
-std::string Hearts(std::uint16_t quarters) {
-    const int whole = quarters / 4;
-    switch (quarters % 4) {
-    case 2: return std::to_string(whole) + ".5";
-    case 1: return std::to_string(whole) + ".25";
-    case 3: return std::to_string(whole) + ".75";
-    default: return std::to_string(whole);
-    }
-}
+namespace CH = CoopChatHistory;
 
 std::string MutedWords(std::uint8_t bits) {
     if ((bits & kVoice) != 0 && (bits & kChat) != 0) {
@@ -41,15 +28,26 @@ std::string MutedWords(std::uint8_t bits) {
     return (bits & kVoice) != 0 ? "voice" : "chat";
 }
 
-std::string Shorten(const std::string& s, std::size_t most) {
-    if (s.size() <= most) {
-        return s;
+void Utf8(std::string& out, std::uint32_t cp) {
+    if (cp < 0x80) {
+        out.push_back(static_cast<char>(cp));
+    } else if (cp < 0x800) {
+        out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else if (cp < 0x10000) {
+        out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else if (cp < 0x110000) {
+        out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
     }
-    std::size_t at = most;   // (back to the start of the character the cut would split)
-    while (at > 0 && (static_cast<unsigned char>(s[at]) & 0xC0) == 0x80) {
-        --at;
-    }
-    return s.substr(0, at) + "...";
+}
+
+bool Selectable(RowKind kind) {
+    return kind != RowKind::kHeading && kind != RowKind::kNote;
 }
 
 }  // namespace
@@ -83,6 +81,11 @@ std::string Summary(const Player& p) {
     return out;
 }
 
+const char* QuickMessage(int i) {
+    static constexpr const char* kSaid[kQuickMessages] = {"Hi!", "Follow me!", "Wait for me!", "Thanks!"};
+    return i >= 0 && i < kQuickMessages ? kSaid[i] : "";
+}
+
 struct Tab::Line {
     Row row;
     Act act = Act::kNone;
@@ -91,6 +94,9 @@ struct Tab::Line {
 };
 
 const Player* Tab::Shown() const {
+    if (player_ == 0) {
+        return nullptr;
+    }
     for (const auto& p : lobby_.players) {
         if (p.number == player_) {
             return &p;
@@ -99,10 +105,130 @@ const Player* Tab::Shown() const {
     return nullptr;
 }
 
+namespace {
+
+// Own row first, then by number (design-menu-ux 3.1 Players).
+std::vector<const Player*> Ordered(const std::vector<Player>& players) {
+    std::vector<const Player*> out;
+    for (const auto& p : players) {
+        if (p.self) out.push_back(&p);
+    }
+    for (const auto& p : players) {
+        if (!p.self) out.push_back(&p);
+    }
+    return out;
+}
+
+}  // namespace
+
+int Tab::PlayersPages() const {
+    return CoopListPages::Pages(static_cast<int>(lobby_.players.size()), kPlayersPerPage);
+}
+
+int Tab::PlayersPage() const {
+    return std::clamp(players_page_, 0, PlayersPages() - 1);
+}
+
+int Tab::ChatTotal() const {
+    return static_cast<int>(CH::Build(lobby_.chat, kChatChars, CH::FirstNew(lobby_.chat, chat_mark_ms_)).size());
+}
+
+int Tab::NewCount() const {
+    int n = 0;
+    for (std::size_t i = CH::FirstNew(lobby_.chat, lobby_.chat_seen_ms); i < lobby_.chat.size(); ++i) {
+        const CH::Msg& m = lobby_.chat[i];
+        if (!m.notice && !m.self && m.came_ms > lobby_.chat_seen_ms && m.came_ms - lobby_.chat_seen_ms > CH::kSameMs) ++n;
+    }
+    return n;
+}
+
+void Tab::ChatLines(std::vector<Line>& out) const {
+    // design-menu-ux 3.3: the history (a name row: HEADING with the time as its value; text: NOTE rows), bottom-anchored,
+    // then the 2 entry rows. The window gets every row (it scrolls); the native list its window (SetChatRows).
+    const auto history = [&](std::string text, RowKind kind, std::uint8_t tint, std::string value = {}) {
+        Line l;
+        l.row.name = std::move(text);
+        l.row.value = std::move(value);
+        l.row.kind = kind;
+        l.row.tint = tint;
+        l.row.own_name = l.row.own_value = true;   // (said as typed, notices already in the player's language)
+        out.push_back(std::move(l));
+    };
+    int below = 0;
+    if (lobby_.chat.empty()) {
+        Line l;
+        l.row.name = "No messages yet. Say hi!";
+        l.row.kind = RowKind::kNote;
+        out.push_back(std::move(l));
+    } else {
+        std::vector<CH::Row> rows =
+            CH::Build(lobby_.chat, kChatChars, CH::FirstNew(lobby_.chat, chat_mark_ms_), CoopI18n::Tr("New"));
+        // (native-tabs P3, B8: typed with a keyboard the Quick message row is not shown: the history has its row)
+        const int window = ChatView();
+        if (window > 0) {
+            const int total = static_cast<int>(rows.size());
+            below = CH::Back(place_, total, window);
+            rows = CH::Window(rows, place_, window);
+        }
+        for (CH::Row& r : rows) {
+            if (r.kind == CH::RowKind::kName) {
+                history(std::move(r.text), RowKind::kHeading, r.tint, std::move(r.value));
+            } else {
+                history(std::move(r.text), RowKind::kNote, r.tint);
+            }
+        }
+    }
+    {
+        Line l;
+        l.row.name = "Say something";
+        l.act = Act::kSay;
+        if (typing_) {
+            std::string typed;
+            for (const std::uint32_t cp : typed_) Utf8(typed, cp);
+            l.row.value = std::move(typed);
+            l.row.own_value = true;
+            // (L1: the words of the device it is typed with: the pad's letter rows', or the keyboard's)
+            l.help = pad_typing_ ? "Up/Down a row, Left/Right a letter, A types it. Y deletes, X capitals, + OK, B cancels."
+                                 : "Say something (Enter sends, Esc closes)";
+        } else {
+            l.help = "Press to type a message for everyone in the game.";
+        }
+        out.push_back(std::move(l));
+    }
+    if (typing_ && !pad_typing_) return;   // (B8: the keyboard's page ends on the typed text)
+    if (!lobby_.whisper_targets.empty()) {   // (P3: under Say something, so the typing history above it stays the chat's)
+        Line l;
+        l.row.name = "To";
+        l.row.value = "Everyone";
+        for (const Player& p : lobby_.players) {
+            if (to_ != 0 && p.number == to_) l.row.value = p.name, l.row.own_value = true;
+        }
+        l.row.kind = RowKind::kChoice;
+        l.row.left = l.row.right = true;   // (round)
+        l.act = Act::kTo;
+        l.help = "Left and Right pick who reads what you say: everyone, or one player alone.";
+        out.push_back(std::move(l));
+    }
+    {
+        Line l;
+        l.row.name = "Quick message";
+        l.row.value = QuickMessage(quick_);
+        l.row.kind = RowKind::kChoice;
+        l.row.left = quick_ > 0;
+        l.row.right = quick_ + 1 < kQuickMessages;
+        l.act = Act::kQuick;
+        l.help = "Left and Right pick a message; A says it.";
+        if (below > 0) {   // (scrolled back: what is under the rows read)
+            l.help = std::to_string(below) + " new below. " + CoopI18n::Tr(l.help);
+        }
+        out.push_back(std::move(l));
+    }
+}
+
 std::vector<Tab::Line> Tab::Lines() const {
     std::vector<Line> out;
-    // (`own`: the name is a player's or a room's own text, or already in the player's language: shown as it is, never
-    // looked up in the table: a player called "Link" stays "Link")
+    // (`own`: the name is a player's own text, or already in the player's language: shown as it is, never looked up
+    // in the table: a player called "Link" stays "Link")
     const auto heading = [&](std::string name, bool own = false) {
         Line l;
         l.row.name = std::move(name);
@@ -117,223 +243,305 @@ std::vector<Tab::Line> Tab::Lines() const {
         l.row.kind = RowKind::kNote;
         out.push_back(std::move(l));
     };
-    const auto action = [&](std::string name, std::string value, Act act, std::string help, std::uint8_t player = 0,
-                            bool own = false) {
+    const auto action = [&](std::string name, Act act, std::string help, bool own = false, std::uint8_t player = 0) {
         Line l;
         l.row.name = std::move(name);
-        l.row.value = std::move(value);
-        l.row.own_name = l.row.own_value = own;   // (the name and the value: a room's, a player's; the value already ours)
+        l.row.own_name = own;
         l.act = act;
         l.player = player;
         l.help = std::move(help);
         out.push_back(std::move(l));
     };
-    const auto toggle = [&](std::string name, bool on, Act act, std::string help) {
+    const auto toggle = [&](std::string name, bool on, Act act, std::string help, bool fixed) {
         Line l;
         l.row.name = std::move(name);
         l.row.kind = RowKind::kToggle;
         l.row.on = on;
+        l.row.fixed = fixed;
         l.act = act;
         l.help = std::move(help);
         out.push_back(std::move(l));
     };
 
-    if (!lobby_.connected && !lobby_.waiting.empty()) {
-        heading("Lobby");
-        note(lobby_.waiting);
-        note(lobby_.waiting_next.empty() ? "The players show here once this game is in the session."
-                                         : lobby_.waiting_next);
-        return out;
-    }
     if (!lobby_.connected) {
-        heading("Lobby");
-        note("You are not in a game.");
-        note("Host one or join a friend's on the Multiplayer tab; the players show here.");
-        // The relay's public games (the same list and words as Browse games): Join with one press.
-        heading("Public games");
-        if (lobby_.games.empty()) {
-            note(lobby_.games_state.empty() ? std::string("Looking for public games...") : lobby_.games_state);
+        if (!lobby_.waiting.empty()) {   // (co-op started, not in the session yet: what it is doing)
+            note(lobby_.waiting);
+            note(lobby_.waiting_next.empty() ? "The players show here once this game is in the session."
+                                             : lobby_.waiting_next);
+        } else {   // (native-tabs P3, L8: the note box and one row that takes the player to the Multiplayer tab)
+            note("Not in a game yet");
+            action("Host or join a game", Act::kToMultiplayer, "Not in a game yet. Host or Join on the Multiplayer tab.");
         }
-        // (more than a page: the Page row first, "Page  < 2/3 >", Left and Right or A turn it, round; then that page's
-        // games. Row 264: the whole list ran on under the menu's scroll, with nothing saying there were more)
-        const int pages = GamesPages(), page = GamesPage();
-        if (pages > 1) {
-            Line l;
-            l.row.name = "Page";
-            l.row.value = std::to_string(page + 1) + "/" + std::to_string(pages);
-            l.row.own_value = true;   // (two numbers, as they are)
-            l.row.kind = RowKind::kChoice;
-            l.row.left = l.row.right = true;   // (round: both ways always)
-            l.act = Act::kGamesPage;
-            l.help = "Left and Right (or A) turn the page of games.";
-            out.push_back(std::move(l));
-        }
-        const std::size_t first = static_cast<std::size_t>(page) * kGamesPerPage;
-        for (std::size_t i = first; i < lobby_.games.size() && i < first + kGamesPerPage && i < 255; ++i) {
-            const PublicGame& g = lobby_.games[i];
-            action(g.name, g.joinable ? CoopI18n::Tr("Join") : g.detail, Act::kJoinGame,
-                   g.detail + (g.joinable ? std::string(". ") +
-                                                (g.is_public ? CoopI18n::Tr("Press to join: no password needed.")
-                                                             : CoopI18n::Tr("Press, then type the host's password."))
-                                          : std::string()),
-                   static_cast<std::uint8_t>(i), true);
-        }
-        action("Refresh list", "Refresh", Act::kRefreshGames, "Asks the game list again now.");
         return out;
     }
 
-    const Player* p = Shown();
-    if (p == nullptr) {
-        const int count = static_cast<int>(lobby_.players.size());
-        heading(lobby_.max_players > 0
-                    ? "Players  " + std::to_string(count) + " / " + std::to_string(lobby_.max_players)
-                    : "Players  " + std::to_string(count));
-        for (const auto& pl : lobby_.players) {
-            std::string name = pl.host ? CoopI18n::Tr("Host: ") + pl.name : pl.name;
-            if (pl.self) {
-                name += CoopI18n::Tr(" (you)");
-            }
-            action(std::move(name), Summary(pl), Act::kPlayer,
-                   CoopI18n::Tr("Player") + " " + std::to_string(pl.number) +
-                       (pl.colour.empty() ? "" : CoopI18n::Tr(", ") + pl.colour) +
-                       (pl.host ? CoopI18n::Tr(", the host") : std::string()) + CoopI18n::Tr(". Press to see ") +
-                       CoopI18n::Tr(pl.self ? "yourself." : "what you can do."),
-                   pl.number, true);
+    switch (page_) {
+    case Page::kTop: {
+        action(CoopI18n::Tr("Players") + " (" + std::to_string(lobby_.players.size()) + ")", Act::kOpenPlayers,
+               CoopI18n::Tr("Who is in the game and where they are. Pick a player to mute them, go to them, or (host) kick them."),
+               true);
+        const int fresh = NewCount();
+        action(fresh > 0 ? CoopI18n::TrAround("Chat (", std::to_string(fresh), " new)") : CoopI18n::Tr("Chat"),
+               Act::kOpenChat, CoopI18n::Tr("The game's chat: read it, say something or send a quick message."), true);
+        if (lobby_.hosting && !lobby_.asking.empty()) {
+            action(CoopI18n::Tr("Let in") + " (" + std::to_string(lobby_.asking.size()) + ")", Act::kOpenLetIn,
+                   CoopI18n::Tr("Somebody asks to join your game: let them in or refuse."), true);
         }
-        if (lobby_.max_players > count) {
-            const int open = lobby_.max_players - count;
-            if (lobby_.max_players <= kMostSlotRows) {
-                for (int i = 0; i < open; ++i) {
-                    note("Open place");
-                }
-            } else {
-                // The count is data; the words after it are the table's (a shape: "3 more players can join").
-                note(CoopI18n::Tr(std::to_string(open) +
-                                  (open == 1 ? " more player can join" : " more players can join")));
-            }
-        }
+        return out;
+    }
+    case Page::kPlayers: {
+        // (state is told by a NOTE at the top of the page: design-menu-ux 3.2)
         // Before a file is loaded (at the title or the file select) this game has no place yet.
         if (std::any_of(lobby_.players.begin(), lobby_.players.end(),
                         [](const Player& pl) { return pl.self && pl.place.empty(); })) {
             note("Load your file to play: the others see you once you do.");
         }
-        heading("Invite");
-        if (lobby_.hosting && !lobby_.invite.empty()) {
-            action("Copy the invite code", Shorten(lobby_.invite, 24), Act::kCopy,
-                   "Puts the invite code on the clipboard. Share it in DMs only (it contains your internet address); your friend pastes it in Join a game.");
-        } else if (lobby_.hosting) {
-            note("The invite code is not ready yet (see the Multiplayer tab).");
-        } else {
-            note("Only the host has the invite code: ask them for it.");
+        // Row 415: a race (the host's Race mode) shares nothing of the world, so everyone can see why (own seeds).
+        if (lobby_.race) {
+            note("Race mode: everyone plays their own world; nothing of it is shared.");
         }
-        heading("Host's game");
-        // The place comes already through the table (as each player's does: the module's
-        // Place()); the counts are data, and "10 / 10 hearts" is a shape the table fills
-        // ("10 / 10 颗心").
-        std::string game = lobby_.host_place.empty() ? CoopI18n::Tr("Not known yet") : lobby_.host_place;
-        if (lobby_.host_life && lobby_.host_max && *lobby_.host_max > 0) {
-            game += "  " +
-                    CoopI18n::Tr(Hearts(*lobby_.host_life) + " / " + Hearts(*lobby_.host_max) + " hearts");
+        const std::vector<const Player*> all = Ordered(lobby_.players);
+        const int pages = PlayersPages(), page = PlayersPage();
+        const std::size_t first = static_cast<std::size_t>(page) * kPlayersPerPage;
+        for (std::size_t i = first; i < all.size() && i < first + kPlayersPerPage; ++i) {
+            const Player& pl = *all[i];
+            std::string name = pl.name + pl.mark;
+            if (pl.self) name += CoopI18n::Tr(" (you)");
+            if (pl.host) name += CoopI18n::Tr(" (host)");
+            Line l;
+            l.row.name = std::move(name);
+            l.row.value = pl.place;
+            l.row.own_name = l.row.own_value = true;   // (a player's name; the place already in the table's words)
+            l.row.tint = CoopMenuTint::Player(pl.number);
+            l.act = Act::kPlayer;
+            l.player = pl.number;
+            const std::string summary = Summary(pl);
+            l.help = CoopI18n::Tr("Player") + " " + std::to_string(pl.number) +
+                     (pl.colour.empty() ? "" : CoopI18n::Tr(", ") + pl.colour) +
+                     (pl.host ? CoopI18n::Tr(", the host") : std::string()) +
+                     (summary.empty() ? "" : CoopI18n::Tr(", ") + summary) + CoopI18n::Tr(". Press to see ") +
+                     CoopI18n::Tr(pl.self ? "yourself." : "what you can do.");
+            out.push_back(std::move(l));
         }
-        note(std::move(game), true);   // (the place and the counts: already in the table's words)
-        if (!lobby_.hosting && lobby_.can_resync) {
-            action("Resync from host", "", Act::kResync,
-                   "Gets the host's save again. Back on the title, it is switched to once the chat says Success; "
-                   "while you play nothing changes until then. Your own saves are never touched.");
+        if (pages > 1) {   // (the list's count, "< 1 of 2 >": Left and Right or A turn it, round)
+            Line l;
+            l.row.name = "Page";
+            l.row.value = std::to_string(page + 1) + CoopI18n::Tr(" of ") + std::to_string(pages);
+            l.row.own_value = true;
+            l.row.kind = RowKind::kChoice;
+            l.row.left = l.row.right = true;
+            l.act = Act::kPlayersPage;
+            l.help = "Left and Right (or A) turn the page of players.";
+            out.push_back(std::move(l));
         }
         return out;
     }
-
-    heading(p->host ? CoopI18n::Tr("Host: ") + p->name : p->name, true);
-    // Each part in the table's words before they are joined: the composed line is
-    // not a key the table has ("Player 2, red").
-    note(CoopI18n::Tr("Player") + " " + std::to_string(p->number) +
-         (p->colour.empty() ? "" : CoopI18n::Tr(", ") + p->colour) +
-         (p->self ? CoopI18n::Tr(" (you)") : ""));
-    if (const std::string s = Summary(*p); !s.empty()) {
-        note(s, true);   // (the parts are the table's words and the place already)
-    }
-    if (p->host_mutes != 0) {
-        note("The host muted their " + MutedWords(p->host_mutes) + " for everyone.");
-    }
-    if (p->self) {
-        note("This is you. Pick another player to mute them or go to them.");
+    case Page::kPlayer: {
+        const Player* p = Shown();
+        if (p == nullptr) return out;
+        const bool self = p->self;
+        // (a row that cannot be used now is dim and its help says why: design-menu-ux 3.2)
+        const std::string why = "This is you: pick another player to mute them or go to them.";
+        std::string muted;
+        if (p->host_mutes != 0) {
+            muted = " The host muted their " + MutedWords(p->host_mutes) + " for everyone.";
+        }
+        {
+            Line l;
+            l.row.name = CoopI18n::TrAround("Teleport to ", p->name);
+            l.row.own_name = true;
+            l.row.fixed = self;
+            l.act = Act::kTeleport;
+            l.help = CoopI18n::Tr(self ? why : "Your Link goes to where they stand, as /teleport does (they must not be busy or in a boss fight).");
+            out.push_back(std::move(l));
+        }
+        toggle("Mute their voice", (p->own_mutes & kVoice) != 0, Act::kOwnVoice,
+               self ? why : "You stop hearing them. Only in your game: nobody is told." + muted, self);
+        toggle("Mute their chat", (p->own_mutes & kChat) != 0, Act::kOwnChat,
+               self ? why : "Their chat lines stop showing in your game. Nobody is told." + muted, self);
+        if (lobby_.hosting) {   // (host-only rows are absent for a guest, never dim)
+            toggle("Mute voice for all", (p->host_mutes & kVoice) != 0, Act::kHostVoice,
+                   self ? why : "The server stops passing their voice on to anyone.", self);
+            toggle("Mute chat for all", (p->host_mutes & kChat) != 0, Act::kHostChat,
+                   self ? why : "The server drops their chat lines.", self);
+            Line kick;
+            kick.row.name = "Kick";
+            kick.row.fixed = self;
+            kick.act = Act::kKick;
+            kick.help = self ? why : "Takes them out of the game. They can join again. Asks first.";
+            out.push_back(std::move(kick));
+            Line ban;
+            ban.row.name = "Ban";
+            ban.row.fixed = self;
+            ban.act = Act::kBan;
+            ban.help = self ? why : "Takes them out; they cannot join again until you stop hosting. Asks first.";
+            out.push_back(std::move(ban));
+        }
         return out;
     }
-    toggle("Mute their voice (only you)", (p->own_mutes & kVoice) != 0, Act::kOwnVoice,
-           "You stop hearing them. Only in your game: nobody is told.");
-    toggle("Mute their chat (only you)", (p->own_mutes & kChat) != 0, Act::kOwnChat,
-           "Their chat lines stop showing in your game. Nobody is told.");
-    action("Teleport to them", "", Act::kTeleport,
-           "Your Link goes to where they stand, as /teleport does (they must not be busy or in a boss fight).");
-    if (lobby_.hosting) {
-        heading("Host");
-        toggle("Mute their voice for everyone", (p->host_mutes & kVoice) != 0, Act::kHostVoice,
-               "The server stops passing their voice on to anyone.");
-        toggle("Mute their chat for everyone", (p->host_mutes & kChat) != 0, Act::kHostChat,
-               "The server drops their chat lines.");
-        action("Kick", confirm_ == Act::kKick ? "Press again to kick" : "", Act::kKick,
-               "Takes them out of the game. They can join again.");
-        action("Ban for this session", confirm_ == Act::kBan ? "Press again to ban" : "", Act::kBan,
-               "Takes them out; they cannot join again, under any name, until you stop hosting.");
+    case Page::kQuestion: {
+        const Player* p = Shown();
+        if (p == nullptr) return out;
+        const bool kick = asked_ == Act::kKick;
+        heading(CoopI18n::TrAround(kick ? "Kick " : "Ban ", p->name, "?"), true);
+        note(kick ? "They leave the game now. They can join again."
+                  : "They leave the game now and cannot join again, under any name, until you stop hosting.");
+        action("No, stay", Act::kNo, "Keeps them in the game.");
+        action("Yes", Act::kYes, kick ? "Kicks them now." : "Bans them now.");
+        return out;
+    }
+    case Page::kChat: ChatLines(out); return out;
+    case Page::kLetIn: {
+        if (!lobby_.hosting || lobby_.asking.empty()) return out;
+        const std::string& who = lobby_.asking.front();
+        action(CoopI18n::TrAround("Let in ", who), Act::kAllow,
+               CoopI18n::TrAround("", who, " asks to join your game. Lets them in, as /allow in the chat does."), true);
+        action(CoopI18n::TrAround("Refuse ", who), Act::kDeny,
+               CoopI18n::TrAround("Turns ", who, " away, as /deny in the chat does. They can ask again."), true);
+        if (lobby_.asking.size() > 1) {
+            note(CoopI18n::TrAround("+", std::to_string(lobby_.asking.size() - 1), " more asks"), true);
+        }
+        return out;
+    }
     }
     return out;
 }
 
-namespace {
-
-bool Selectable(RowKind kind) {
-    return kind != RowKind::kHeading && kind != RowKind::kNote;
-}
-
-}  // namespace
-
-int Tab::GamesPages() const {
-    return CoopListPages::Pages(static_cast<int>(lobby_.games.size()), kGamesPerPage);
-}
-
-int Tab::GamesPage() const {
-    return std::clamp(games_page_, 0, GamesPages() - 1);
-}
-
-void Tab::TurnGames(int dir) {
-    games_page_ = CoopListPages::Step(GamesPage(), GamesPages(), dir);
-}
-
 void Tab::Show() {
+    page_ = Page::kTop;
     player_ = 0;
+    asked_ = Act::kNone;
     selected_ = 0;
-    games_page_ = 0;
-    confirm_ = Act::kNone;
+    players_page_ = 0;
+    quick_ = 0;
+    to_ = 0;
+    typing_ = false;
+    typed_.clear();
+    place_ = {};
     note_.clear();
     Clamp();
 }
 
 void Tab::Hide() {
-    confirm_ = Act::kNone;
+    if (page_ == Page::kChat) {
+        LeaveChat();   // (what the page showed is seen)
+    }
+    typing_ = false;
+    typed_.clear();
+}
+
+void Tab::LeaveChat() {
+    typing_ = false;
+    typed_.clear();
+    place_ = {};
+    std::uint64_t newest = 0;
+    for (const CH::Msg& m : lobby_.chat) newest = std::max(newest, m.came_ms);
+    if (newest != 0) {
+        Request r;
+        r.kind = Request::Kind::kSeen;
+        r.ms = newest;
+        request_ = std::move(r);
+    }
 }
 
 void Tab::Set(Lobby lobby) {
     const bool was_connected = lobby_.connected;
-    lobby_ = std::move(lobby);
-    // In or out of a game, the page is another list (out of one: Public games): it starts at its top again.
-    if (lobby_.connected != was_connected) {
-        selected_ = 0;
-        games_page_ = 0;
-        confirm_ = Act::kNone;
+    if (page_ == Page::kChat && (!lobby.connected || lobby.connected != was_connected)) {
+        LeaveChat();   // (out of the game with the Chat page up: what it showed is seen, from the lines it showed)
     }
-    if (player_ != 0 && (Shown() == nullptr || !lobby_.connected)) {
-        player_ = 0;
-        selected_ = 0;
-        confirm_ = Act::kNone;
+    // (P3: the To row comes or goes with the first or last player to write to: the cursor stays on its row)
+    std::optional<Act> kept;
+    if (page_ == Page::kChat && lobby_.whisper_targets.empty() != lobby.whisper_targets.empty()) {
+        const auto before = Lines();
+        if (selected_ < before.size()) kept = before[selected_].act;
+    }
+    lobby_ = std::move(lobby);
+    if (kept && *kept != Act::kNone) {
+        const auto after = Lines();
+        for (std::size_t i = 0; i < after.size(); ++i) {
+            if (after[i].act == *kept) selected_ = i;
+        }
+    }
+    if (to_ != 0 && std::find(lobby_.whisper_targets.begin(), lobby_.whisper_targets.end(), to_) ==
+                        lobby_.whisper_targets.end()) {
+        to_ = 0;   // (P3: the player written to left: to everyone again)
+    }
+    if (!lobby_.connected || lobby_.connected != was_connected) {
+        // In or out of a game: the top page again, cursor on button 1 (design-menu-ux 4.4).
+        if (page_ != Page::kTop || lobby_.connected != was_connected) {
+            page_ = Page::kTop;
+            player_ = 0;
+            selected_ = 0;
+            typing_ = false;
+            typed_.clear();
+            place_ = {};
+        }
+    } else if ((page_ == Page::kPlayer || page_ == Page::kQuestion) && Shown() == nullptr) {
+        Open(Page::kPlayers);   // (an open question or player page whose player left closes to its parent)
+    } else if (page_ == Page::kLetIn && (!lobby_.hosting || lobby_.asking.empty())) {
+        Back();   // (nobody asks any more)
     }
     Clamp();
 }
 
-void Tab::Go(std::uint8_t player) {
-    player_ = player;
+void Tab::Open(Page page, std::uint8_t player) {
+    page_ = page;
+    player_ = page == Page::kPlayer || page == Page::kQuestion ? player : 0;
     selected_ = 0;
-    confirm_ = Act::kNone;
+    if (page == Page::kChat) {
+        chat_mark_ms_ = lobby_.chat_seen_ms;   // (the New row stays where it is while the page is up)
+        place_ = {};
+    }
+    if (page == Page::kPlayers) {
+        players_page_ = 0;
+    }
+    Clamp();
+}
+
+// One step back, the cursor on the row it came from.
+void Tab::Back() {
+    const Page was = page_;
+    const std::uint8_t who = player_;
+    const Act asked = asked_;
+    const auto select = [&](Act act, std::uint8_t player = 0) {
+        const auto lines = Lines();
+        for (std::size_t i = 0; i < lines.size(); ++i) {
+            if (lines[i].act == act && (player == 0 || lines[i].player == player)) {
+                selected_ = i;
+                return;
+            }
+        }
+    };
+    switch (was) {
+    case Page::kTop: return;
+    case Page::kQuestion:
+        Open(Page::kPlayer, who);
+        select(asked);
+        break;
+    case Page::kPlayer: {
+        Open(Page::kPlayers);
+        const std::vector<const Player*> all = Ordered(lobby_.players);
+        for (std::size_t i = 0; i < all.size(); ++i) {
+            if (all[i]->number == who) players_page_ = static_cast<int>(i) / kPlayersPerPage;
+        }
+        select(Act::kPlayer, who);
+        break;
+    }
+    case Page::kChat:
+        LeaveChat();
+        Open(Page::kTop);
+        select(Act::kOpenChat);
+        break;
+    case Page::kPlayers:
+        Open(Page::kTop);
+        select(Act::kOpenPlayers);
+        break;
+    case Page::kLetIn:
+        Open(Page::kTop);
+        select(Act::kOpenLetIn);
+        break;
+    }
+    asked_ = Act::kNone;
     Clamp();
 }
 
@@ -365,6 +573,20 @@ void Tab::Clamp() {
 
 void Tab::Move(int step) {
     const auto lines = Lines();
+    // The native chat (the tab windows it): Up from Say something reads one row older, Down one newer while read back
+    // (design-menu-ux 3.3); it stops at both ends.
+    if (page_ == Page::kChat && chat_rows_ > 0 && selected_ < lines.size() && lines[selected_].act == Act::kSay &&
+        !lobby_.chat.empty()) {
+        const int total = ChatTotal();
+        if (step < 0) {
+            place_ = CH::Scroll(place_, total, ChatView(), 1);
+            return;
+        }
+        if (CH::MoreNewer(place_, total, ChatView())) {
+            place_ = CH::Scroll(place_, total, ChatView(), -1);
+            return;
+        }
+    }
     for (std::size_t i = selected_;;) {
         if (step < 0 ? i == 0 : i + 1 >= lines.size()) {
             return;  // no wrap
@@ -377,9 +599,45 @@ void Tab::Move(int step) {
     }
 }
 
+void Tab::Turn(int dir) {
+    if (typing_) return;
+    if (page_ == Page::kPlayers && PlayersPages() > 1) {
+        players_page_ = CoopListPages::Step(PlayersPage(), PlayersPages(), dir < 0 ? -1 : 1);
+        selected_ = 0;
+        Clamp();
+    } else if (page_ == Page::kChat && chat_rows_ > 0 && !lobby_.chat.empty()) {
+        place_ = CH::Page(place_, ChatTotal(), ChatView(), dir < 0 ? -1 : 1);
+    }
+}
+
+void Tab::SetChatRows(int rows) {
+    chat_rows_ = std::max(0, rows);
+}
+
+int Tab::ChatView() const {
+    if (chat_rows_ <= 0) return 0;
+    if (typing_ && !pad_typing_) return chat_rows_ + 1;   // (B8: the Quick message row is not shown)
+    return std::max(1, chat_rows_ - (lobby_.whisper_targets.empty() ? 0 : 1));   // (P3: the To row's place)
+}
+
+void Tab::StepTo(int dir) {
+    const auto& t = lobby_.whisper_targets;   // (by number)
+    std::uint8_t next = 0;
+    if (dir >= 0) {
+        for (const std::uint8_t n : t) {
+            if (n > to_ && (next == 0 || n < next)) next = n;
+        }
+    } else {
+        for (const std::uint8_t n : t) {
+            if ((to_ == 0 || n < to_) && n > next) next = n;
+        }
+    }
+    to_ = next;
+}
+
 void Tab::Change(const Line& line, int side) {
     const Player* p = Shown();
-    if (p == nullptr) {
+    if (p == nullptr || line.row.fixed) {
         return;
     }
     const bool on = side > 0 ? true : side < 0 ? false : !line.row.on;
@@ -407,47 +665,16 @@ void Tab::Change(const Line& line, int side) {
 }
 
 void Tab::Decide(const Line& line) {
-    const Act was = confirm_;
-    confirm_ = Act::kNone;
+    if (line.row.fixed) {
+        return;   // (dim: its help says why)
+    }
     switch (line.act) {
-    case Act::kPlayer: Go(line.player); return;
-    case Act::kCopy: {
-        Request r;
-        r.kind = Request::Kind::kCopyInvite;
-        request_ = std::move(r);
-        note_ = "The invite code is on the clipboard.";
-        return;
-    }
-    case Act::kJoinGame: {
-        if (line.player >= lobby_.games.size()) return;
-        const PublicGame& g = lobby_.games[line.player];
-        if (!g.joinable) {
-            note_ = g.detail;
-            return;
-        }
-        Request r;
-        r.kind = Request::Kind::kJoinRoom;
-        r.name = g.room;
-        r.on = g.is_public;
-        request_ = std::move(r);
-        note_ = g.is_public ? "Joining " + g.room + "..." : "Type the host's password on the Multiplayer tab.";
-        return;
-    }
-    case Act::kGamesPage: TurnGames(1); return;
-    case Act::kRefreshGames: {
-        Request r;
-        r.kind = Request::Kind::kRefreshGames;
-        request_ = std::move(r);
-        note_ = "Asking the game list again...";
-        return;
-    }
-    case Act::kResync: {
-        Request r;
-        r.kind = Request::Kind::kResync;
-        request_ = std::move(r);
-        note_ = "Asked the host for its save: the chat says how it goes.";
-        return;
-    }
+    case Act::kOpenPlayers: Open(Page::kPlayers); return;
+    case Act::kOpenChat: Open(Page::kChat); return;
+    case Act::kTo: StepTo(1); return;   // (A steps through the players, as Right)
+    case Act::kOpenLetIn: Open(Page::kLetIn); return;
+    case Act::kPlayer: Open(Page::kPlayer, line.player); return;
+    case Act::kPlayersPage: Turn(1); return;
     case Act::kOwnVoice:
     case Act::kOwnChat:
     case Act::kHostVoice:
@@ -463,20 +690,54 @@ void Tab::Decide(const Line& line) {
         return;
     }
     case Act::kKick:
-    case Act::kBan: {
+    case Act::kBan:
+        if (Shown() != nullptr) {
+            const std::uint8_t who = player_;
+            Open(Page::kQuestion, who);
+            asked_ = line.act;
+            Clamp();   // (the cursor on No, stay: the first selectable row)
+        }
+        return;
+    case Act::kNo: Back(); return;
+    case Act::kYes: {
         const Player* p = Shown();
-        if (p == nullptr) {
-            return;
-        }
-        if (was != line.act) {
-            confirm_ = line.act;  // the row says "Press again"
-            return;
-        }
+        if (p == nullptr) return;
         Request r;
-        r.action = {line.act == Act::kKick ? proto::LobbyActionKind::kick : proto::LobbyActionKind::ban, p->number};
+        r.action = {asked_ == Act::kKick ? proto::LobbyActionKind::kick : proto::LobbyActionKind::ban, p->number};
         request_ = std::move(r);
-        note_ = (line.act == Act::kKick ? "Kicking " : "Banning ") + p->name + ".";
-        Go(0);
+        note_ = (asked_ == Act::kKick ? "Kicking " : "Banning ") + p->name + ".";
+        asked_ = Act::kNone;
+        Open(Page::kPlayers);
+        return;
+    }
+    case Act::kSay:
+        typing_ = true;
+        typed_.clear();
+        return;
+    case Act::kQuick: {
+        Request r;
+        r.kind = Request::Kind::kSay;
+        r.name = CoopI18n::Tr(QuickMessage(quick_));   // (said in the player's language, as typed)
+        r.player = to_;
+        request_ = std::move(r);
+        place_ = {};   // (sending returns to the newest)
+        return;
+    }
+    case Act::kAllow:
+    case Act::kDeny: {
+        if (lobby_.asking.empty()) return;
+        Request r;
+        r.kind = line.act == Act::kAllow ? Request::Kind::kAllow : Request::Kind::kDeny;
+        r.name = lobby_.asking.front();
+        request_ = std::move(r);
+        note_ = (line.act == Act::kAllow ? "Letting in " : "Refusing ") + r.name + ".";
+        return;
+    }
+    case Act::kToMultiplayer: {
+        Request r;
+        r.kind = Request::Kind::kMultiplayer;
+        request_ = std::move(r);
+        note_ = "Not in a game yet. Host or Join on the Multiplayer tab.";   // (where the tab cannot jump: the window)
         return;
     }
     case Act::kNone: return;
@@ -484,65 +745,102 @@ void Tab::Decide(const Line& line) {
 }
 
 bool Tab::Press(Input input) {
-    if (input != Input::kDecide) {
-        confirm_ = Act::kNone;
-    }
     note_.clear();
+    if (typing_) {   // (Say something's field: A says it, B stops, Erase deletes; the rest stays in the field)
+        switch (input) {
+        case Input::kDecide: {
+            std::string text;
+            for (const std::uint32_t cp : typed_) Utf8(text, cp);
+            typing_ = false;
+            typed_.clear();
+            if (text.find_first_not_of(' ') != std::string::npos) {
+                Request r;
+                r.kind = Request::Kind::kSay;
+                r.name = std::move(text);
+                r.player = to_;
+                request_ = std::move(r);
+            }
+            place_ = {};   // (sending returns to the newest)
+            return true;
+        }
+        case Input::kBack:
+            typing_ = false;
+            typed_.clear();
+            place_ = {};   // (B returns to the newest, as sending does: design-menu-ux 3.3)
+            return true;
+        case Input::kErase:
+            if (!typed_.empty()) typed_.pop_back();
+            return true;
+        default: return true;
+        }
+    }
     const auto lines = Lines();
     const Line* line = selected_ < lines.size() && Selectable(lines[selected_].row.kind) ? &lines[selected_] : nullptr;
+    const auto side = [&](int dir) {
+        if (line == nullptr) return;
+        if (line->act == Act::kPlayersPage) {
+            Turn(dir);
+        } else if (line->act == Act::kQuick) {
+            quick_ = std::clamp(quick_ + dir, 0, kQuickMessages - 1);
+        } else if (line->act == Act::kTo) {
+            StepTo(dir);
+        } else if (line->row.kind == RowKind::kToggle) {
+            Change(*line, dir);
+        }
+    };
     switch (input) {
     case Input::kUp: Move(-1); return true;
     case Input::kDown: Move(1); return true;
-    case Input::kLeft:
-        if (line != nullptr && line->act == Act::kGamesPage) {
-            TurnGames(-1);
-        } else if (line != nullptr && line->row.kind == RowKind::kToggle) {
-            Change(*line, -1);
-        }
-        return true;
-    case Input::kRight:
-        if (line != nullptr && line->act == Act::kGamesPage) {
-            TurnGames(1);
-        } else if (line != nullptr && line->row.kind == RowKind::kToggle) {
-            Change(*line, 1);
-        }
-        return true;
+    case Input::kLeft: side(-1); return true;
+    case Input::kRight: side(1); return true;
     case Input::kDecide:
         if (line != nullptr) {
             Decide(*line);
-        } else {
-            confirm_ = Act::kNone;
         }
         return true;
     case Input::kBack:
-        if (player_ != 0) {
-            const std::uint8_t was = player_;
-            Go(0);
-            // Back on the row of the player we came from.
-            const auto list = Lines();
-            for (std::size_t i = 0; i < list.size(); ++i) {
-                if (list[i].act == Act::kPlayer && list[i].player == was) {
-                    selected_ = i;
-                }
-            }
-            return true;
+        if (page_ == Page::kTop) {
+            return false;
         }
-        return false;
+        Back();
+        return true;
     case Input::kPaste:
     case Input::kErase: return false;
     }
     return false;
 }
 
+bool Tab::Char(std::uint32_t cp) {
+    if (!typing_) {
+        return false;
+    }
+    if (cp >= 0x20 && cp != 0x7F && cp < 0x110000 && typed_.size() < proto::kMaxChatChars) {
+        typed_.push_back(cp);
+    }
+    return true;
+}
+
+bool Tab::SetTyped(const std::vector<std::uint32_t>& text) {
+    if (!typing_) {
+        return false;
+    }
+    typed_.clear();
+    for (const std::uint32_t cp : text) {
+        Char(cp);
+    }
+    return true;
+}
+
 void Tab::Select(std::size_t row) {
+    if (typing_) return;
     const auto lines = Lines();
     if (row < lines.size() && Selectable(lines[row].row.kind) && row != selected_) {
         selected_ = row;
-        confirm_ = Act::kNone;
     }
 }
 
 void Tab::Click(std::size_t row, int side) {
+    if (typing_) return;
     const auto lines = Lines();
     if (row >= lines.size() || !Selectable(lines[row].row.kind)) {
         return;
@@ -550,11 +848,13 @@ void Tab::Click(std::size_t row, int side) {
     Select(row);
     note_.clear();
     const Line& line = lines[row];
-    if (line.act == Act::kGamesPage) {
-        confirm_ = Act::kNone;
-        TurnGames(side < 0 ? -1 : 1);   // (the value's left half: the page before; its right half or the name: after)
+    if (line.act == Act::kPlayersPage) {
+        Turn(side < 0 ? -1 : 1);   // (the value's left half: the page before; its right half or the name: after)
+    } else if (line.act == Act::kQuick && side != 0) {
+        quick_ = std::clamp(quick_ + side, 0, kQuickMessages - 1);
+    } else if (line.act == Act::kTo && side != 0) {
+        StepTo(side);
     } else if (line.row.kind == RowKind::kToggle && side != 0) {
-        confirm_ = Act::kNone;
         Change(line, side);
     } else {
         Decide(line);
@@ -571,26 +871,94 @@ View Tab::view() const {
     for (const auto& l : lines) {
         v.rows.push_back(l.row);
     }
-    if (selected_ < lines.size() && Selectable(lines[selected_].row.kind)) {
-        v.selected = static_cast<int>(selected_);
-        // (a player's or a room's name as it is; the help of such a row is built from words already in the table's
-        // language and the name)
-        const Line& picked = lines[selected_];
+    std::size_t at = selected_;
+    if (typing_) {   // (Say something's row: the keyboard's window has one history row more above it)
+        for (std::size_t i = 0; i < lines.size(); ++i) {
+            if (lines[i].act == Act::kSay) at = i;
+        }
+    }
+    if (at < lines.size() && Selectable(lines[at].row.kind)) {
+        v.selected = static_cast<int>(at);
+        // (a player's name as it is; the help of such a row is built from words already in the table's language and
+        // the name)
+        const Line& picked = lines[at];
         v.help_title = picked.row.own_name ? picked.row.name : CoopI18n::Tr(picked.row.name);
         v.help = picked.row.own_name ? picked.help : CoopI18n::Tr(picked.help);
-        if (lines[selected_].row.kind == RowKind::kToggle) {
+        v.typing = typing_ && picked.act == Act::kSay;
+        if (picked.row.kind == RowKind::kToggle) {
             v.change = CoopI18n::Tr("Off / On");
-        } else if (picked.act == Act::kGamesPage) {
+        } else if (picked.act == Act::kPlayersPage) {
             v.change = CoopI18n::Tr("Turn the page");   // (the prompt strip's Left / Right words)
+        } else if (picked.act == Act::kQuick) {
+            v.change = CoopI18n::Tr("Pick a message");
         }
     } else {
         v.help_title = CoopI18n::Tr("Lobby");
-        v.help = lobby_.connected ? "" : CoopI18n::Tr("The players of your game show here once you host or join.");
     }
     v.gold = note_;
-    v.confirm = CoopI18n::Tr("Choose");
-    v.back = player_ != 0 ? CoopI18n::Tr("Back") : CoopI18n::Tr("Close");
+    v.end = page_ == Page::kChat;   // (design-menu-ux 3.3: the window opens the chat at its newest rows)
+    v.confirm = CoopI18n::Tr(v.typing ? "Send" : "Choose");
+    v.back = BackTaken() ? CoopI18n::Tr("Back") : CoopI18n::Tr("Close");
     return v;
+}
+
+Tab Tab::OnTop(std::size_t row) const {
+    Tab top = *this;
+    top.page_ = Page::kTop;
+    top.player_ = 0;
+    top.asked_ = Act::kNone;
+    top.typing_ = false;
+    top.typed_.clear();
+    top.note_.clear();
+    top.request_.reset();
+    top.selected_ = row;
+    top.Clamp();
+    return top;
+}
+
+View Tab::Top(std::size_t row) const {
+    return OnTop(row).view();
+}
+
+View Tab::Preview(std::size_t row) const {
+    return OnTop(0).Child(row);
+}
+
+View Tab::Child(std::size_t row) const {
+    if (page_ != Page::kTop) {
+        return {};
+    }
+    const auto lines = Lines();
+    if (row >= lines.size()) {
+        return {};
+    }
+    const Act act = lines[row].act;
+    if (act == Act::kToMultiplayer) {   // (L8: what the sheet shows beside it: the note, in the game's message box)
+        View v;
+        CoopPauseMenu::Row note;
+        note.name = "Not in a game yet";
+        note.kind = RowKind::kNote;
+        v.rows.push_back(std::move(note));
+        v.help_title = CoopI18n::Tr("Lobby");
+        return v;
+    }
+    if (act != Act::kOpenPlayers && act != Act::kOpenChat && act != Act::kOpenLetIn) {
+        return {};
+    }
+    Tab preview = *this;
+    preview.Decide(lines[row]);
+    return preview.view();
+}
+
+std::vector<CoopPauseMenu::Row> TypingHistory(const View& page, int rows) {
+    std::vector<CoopPauseMenu::Row> out;
+    if (rows <= 0 || page.selected <= 0 || static_cast<std::size_t>(page.selected) > page.rows.size()) return out;
+    const int first = std::max(0, page.selected - rows);
+    for (int i = first; i < page.selected; ++i) {
+        const CoopPauseMenu::Row& r = page.rows[static_cast<std::size_t>(i)];
+        if (r.kind == RowKind::kHeading || r.kind == RowKind::kNote) out.push_back(r);   // (chat rows only)
+    }
+    return out;
 }
 
 std::string DiscordState(bool connected, std::size_t players) {
@@ -605,9 +973,11 @@ Waiting WaitingText(int state, const std::string& answer, bool held, std::uint64
     constexpr int kIdle = 0, kJoining = 3, kWaitHost = 4, kConnected = 5, kFailed = 6;   // (1 starting, 2 hosting)
     Waiting w;
     if (state == kIdle || state == kFailed) return w;
-    if (held) {
-        w.line = "The host has to let you in.";
-        w.next = "They answer with /allow in their chat. This page joins by itself once they do.";
+    if (held) {   // (design-host-approval-unanswered P2: a clock; the host may be in a cutscene, the wait is 10 min)
+        const std::uint64_t s = waited_ms / 1000;
+        const std::string sec = std::to_string(s % 60);
+        w.line = "The host has not answered yet (" + std::to_string(s / 60) + ":" + (sec.size() < 2 ? "0" : "") + sec + ").";
+        w.next = "They may be in a cutscene. Message them, or keep this page open: you get in when they answer.";
         return w;
     }
     const bool joining = state == kJoining || state == kWaitHost || state == kConnected;
@@ -627,4 +997,13 @@ Waiting WaitingText(int state, const std::string& answer, bool held, std::uint64
     return w;
 }
 
+std::string KnockBanner(const std::vector<std::string>& asking, bool short_form) {
+    if (asking.empty()) return {};
+    // (in the menu's language, as the other banner lines: the name goes in as it is, never looked up)
+    const std::string more =
+        asking.size() == 1 ? std::string(" asks to join") : " and " + std::to_string(asking.size() - 1) + " more ask to join";
+    return CoopI18n::TrAround("", asking.front(), more + (short_form ? "." : ". Open the menu (-) to answer."));
+}
+
 }  // namespace CoopLobbyTab
+

@@ -1,0 +1,126 @@
+coop: v4 integrated GPUs and AMD RDNA 3/3.5: the Render resolution networks take the plain upscale; AMD buffer markers there
+
+Base: Longshot v4.1.0 (73526462e) + patches-v4 0001-0054. Apply with: git apply hookshot/patches-v4/0055-coop-v4-igpu-fixed-share-stub.patch
+
+fix-igpu-wmma-network-stub-0143 (rows 1064-1066, reports/rca-devlost-amd-igpu-hang-0143; issue 436): an integrated AMD Radeon
+(RDNA 3.5) and a dedicated RX 7900 XTX (RDNA 3) pass the WMMA 16x16x16 test and ran the Render resolution row's fixed-share
+upscale networks on the GPU; the queue stopped finishing work at the first dispatch of one ('device lost', 'the GPU hung').
+- gpu/vk/vk_draw.cpp: network_stub_card(): every integrated GPU and every AMD RDNA 3/3.5 card (dev.facts.rdna3(): GFX11/11.5);
+  RDNA 4 and NVIDIA unchanged. integrated_network_stub(key, cooperative_matrix): such a card and a fixed_share_network key of a
+  cooperative-matrix program, unless RX_VK_NETWORK_KEEP=all. dispatch's slow_network takes it (upscale_stub ->
+  fixed_share_upscale, the path Intel and RX 6000 cards take); both compute warm-ups skip its compile (never dispatched).
+  One line: 'vk: integrated GPU or AMD RDNA 3: the Render resolution networks take the plain upscale (RX_VK_NETWORK_KEEP=all keeps them)'.
+- gpu/vk/vk_draw.cpp: taau_key's default also names fd029a317a9a4b94 (the 75% gameplay network) on such a card running it
+  through WMMA 16x16x16 (integrated_wmma_taau): taau_stand_in draws it, as on the cards with software multiplies.
+- gpu/vk/vk_draw.cpp: the two 'does not translate here' lines say 'or is left out on this card'.
+- gpu/vk/vk_main.cpp: VK_AMD_buffer_marker asked by default on an integrated AMD card and on AMD RDNA 3/3.5 (RX_VK_CHECKPOINTS
+  unset; =0 off), so a lost device's 'reading the buffer markers' names the work. NVIDIA's rule (0046) unchanged.
+A game rebuild.
+
+diff --git a/gpu/vk/vk_draw.cpp b/gpu/vk/vk_draw.cpp
+index a9fef93a7..edc35d7f0 100644
+--- a/gpu/vk/vk_draw.cpp
++++ b/gpu/vk/vk_draw.cpp
+@@ -12863,6 +12863,28 @@ static bool movie_keep_all_networks() {
+     return keep;
+ }
+ 
++/// (Squadala, patch 0055) The cards whose GPU stopped finishing work at the first dispatch of an upscale network run through
++/// WMMA 16x16x16: an integrated AMD Radeon (RDNA 3.5, rows 1064-1066) and a dedicated RX 7900 XTX (RDNA 3, issue 436). Every
++/// integrated GPU and every AMD RDNA 3/3.5 card (GFX11/11.5); RDNA 4 and NVIDIA keep their networks. Only the card is read
++static bool network_stub_card() { return dev.facts.integrated() || (dev.facts.amd() && dev.facts.rdna3()); }
++/// (Squadala, patch 0055) On those cards the Render resolution row's fixed shares take the plain upscale (upscale_stub ->
++/// fixed_share_upscale), as on the cards that leave these networks out (RX 6000, Intel). RX_VK_NETWORK_KEEP=all: they run.
++/// The dispatch (slow_network) and the warm-ups (no compile owed) ask this
++static bool integrated_network_stub(uint64_t key, bool cooperative_matrix) {
++    if (!cooperative_matrix || !fixed_share_network(key) || !network_stub_card() || movie_keep_all_networks()) return false;
++    static std::atomic<bool> said{false};
++    if (!said.exchange(true))
++        logf("vk: integrated GPU or AMD RDNA 3: the Render resolution networks take the plain upscale (RX_VK_NETWORK_KEEP=all keeps them)");
++    return true;
++}
++/// (Squadala, patch 0055) The 75% gameplay network (fd029a317a9a4b94) on those cards where it runs through WMMA 16x16x16:
++/// taau_stand_in draws it, as on the cards whose multiplies run in software. RX_VK_NETWORK_KEEP=all: it runs
++static bool integrated_wmma_taau() {
++    const bool on = network_stub_card() && Shader::Backend::SPIRV::mma_wmma16 && !movie_keep_all_networks();
++    if (on) logf("vk: integrated GPU or AMD RDNA 3: the 75%% gameplay network takes its stand-in (RX_VK_NETWORK_KEEP=all keeps it)");
++    return on;
++}
++
+ static bool typed_upscale(VkCommandBuffer cmd, VkImageView input_view, VkImageView output_view,
+                           Texture* out, uint32_t level, uint64_t key, const char* keys, bool temporal);
+ static bool fixed_share_upscale(VkCommandBuffer cmd, VkImageView input_view, VkImageView output_view, const Texture* in,
+@@ -12959,7 +12981,7 @@ bool upscale_stub(VkCommandBuffer cmd, const NvnState& s, uint64_t key) {
+             skip_tail_note_upscale(s.prog.serial, s.prog.sd[0].data);
+             static std::atomic<bool> said{false};
+             if (!said.exchange(true))
+-                logf("vk: Skip Upscaler Wait: the gameplay upscale is network %016llx's stand-in (it does not translate here)",
++                logf("vk: Skip Upscaler Wait: the gameplay upscale is network %016llx's stand-in (it does not translate here, or is left out on this card)",
+                      (unsigned long long)key);
+         }
+         return true;
+@@ -13096,8 +13118,8 @@ bool taau_key(uint64_t key) {
+     // (the real network where the card runs it as the console does; on the software multiplies it cost most of a frame on AMD's cards, and a
+     // locked 60 with this in its place: Longshot issue 52)
+     static const char* keys = getenv("RX_VK_TAAU_KEYS") ? getenv("RX_VK_TAAU_KEYS")
+-                              : Shader::Backend::SPIRV::mma_software || env_on("RX_VK_NO_F16")
+-                                    ? "fd029a317a9a4b94" : "-";   // (RX_VK_NO_F16: vk_shader.cpp leaves the network out)
++                              : Shader::Backend::SPIRV::mma_software || env_on("RX_VK_NO_F16") || integrated_wmma_taau()
++                                    ? "fd029a317a9a4b94" : "-";   // (integrated_wmma_taau: patch 0055)   // (RX_VK_NO_F16: vk_shader.cpp leaves the network out)
+     char hex[24];
+     snprintf(hex, sizeof hex, "%016llx", (unsigned long long)key);
+     bool match = false;
+@@ -13579,7 +13601,7 @@ static bool temporal_rejected_network(VkCommandBuffer cmd, uint64_t key, Texture
+     static std::unordered_set<uint64_t> seen;
+     std::lock_guard lk(mu);
+     if (seen.size() < 32 && seen.insert(key).second)
+-        logf("vk: network %016llx does not translate here: %s draws its upscale (%ux%u -> %ux%u)", (unsigned long long)key,
++        logf("vk: network %016llx does not translate here (or is left out on this card): %s draws its upscale (%ux%u -> %ux%u)", (unsigned long long)key,
+              fsr3 ? "FSR 3.1"
+                   : temporal_mode() == upscaler_rows::FSR3 ? "FSR 3.1 (on the temporal chain)" : "the temporal upscaler",
+              src->width, src->height, dst->width, dst->height);
+@@ -14137,6 +14159,7 @@ bool prepare_run(void (*progress)(size_t done, size_t total), bool background, b
+     bool warming_apart = false;   // (the pass after the translation runs: warm_compute compiles)
+     const auto warm_compute = [&](Program& p) {
+         if (!warm_cs || taau_key(p.key) || (apart && !warming_apart)) return;
++        if (!p.stages.empty() && integrated_network_stub(p.key, p.stages[0].info.uses_cooperative_matrix)) return;   // (0055)
+         if (!apart && only && !only->count(p.key)) return;
+         ensure_layout(p);
+         // (as a dispatch, a load and the precompile ask for it: the same pin, so the same pipeline in the caches)
+@@ -14471,6 +14494,7 @@ void precompile_warm(void (*progress)(size_t done, size_t total)) {
+         program_cache_borrow(computes[i], [&](Program& p) {
+             const BorrowTplGuard tpl_guard{p};
+             if (!p.compute || p.failed || p.stages.empty() || !p.stages[0].module || prepare_stopped() || taau_key(p.key)) return;
++            if (integrated_network_stub(p.key, p.stages[0].info.uses_cooperative_matrix)) return;   // (patch 0055: never dispatched)
+             ensure_layout(p);
+             VkComputePipelineCreateInfo ci = compute_pipeline_info(p, true);   // (as a dispatch and a load ask for it)
+             precompile_compute_quick(ci);
+@@ -15705,7 +15729,8 @@ void dispatch(VkCommandBuffer cmd, NvnState& s, uint32_t x, uint32_t y, uint32_t
+                                   movie_networks_slow.load(std::memory_order_relaxed), movie_keep_all_networks(),
+                                   cp->stages[0].info.uses_cooperative_matrix, gameplay_network(cp->key)) ||
+                                (force_stub && cp->stages[0].info.uses_cooperative_matrix &&
+-                                (force_stub >= 2 || !gameplay_network(cp->key))));
++                                (force_stub >= 2 || !gameplay_network(cp->key))) ||
++                               integrated_network_stub(cp->key, cp->stages[0].info.uses_cooperative_matrix));   // (patch 0055)
+     const uint64_t stub_key = (!cp || cp->failed || slow_network) ? compute_code_key(s) : 0;
+     if ((!cp || cp->failed || slow_network) && upscale_stub(cmd, s, stub_key)) {
+         if (stub_picture && stub_input && framegen_on())
+diff --git a/gpu/vk/vk_main.cpp b/gpu/vk/vk_main.cpp
+index 5a5fe358a..ef204fe5d 100644
+--- a/gpu/vk/vk_main.cpp
++++ b/gpu/vk/vk_main.cpp
+@@ -535,7 +535,13 @@ bool create_device() {
+     if (const char* c = getenv("RX_VK_CHECKPOINTS"); !c || strcmp(c, "0") != 0)
+         optional(VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME, dev.checkpoints);
+     // (asked for only: a marker written twice a draw, where the NV ones are not there to hide a race)
+-    if (const char* c = getenv("RX_VK_CHECKPOINTS"); !dev.checkpoints && c && strcmp(c, "0") != 0 && strcmp(c, "ext") != 0)
++    // (Squadala, patch 0055: and by default on an integrated AMD card and on AMD RDNA 3/3.5, so a lost device names the work it
++    // stood on: rows 1064-1066 (integrated Radeon) and issue 436 (RX 7900 XTX), the GPU stopped finishing work in play.
++    // RX_VK_CHECKPOINTS=0: off)
++    if (const char* c = getenv("RX_VK_CHECKPOINTS"); !dev.checkpoints &&
++        (c ? strcmp(c, "0") != 0 && strcmp(c, "ext") != 0
++           : dev.props.vendorID == 0x1002 && (dev.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ||
++                                              mkwvk::is_rdna3(dev.props.vendorID, dev.props.deviceID, dev.props.deviceName))))
+         optional(VK_AMD_BUFFER_MARKER_EXTENSION_NAME, dev.buffer_marker);
+     // (Squadala: which state an NVIDIA run is in; no line where the extension is not listed)
+     if (has_extension(exts, VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME))

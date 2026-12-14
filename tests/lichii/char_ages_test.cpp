@@ -369,3 +369,105 @@ TEST_CASE("char ages: his page or swap ends the hold on the game's thread, the p
     REQUIRE(said);
     CHECK(said->end == LoadHold::End::kStopped);
 }
+
+// Row 519 (3.1): his Customize screen, found from its layout, is the sign of the player's pick, without the
+// CharacterMenu_IsPageOpen flag (a seed's archives can leave the flag unseen).
+namespace {
+Input Screen(bool child, std::int32_t pick, bool open) {
+    Input in = At(child, pick);
+    in.screen_open = open;
+    return in;
+}
+Picks OnWithChild(std::int32_t child) {
+    Stored s;
+    s.on = true;
+    s.child = child;
+    return Picks(s);
+}
+} // namespace
+
+TEST_CASE("char ages 519: a pick made while his Customize screen shows is stored, never written over (flag unseen)") {
+    Picks p = OnWithChild(0);
+    CHECK_FALSE(p.Frame(Screen(true, 0, true), kFiles).write);
+    auto st = p.Frame(Screen(true, 8, true), kFiles);   // his page writes Zelda while the screen shows
+    CHECK_FALSE(st.write);
+    CHECK(st.stored_changed);
+    CHECK_FALSE(st.after_screen);
+    CHECK(p.stored().child == 8);
+    CHECK_FALSE(p.Frame(At(true, 8), kFiles).write);   // the screen left on Zelda: nothing to do
+}
+
+TEST_CASE("char ages 519 (1): the swap's write just after the screen was left is the player's choice") {
+    Picks p = OnWithChild(0);
+    CHECK_FALSE(p.Frame(Screen(true, 0, true), kFiles).write);
+    for (int i = 0; i < 10; ++i) CHECK_FALSE(p.Frame(Screen(true, 0, false), kFiles).write);   // left, 10 frames
+    auto st = p.Frame(Screen(true, 9, false), kFiles);   // his swap writes Sheik now
+    CHECK_FALSE(st.write);
+    CHECK(st.stored_changed);
+    CHECK(st.after_screen);
+    CHECK(p.stored().child == 9);
+    CHECK_FALSE(p.Frame(At(true, 9), kFiles).write);
+    CHECK(p.stored().adult == std::nullopt);   // (only this age's pick)
+}
+
+TEST_CASE("char ages 519 (1b): the same change with no screen seen, or left too long ago, is written over") {
+    {
+        Picks p = OnWithChild(0);
+        CHECK_FALSE(p.Frame(At(true, 0), kFiles).write);
+        auto st = p.Frame(At(true, 9), kFiles);
+        REQUIRE(st.write);
+        CHECK(*st.write == 0);
+        CHECK_FALSE(st.stored_changed);
+        CHECK(p.stored().child == 0);
+    }
+    {
+        Picks p = OnWithChild(0);
+        CHECK_FALSE(p.Frame(Screen(true, 0, true), kFiles).write);
+        for (int i = 0; i < Picks::kChoiceFrames; ++i) CHECK_FALSE(p.Frame(Screen(true, 0, false), kFiles).write);
+        auto st = p.Frame(Screen(true, 9, false), kFiles);   // frame kChoiceFrames + 1 after it was left
+        REQUIRE(st.write);
+        CHECK(*st.write == 0);
+        CHECK_FALSE(st.stored_changed);
+        CHECK(p.stored().child == 0);
+    }
+}
+
+TEST_CASE("char ages 519 (1c): only the first change after the screen was left is taken, a revert is written over") {
+    Picks p = OnWithChild(0);
+    CHECK_FALSE(p.Frame(Screen(true, 0, true), kFiles).write);
+    CHECK_FALSE(p.Frame(Screen(true, 0, false), kFiles).write);
+    auto st = p.Frame(Screen(true, 9, false), kFiles);   // the swap's write: taken
+    CHECK(st.stored_changed);
+    CHECK(p.stored().child == 9);
+    st = p.Frame(Screen(true, 0, false), kFiles);   // back to Link a few frames later, still in the window
+    REQUIRE(st.write);
+    CHECK(*st.write == 9);
+    CHECK_FALSE(st.stored_changed);
+    CHECK(p.stored().child == 9);
+    // The next opening of the screen gives a new window.
+    p.Wrote(9);
+    CHECK_FALSE(p.Frame(Screen(true, 9, true), kFiles).write);
+    CHECK_FALSE(p.Frame(Screen(true, 9, false), kFiles).write);
+    st = p.Frame(Screen(true, 2, false), kFiles);
+    CHECK(st.stored_changed);
+    CHECK(p.stored().child == 2);
+}
+
+TEST_CASE("char ages 519: our own write landing after the screen was left does not use the window") {
+    Stored s;
+    s.on = true;
+    s.child = 8;
+    Picks p(s);
+    auto st = p.Frame(Screen(true, 0, true), kFiles);   // (open: nothing written while the player picks)
+    CHECK_FALSE(st.write);
+    st = p.Frame(Screen(true, 0, false), kFiles);   // left with Link in the mod's value: ours (Zelda) is written
+    REQUIRE(st.write);
+    CHECK(*st.write == 8);
+    p.Wrote(8);
+    st = p.Frame(Screen(true, 8, false), kFiles);   // our write landed: the wanted value, not a choice
+    CHECK_FALSE(st.stored_changed);
+    CHECK_FALSE(st.write);
+    st = p.Frame(Screen(true, 2, false), kFiles);   // the swap's own write after ours: still the first outside one
+    CHECK(st.stored_changed);
+    CHECK(p.stored().child == 2);
+}

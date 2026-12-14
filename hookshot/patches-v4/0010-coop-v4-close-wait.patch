@@ -1,0 +1,88 @@
+coop: v4 close waits for calls in the module (in-flight count) before its stop
+
+Base: Longshot v4.1.0 + patches-v4 0001-0009. Apply with: git apply hookshot/patches-v4/0010-coop-v4-close-wait.patch
+
+diff --git a/host/coop_bridge.c b/host/coop_bridge.c
+index a66eed1c3..fdebd8d72 100644
+--- a/host/coop_bridge.c
++++ b/host/coop_bridge.c
+@@ -119,10 +119,32 @@ static int bridge_frame_cap(int fps) {
+    hos_close_finish, every close: the window's, the control bridge's quit, hos_quit) calls it before the mods' network
+    link closes, since the close ends in ExitProcess, which runs no atexit of the game's (so the server heard no leave and
+    timed the player out after 10 s). atexit stays for any other way out (exit()). */
++/* Calls into the module now running (frame, present, hold, pad sites): the close waits for them to end before the
++   module's stop, since the present thread and the game's threads still run while the close works (0.13.6's module
++   faulted on the Presentation Thread right after its stop, uptime 188 s, c00a6d63). */
++static int inflight;
++static int enter(void) {
++    __atomic_add_fetch(&inflight, 1, __ATOMIC_ACQ_REL);
++    if (__atomic_load_n(&state, __ATOMIC_ACQUIRE) == 2) return 1;
++    __atomic_sub_fetch(&inflight, 1, __ATOMIC_ACQ_REL);
++    return 0;
++}
++static void leave(void) { __atomic_sub_fetch(&inflight, 1, __ATOMIC_ACQ_REL); }
++
+ void hos_coop_close(void) {
+     int expected = 2;
+     if (!__atomic_compare_exchange_n(&state, &expected, 3, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
+-    hos_log("coop: stop: the module leaves the session (game close)");
++    /* (no new call gets in now; one that is in ends within a frame: wait up to 2 s, then stop all the same) */
++    const int64_t t0 = hos_now_ns();
++    while (__atomic_load_n(&inflight, __ATOMIC_ACQUIRE) > 0 && hos_now_ns() - t0 < 2000000000ll) {
++#ifdef _WIN32
++        Sleep(1);
++#else
++        usleep(1000);
++#endif
++    }
++    const int left = __atomic_load_n(&inflight, __ATOMIC_ACQUIRE);
++    hos_log("coop: stop: the module leaves the session (game close; %s)", left ? "a call still in it after 2 s" : "no call in it");
+     if (coop_stop) coop_stop();
+ }
+ 
+@@ -223,7 +245,10 @@ static void frame(Ctx *c, int site) {
+         start();   /* (sets 2 or 3) */
+         s = __atomic_load_n(&state, __ATOMIC_ACQUIRE);
+     }
+-    if (s == 2) coop_frame(c, site);
++    if (s == 2 && enter()) {
++        coop_frame(c, site);
++        leave();
++    }
+ }
+ 
+ /* The sites (game/sites/sites.toml coop.*, host/game_host.h): each answers 0, the game goes on as it would. */
+@@ -237,15 +262,19 @@ int hos_coop_site_frame(Ctx *c) {
+ }
+ /* After the calc-bits call and the ldrh after it: w0 the component's (x21) bits, the module's answer put back in x0. */
+ int hos_coop_site_hold(Ctx *c) {
+-    if (__atomic_load_n(&state, __ATOMIC_ACQUIRE) != 2) return 0;
++    if (!enter()) return 0;
+     const uint32_t was = (uint32_t)c->x[0], now = coop_hold(c->x[21], was);
++    leave();
+     if (now != was) c->x[0] = now;   /* (a w register write: the top half 0, as the v3 hook had it) */
+     return 0;
+ }
+ 
+ /* nvn_native.c nvnQueuePresentTexture: every present, once the module is on. */
+ void hos_coop_present(void) {
+-    if (__atomic_load_n(&state, __ATOMIC_ACQUIRE) == 2) coop_frame(NULL, HOS_COOP_SITE_PRESENT);
++    if (enter()) {
++        coop_frame(NULL, HOS_COOP_SITE_PRESENT);
++        leave();
++    }
+ }
+ 
+ /* (patch 0002) coop.puppetHair / coop.puppetHairPart (game/sites/sites.toml): a co-op puppet's missing slot-10 component
+@@ -339,7 +368,10 @@ int hos_coop_site_player_slot(Ctx *c) {
+    input in for another player's Link (x10/x9/x8 the buttons, s0/s1/s12/s11 the sticks, x9 the input-off set). */
+ int hos_coop_wrap(uint32_t id, int phase, Ctx *A64_NOESC c);
+ static int pad_site(Ctx *c, uint32_t id) {
+-    if (__atomic_load_n(&state, __ATOMIC_ACQUIRE) == 2) hos_coop_wrap(id, 2, c);
++    if (enter()) {
++        hos_coop_wrap(id, 2, c);
++        leave();
++    }
+     return 0;
+ }
+ int hos_coop_site_pad_buttons(Ctx *c) { return pad_site(c, 20u); }

@@ -7,7 +7,7 @@ You are an AI coding agent and someone has handed you this repository. This page
 **Nothing that came out of the game goes into the repository, an issue or a pull request.** No game files, keys, firmware, saves, extracted data, shaders, shader caches, audio, movies, screenshots of the game's files, or builds that contain any of them. Only information about the game goes in: addresses, offsets, hashes, short masked instruction signatures made by `tools/game_scan` ([docs/game-builds.md](docs/game-builds.md)), and code we wrote.
 
 - Never ask the user for game files, keys or firmware, and never accept them. If they paste or attach one, do not read it into the repository; tell them it cannot be used.
-- Logs: a zip from `scripts\collect-logs.cmd` is already masked, but it goes through the `/bugreport` command on the Squadala! Discord (https://discord.gg/GwtRKAqng5), never as an attachment on a public issue or pull request ([docs/setup.md](docs/setup.md)). Still, never paste addresses, IP addresses, user names or passwords from a log into an issue, a commit or a pull request. Quote only the lines you need, masked.
+- Logs: a zip from `collect-logs.cmd` is already masked, but it goes through the `/bugreport` command on the Squadala! Discord (https://discord.gg/GwtRKAqng5), never as an attachment on a public issue or pull request ([docs/setup.md](docs/setup.md)). Still, never paste addresses, IP addresses, user names or passwords from a log into an issue, a commit or a pull request. Quote only the lines you need, masked.
 - `tools/check_content.py` enforces this. It must pass. Never bypass it or the git hook (`--no-verify`).
 
 ## The UI rule
@@ -27,7 +27,7 @@ These are the project's standing engineering rules. A review sends a change back
 - **Native to the game.** Do it with the game's own functions, actors, flags, animations and assets, through the hook layer and our module. No poking game memory from outside, no copying state, poses or pixels to fake an effect. Name the game functions you used in the PR. Keep patches to the recomp small and generic; features live in the module.
 - **A remote action must look like the real one.** When another player hits an enemy, opens a door or lifts a platform, your screen shows what a local action shows through the game's own path: the enemy flinches, the hit flash, sparks and sound play, the health bar changes. A remote hit that is silent or invisible is a bug.
 - **Screenshot proof for anything visible.** A log line only proves a message was sent. For anything you can see (platforms, doors, actors, items, HUD, other players, menus), list the visible checks under "Check in game" in the PR; the maintainer's in-game run takes the screenshots on every game concerned. Do not call it proven from log lines.
-- **Nothing sent to Longshot.** Our builds never send crash reports, telemetry or performance statistics to Longshot or anyone else, not even opt-in. Players report problems through the Squadala! Discord `/bugreport` command and `scripts\collect-logs.cmd` ([docs/problem-reports.md](docs/problem-reports.md)).
+- **Nothing sent to Longshot.** Our builds never send crash reports, telemetry or performance statistics to Longshot or anyone else, not even opt-in. Players report problems through the Squadala! Discord `/bugreport` command and `collect-logs.cmd` ([docs/problem-reports.md](docs/problem-reports.md)).
 - **Discord Rich Presence is ours.** When the mod is loaded it always shows the Squadala name, icon and our own status (solo and co-op), replacing the game's own presence ([docs/presence.md](docs/presence.md)).
 - **Everything shipped must work together.** A change is checked against what else ships with it: other contributors' features, public and private games, Character Select, colour options, with and without the mod on the other side. Where two pieces clash, add a fix on top; do not drop either.
 - **Honest reports.** Say what you ran and what you did not. Never write "fixed" for what only a game run could show.
@@ -59,16 +59,18 @@ Online co-op for the Ocarina of Time remake on PC. Up to 16 players see each oth
 | `hookshot/patches/`, `hookshot/PIN` | Our small patches to Longshot and the commit they apply to |
 | `hookshot/compat/` | Stand-ins for the emulator API that `lichii/hook` uses |
 | `tests/` | doctest unit tests, one folder per area (`tests/lichii/` for `lichii/hook`, `tests/protocol/`, ...) |
-| `tools/` | `check_content.py`, `autotest/` (two-game tests, maintainer only), `release/` (kit scripts and their tests), `puppet_pack/`, `netsim/`, `game_scan/`, `coop_test/` |
+| `tools/` | `check_content.py`, `autotest/` (two-game tests, maintainer only), `playtest/` (shared play-test scripts and game data), `release/` (kit scripts and their tests), `puppet_pack/`, `netsim/`, `game_scan/`, `coop_test/` |
 | `docs/` | Design and player docs (below) |
 
-Where things are written down:
+Where things are written down. **Read [docs/README.md](docs/README.md) first** (one line per doc: what it answers and when to read it), then only the one doc for your task. **Look an address up in [docs/addresses.md](docs/addresses.md) before you search the code or the game for it** (every address and offset the code names, with its comment, generated by `tools/address_index.py`).
 
 - Wire protocol, message types, channels and version history: [docs/protocol.md](docs/protocol.md); code in `coop/protocol/`.
 - What is shared between games and what is not, per actor class: [docs/sync-coverage.md](docs/sync-coverage.md).
 - Area design notes: `docs/objects.md`, `flags.md`, `items.md`, `dungeon.md`, `dungeons-boss.md`, `world.md`, `spawns.md`, `puppet.md`, `time.md`, `voice.md`, `scenes.md`.
-- Game addresses: next to the code that uses them (`lichii/hook/*.h`, `coop_sites.h`, `coop_game_scan_patterns.inc`) and in the area docs. Game builds and signatures: [docs/game-builds.md](docs/game-builds.md).
-- Longshot module and patches: [docs/hookshot.md](docs/hookshot.md). Plan: [docs/plan.md](docs/plan.md). Known issues: [docs/known-issues.md](docs/known-issues.md). Tests: [docs/testing.md](docs/testing.md).
+- Game addresses: [docs/addresses.md](docs/addresses.md) first; the code that uses them (`lichii/hook/*.h`, `coop_sites.h`, `coop_game_scan_patterns.inc`) and the area docs hold the layouts and the reasoning. Game builds and signatures: [docs/game-builds.md](docs/game-builds.md).
+- What is done, open and waited on: [docs/agent-state.md](docs/agent-state.md). What the test-kit work learned about the game (offsets, behaviour found in runs): [docs/agent-handoff.md](docs/agent-handoff.md).
+- Longshot module and patches: [docs/hookshot.md](docs/hookshot.md). Plan: [docs/plan.md](docs/plan.md). Known issues: [docs/known-issues.md](docs/known-issues.md). Tests: [docs/testing.md](docs/testing.md); live two-game play-testing: [docs/playtest.md](docs/playtest.md).
+- Do not read a long doc whole: search it (`grep -n`) and read the range. When you find something new about the game, write it in the area doc (and the address in the code next to its constant), so the next agent does not look it up again.
 
 ## What to do with what the user gives you
 
@@ -157,13 +159,19 @@ Full details: [docs/testing.md](docs/testing.md) (CI tiers, automatic tests). In
 
 This section is only for a session that was handed **running test games** with the play-test bridge on and an MCP
 server per game (`oot-p1`, `oot-p2`, ...; set up by the maintainer: [docs/playtest.md](docs/playtest.md), "Playing
-through the bridge"). Everything above still holds. A coding session never starts games itself.
+through the bridge"). Everything above still holds. A coding session never starts games itself. The order to do things
+in (start, drive, read, shoot, replay) and the shared scripts and data folders (`tools/playtest/`) are in
+[docs/playtest-agents.md](docs/playtest-agents.md).
 
-- You control each game through its own tools (`get_state`, `walk_to`, `press`, `step`, `warp`, `flag`, `give`, `log`,
-  `checkpoint`, `desync_check`, `screenshot`). Every reply has the game's frame count.
+- You control each game through its own tools (`get_state`, `get_world`, `get_actor`, `walk_to`, `press`, `step`, `warp`,
+  `flag`, `give`, `kill`, `go_to_actor`, `attack`, `checkpoint`, `desync_check`, `check_logs`, `session_status`, `log`,
+  `screenshot`, and more: the list is in [docs/playtest.md](docs/playtest.md)). Every reply has the game's frame count.
 - **The games are paused between your calls.** Nothing happens unless you act; a call runs only the frames it asks
   for. Call `get_state` on every game first: a game whose tools you never called still runs.
-- Use `warp` (and `flag`, `give`) to set a test up. Do not walk across Hyrule to reach it.
+- Use `warp` (and `flag`, `give`) to set a test up. `warp` goes by Longshot's teleport in free play (a map of its
+  list, no start position) and by the game's own request during an event (that one takes an entrance); for another
+  map or an entrance in free play, start the session with a boot script that warps. Do not walk across Hyrule to
+  reach it.
 - Call `checkpoint` with the same tag on **every** game after each action that should sync. Let the other games run
   a few frames first (`step 30`): a held game receives nothing.
 - After each scenario run `desync_check` (or `python -I tools/autotest/desync_check.py <log dir> --clients`).

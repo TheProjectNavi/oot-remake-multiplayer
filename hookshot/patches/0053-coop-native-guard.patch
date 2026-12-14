@@ -1,0 +1,236 @@
+From 3589315ae94da5b9ec286574a3fe8bf495954f7a Mon Sep 17 00:00:00 2001
+From: coop-fetch <coop-fetch@localhost>
+Date: Sun, 29 Nov 2026 05:00:00 +0000
+Subject: [PATCH] Co-op native guard: another player's real Player is not the
+ player for the game's contact queries
+
+oot-remake-multiplayer's row 11 (docs/native-player.md "Guard plan" G1):
+another player's Link can be a real Player_<Age> in the viewer's game (a
+native copy). The game's player lookup sees only the viewer's Link, but
+five queries test the touching actor for the Player component
+([actor+0x270]+0x358) and took a copy for the player (floor switches,
+pots, fall heights, boots). nx2/coop_native_guard.py puts Lifter.unless
+(patch 0023) on those five loads of main e0f3ccfa (build id, the load and
+the word before it checked; a load another patch guards is left out):
+with a real base the load gives 0 when host/coop_native_guard.c's
+hos_coop_native_copy finds the table in the module's list (its export
+hos_coop_native_copies, host/hos_coop_native_guard.h: 16 words, 0 =
+none), else the game's word. host/coop_world.c: hos_coop_world_on (the
+export is looked up once, after the module said it is on). Without the
+module or the export every actor runs as shipped.
+---
+ host/coop_native_guard.c     | 53 +++++++++++++++++++++++++
+ host/coop_world.c            |  4 ++
+ host/hos_coop_native_guard.h | 29 ++++++++++++++
+ nx2/coop_hooks.py            |  2 +
+ nx2/coop_native_guard.py     | 76 ++++++++++++++++++++++++++++++++++++
+ 5 files changed, 164 insertions(+)
+ create mode 100644 host/coop_native_guard.c
+ create mode 100644 host/hos_coop_native_guard.h
+ create mode 100644 nx2/coop_native_guard.py
+
+diff --git a/host/coop_native_guard.c b/host/coop_native_guard.c
+new file mode 100644
+index 000000000..b5ecf63ff
+--- /dev/null
++++ b/host/coop_native_guard.c
+@@ -0,0 +1,53 @@
++/* Co-op (oot-remake-multiplayer, GPL-3.0; its docs/native-player.md "Guard plan" G1, patch 0053): another player's
++   real Player (a native copy) is never taken for the player by the game's contact and step-switch queries.
++
++   nx2/coop_native_guard.py puts Lifter.unless on five loads of the Player component ([table+0x358], x8 = the touching
++   actor's component table; hos_coop_native_guard.h lists them): with a real table the load runs here instead, and
++   gives 0 when hos_coop_native_copy says the table is a copy's, so the game takes its own "not the player" branch.
++   The module lists the copies' tables (its export hos_coop_native_copies: HOS_COOP_NATIVE_GUARD_SLOTS words, 0 =
++   none). The export is looked up once, after the module said it is on (host/coop_world.c: a module the bridge
++   refused is unloaded and never says so); without the module or the export every table is the player's own, as
++   shipped. */
++#if !defined(_WIN32) && !defined(_GNU_SOURCE)
++#define _GNU_SOURCE   /* (RTLD_DEFAULT) */
++#endif
++#include "hos_coop_native_guard.h"
++#include <stddef.h>
++#ifdef _WIN32
++#define WIN32_LEAN_AND_MEAN
++#include <windows.h>
++#else
++#include <dlfcn.h>
++#endif
++
++extern int hos_coop_world_on(void);   /* host/coop_world.c */
++
++static const uint64_t *copies;   /* (atomic) the module's words, once looked up */
++static int looked;               /* (atomic) 1 once the lookup was made with the module on */
++
++static const uint64_t *find(void) {
++    if (__atomic_load_n(&looked, __ATOMIC_ACQUIRE)) return __atomic_load_n(&copies, __ATOMIC_RELAXED);
++    if (!hos_coop_world_on()) return NULL;   /* (counts its own looks: one per 256 calls) */
++#ifdef _WIN32
++    HMODULE m = GetModuleHandleA("hookshot_coop.dll");
++    hos_coop_native_copies_fn f = m ? (hos_coop_native_copies_fn)(void *)GetProcAddress(m, "hos_coop_native_copies") : NULL;
++#else
++    void *m = dlopen("hookshot_coop.so", RTLD_NOW | RTLD_NOLOAD);
++    hos_coop_native_copies_fn f = (hos_coop_native_copies_fn)(m ? dlsym(m, "hos_coop_native_copies")
++                                                                : dlsym(RTLD_DEFAULT, "hos_coop_native_copies"));
++#endif
++    const uint64_t *w = f ? f() : NULL;   /* (NULL: a module without row 11's guard) */
++    __atomic_store_n(&copies, w, __ATOMIC_RELAXED);
++    __atomic_store_n(&looked, 1, __ATOMIC_RELEASE);
++    return w;
++}
++
++int hos_coop_native_copy(uint64_t table) {
++    if (!table) return 0;
++    const uint64_t *w = find();
++    if (!w) return 0;
++    for (int i = 0; i < HOS_COOP_NATIVE_GUARD_SLOTS; i++) {
++        if (__atomic_load_n(&w[i], __ATOMIC_RELAXED) == table) return 1;
++    }
++    return 0;
++}
+diff --git a/host/coop_world.c b/host/coop_world.c
+index ffea5b035..b5dc1ec46 100644
+--- a/host/coop_world.c
++++ b/host/coop_world.c
+@@ -51,6 +51,10 @@ static int find(void) {
+     return 1;
+ }
+ 
++/* 1 once the module said it is on (it then stays loaded until exit): patch 0053's guard (coop_native_guard.c) looks up
++   its export only then. */
++int hos_coop_world_on(void) { return find(); }
++
+ void hos_coop_world_event(uint32_t event, uint64_t a, uint64_t b) {
+     if (find()) __atomic_load_n(&world, __ATOMIC_RELAXED)(event, a, b);
+ }
+diff --git a/host/hos_coop_native_guard.h b/host/hos_coop_native_guard.h
+new file mode 100644
+index 000000000..9b183b82c
+--- /dev/null
++++ b/host/hos_coop_native_guard.h
+@@ -0,0 +1,29 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later
++   The native copies' world guard on Hookshot (oot-remake-multiplayer, docs/native-player.md "Guard plan" G1; our
++   patch 0053, row 11).
++
++   Another player's real Player_<Age> (a native copy, coop_native_player_game.h) has the Player component
++   ([actor+0x270]+0x358, slot 107). Five queries of the game take any actor that touches them with that component for
++   the player: a copy pressed floor switches, rolled pots and counted for fall heights in the viewer's game. Patch 0053
++   (nx2/coop_native_guard.py) guards those five loads (Lifter.unless): the load gives 0 when its base (x8, the touching
++   actor's component table) is one the module lists, so the game takes its own "not the player" branch. The sites, in
++   main of e0f3ccfaf50065ae (word checked; base x8):
++     main+0x2aad4d4 f941ad08 ldr x8,[x8,#0x358]  QueryPhysicsContactPlayer
++     main+0x2a0be38 f941ad08 ldr x8,[x8,#0x358]  QueryGetContactPlayerFallHeight / Actor
++     main+0x2a2c054 f941ad08 ldr x8,[x8,#0x358]  QueryIsContactPlayerEquipBoots
++     main+0x2ac967c f941ad08 ldr x8,[x8,#0x358]  QueryPotContactRollingPlayer
++     main+0x2ae9cfc f941ad09 ldr x9,[x8,#0x358]  QueryStepSwitchIsOnAffectObject / AmosStatue
++   The module's export hos_coop_native_copies() gives HOS_COOP_NATIVE_GUARD_SLOTS words, one per player 1-16 (slot
++   n-1): that player's copy's component table, 0 = none. The module writes them atomically (lichii/hook/
++   coop_native_guard.h); Hookshot reads them with relaxed atomic loads. The words live as long as the module (never
++   unloaded). Hookshot's host/hos_coop_native_guard.h is the same file. Plain C. */
++#ifndef HOS_COOP_NATIVE_GUARD_H
++#define HOS_COOP_NATIVE_GUARD_H
++
++#include <stdint.h>
++
++#define HOS_COOP_NATIVE_GUARD_SLOTS 16
++
++typedef const uint64_t *(*hos_coop_native_copies_fn)(void);   /* the module's list of copy tables */
++
++#endif
+diff --git a/nx2/coop_hooks.py b/nx2/coop_hooks.py
+index ac42d7e79..2beed755b 100644
+--- a/nx2/coop_hooks.py
++++ b/nx2/coop_hooks.py
+@@ -79,4 +79,6 @@ def install(lifter, img, build_id):
+     coop_title_hooks.install(lifter, img, build_id)
+     import coop_node_lift   # (patch 0029: AI node starts, the pushed blocks' push node)
+     coop_node_lift.install(lifter, img, build_id)
++    import coop_native_guard   # (patch 0053: another player's real Player is not the player for contact queries)
++    coop_native_guard.install(lifter, img, build_id)
+     return len(FRAME_SITES) + 1
+diff --git a/nx2/coop_native_guard.py b/nx2/coop_native_guard.py
+new file mode 100644
+index 000000000..6415fbf4e
+--- /dev/null
++++ b/nx2/coop_native_guard.py
+@@ -0,0 +1,76 @@
++"""Co-op's guard for the other players' real Player (oot-remake-multiplayer's patch 0053, its docs/native-player.md
++"Guard plan" G1, row 11).
++
++With row 11 another player's Link can be a real Player_<Age> actor in the viewer's game (a native copy): it has the
++Player component ([actor+0x270]+0x358, slot 107), which the game's own player lookup never returns for it (that goes
++through the player manager and sees only the viewer's Link), but five queries of the game test the touching actor for
++that component and so take a copy for the player: it would press floor switches, roll pots and count for fall heights
++in the viewer's game, where that player is not playing. Each is `ldr Xd, [x8, #0x358]` with x8 = the touching actor's
++component table, in main of e0f3ccfaf50065ae (Ocarina of Time 1.1.1):
++- main+0x2aad4d4  QueryPhysicsContactPlayer (then cbz x8: not the player)
++- main+0x2a0be38  QueryGetContactPlayerFallHeight / QueryGetContactPlayerActor (str x8 to the result, cbnz x8)
++- main+0x2a2c054  QueryIsContactPlayerEquipBoots (str x8, cbnz x8)
++- main+0x2ac967c  QueryPotContactRollingPlayer (cbz x8)
++- main+0x2ae9cfc  QueryStepSwitchIsOnAffectObject / QueryStepSwitchIsOnAmosStatue (x9; cbnz x9: the player)
++
++The guard (a64_lift.py Lifter.unless, patch 0023): when x8 holds a real pointer, the load runs here instead: its
++register gets 0 when host/coop_native_guard.c's hos_coop_native_copy says the table is a copy's (the module's list,
++host/hos_coop_native_guard.h), else the word the game loads. So a copy takes each query's own "no Player component"
++branch, the one every other actor takes; the viewer's Link, every puppet and every other actor run as shipped. A base
++below 1 MB runs the game's own load (patch 0023's null guards' rule for that case is unchanged).
++
++The words and the build id are checked; another game version, or a load another patch guards already, leaves it out.
++"""
++
++MAIN = 0x80020000
++BUILD_ID = "e0f3ccfaf50065ae4ea01eb5aeb13b1a45da3348"
++NULL_BELOW = 0x100000    # (as nx2/coop_null_guards.py: the guest's first MB is unmapped)
++# (main offset, the load's word, its register, the word before it, the query)
++SITES = ((0x2aad4d4, 0xf941ad08, 8, 0xb4000748, "QueryPhysicsContactPlayer"),
++         (0x2a0be38, 0xf941ad08, 8, 0xb4000088, "QueryGetContactPlayerFallHeight"),
++         (0x2a2c054, 0xf941ad08, 8, 0xb4000088, "QueryIsContactPlayerEquipBoots"),
++         (0x2ac967c, 0xf941ad08, 8, 0xf9413908, "QueryPotContactRollingPlayer"),
++         (0x2ae9cfc, 0xf941ad09, 9, 0xf9413908, "QueryStepSwitchIsOnAffectObject"))
++
++
++def load_word(rt):
++    """`ldr x<rt>, [x8, #0x358]` (64-bit, unsigned offset)"""
++    return 0xf9400000 | ((0x358 // 8) << 10) | (8 << 5) | rt
++
++
++def text(off, rt, query):
++    """(condition, C instead) for Lifter.unless"""
++    return ("c->x[8] >= 0x%xULL" % NULL_BELOW,
++            "{ extern int hos_coop_native_copy(uint64_t table); const uint64_t coop_t = c->x[8]; "
++            "if (hos_coop_native_copy(coop_t)) { c->x[%d] = 0; { extern void hos_log(const char *fmt, ...); "
++            "static volatile long said; if (said++ < 4) hos_log(\"coop: native guard at main+%#x (%s): another "
++            "player's real Player is not the player here (nx2/coop_native_guard.py)\"); } } "
++            "else c->x[%d] = *(uint64_t *)A64_PTR(coop_t + 0x358); }" % (rt, off, query, rt))
++
++
++def _word(img, pc):
++    try:
++        return img.word(pc)
++    except Exception:
++        return None
++
++
++def install(lifter, img, build_id):
++    """The guards into lifter.unless; a load whose words differ is left out, another build leaves them all out.
++    Returns how many went in."""
++    if build_id != BUILD_ID:
++        print("co-op native guard: build %s is not %s: left out" % (build_id or "?", BUILD_ID))
++        return 0
++    n = 0
++    for off, want, rt, before, query in SITES:
++        if (want != load_word(rt) or _word(img, MAIN + off) != want or _word(img, MAIN + off - 4) != before):
++            print("co-op native guard: main+%#x (%s) is not the code it was made for: left out" % (off, query))
++            continue
++        if MAIN + off in lifter.unless:
++            print("co-op native guard: main+%#x has a guard already: left out" % off)
++            continue
++        lifter.unless[MAIN + off] = text(off, rt, query)
++        n += 1
++    print("co-op native guard: %d of %d Player-component contact loads guarded (another player's real Player is "
++          "not the player)" % (n, len(SITES)))
++    return n
+-- 
+2.56.0.windows.4
+

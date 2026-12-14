@@ -1,0 +1,195 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: coop-fetch <coop-fetch@localhost>
+Date: Fri, 4 Dec 2026 10:00:00 +0000
+Subject: [PATCH] Co-op heart gauge intake: Link's life and max, as the gauge
+ takes them in, to the module
+
+Two generic world events more (patch 0005's hook layer), for
+oot-remake-multiplayer's row 496 (reports/design-fix-496.md G1: hits on
+an enemy form showed no heart loss): 17 = HOS_COOP_WORLD_GAUGE_INTAKE,
+a = the address of an int32 holding PlayerStatus.Life, b = of one
+holding MaxLife (host/hos_coop_gauge_intake.h). nx2/coop_gauge_lift.py
+puts it after three instructions of main e0f3ccfa, where the HUD's
+heart gauge has just read the pair and not yet used it (18 =
+GAUGE_REFRESH_INTAKE for the two refresh sites):
+- main+0x17dfdc, its own per-frame update main+0x17de20 (w8, w9),
+- main+0x33bc168, the refresh main+0x33bc100 after both reads returned
+  1 ([x29+28], [x29+24]),
+- main+0x33bc1a0, the refresh's fill path after its reread of MaxLife.
+The module may change both: while an enemy form is on it hands in the
+form's pair, so the game's own gauge code draws, drains and flashes the
+form's hearts; only a 17 (the update) turns that on, the refresh
+sites send 18. All three or none: build id and words checked.
+---
+ host/hos_coop_gauge_intake.h | 35 ++++
+ nx2/coop_gauge_lift.py       | 105 ++++
+ nx2/coop_hooks.py            |  2 +
+ 3 files changed, 142 insertions(+)
+ create mode 100644 host/hos_coop_gauge_intake.h
+ create mode 100644 nx2/coop_gauge_lift.py
+
+diff --git a/host/hos_coop_gauge_intake.h b/host/hos_coop_gauge_intake.h
+new file mode 100644
+index 0000000..0000000
+--- /dev/null
++++ b/host/hos_coop_gauge_intake.h
+@@ -0,0 +1,35 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later
++   The heart gauge's intake of Link's life on Hookshot (oot-remake-multiplayer, reports/design-fix-496.md G1, row 496: a
++   form's hits showed no heart loss; our patch 0074).
++
++   The heart gauge of the HUD keeps its own words (+1876 life, +1884 max, +1872 / +1880 their shown floats) and takes
++   PlayerStatus.Life (hash 0x31ab5580) and MaxLife (0xfbe01da1) in from the game data at two places: its own per-frame
++   update main+0x17de20 (a virtual; it writes the pair in whenever it differs from its words, then drains or refills the
++   shown life from there) and the refresh main+0x33bc100 (a heart pickup, a fairy, co-op's Refresher). Patch 0074's
++   lift-time hooks (nx2/coop_gauge_lift.py) hand the pair, just read, to the module through the world hook (patch 0005,
++   hos_coop_world.h, events 17 and 18) before the gauge uses it; the module may change both: while an enemy form is on
++   it hands in the form's life and max, so the game's own gauge code draws, drains and flashes the form's hearts. The
++   sites, in main of
++   e0f3ccfaf50065ae (words checked):
++   - main+0x17dfdc (ldrh w10, [x19, #0x780]: the merge point of the update's two lookup paths; w8 = Life, w9 = MaxLife)
++   - main+0x33bc168 (add x21, x21, #0xe28: the refresh after both reads returned 1; Life at [x29+28], MaxLife at [x29+24])
++   - main+0x33bc1a0 (mov w9, #0x3b49: the refresh's fill path after its own reread of MaxLife into [x29+24])
++   Only the numbers live here; the hook text in the patch uses them as plain numbers (tests/hookshot/module_test.cpp
++   checks they agree). Hookshot's host/hos_coop_gauge_intake.h is the same file. Plain C. */
++#ifndef HOS_COOP_GAUGE_INTAKE_H
++#define HOS_COOP_GAUGE_INTAKE_H
++#include "hos_coop_world.h"
++
++/* The heart gauge took Link's pair in: a = the address of an int32 holding the life, b = of one holding the max (our
++   C's, in hookshot.exe's memory), on the game thread that runs the HUD. The module may write both; it answers 1.
++   17: from the per-frame update (site main+0x17dfdc); only this one turns the module's form gauge on.
++   18: from the refresh (sites main+0x33bc168, main+0x33bc1a0); answered the same, never turns it on (hooked alone it
++   would bring row 475's refill loop back). */
++#define HOS_COOP_WORLD_GAUGE_INTAKE 17u
++#define HOS_COOP_WORLD_GAUGE_REFRESH_INTAKE 18u
++
++#if HOS_COOP_WORLD_GAUGE_INTAKE < HOS_COOP_WORLD_NEXT_FIRST || HOS_COOP_WORLD_GAUGE_REFRESH_INTAKE > HOS_COOP_WORLD_NEXT_LAST
++#error "hos_coop_gauge_intake.h: the gauge intake's event numbers are outside their range (hos_coop_world.h)"
++#endif
++
++#endif
+diff --git a/nx2/coop_gauge_lift.py b/nx2/coop_gauge_lift.py
+new file mode 100644
+index 0000000..0000000
+--- /dev/null
++++ b/nx2/coop_gauge_lift.py
+@@ -0,0 +1,105 @@
++"""Co-op: the heart gauge's intake of Link's life goes through the module (oot-remake-multiplayer's patch 0074, its
++reports/design-fix-496.md G1, row 496: hits on an enemy form showed no heart loss).
++
++The HUD's heart gauge keeps its own words (+1876 life, +1884 max; +1872 / +1880 the shown floats it drains and refills)
++and takes PlayerStatus.Life (hash 0x31ab5580) and MaxLife (0xfbe01da1) in from the game data. Three C hooks, each after
++one ordinary instruction, hand that pair, just read, to the co-op module through host/coop_world.c (patch 0005) before
++the gauge uses it (host/hos_coop_gauge_intake.h; a = the address of an int32 holding the life, b = of one holding the
++max, both in our C): 17 = GAUGE_INTAKE from the per-frame update, 18 = GAUGE_REFRESH_INTAKE from the refresh. The module
++turns its form gauge on only at a 17 (the update alone decides: the refresh hooked without it would bring row 475's
++refill loop back). The module may change both: while an enemy form is on it hands in the form's
++life and max, so the game's own gauge code draws, drains and flashes the form's hearts instead of Link's.
++
++- main+0x17de20, the gauge's own per-frame update (a virtual): after `ldrh w10, [x19, #0x780]` (main+0x17dfdc, where
++  its two lookup paths meet; w8 = Life, w9 = MaxLife, just read). It then compares them with its words (+1876 to w8,
++  w22 = the old +1884 to w9) and on a difference writes them in (main+0x17e37c, +0x17e380) and drains the shown life.
++- main+0x33bc100, the refresh (a heart pickup, a fairy, co-op's refresher): after `add x21, x21, #0xe28`
++  (main+0x33bc168, reached only when both reads returned 1: tbz w0 at +0x148 and +0x160; w0 is not touched): Life at
++  [x29+28], MaxLife at [x29+24].
++- the same refresh's fill path, which reads MaxLife into [x29+24] again (bl main+0x163d20 at main+0x33bc198): after
++  `mov w9, #0x3b49` (main+0x33bc1a0), before `ldr w8, [x29, #0x18]` takes it.
++
++The module only reads and writes those two numbers (no game call, no lock the game waits on). All three or none: the
++build id and every word are checked; the update without the refresh or the other way round would fight over the
++gauge, so a word that differs leaves all three out (the module then keeps Link's hearts on the gauge, as before).
++"""
++
++MAIN = 0x80020000
++BUILD_ID = "e0f3ccfaf50065ae4ea01eb5aeb13b1a45da3348"
++EVENT = "extern void hos_coop_world_event(uint32_t event, uint64_t a, uint64_t b); "
++CALL = "hos_coop_world_event(%du, (uint64_t)(uintptr_t)&coop_life, (uint64_t)(uintptr_t)&coop_max); "
++NOTE = "   /* (nx2/coop_gauge_lift.py: co-op's heart gauge intake, 17 = GAUGE_INTAKE, 18 = GAUGE_REFRESH_INTAKE) */"
++IN_REGS = ("{ int32_t coop_life = (int32_t)(uint32_t)c->x[8], coop_max = (int32_t)(uint32_t)c->x[9]; " + EVENT + CALL % 17 +
++           "c->x[8] = (uint32_t)coop_life; c->x[9] = (uint32_t)coop_max; }" + NOTE)
++ON_STACK = ("{ uint64_t coop_l = c->x[29] + 28ULL, coop_m = c->x[29] + 24ULL; int32_t coop_life = *(int32_t *)A64_PTR(coop_l), "
++            "coop_max = *(int32_t *)A64_PTR(coop_m); " + EVENT + CALL % 18 + "*(int32_t *)A64_PTR(coop_l) = coop_life; "
++            "A64_MARK(coop_l, 4); *(int32_t *)A64_PTR(coop_m) = coop_max; A64_MARK(coop_m, 4); }" + NOTE)
++UPDATE, REFRESH, REFILL = 0x17dfdc, 0x33bc168, 0x33bc1a0
++HOOKS = ((UPDATE, IN_REGS), (REFRESH, ON_STACK), (REFILL, ON_STACK))
++WORDS = (
++    # the update main+0x17de20
++    (0x17de20, 0xd503237f),   # pacibsp
++    (0x17de24, 0xd102c3ff),   # sub sp, sp, #0xb0
++    (0x17de68, 0x528ab008),   # movz w8, #0x5580: Life's hash ...
++    (0x17de70, 0x72a63568),   # movk w8, #0x31ab, lsl #16
++    (0x17df48, 0x5283b42b),   # movz w11, #0x1da1: MaxLife's hash ...
++    (0x17df4c, 0x72bf7c0b),   # movk w11, #0xfbe0, lsl #16
++    (0x17dfb8, 0xb9400129),   # ldr w9, [x9]: MaxLife (one lookup path)
++    (0x17dfdc, 0x794f026a),   # ldrh w10, [x19, #0x780]: the paths meet (the hook)
++    (0x17dfe0, 0x37083c6a),   # tbnz w10, #1
++    (0x17dfe4, 0xb947566b),   # ldr w11, [x19, #0x754]: the gauge's life
++    (0x17dfe8, 0x6b08017f),   # cmp w11, w8
++    (0x17dfec, 0x54001bc1),   # b.ne main+0x17e364
++    (0x17dff0, 0x6b0902df),   # cmp w22, w9
++    (0x17e37c, 0xb9075668),   # str w8, [x19, #0x754]: life in
++    (0x17e380, 0xb9075e69),   # str w9, [x19, #0x75c]: max in
++    # the refresh main+0x33bc100
++    (0x33bc100, 0xd503237f),  # pacibsp
++    (0x33bc124, 0x528ab002),  # movz w2, #0x5580: Life ...
++    (0x33bc128, 0x910073a1),  # add x1, x29, #0x1c: ... into [x29+28]
++    (0x33bc12c, 0x72a63562),  # movk w2, #0x31ab, lsl #16
++    (0x33bc144, 0x9751ebcb),  # bl main+0x837070: the read
++    (0x33bc148, 0x360003e0),  # tbz w0, #0, main+0x33bc1c4: not read
++    (0x33bc150, 0x5283b422),  # movz w2, #0x1da1: MaxLife ...
++    (0x33bc154, 0x910063a1),  # add x1, x29, #0x18: ... into [x29+24]
++    (0x33bc158, 0x72bf7c02),  # movk w2, #0xfbe0, lsl #16
++    (0x33bc15c, 0x9751ebc5),  # bl main+0x837070: the read
++    (0x33bc160, 0x36000320),  # tbz w0, #0, main+0x33bc1c4: not read
++    (0x33bc164, 0x9000d5f5),  # adrp x21, ...
++    (0x33bc168, 0x9138a2b5),  # add x21, x21, #0xe28 (the hook)
++    (0x33bc18c, 0x5283b422),  # movz w2, #0x1da1: MaxLife again ...
++    (0x33bc190, 0x910063a1),  # add x1, x29, #0x18: ... into [x29+24]
++    (0x33bc194, 0x72bf7c02),  # movk w2, #0xfbe0, lsl #16
++    (0x33bc198, 0x97369ee2),  # bl main+0x163d20
++    (0x33bc19c, 0xbd475a60),  # ldr s0, [x19, #0x758]
++    (0x33bc1a0, 0x52876929),  # mov w9, #0x3b49 (the hook)
++    (0x33bc1ac, 0xb9401ba8),  # ldr w8, [x29, #0x18]: the max it writes
++    (0x33bc1b0, 0xb9075e68),  # str w8, [x19, #0x75c]
++    (0x33bc1d8, 0xb9401faa),  # ldr w10, [x29, #0x1c]: the life its at-once path writes
++    (0x33bc1dc, 0xb907566a),  # str w10, [x19, #0x754]
++)
++
++
++def _word(img, pc):
++    try:
++        return img.word(pc)
++    except Exception:
++        return None
++
++
++def install(lifter, img, build_id):
++    """The three hooks into lifter.after, or none (another build, a word that differs). Returns how many went in."""
++    if build_id != BUILD_ID:
++        print("co-op heart gauge intake: another build: left out")
++        return 0
++    bad = next(((off, want, _word(img, MAIN + off)) for off, want in WORDS if _word(img, MAIN + off) != want), None)
++    if bad:
++        off, want, have = bad
++        print("co-op heart gauge intake: main+%#x holds %s, not %08x: all three left out" % (
++            off, "?" if have is None else "%08x" % have, want))
++        return 0
++    for site, text in HOOKS:
++        pc = MAIN + site
++        lifter.after[pc] = (lifter.after[pc] + "\n" if pc in lifter.after else "") + text
++    print("co-op heart gauge intake: %d hooks (world hook, events 17 and 18)" % len(HOOKS))
++    return len(HOOKS)
+diff --git a/nx2/coop_hooks.py b/nx2/coop_hooks.py
+index 5895f90cb..5895f90cc 100644
+--- a/nx2/coop_hooks.py
++++ b/nx2/coop_hooks.py
+@@ -85,4 +85,6 @@ def install(lifter, img, build_id):
+     coop_copy_prompt.install(lifter, img, build_id)
+     import coop_copy_guide   # (patch 0063: another player's real Player leaves the control guide to our Link)
+     coop_copy_guide.install(lifter, img, build_id)
++    import coop_gauge_lift   # (patch 0074: the heart gauge takes an enemy form's life in instead of Link's)
++    coop_gauge_lift.install(lifter, img, build_id)
+     return len(FRAME_SITES) + 1
+-- 
+2.56.0.windows.4

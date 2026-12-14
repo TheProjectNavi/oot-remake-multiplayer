@@ -103,6 +103,23 @@ TEST_CASE("host reader: position falls back to the actor when the GameUI copy is
   CHECK(reader.read_position() == Vec3{5.0f, 6.0f, 7.0f});
 }
 
+TEST_CASE("host reader: issue #341, the GameUI copy outlives Link: a reading, but no live Link") {
+  FakeMemory m;
+  const Layout l = make_game(m);
+  PlayerReader reader(m);
+  auto live = reader.read();
+  REQUIRE(live);
+  CHECK(live->link_actor);
+
+  // Quit Game: the game destroys Link, the GameUI copy keeps its valid bit and its last pose.
+  m.put_u32(l.actor1 + addr::kActorState, 9);
+  auto title = reader.read();
+  REQUIRE(title);  // (the position is the copy's)
+  CHECK(title->position == Vec3{1.0f, 2.0f, 3.0f});
+  CHECK_FALSE(title->link_actor);
+  CHECK_FALSE(title->rotation);  // (read from the actor: none)
+}
+
 TEST_CASE("host reader: the link choice and the id test") {
   FakeMemory m;
   const Layout l = make_game(m);

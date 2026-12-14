@@ -241,10 +241,22 @@ TEST_CASE("boss scenes: the death plays in the area, outside only a chat line") 
     CHECK_FALSE(out.play);
     REQUIRE(out.chat.size() == 1);
     CHECK(out.chat[0].text == "beat Queen Gohma");
-    // B's game takes it (our ask), then it ends: done, B sends nothing (A started it).
+    // B's game takes it (our ask), then it ends: done. bsc-scenes-ledger: B says its own end too (the server's
+    // ledger counts who played the death), though A started it.
     b.Tick(At(kInRoom, 2, true), Took("Dm_Deku_BossOut"), 100'200'000);
-    CHECK(b.Tick(At(kInRoom, 2, false), {}, 120'000'000).send.empty());
+    CHECK(b.OutroRan(kGohma));
+    CHECK_FALSE(b.IntroRan(kGohma));
+    out = b.Tick(At(kInRoom, 2, false), {}, 110'000'000);
+    REQUIRE(out.send.size() == 1);
+    CHECK(out.send[0].kind == proto::BossSceneKind::outro_end);
     CHECK(b.phase(kGohma) == Phase::done);
+    CHECK_FALSE(c.OutroRan(kGohma));  // outside the area: it never ran
+    // B's end reaches A while A's own death still plays: A's is not cut short.
+    proto::BossScene b_end = out.send[0];
+    b_end.player_number = 2;
+    a.Receive(b_end);
+    a.Tick(At(kInRoom, 1, true), {}, 110'100'000);
+    CHECK(a.phase(kGohma) == Phase::outro);
     out = a.Tick(At(kInRoom, 1, false), {}, 120'000'000);
     REQUIRE(out.send.size() == 1);
     CHECK(out.send[0].kind == proto::BossSceneKind::outro_end);
@@ -641,6 +653,145 @@ TEST_CASE("boss scenes: one heart container for all, never two") {
     }
 }
 
+TEST_CASE("boss scenes: row 361: nobody is moved past the door of a boss their game has not made (Barinade)") {
+    // meeshmouse, 3 players: the host and player 2 fought Barinade, player 3's room was empty. Her placement is
+    // IsIntendedForEventAppear: in each game only the door's own Get_StoneOfWater_BossAppear makes her, and the
+    // area's move put player 3 past it.
+    constexpr std::uint8_t kBarinade = 2;
+    const std::string jabu = "InsideJabuJabuBelly";
+    // Barinade's room: centre (42.3, -110.3), radius 21, heights 97 to 118.
+    const Vec in_room{42.3f, 100.0f, -110.3f};
+    const Vec before_door{42.3f + 28.0f, 100.0f, -110.3f};  // outside the circle, inside the antechamber
+    const auto at = [&](const Vec& p, std::uint8_t self, bool event = false) { return At(p, self, event, jabu); };
+    const auto moved_log = [](const Actions& out) {
+        return std::count_if(out.log.begin(), out.log.end(), [](const std::string& l) {
+            return l.find("not moving in") != std::string::npos;
+        });
+    };
+    Director a;
+    proto::BossScene start = a.Tick(at(in_room, 1, true), Took("Dm_InsideJabu_Jabu_BossIn"), 1'000'000).send.at(0);
+    start.player_number = 1;
+
+    SUBCASE("during the intro: a joiner before the door gets a chat line, no intro, and walks in itself") {
+        Director c;
+        c.Receive(start);
+        Actions out = c.Tick(at(before_door, 3), {}, 1'100'000);
+        CHECK_FALSE(out.play);  // fix-boss-intro-unmade-0143: no intro without the boss
+        REQUIRE(out.chat.size() == 1);
+        CHECK_FALSE(out.move_to);
+        CHECK(moved_log(out) == 1);
+        CHECK_FALSE(c.Tick(at(before_door, 3), {}, 5'000'000).move_to);
+        CHECK(moved_log(c.Tick(at(before_door, 3), {}, 9'000'000)) == 0);  // said once
+    }
+    SUBCASE("in the fight: a late arrival before the door is not moved, through the door its intro is skipped") {
+        Director c;
+        c.Receive(start);
+        c.Tick(Local{}, {}, 1'100'000);  // loading elsewhere
+        proto::BossScene end = Scene(1, kBarinade, proto::BossSceneKind::intro_end, in_room, jabu);
+        c.Receive(end);
+        c.Tick(Local{}, {}, 20'000'000);
+        CHECK(c.phase(kBarinade) == Phase::fight);
+        for (std::uint64_t t = 30'000'000; t <= 45'000'000; t += 3'100'000) {
+            CHECK_FALSE(c.Tick(at(before_door, 3), {}, t).move_to);
+        }
+        // Its own door: the game makes Barinade and asks her intro, skipped as a late one.
+        Actions out = c.Tick(at(in_room, 3, true), Took("Dm_InsideJabu_Jabu_BossIn"), 50'000'000);
+        CHECK(out.skip);
+        CHECK(out.send.empty());
+    }
+    SUBCASE("a game that has her (out of the room, then back before the door) is moved in as before") {
+        Director c;
+        c.Receive(start);
+        c.Receive(Scene(1, kBarinade, proto::BossSceneKind::intro_end, in_room, jabu));
+        c.Tick(Local{}, {}, 20'000'000);
+        Local made = at(before_door, 3);
+        made.boss_made = true;
+        CHECK(c.Tick(made, {}, 30'000'000).move_to);
+        made.boss_made = false;  // read, and not there (gone or dead): no move
+        CHECK_FALSE(c.Tick(made, {}, 40'000'000).move_to);
+    }
+}
+
+TEST_CASE("boss scenes: fix-boss-intro-unmade-0143: no intro where our game has not made the boss, one chat line") {
+    // Fire Temple room 26 deletes its appear asker once HavePlayedEvent.Dm_FireTemple_BossIn is set and makes Volvagia
+    // only from her own appear flag: the intro flow asked alone left a save with the intro played and no boss.
+    constexpr std::uint8_t kVolvagia = 4;
+    const std::string fire = "FireTemple";
+    const auto* room = CoopBoss::RoomByIndex(kVolvagia);
+    REQUIRE(room != nullptr);
+    const Vec in_room{room->centre_x, room->y_low + 1.0f, room->centre_z};
+    const auto at = [&](std::uint8_t self, bool event = false) { return At(in_room, self, event, fire); };
+    // Her appear setting (the room asker's) is our game's start of her fight.
+    Director a;
+    Actions first = a.Tick(at(1, true), Took("SageOfFire_BossAppear"), 1'000'000);
+    REQUIRE(first.send.size() == 1);
+    CHECK(first.send[0].kind == proto::BossSceneKind::intro_start);
+    CHECK(a.phase(kVolvagia) == Phase::intro);
+    proto::BossScene start = first.send[0];
+    start.player_number = 1;
+
+    SUBCASE("boss not made (unread or read gone): no intro, one chat line naming the starter") {
+        Director c;
+        c.Receive(start);
+        Actions out = c.Tick(at(2), {}, 1'100'000);
+        CHECK_FALSE(out.play);
+        REQUIRE(out.chat.size() == 1);
+        CHECK(out.chat[0].player == 1);
+        CHECK(out.chat[0].text == "started the fight with Volvagia: walk in through the boss door");
+        CHECK(c.phase(kVolvagia) == Phase::intro);
+        CHECK(c.Tick(at(2), {}, 1'200'000).chat.empty());  // once per fight
+        Director d;
+        d.Receive(start);
+        Local gone = at(3);
+        gone.boss_made = false;
+        Actions out3 = d.Tick(gone, {}, 1'100'000);
+        CHECK_FALSE(out3.play);
+        CHECK(out3.chat.size() == 1);
+    }
+    SUBCASE("boss made: the intro plays here as today") {
+        Director c;
+        c.Receive(start);
+        Local made = at(2);
+        made.boss_made = true;
+        Actions out = c.Tick(made, {}, 1'100'000);
+        CHECK(out.play == std::optional<std::string>("Dm_FireTemple_BossIn"));
+        CHECK(out.chat.empty());
+    }
+    SUBCASE("walked in late through its own door: our appear setting is told as a late start, never a new fight") {
+        Director c;
+        c.Receive(start);
+        c.Tick(at(2), {}, 1'100'000);
+        c.Receive(Scene(1, kVolvagia, proto::BossSceneKind::intro_end, in_room, fire));
+        c.Tick(Local{}, {}, 20'000'000);
+        REQUIRE(c.phase(kVolvagia) == Phase::fight);
+        Actions out = c.Tick(at(2, true), Took("SageOfFire_BossAppear"), 30'000'000);
+        CHECK(out.send.empty());  // no intro_start: nobody else is asked to play it again
+        CHECK(c.phase(kVolvagia) == Phase::fight);
+    }
+    SUBCASE("Gohma (placed) and the rows with no room are played as before") {
+        Director c;
+        proto::BossScene g = Scene(1, kGohma, proto::BossSceneKind::intro_start, kInRoom);
+        c.Receive(g);
+        CHECK(c.Tick(At(kBeforeDoor, 2), {}, 1'100'000).play == std::optional<std::string>("Dm_Deku_BossIn"));
+        Director e;
+        const Vec there{0.0f, 0.0f, 0.0f};
+        e.Receive(Scene(1, kGanondorf, proto::BossSceneKind::intro_start, there, "InsideGanonCastle_Dungeon"));
+        CHECK(e.Tick(At(there, 2, false, "InsideGanonCastle_Dungeon"), {}, 1'100'000).play.has_value());
+    }
+}
+
+TEST_CASE("boss scenes: fix-boss-intro-unmade-0143: every event-appear boss's appear setting starts its intro") {
+    const std::pair<const char*, std::uint8_t> rows[] = {
+        {"Get_StoneOfFire_AppearBoss", 1}, {"ForestTemple_SageOfForest_PhantomGanonAppearance", 3},
+        {"SageOfFire_BossAppear", 4}, {"Demo_SageOfWater_BossAppears", 5}, {"ShadowTemple_BossAppear", 6},
+        {"SageOfSpirit_BossStart", 7}};
+    for (const auto& [name, boss] : rows) {
+        CHECK(CoopBossScenes::OfEvent(name) == std::pair{boss, CoopBossScenes::Kind::intro});
+    }
+    // Jabu-Jabu's door asks it at every pass (after the fight's start it only opens): not an intro.
+    CHECK_FALSE(CoopBossScenes::OfEvent("Get_StoneOfWater_BossAppear"));
+}
+
 TEST_CASE("boss scenes: during the intro every joiner is put at its spot, the starter never") {
     const auto* room = CoopBoss::RoomByIndex(0);
     REQUIRE(room != nullptr);
@@ -838,4 +989,35 @@ TEST_CASE("enemies-dying-01111: a boss's death has begun here in the boss rush's
     CHECK_FALSE(b.DeathBegunHere(kGohma, At(Vec{40.0f, 0.0f, 0.0f}, 2, false, "GohmaStage")));  // out of its area
     CHECK_FALSE(b.DeathBegunHere(kGohma, At(Vec{10.0f, 0.0f, 0.0f}, 2, false, "KokiriForest")));  // another scene
     CHECK_FALSE(b.DeathBegunHere(1, near));  // another boss
+}
+
+TEST_CASE("fix-boss-entry-giveup-0143: a move that worked starts the move tries over, a bounded number of times") {
+    const auto* room = CoopBoss::RoomByIndex(0);
+    REQUIRE(room != nullptr);
+    const Vec corridor{-12.0f, 48.5f, 66.5f};  // the way to Gohma's door: inside the room's circle
+    const Vec spot = CoopBoss::ArrivalFor(*room, 2);
+    Director a, b;
+    proto::BossScene start = a.Tick(At(kInRoom, 1, true), Took("Dm_Deku_BossIn"), 1'000'000).send.at(0);
+    start.player_number = 1;
+    b.Receive(start);
+    std::uint64_t t = 1'100'000;
+    REQUIRE(b.Tick(At(corridor, 2), {}, t).move_to);
+    // Read at our spot after the move: the tries start over, so a knock-back out gets three new ones at once.
+    t += 100'000;
+    Actions in = b.Tick(At(spot, 2), {}, t);
+    CHECK_FALSE(in.move_to);
+    CHECK(std::any_of(in.log.begin(), in.log.end(), [](const std::string& l) {
+        return l.find("move tries start over (1 of 3)") != std::string::npos;
+    }));
+    t += 100'000;
+    CHECK(b.Tick(At(corridor, 2), {}, t).move_to);  // no 3 s wait: a new try 1
+    // Out and in again and again: the tries start over kMoveRounds times, then only kMoveTries more moves.
+    unsigned moves = 2;
+    for (int i = 0; i < 20; ++i) {
+        t += 3'100'000;
+        b.Tick(At(spot, 2), {}, t);
+        t += 3'100'000;
+        moves += b.Tick(At(corridor, 2), {}, t).move_to ? 1 : 0;
+    }
+    CHECK(moves == Director::kMoveRounds + Director::kMoveTries);
 }

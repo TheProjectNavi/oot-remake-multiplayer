@@ -1,0 +1,517 @@
+coop: v4 voice (v3 0009 coop-voice + 0033 coop-sdl-audio-once, design-longshot4-p4 G2)
+
+Base: Longshot v4.1.0 + patches-v4 0001-0015. Apply with: git apply hookshot/patches-v4/0023-coop-v4-voice.patch
+
+Proximity voice chat (docs/voice.md) as v3 had it: nn_audio.c render_frame hands the final mix's buffers, before its
+effects and volume, to host/coop_voice.c every 5 ms, which attaches the module (hos_coop_voice_attach with
+host/hos_coop_voice.h's table: the microphone of nn_audio_in.c hos_voice_mic_* and this build's libopus) and calls its
+hos_coop_voice_render. 0033: hos_sdl.c rec_ready starts SDL's audio once under its own lock (row 156 crash).
+New on v4: the voice finds the module through the bridge's own handle (hos_coop_module_sym), not a GetModuleHandle of
+its own, and each call into it is counted in for the close wait (hos_coop_call_enter/leave, patches-v4 0010), so the
+game's close never stops the module while the mixer's thread is in it. Linux: not attached yet (as v3).
+
+diff --git a/host/coop_bridge.c b/host/coop_bridge.c
+index c81951511..680f5ca6c 100644
+--- a/host/coop_bridge.c
++++ b/host/coop_bridge.c
+@@ -197,6 +197,15 @@ static int enter(void) {
+ }
+ static void leave(void) { __atomic_sub_fetch(&inflight, 1, __ATOMIC_ACQ_REL); }
+ 
++/* (oot-remake-multiplayer, patches-v4 0023) The co-op voice's way to the module (host/coop_voice.c, the mixer's thread):
++   the bridge's own handle and close count, not a GetModuleHandle of its own, so the voice is attached only to the module
++   the bridge started and its 5 ms render call is waited for at the close like the frame and present calls. The handle
++   is read only between a call_enter that returned 1 and its call_leave (state 2 is stored after it is set). */
++int hos_coop_call_enter(void) { return enter(); }
++void hos_coop_call_leave(void) { leave(); }
++int hos_coop_is_off(void) { return __atomic_load_n(&state, __ATOMIC_ACQUIRE) == 3; }
++void *hos_coop_module_sym(const char *name) { return coop_module ? coop_sym(coop_module, name) : NULL; }
++
+ void hos_coop_close(void) {
+     int expected = 2;
+     if (!__atomic_compare_exchange_n(&state, &expected, 3, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
+diff --git a/host/coop_voice.c b/host/coop_voice.c
+new file mode 100644
+index 000000000..586c2510d
+--- /dev/null
++++ b/host/coop_voice.c
+@@ -0,0 +1,136 @@
++/* (oot-remake-multiplayer, patch 0009) Proximity voice chat: the co-op module's voices in the game's own mix.
++
++   The co-op module (host/coop_bridge.c loads it) may export hos_coop_voice_attach and hos_coop_voice_render
++   (host/hos_coop_voice.h). The game's mixer (nn_audio.c render_frame) calls hos_coop_voice_mix every 5 ms with the final
++   mix's buffers, before the final mix's effects and volume: the first calls look for the started module (once a second
++   until it is there, then never again), hand it the table below, and from then on the module adds the other players'
++   voices, placed at their Links, as the game's own sounds are. (patches-v4 0023) The module is the bridge's own:
++   its exports through the bridge's handle (hos_coop_module_sym), and each call into it counted in for the close wait
++   (hos_coop_call_enter/leave, as the frame and present calls), so the game's close never stops the module while the
++   mixer's thread is in it. The table gives it the microphone the game's input
++   streams use (nn_audio_in.c: the Insert menu's choice) and this build's libopus (third_party/opus, as nn_codec.c).
++   HOS_COOP_VOICE=0: none of it (the module is never attached). */
++#include "hos.h"
++#include "hos_coop_voice.h"
++#include <stdlib.h>
++#include <string.h>
++#include <opus.h>
++#define WIN32_LEAN_AND_MEAN
++#include <windows.h>
++#ifndef LONGSHOT_ENV_H   /* (env_on: the switches' one rule) */
++#include "../gpu/vk/compat/longshot_env.h"
++#endif
++
++int hos_voice_mic_start(void);   /* nn_audio_in.c */
++int hos_voice_mic_read(int16_t *out, int max);
++void hos_voice_mic_stop(void);
++int hos_voice_mic_list(char *names, int name_size, int max);
++void hos_voice_mic_choose(const char *name);
++int hos_coop_call_enter(void);   /* host/coop_bridge.c (patches-v4 0023) */
++void hos_coop_call_leave(void);
++int hos_coop_is_off(void);
++void *hos_coop_module_sym(const char *name);
++
++static void *voice_encoder_new(int bitrate, int loss_percent) {
++    int err = 0;
++    OpusEncoder *e = opus_encoder_create(HOS_COOP_VOICE_RATE, 1, OPUS_APPLICATION_VOIP, &err);
++    if (!e || err != OPUS_OK) {
++        hos_log("coop voice: Opus encoder not made (%d)", err);
++        return NULL;
++    }
++    opus_encoder_ctl(e, OPUS_SET_BITRATE(bitrate > 0 ? bitrate : 24000));
++    opus_encoder_ctl(e, OPUS_SET_SIGNAL(OPUS_SIGNAL_VOICE));
++    opus_encoder_ctl(e, OPUS_SET_INBAND_FEC(loss_percent > 0));
++    opus_encoder_ctl(e, OPUS_SET_PACKET_LOSS_PERC(loss_percent > 0 ? loss_percent : 0));
++    opus_encoder_ctl(e, OPUS_SET_COMPLEXITY(8));
++    return e;
++}
++static int voice_encode(void *e, const int16_t *pcm, uint8_t *out, int max) {
++    if (!e || !pcm || !out || max <= 0) return 0;
++    const opus_int32 n = opus_encode((OpusEncoder *)e, pcm, HOS_COOP_VOICE_FRAME, out, max);
++    return n > 0 ? (int)n : 0;
++}
++static void voice_encoder_free(void *e) {
++    if (e) opus_encoder_destroy((OpusEncoder *)e);
++}
++static void *voice_decoder_new(void) {
++    int err = 0;
++    OpusDecoder *d = opus_decoder_create(HOS_COOP_VOICE_RATE, 1, &err);
++    if (!d || err != OPUS_OK) {
++        hos_log("coop voice: Opus decoder not made (%d)", err);
++        return NULL;
++    }
++    return d;
++}
++static int voice_decode(void *d, const uint8_t *data, int size, int fec, int16_t *pcm) {
++    if (!d || !pcm) return 0;
++    const int n = opus_decode((OpusDecoder *)d, data && size > 0 ? data : NULL, data && size > 0 ? size : 0, pcm,
++                              HOS_COOP_VOICE_FRAME, data && size > 0 && fec ? 1 : 0);
++    if (n <= 0) return 0;
++    if (n < HOS_COOP_VOICE_FRAME) memset(pcm + n, 0, (size_t)(HOS_COOP_VOICE_FRAME - n) * sizeof *pcm);
++    return n;
++}
++static void voice_decoder_free(void *d) {
++    if (d) opus_decoder_destroy((OpusDecoder *)d);
++}
++static uint64_t voice_now_us(void) { return (uint64_t)hos_now_ns() / 1000u; }
++
++static int tried;           /* (the mixer's thread only) 0 looking, 1 attached, 2 never */
++static int64_t next_look_ns;
++static hos_coop_voice_render_fn render;
++
++static void look(void) {
++    const char *e = getenv("HOS_COOP_VOICE");   /* (on unless set to an off word: env_on's rule the other way) */
++    if (e && *e && !env_on("HOS_COOP_VOICE")) {
++        tried = 2;
++        return;
++    }
++#ifdef _WIN32
++    if (hos_coop_is_off()) {   /* (no module, HOS_COOP off, or the game closing: never) */
++        tried = 2;
++        return;
++    }
++    if (!hos_coop_call_enter()) return;   /* (not started yet: the bridge starts it at the first frame hook) */
++    hos_coop_voice_attach_fn attach = (hos_coop_voice_attach_fn)hos_coop_module_sym("hos_coop_voice_attach");
++    hos_coop_voice_render_fn r = (hos_coop_voice_render_fn)hos_coop_module_sym("hos_coop_voice_render");
++    if (!attach || !r) {   /* (an older module, without voice) */
++        hos_coop_call_leave();
++        tried = 2;
++        return;
++    }
++    static HosCoopVoiceApi api;
++    api.version = HOS_COOP_VOICE_VERSION;
++    api.size = sizeof api;
++    api.mic_start = hos_voice_mic_start, api.mic_read = hos_voice_mic_read, api.mic_stop = hos_voice_mic_stop;
++    api.opus_encoder_new = voice_encoder_new, api.opus_encode = voice_encode, api.opus_encoder_free = voice_encoder_free;
++    api.opus_decoder_new = voice_decoder_new, api.opus_decode = voice_decode, api.opus_decoder_free = voice_decoder_free;
++    api.now_us = voice_now_us;
++    api.mic_list = hos_voice_mic_list, api.mic_choose = hos_voice_mic_choose;
++    const int took = attach(&api);
++    hos_coop_call_leave();
++    if (!took) {
++        hos_log("coop voice: the module does not take voice");
++        tried = 2;
++        return;
++    }
++    render = r;
++    tried = 1;
++    hos_log("coop voice: on (the voices in the game's final mix)");
++#else
++    tried = 2;   /* (Linux: not yet; the module is a .so found another way) */
++#endif
++}
++
++/* nn_audio.c render_frame, the mixer's thread: the final mix's buffers before its effects and volume. */
++void hos_coop_voice_mix(float *const *out, int channels, int frames) {
++    if (tried == 0) {
++        const int64_t now = hos_now_ns();
++        if (now < next_look_ns) return;
++        next_look_ns = now + 1000000000LL;
++        look();
++    }
++    if (tried == 1 && render && hos_coop_call_enter()) {   /* (0 once the close began: the module is stopping) */
++        render(out, channels, frames);
++        hos_coop_call_leave();
++    }
++}
+diff --git a/host/hos_coop_voice.h b/host/hos_coop_voice.h
+new file mode 100644
+index 000000000..6873d47c8
+--- /dev/null
++++ b/host/hos_coop_voice.h
+@@ -0,0 +1,58 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later
++   Proximity voice chat between the co-op module and Hookshot (oot-remake-multiplayer, docs/voice.md).
++
++   Hookshot's host/coop_voice.c (our patch 0009) finds the co-op module once it is loaded and, when the module exports
++   hos_coop_voice_attach, hands it this table: the game's microphone (the one chosen in the Insert menu, shared with the
++   game's own input streams in host/nn_audio_in.c, or one the co-op settings choose for the voice alone) and Hookshot's
++   libopus. While attach said 1, the game's mixer
++   (host/nn_audio.c) calls the module's hos_coop_voice_render every 5 ms with the final mix's buffers, so the voices are
++   mixed in under the game's own volume, effects and speaker layout. The same file is in Hookshot's host/ through our
++   patch and in our repository (hookshot/src): keep them equal. Plain C. */
++#ifndef HOS_COOP_VOICE_H
++#define HOS_COOP_VOICE_H
++#include <stddef.h>
++#include <stdint.h>
++
++#define HOS_COOP_VOICE_VERSION 1u
++#define HOS_COOP_VOICE_RATE 48000     /* every sample here: 48 kHz, mono, 16-bit */
++#define HOS_COOP_VOICE_FRAME 960      /* one Opus frame: 20 ms */
++
++typedef struct HosCoopVoiceApi {
++    uint32_t version;   /* HOS_COOP_VOICE_VERSION */
++    uint32_t size;      /* sizeof(HosCoopVoiceApi) */
++    /* The microphone, any one thread: a stream of its own on the source the game's streams use (opened once, the Insert
++       menu's choice, silence when that is off or there is none). start: 1 when started; read: up to max samples, the
++       number read (what came since the last read, at most a quarter second: older is dropped). */
++    int (*mic_start)(void);
++    int (*mic_read)(int16_t *out, int max);
++    void (*mic_stop)(void);
++    /* Opus, 48 kHz mono. An encoder for speech (VOIP, in-band FEC for `loss_percent` loss) at `bitrate` bits a second;
++       encode: one HOS_COOP_VOICE_FRAME frame into at most max bytes, the bytes made or 0. A decoder; decode: one frame
++       into pcm (HOS_COOP_VOICE_FRAME samples), from data, from data's FEC when fec is 1, or concealed when data is
++       NULL; the samples made or 0. Each object is used by one thread at a time. */
++    void *(*opus_encoder_new)(int bitrate, int loss_percent);
++    int (*opus_encode)(void *encoder, const int16_t *pcm, uint8_t *out, int max);
++    void (*opus_encoder_free)(void *encoder);
++    void *(*opus_decoder_new)(void);
++    int (*opus_decode)(void *decoder, const uint8_t *data, int size, int fec, int16_t *pcm);
++    void (*opus_decoder_free)(void *decoder);
++    /* Microseconds on the mixer's clock (the one hos_coop_voice_render's frames follow), any thread. */
++    uint64_t (*now_us)(void);
++    /* (added later: there when size reaches them; a module checks before it calls) The voice's own microphone, any one
++       thread, for the co-op settings' Microphone row. list: the microphones there now (none opened; one plugged in since
++       shows), up to max names of name_size bytes each into names, the number listed. choose: the one the voice records
++       from, by its name (a source of its own: the game's streams keep the Insert menu's); NULL or "": the Insert menu's
++       again. Opens nothing while the voice's stream is stopped; a started one moves to it at once. One not plugged in:
++       silence until it is back (no other microphone stands in for it). */
++    int (*mic_list)(char *names, int name_size, int max);
++    void (*mic_choose)(const char *name);
++} HosCoopVoiceApi;
++
++/* The module's optional exports (extern "C"). attach: any thread, once; 1 = render me. */
++typedef int (*hos_coop_voice_attach_fn)(const HosCoopVoiceApi *api);
++/* The game's mixer thread, every 5 ms: add `frames` samples of the voices into out[0..channels-1], which are the final
++   mix's buffers for 2 (left, right) or 6 (front left, front right, centre, LFE, rear left, rear right) speakers, full
++   scale 1.0. Quick: the game's sound waits on it. */
++typedef void (*hos_coop_voice_render_fn)(float *const *out, int channels, int frames);
++
++#endif
+diff --git a/host/hos_sdl.c b/host/hos_sdl.c
+index d8c1e7719..1a573a897 100644
+--- a/host/hos_sdl.c
++++ b/host/hos_sdl.c
+@@ -1247,10 +1247,20 @@ static struct {
+     void *GetDevices, *DeviceName, *Available, *GetData, *Clear, *Destroy;   /* (SDL3) */
+     void *NumDevices, *DeviceName2, *CloseDevice, *LockDevice, *UnlockDevice;   /* (SDL2) */
+     int tried, ok;
++    int audio_on;   /* (patch 0033) SDL's audio started for the microphones: once, never again while it runs */
+ } rec;
++/* (oot-remake-multiplayer, patch 0033) Every microphone list and open came through rec_ready, and each call started SDL's
++   audio again: SDL_InitSubSystem counts its callers, SDL3 in an 8-bit count, so the 256th call made it 0 and the next one
++   started SDL's audio from scratch (SDL_InitAudio quits the running audio first), which destroyed every SDL_AudioStream:
++   the open microphones' streams in host/nn_audio_in.c, then read freed (0xc0000005 in SDL_GetAudioStreamAvailable, row 156
++   of the co-op tracker, after about an hour of the co-op voice's microphone opening and its 5 s checks). Now SDL's audio is
++   started once (a failed start is tried again at the next call, which SDL leaves uncounted), under a lock of its own: the
++   lists come from any thread (the menu's, the co-op module's), the opens from the game's under nn_audio_in.c's lock. */
++static SRWLOCK rec_lock = SRWLOCK_INIT;
+ #define REC_GET(field, name) (*(FARPROC *)&rec.field = GetProcAddress(m, name))
+ static int rec_ready(void) {
+     if (!hos_sdl_load()) return 0;
++    AcquireSRWLockExclusive(&rec_lock);
+     if (!rec.tried) {
+         rec.tried = 1;
+         HMODULE m = load_one(version == 3 ? "SDL3.dll" : "SDL2.dll");   /* (the one loaded: the same handle back) */
+@@ -1267,7 +1277,10 @@ static int rec_ready(void) {
+         }
+         if (!rec.ok) hos_log("sdl: no recording functions: no microphone");
+     }
+-    return rec.ok && hos_sdl_init(HOS_SDL_AUDIO);
++    if (rec.ok && !rec.audio_on) rec.audio_on = hos_sdl_init(HOS_SDL_AUDIO);
++    const int ready = rec.ok && rec.audio_on;
++    ReleaseSRWLockExclusive(&rec_lock);
++    return ready;
+ }
+ #undef REC_GET
+ /* SDL2: the capture callback fills a ring of about a second, the oldest dropped when full; read under the device's lock */
+diff --git a/host/nn_audio.c b/host/nn_audio.c
+index 51bf372f0..d561582f2 100644
+--- a/host/nn_audio.c
++++ b/host/nn_audio.c
+@@ -1380,6 +1380,18 @@ static void render_frame(int16_t *pcm, int channels) {   /* 240 frames of the de
+     float out[6][FRAME];
+     memset(out, 0, sizeof out);
+     if (sink_mix >= 0 && mixes[sink_mix].used) {
++        {   /* (oot-remake-multiplayer, patch 0009) the co-op voices, placed at the other players' Links, into the final mix
++               before its effects and volume, as the game's own sounds come in: host/coop_voice.c */
++            void hos_coop_voice_mix(float *const *out, int channels, int frames);
++            static float spare[6][FRAME];   /* (a speaker the sink does not map: heard nowhere) */
++            float *ch[6];
++            const int vn = sink_n >= 6 ? 6 : 2;
++            for (int k = 0; k < vn; k++) {
++                const int b = k < sink_n ? sink_in[k] : -1;
++                ch[k] = b >= 0 && b < mixes[sink_mix].buffers ? mixes[sink_mix].buf[b] : spare[k];
++            }
++            hos_coop_voice_mix(ch, vn, FRAME);
++        }
+         effects_frame(sink_mix);
+         Mix *f = &mixes[sink_mix];
+         const float g = f->volume;
+diff --git a/host/nn_audio_in.c b/host/nn_audio_in.c
+index 0d0020c3a..109807a69 100644
+--- a/host/nn_audio_in.c
++++ b/host/nn_audio_in.c
+@@ -58,6 +58,7 @@ typedef struct {
+     int failures;                /* (in a row, since it last gave sound: logged at the first) */
+     int input_peak, output_peak; /* normalized permille, a short peak-hold window */
+     int64_t level_ns, level_window_ns, clip_until;
++    int own;                     /* (patch 0009) the co-op voice's own microphone: follows voice_name, not the menu */
+ } Source;
+ 
+ typedef struct {
+@@ -84,6 +85,8 @@ static long sel_gen = 1;     /* the menu's choice (hos_mic_select), under list_l
+ static int sel_mode = 1;     /* (before the menu says: the system's default) */
+ static char sel_name[128];
+ static int sel_index = -1;
++static long voice_gen = 1;   /* (patch 0009) the co-op voice's microphone (hos_voice_mic_choose), under list_lock: */
++static char voice_name[128];   /* ("": the menu's, as the game's streams) */
+ static int log_on = -1;
+ 
+ /* ---- the devices, for the menu (gpu/vk/vk_api.h: MkwVkHost mic_count, mic_name) ---- */
+@@ -198,10 +201,22 @@ static int same_name(const char *name, const char *want) {
+ }
+ /* the SDL id of the wanted microphone in a list: the one it was chosen or last opened as while a device of its name has that
+    id, else the first of its name */
++/* (patch 0009) a device's name as the co-op settings keep it: control characters as spaces, none at either end */
++static int same_kept(const char *name, const char *kept) {
++    while (*name && ((unsigned char)*name <= 0x20 || *name == 0x7f)) name++;
++    size_t n = strlen(name);
++    while (n > 0 && ((unsigned char)name[n - 1] <= 0x20 || name[n - 1] == 0x7f)) n--;
++    if (n != strlen(kept)) return 0;
++    for (size_t i = 0; i < n; i++) {
++        const unsigned char c = (unsigned char)name[i];
++        if ((c < 0x20 || c == 0x7f ? ' ' : c) != (unsigned char)kept[i]) return 0;
++    }
++    return 1;
++}
+ static int pick(const uint32_t *ids, char (*names)[128], int n, const Source *src, uint32_t *id) {
+     int first = -1;
+     for (int i = 0; i < n; i++)
+-        if (same_name(names[i], src->want)) {
++        if (src->own ? same_kept(names[i], src->want) : same_name(names[i], src->want)) {
+             if (src->want_id && ids[i] == src->want_id) return *id = ids[i], 1;
+             if (first < 0) first = i;
+         }
+@@ -216,7 +231,11 @@ static int find_device(const Source *src, uint32_t *id) {
+     const int n = hos_sdl_mic_list(ids, names, MAX_DEVICES);
+     return pick(ids, names, n, src, id);
+ }
+-static const char *wanted(const Source *src) { return src->mode == 2 ? src->want : "the default microphone"; }
++/* (patch 0009: the co-op voice's own source by a fixed name: the device's name only in the co-op voice's own log line,
++   which Longshot's crash report leaves out, patch 0027) */
++static const char *wanted(const Source *src) {
++    return src->own ? "the co-op voice's microphone" : src->mode == 2 ? src->want : "the default microphone";
++}
+ static void close_mic(Source *src, int64_t now) {
+     if (src->mic) {
+         hos_sdl_mic_close(src->mic);
+@@ -240,7 +259,8 @@ static void missed(Source *src, int64_t now, const char *why) {
+ }
+ static void stand_in(Source *src, int64_t now) {   /* (the default, while the wanted one cannot be had) */
+     if (src->standin) return;
+-    void *standin = hos_sdl_mic_open(0, src->rate, src->channels, sdl_format(src->format));
++    /* (patch 0009: never for the co-op voice's own source: only the microphone the player chose opens; silence till then) */
++    void *standin = src->own ? NULL : hos_sdl_mic_open(0, src->rate, src->channels, sdl_format(src->format));
+     if (standin) use(src, standin, 1, now);
+     else close_mic(src, now);
+ }
+@@ -274,13 +294,16 @@ static void connect(Source *src) {
+     missed(src, now, found ? "did not open" : "is not plugged in");
+     if (src->failures == 1 && found) hos_log("audio in: (%s)", hos_sdl_error());
+ }
+-/* the menu's choice now: opened again only when it is another microphone */
++/* the menu's choice now: opened again only when it is another microphone (patch 0009: the co-op voice's own source follows
++   voice_name instead; never the system's default) */
+ static void choose(Source *src) {
+     AcquireSRWLockShared(&list_lock);
+-    const long gen = sel_gen;
+-    const int mode = sel_mode, listed = mode == 2 && sel_index >= 0 && sel_index < dev_count && same_name(dev_names[sel_index], sel_name);
++    const int own = src->own;
++    const long gen = own ? voice_gen : sel_gen;
++    const int mode = own ? (voice_name[0] ? 2 : 0) : sel_mode,
++              listed = !own && mode == 2 && sel_index >= 0 && sel_index < dev_count && same_name(dev_names[sel_index], sel_name);
+     char want[128];
+-    snprintf(want, sizeof want, "%s", listed ? dev_names[sel_index] : mode == 2 ? sel_name : "");   /* (the whole name when listed) */
++    snprintf(want, sizeof want, "%s", own ? voice_name : listed ? dev_names[sel_index] : mode == 2 ? sel_name : "");   /* (the whole name when listed) */
+     const uint32_t want_id = listed ? dev_ids[sel_index] : 0;
+     ReleaseSRWLockShared(&list_lock);
+     if (gen == src->gen) return;
+@@ -289,7 +312,7 @@ static void choose(Source *src) {
+     src->gen = gen;
+     if (same) {
+         if (strlen(want) > strlen(src->want)) snprintf(src->want, sizeof src->want, "%s", want);
+-        if (mode == 2 && sel_index < 0 && src->mic && !src->standin) src->check_ns = 0;   /* (the menu sees it unplugged: look now) */
++        if (!own && mode == 2 && sel_index < 0 && src->mic && !src->standin) src->check_ns = 0;   /* (the menu sees it unplugged: look now) */
+         return;
+     }
+     src->mode = mode, src->want_id = want_id;
+@@ -373,7 +396,7 @@ static void attach(InStream *s) {   /* (the source of its format, made when ther
+     int free_at = -1;
+     for (int i = 0; i < MAX_STREAMS + 1; i++) {
+         const Source *src = &sources[i];
+-        if (src->used && src->format == s->format && src->channels == s->channels && src->rate == s->rate) {
++        if (src->used && !src->own && src->format == s->format && src->channels == s->channels && src->rate == s->rate) {
+             /* Drain test-only capture before the first guest joins: old test notes are never delivered later. */
+             if (s != &test_stream && testing && test_stream.source == i && src->users == 1) {
+                 choose(&sources[i]);
+@@ -617,3 +640,111 @@ HLE(_ZN2nn5audio18GetInputStreamGainEPKNS0_15InputStreamTypeE) {
+     c->vreg[0][0] = c->vreg[0][1] = 0;
+     memcpy(&c->vreg[0][0], &one, 4);
+ }
++
++/* ---- (oot-remake-multiplayer, patch 0009) co-op voice chat's stream (host/coop_voice.c, hos_coop_voice.h) ----
++   A stream of its own, not the game's (no handle of the game's names it), on the source the game's streams of the same
++   format use: the one microphone, the Insert menu's choice, silence when that is off. Or, once the co-op settings chose a
++   microphone for the voice (hos_voice_mic_choose), on a source of its own that follows that one by its name, opened again
++   once it is back as the menu's are; while it is not plugged in: silence (no stand-in: only the one chosen opens). 48 kHz mono 16-bit, a quarter second held (older is
++   dropped while nobody reads). Started and read from the module's one thread. */
++static int voice_at = -1;   /* (under lock) its place in streams, -1: none */
++static void voice_attach(InStream *s) {   /* (under lock) onto its own source while a microphone is named, else the game's */
++    AcquireSRWLockShared(&list_lock);
++    const int named = voice_name[0] != 0;
++    ReleaseSRWLockShared(&list_lock);
++    int i = 0;
++    while (named && i < MAX_STREAMS + 1 && sources[i].used) i++;   /* (any free source: the streams' and the microphone test's) */
++    if (!named || i == MAX_STREAMS + 1) {
++        attach(s);
++        return;
++    }
++    Source *src = &sources[i];
++    memset(src, 0, sizeof *src);
++    src->used = 1, src->users = 1, src->own = 1, src->silence_from_ns = hos_now_ns(), src->retry_wait = RETRY_NS;
++    src->format = s->format, src->channels = s->channels, src->rate = s->rate, src->frame_bytes = s->frame_bytes;
++    s->source = i;
++    choose(src);
++}
++int hos_voice_mic_start(void) {
++    AcquireSRWLockExclusive(&lock);
++    int i = voice_at;
++    if (i < 0) {
++        i = 0;
++        while (i < MAX_STREAMS && streams[i].used) i++;
++        if (i < MAX_STREAMS) {
++            InStream *s = &streams[i];
++            memset(s, 0, sizeof *s);
++            s->format = FMT_PCM16, s->channels = 1, s->rate = 48000, s->frame_bytes = 2, s->capacity = 48000 / 4;
++            s->ring = (uint8_t *)malloc((size_t)s->capacity * s->frame_bytes);
++            if (s->ring) {
++                s->used = 1, s->started = 1, s->source = -1;
++                voice_attach(s);
++                voice_at = i;
++            } else {
++                memset(s, 0, sizeof *s);
++                i = -1;
++            }
++        } else {
++            i = -1;
++        }
++    }
++    ReleaseSRWLockExclusive(&lock);
++    hos_log(i >= 0 ? "audio in: co-op voice stream %d started" : "audio in: co-op voice stream not started (%d)", i);
++    return i >= 0;
++}
++int hos_voice_mic_read(int16_t *out, int max) {
++    AcquireSRWLockExclusive(&lock);
++    int frames = 0;
++    if (voice_at >= 0 && out && max > 0) {
++        InStream *s = &streams[voice_at];
++        const int have = filled(s);
++        frames = max < have ? max : have;
++        const int cap = s->capacity * s->frame_bytes, n = frames * s->frame_bytes;
++        const int first = n < cap - s->ring_start ? n : cap - s->ring_start;
++        memcpy(out, s->ring + s->ring_start, (size_t)first);
++        memcpy((uint8_t *)out + first, s->ring, (size_t)(n - first));
++        s->ring_start = (s->ring_start + n) % cap, s->ring_len -= n;
++    }
++    ReleaseSRWLockExclusive(&lock);
++    return frames;
++}
++void hos_voice_mic_stop(void) {
++    AcquireSRWLockExclusive(&lock);
++    if (voice_at >= 0) {
++        InStream *s = &streams[voice_at];
++        s->started = 0;
++        detach(s);
++        free(s->ring);
++        memset(s, 0, sizeof *s);
++        voice_at = -1;
++    }
++    ReleaseSRWLockExclusive(&lock);
++}
++/* The microphones there are now (none opened), for the co-op settings' Microphone row: up to max names of name_size bytes. */
++int hos_voice_mic_list(char *names, int name_size, int max) {
++    uint32_t ids[MAX_DEVICES];
++    char found[MAX_DEVICES][128];
++    const int n = names && name_size > 0 && max > 0 ? hos_sdl_mic_list(ids, found, MAX_DEVICES) : 0;
++    int k = 0;
++    for (; k < n && k < max; k++) snprintf(names + (size_t)k * (size_t)name_size, (size_t)name_size, "%s", found[k]);
++    return k;
++}
++/* The voice's microphone by its name, "" or NULL: the game's again. Opens nothing: a started stream moves to it at once (a
++   source of its own, or back on the game's), a stopped one when it starts. */
++void hos_voice_mic_choose(const char *name) {
++    /* (both under lock, which every read holds: no read sees the new name before the stream is on its new source) */
++    AcquireSRWLockExclusive(&lock);
++    AcquireSRWLockExclusive(&list_lock);
++    const int was = voice_name[0] != 0;
++    snprintf(voice_name, sizeof voice_name, "%s", name ? name : "");
++    const int named = voice_name[0] != 0;
++    voice_gen++;
++    ReleaseSRWLockExclusive(&list_lock);
++    if (was != named && voice_at >= 0) {   /* (another name on its own source: choose() opens that one at the next read) */
++        InStream *s = &streams[voice_at];
++        detach(s);
++        voice_attach(s);
++    }
++    ReleaseSRWLockExclusive(&lock);
++    hos_log("coop voice: microphone: %s", named ? name : "the game's (the Insert menu's)");
++}

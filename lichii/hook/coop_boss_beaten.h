@@ -18,6 +18,7 @@
 // beaten save's: no boss, the blue warp there. Pure: the hook reads and writes the flags.
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <mutex>
@@ -25,6 +26,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "coop/protocol/messages.hpp"
@@ -68,7 +70,7 @@ bool InDungeon(std::uint8_t room, std::string_view scene);
 // The room whose boss `m` proves dead, or nothing. The same rule as the server's (server/session.cpp):
 // a BOSS_SCENE outro_start or outro_end: a game took the boss's death event itself (its own death setting or
 // Dm_<Dungeon>_BossOut, by name; a copy's game only once its owner died) and, for outro_end, that game's death event
-// ended (only the game that started it sends it). In that boss's DeathScene (not the boss rush, GanondorfStage or
+// ended (every game whose own death event ended sends it: bsc-scenes-ledger). In that boss's DeathScene (not the boss rush, GanondorfStage or
 // GanonStage). Its boss index 0 to 7 is the room (coop_boss_scenes.cpp kBosses), 8 and 9 are Ganondorf and Ganon. The server keeps the outro_starts and tells a joiner each as an
 // outro_end from the same player (its cutscene rules do nothing with an end of a death they never saw).
 // BOSS_ROOM defeated is never one: it only says that player's fight is over (maybe a guess: a long event, no
@@ -83,8 +85,13 @@ public:
     bool Add(std::uint8_t room);
     // Row 159: the rooms whose bit is set in `mask` (BOSS_ALIVE: alive in the host's save) are no longer beaten.
     void Remove(std::uint16_t mask);
-    // The host loaded a save: no boss beaten now. What died this session is still known (SeenMask).
-    void Clear();
+    // The host loaded a save: no boss beaten now. As a guest taking the host's FLAG_RESET (keep_after_reset), those
+    // told after it came in (MarkReset) stay: they died after that load. Our own load as host clears all (a mark left
+    // from our guest time is dropped either way). What died this session is still known (SeenMask).
+    void Clear(bool keep_after_reset = false);
+    // fix-rejoin-stale-save-0143 round 2: a FLAG_RESET came in (network thread). Deaths added from now on outlive the
+    // frame's Clear for it: the server tells a rejoiner the load it missed, then the deaths since.
+    void MarkReset();
     // Out of the session: both.
     void ForgetSession();
     std::vector<std::uint8_t> Rooms() const;
@@ -96,8 +103,18 @@ private:
     mutable std::mutex mutex_;
     std::vector<std::uint8_t> rooms_;
     std::uint16_t seen_ = 0;
+    bool marked_ = false;               // a FLAG_RESET came in, its Clear not yet run
+    std::vector<std::uint8_t> after_;  // rooms added since MarkReset
 };
 Record& TheRecord();
+
+// fix-527-boss phase 1: a bit per boss room (BeatenSet::room < 32) whose beaten set the hook wrote in our game
+// (coop_hook.cpp, "was beaten by the group, not in this game"); coop_boss_game clears its room's bit at a boss-room
+// entry and reads it for the entry line.
+inline std::atomic<std::uint32_t>& TheGivenRooms() {
+    static std::atomic<std::uint32_t> rooms{0};
+    return rooms;
+}
 
 // Row 159 (BOSS_ALIVE): on the host, after its own save load, what its game holds for each boss: `known` bit N
 // when boss N's quest reads, `alive` bit N when that step is before the boss's death (in its set's `below`).
@@ -106,6 +123,39 @@ struct AliveBits {
     std::uint16_t alive = 0;
 };
 AliveBits AliveInSave(const std::function<std::optional<std::uint32_t>(std::uint32_t)>& read);
+
+// Row 669 (fix-boss-alive-send-lost-0141): the host's BOSS_ALIVE is due from its own save load until a send is
+// taken. A refused one (the connection dropped: Client::send while not connected) is asked again on later frames
+// with the bits read then (a second load meanwhile: one send, the newest bits), said once, never sent twice.
+class AliveDue {
+public:
+    enum class Step { none, sent, refused_first, refused_again };
+    void Arm() {
+        due_ = true;
+        said_ = false;
+    }
+    void Drop() {
+        due_ = false;
+        said_ = false;
+    }
+    bool Due() const { return due_; }
+    // `bits`: read now; `send` true when the client took it. Nothing while not due or no quest reads yet.
+    template <typename Send>
+    Step Try(const AliveBits& bits, Send&& send) {
+        if (!due_ || bits.known == 0) {
+            return Step::none;
+        }
+        if (send(bits)) {
+            Drop();
+            return Step::sent;
+        }
+        return std::exchange(said_, true) ? Step::refused_again : Step::refused_first;
+    }
+
+private:
+    bool due_ = false;
+    bool said_ = false;  // "not sent" logged for this due one
+};
 
 // The host's BOSS_ALIVE, from the network thread to the hook's frame (the newest one wins).
 class HostAliveBox {
@@ -152,8 +202,22 @@ std::optional<std::uint32_t> Read(const GameIo& io, std::uint32_t hash);
 // One of Check's writes: an Enum write (`is_enum`) through the Enum setter, a Bool through the store.
 bool WriteTo(const GameIo& io, const Write& w);
 
+// U14 (Discord 532: a player could not take the warp after a temple): what an area wait holds on (Apply::Check's
+// `why`), and whether it ends by itself (an event playing in our game: the death cutscene) or may hold for ever
+// (unread state, the boss director's own state, an outro_start never taken).
+struct WaitWhy {
+    std::string_view hold;
+    bool ends_itself = false;
+};
+
 class Apply {
 public:
+    // U14: a wait in the boss's area (the beaten set, a put-back) is named in the log once it held kWaitNoteUs, and
+    // ends (the set is given, as when no death of ours can run) once it held kHoldGiveUpUs on a hold that may last
+    // for ever, or kEventGiveUpUs on one that ends by itself. The room's logic then makes the warp from the flags.
+    static constexpr std::uint64_t kWaitNoteUs = 15'000'000;
+    static constexpr std::uint64_t kHoldGiveUpUs = 15'000'000;
+    static constexpr std::uint64_t kEventGiveUpUs = 90'000'000;
     // At each hook frame: `scene` nothing while loading; `place_known` once Link's position reads. Only at a scene
     // load (boss-away-crash, review of c78d17c4): the rooms `beaten` holds when a scene is first seen are the ones
     // given in it, each once, once Link's place reads, in a scene that is not the boss's. A boss beaten while we stand
@@ -186,10 +250,12 @@ public:
                              std::span<const std::uint8_t> beaten,
                              const std::function<std::optional<std::uint32_t>(std::uint32_t)>& read,
                              const std::function<bool(std::uint8_t)>& near,
-                             const std::function<bool(std::uint8_t)>& death_here = {});
+                             const std::function<bool(std::uint8_t)>& death_here = {}, std::uint64_t now_us = 0,
+                             const std::function<WaitWhy(std::uint8_t)>& why = {});
     // Row 138 (4): the host loaded a save. The beaten set's Bools are each game's own, so its FLAG_RESET never sets
     // them back, while a boss's quest that is shared (`quests_shared`: CoopQuests, Get_StoneOfForest,
-    // Get_StoneOfFire, Get_StoneOfWater, SageOfForest, SageOfFire) is written to the host's step. A guest that held
+    // Get_StoneOfFire, Get_StoneOfWater, SageOfForest, SageOfFire, and since fix-quests-sage-sync SageOfWater,
+    // SageOfShadow, SageOfSpirit) is written to the host's step. A guest that held
     // the boss beaten (its own kill, D9 or this class's set) then had Gohma deleted by nothing and the blue warp
     // up, or the warp AND Gohma: the room's logic reads both live. So for each such boss, at the next Check where
     // the set would be given (in its own dungeon: out of its area, or in it once no death of ours can run there,
@@ -198,12 +264,13 @@ public:
     // raises (true) and the game holds goes back to false, and a `<quest>_IsBefore_<Step>` Bool the death clears goes
     // back to true when the quest is before that step. Left alone: the boss's intro (`..._BossIn`: a save from after
     // the intro has it), Bools the death clears with no rule for their value before (King Dodongo's BossAppear).
-    // Quests each game keeps (SageOfWater, SageOfShadow, SageOfSpirit, Defeat_Ganon) are not reset by the host: the
+    // Quests each game keeps (Defeat_Ganon) are not reset by the host: the
     // guest's boss stays as its own save has it, quest and Bools together (no mixed room). On the host its own save
     // holds the alive values: nothing to write.
     void HostReset(bool quests_shared);
     // Row 159 (B #38): the host's BOSS_ALIVE. A boss whose quest the host's FLAG_RESET does not set for us (each
-    // game's own: SageOfWater, SageOfShadow, SageOfSpirit, Defeat_Ganon; every boss when `quests_shared` is false)
+    // game's own: Defeat_Ganon; every boss when `quests_shared` is false; Morpha, Bongo Bongo and Twinrova were
+    // until fix-quests-sage-sync)
     // stayed beaten in a guest's game while the host fights it again, and its room's logic makes the boss, the warp
     // and the container from our own quest (romfs: WaterTemple_Level_Room_23, ShadowTemple_Level_Room_B3FB4F_Q,
     // SpiritTemple_Level_Room_34: Create_WarpPrefab and the boss's Delete from `<Quest>_IsAfter_<step>_Exp`), while
@@ -221,6 +288,22 @@ public:
 
 private:
     void Note(std::uint8_t room, std::uint8_t reason, std::string line);
+    // U14: one more frame of an area wait for `room`; true once ONE hold held its limit (the wait ends: give). The clock
+    // starts again whenever the hold changes (an event ends and the boss director's state holds, the next part of a
+    // multi-part death begins, the director catches up a tick late): 15 s means 15 s on one hold that never ends, so
+    // time spent on a playing death event never counts toward it. No clock (now_us 0): waits, the older rule.
+    // `what` names the wait, `key` its two note keys (key: still waits, key+1: given).
+    bool WaitedOut(std::uint8_t room, std::uint8_t key, const std::string& what, std::uint64_t now_us,
+                   const std::function<WaitWhy(std::uint8_t)>& why);
+    void Unwait(std::uint8_t room);
+    struct Wait {
+        std::uint8_t room = 0;
+        std::uint64_t began = 0;  // the first wait frame (for the log)
+        std::uint64_t since = 0;  // when the current hold began (the limit counts from here)
+        std::string hold;         // the current hold's name
+        bool ends_itself = false;
+    };
+    std::vector<Wait> waits_;  // U14: one per room whose area wait runs
     std::vector<std::string> notes_;
     std::vector<std::uint16_t> noted_;
     std::vector<std::uint8_t> reverts_;  // HostReset's rooms not yet checked

@@ -68,7 +68,7 @@ inline constexpr std::uint64_t kBufferRegisters = 0x28;
 inline constexpr std::uint64_t kBufferS0 = 0x68;  // f32, loaded into s0 before the call
 
 // PatchManager::PatchNSO, after its built-in patches: when puppets are on
-// (LICHII_COOP_PUPPET=1 or LICHII_COOP_DEBUG_PUPPET=1) and this is
+// (LICHII_COOP_PUPPET, on unless =0, or LICHII_COOP_DEBUG_PUPPET=1) and this is
 // Ocarina's main of build e0f3ccfa..., writes the call and the cave into
 // `out` (NSO header, then the module), checked against `original` and `out`.
 void PatchMain(std::uint64_t title_id, std::string_view module, std::string_view build_id,

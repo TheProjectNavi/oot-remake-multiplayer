@@ -62,6 +62,10 @@ struct Local {
     // (another player's, replayed here). `in_event` is then false: nothing near our Link
     // waits, but the event's own actors (partner) still do, or the event here waits on them.
     bool others_event = false;
+    // design-pause-run-v2 phase 3 (appendix D2): whether the actor at an address is one whose pause the event run's
+    // gate refused in this event (the game itself left it out: CoopEventRefused), still the same actor; empty: none.
+    // Such an actor does not wait (at any distance, also with no known place) unless our event is with it (partner).
+    std::function<bool(std::uint64_t address)> follows{};
 };
 
 // True when a shared change to an actor at `at` must wait now. An actor whose place is not
@@ -77,11 +81,20 @@ inline bool Waits(const Local& local, const std::optional<Vec3>& at) {
 }
 
 // Waits, for the actor at `address`: also when our event is with it, however far (row 97).
+// Order (design-pause-run-v2 appendix D2): no event -> no; our event's partner -> waits; refused by the gate in this
+// event (follows) -> does not wait; else Waits (8 m / unknown place). The member test wins over the refused set, so an
+// actor that joins the cast later waits from then on.
 inline bool WaitsFor(const Local& local, std::uint64_t address, const std::optional<Vec3>& at) {
     if (!local.in_event && !local.others_event) {
         return false;
     }
-    return (local.partner && local.partner(address)) || Waits(local, at);
+    if (local.partner && local.partner(address)) {
+        return true;
+    }
+    if (local.follows && local.follows(address)) {
+        return false;
+    }
+    return Waits(local, at);
 }
 
 // Who an actor at an address is, for Held: its placement hash, its name and the object id the
@@ -172,6 +185,28 @@ public:
             }
             held_.clear();
             order_.clear();
+        } else if (local.follows) {
+            // design-pause-run-v2 phase 3 (appendix D3): a held change whose actor the gate refused after the change
+            // came (the walk asks a frame later) lands now, with the same who check as at the event's end; else a
+            // kill that came in the event's first frames would wait for its end. Every other held change keeps
+            // waiting for the end, as before.
+            std::vector<std::uint64_t> keep;
+            for (const std::uint64_t address : order_) {
+                if (WaitsFor(local, address, where(address)) || !local.follows(address)) {
+                    keep.push_back(address);
+                    continue;
+                }
+                Entry& e = held_.at(address);
+                const auto hash = hash_of(address);
+                if (e.hash && hash && *hash == *e.hash) {
+                    out.apply.push_back(std::move(e.change));
+                    ++out.released;
+                } else {
+                    ++out.dropped;
+                }
+                held_.erase(address);
+            }
+            order_ = std::move(keep);
         }
         for (auto& c : now) {
             if (WaitsFor(local, c.address, where(c.address))) {

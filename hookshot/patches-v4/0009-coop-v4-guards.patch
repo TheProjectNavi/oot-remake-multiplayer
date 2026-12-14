@@ -1,0 +1,796 @@
+coop: v4 guards (v3 0023 + 0076): coop.null.* replace sites, coop.heapNull jump; v3 0077 left out (device lost on v4)
+
+Base: Longshot v4.1.0 + patches-v4 0001-0008. Apply with: git apply hookshot/patches-v4/0009-coop-v4-guards.patch
+
+diff --git a/builder/crates/sites/tests/site_owners.txt b/builder/crates/sites/tests/site_owners.txt
+index d6a7fd401..f6ec8c156 100644
+--- a/builder/crates/sites/tests/site_owners.txt
++++ b/builder/crates/sites/tests/site_owners.txt
+@@ -329,3 +329,33 @@ coop.padOffButtons	core
+ coop.padButtons	core
+ coop.padOffSticks	core
+ coop.padSticks	core
++coop.null.at82ac1c	core
++coop.null.at84a070	core
++coop.null.at26cf2a4	core
++coop.null.at2731e50	core
++coop.null.at2733184	core
++coop.null.at2794cf8	core
++coop.null.at27d470c	core
++coop.null.at27e4f6c	core
++coop.null.at27fa83c	core
++coop.null.at27fca9c	core
++coop.null.at27fed04	core
++coop.null.at27ff61c	core
++coop.null.at280c6ec	core
++coop.null.at2b3093c	core
++coop.null.at2b30b70	core
++coop.null.at2b37314	core
++coop.null.at2dceef8	core
++coop.null.at2eae030	core
++coop.null.at2f49fd0	core
++coop.null.at2f49fe4	core
++coop.null.at2f9f9c0	core
++coop.null.at2fa0e44	core
++coop.null.at2fa0ee8	core
++coop.null.at30507a0	core
++coop.null.at3050874	core
++coop.null.at27975f0	core
++coop.null.at4b85e4	core
++coop.null.at4b85e8	core
++coop.null.at4b85ec	core
++coop.heapNull	core
+diff --git a/game/crates/game-core/src/engine.rs b/game/crates/game-core/src/engine.rs
+index c829e00d0..342008e2c 100644
+--- a/game/crates/game-core/src/engine.rs
++++ b/game/crates/game-core/src/engine.rs
+@@ -127,6 +127,36 @@ pub fn callbacks() -> Vec<EngineCallback> {
+         EngineCallback { site: "coop.padButtons", handler: Handler::C(host_sys::sites::coop_pad_buttons()) },
+         EngineCallback { site: "coop.padOffSticks", handler: Handler::C(host_sys::sites::coop_pad_off_sticks()) },
+         EngineCallback { site: "coop.padSticks", handler: Handler::C(host_sys::sites::coop_pad_sticks()) },
++        EngineCallback { site: "coop.null.at82ac1c", handler: Handler::C(host_sys::sites::null_x8_x0_18()) },
++        EngineCallback { site: "coop.null.at84a070", handler: Handler::C(host_sys::sites::null_b8_x0_2c()) },
++        EngineCallback { site: "coop.null.at26cf2a4", handler: Handler::C(host_sys::sites::null_w20_x0_e58()) },
++        EngineCallback { site: "coop.null.at2731e50", handler: Handler::C(host_sys::sites::null_b8_x0_e5f()) },
++        EngineCallback { site: "coop.null.at2733184", handler: Handler::C(host_sys::sites::null_b8_x0_e5a()) },
++        EngineCallback { site: "coop.null.at2794cf8", handler: Handler::C(host_sys::sites::null_b8_x0_32()) },
++        EngineCallback { site: "coop.null.at27d470c", handler: Handler::C(host_sys::sites::null_w8_x0_1be0()) },
++        EngineCallback { site: "coop.null.at27e4f6c", handler: Handler::C(host_sys::sites::null_x8_x0_18()) },
++        EngineCallback { site: "coop.null.at27fa83c", handler: Handler::C(host_sys::sites::null_w8_x0_e44()) },
++        EngineCallback { site: "coop.null.at27fca9c", handler: Handler::C(host_sys::sites::null_b8_x0_e48()) },
++        EngineCallback { site: "coop.null.at27fed04", handler: Handler::C(host_sys::sites::null_b8_x0_e39()) },
++        EngineCallback { site: "coop.null.at27ff61c", handler: Handler::C(host_sys::sites::null_b8_x0_e39()) },
++        EngineCallback { site: "coop.null.at280c6ec", handler: Handler::C(host_sys::sites::null_b8_x0_2e()) },
++        EngineCallback { site: "coop.null.at2b3093c", handler: Handler::C(host_sys::sites::null_b8_x0_30()) },
++        EngineCallback { site: "coop.null.at2b30b70", handler: Handler::C(host_sys::sites::null_w8_x0_72c()) },
++        EngineCallback { site: "coop.null.at2b37314", handler: Handler::C(host_sys::sites::null_x8_x0_18()) },
++        EngineCallback { site: "coop.null.at2dceef8", handler: Handler::C(host_sys::sites::null_w8_x0_7d8()) },
++        EngineCallback { site: "coop.null.at2eae030", handler: Handler::C(host_sys::sites::null_w8_x0_7d8()) },
++        EngineCallback { site: "coop.null.at2f49fd0", handler: Handler::C(host_sys::sites::null_w8_x0_7d8()) },
++        EngineCallback { site: "coop.null.at2f49fe4", handler: Handler::C(host_sys::sites::null_b8_x0_23()) },
++        EngineCallback { site: "coop.null.at2f9f9c0", handler: Handler::C(host_sys::sites::null_b8_x0_e5c()) },
++        EngineCallback { site: "coop.null.at2fa0e44", handler: Handler::C(host_sys::sites::null_b8_x0_e5b()) },
++        EngineCallback { site: "coop.null.at2fa0ee8", handler: Handler::C(host_sys::sites::null_b8_x0_e5b()) },
++        EngineCallback { site: "coop.null.at30507a0", handler: Handler::C(host_sys::sites::null_b8_x0_2c()) },
++        EngineCallback { site: "coop.null.at3050874", handler: Handler::C(host_sys::sites::null_b8_x0_2c()) },
++        EngineCallback { site: "coop.null.at27975f0", handler: Handler::C(host_sys::sites::null_b8_x0_7c1()) },
++        EngineCallback { site: "coop.null.at4b85e4", handler: Handler::C(host_sys::sites::null_x8_x8_50()) },
++        EngineCallback { site: "coop.null.at4b85e8", handler: Handler::C(host_sys::sites::null_x8_x8_20()) },
++        EngineCallback { site: "coop.null.at4b85ec", handler: Handler::C(host_sys::sites::null_x8_x8_1c8()) },
++        EngineCallback { site: "coop.heapNull", handler: Handler::C(host_sys::sites::heap_null()) },
+         // (the gameplay angle scaled by the mods' field-of-view factors; the mods' cameras' field of view)
+         rust("camera.lens", on_camera_lens),
+         // (heart protection, the Debug tab's, whichever mod set it: the Damage taken mod's handler scales before it)
+diff --git a/game/crates/host-sys/src/ffi.rs b/game/crates/host-sys/src/ffi.rs
+index 9d8f0fb44..629c08148 100644
+--- a/game/crates/host-sys/src/ffi.rs
++++ b/game/crates/host-sys/src/ffi.rs
+@@ -151,6 +151,50 @@ unsafe extern "C" {
+     pub fn hos_coop_site_pad_buttons(c: *mut Ctx) -> c_int;
+     /// host/coop_bridge.c: `coop.padOffSticks`, the Player's pad read handed to the co-op module (pad site 23); 0.
+     pub fn hos_coop_site_pad_off_sticks(c: *mut Ctx) -> c_int;
++    /// host/coop_bridge.c: a co-op guard site (patches 0023/0076); 0, or 1 for the jump.
++    pub fn hos_coop_site_heap_null(c: *mut Ctx) -> c_int;
++    /// host/coop_bridge.c: a co-op guard site (patches 0023/0076); 0, or 1 for the jump.
++    pub fn hos_coop_site_null_b8_x0_23(c: *mut Ctx) -> c_int;
++    /// host/coop_bridge.c: a co-op guard site (patches 0023/0076); 0, or 1 for the jump.
++    pub fn hos_coop_site_null_b8_x0_2c(c: *mut Ctx) -> c_int;
++    /// host/coop_bridge.c: a co-op guard site (patches 0023/0076); 0, or 1 for the jump.
++    pub fn hos_coop_site_null_b8_x0_2e(c: *mut Ctx) -> c_int;
++    /// host/coop_bridge.c: a co-op guard site (patches 0023/0076); 0, or 1 for the jump.
++    pub fn hos_coop_site_null_b8_x0_30(c: *mut Ctx) -> c_int;
++    /// host/coop_bridge.c: a co-op guard site (patches 0023/0076); 0, or 1 for the jump.
++    pub fn hos_coop_site_null_b8_x0_32(c: *mut Ctx) -> c_int;
++    /// host/coop_bridge.c: a co-op guard site (patches 0023/0076); 0, or 1 for the jump.
++    pub fn hos_coop_site_null_b8_x0_7c1(c: *mut Ctx) -> c_int;
++    /// host/coop_bridge.c: a co-op guard site (patches 0023/0076); 0, or 1 for the jump.
++    pub fn hos_coop_site_null_b8_x0_e39(c: *mut Ctx) -> c_int;
++    /// host/coop_bridge.c: a co-op guard site (patches 0023/0076); 0, or 1 for the jump.
++    pub fn hos_coop_site_null_b8_x0_e48(c: *mut Ctx) -> c_int;
++    /// host/coop_bridge.c: a co-op guard site (patches 0023/0076); 0, or 1 for the jump.
++    pub fn hos_coop_site_null_b8_x0_e5a(c: *mut Ctx) -> c_int;
++    /// host/coop_bridge.c: a co-op guard site (patches 0023/0076); 0, or 1 for the jump.
++    pub fn hos_coop_site_null_b8_x0_e5b(c: *mut Ctx) -> c_int;
++    /// host/coop_bridge.c: a co-op guard site (patches 0023/0076); 0, or 1 for the jump.
++    pub fn hos_coop_site_null_b8_x0_e5c(c: *mut Ctx) -> c_int;
++    /// host/coop_bridge.c: a co-op guard site (patches 0023/0076); 0, or 1 for the jump.
++    pub fn hos_coop_site_null_b8_x0_e5f(c: *mut Ctx) -> c_int;
++    /// host/coop_bridge.c: a co-op guard site (patches 0023/0076); 0, or 1 for the jump.
++    pub fn hos_coop_site_null_w20_x0_e58(c: *mut Ctx) -> c_int;
++    /// host/coop_bridge.c: a co-op guard site (patches 0023/0076); 0, or 1 for the jump.
++    pub fn hos_coop_site_null_w8_x0_1be0(c: *mut Ctx) -> c_int;
++    /// host/coop_bridge.c: a co-op guard site (patches 0023/0076); 0, or 1 for the jump.
++    pub fn hos_coop_site_null_w8_x0_72c(c: *mut Ctx) -> c_int;
++    /// host/coop_bridge.c: a co-op guard site (patches 0023/0076); 0, or 1 for the jump.
++    pub fn hos_coop_site_null_w8_x0_7d8(c: *mut Ctx) -> c_int;
++    /// host/coop_bridge.c: a co-op guard site (patches 0023/0076); 0, or 1 for the jump.
++    pub fn hos_coop_site_null_w8_x0_e44(c: *mut Ctx) -> c_int;
++    /// host/coop_bridge.c: a co-op guard site (patches 0023/0076); 0, or 1 for the jump.
++    pub fn hos_coop_site_null_x8_x0_18(c: *mut Ctx) -> c_int;
++    /// host/coop_bridge.c: a co-op guard site (patches 0023/0076); 0, or 1 for the jump.
++    pub fn hos_coop_site_null_x8_x8_1c8(c: *mut Ctx) -> c_int;
++    /// host/coop_bridge.c: a co-op guard site (patches 0023/0076); 0, or 1 for the jump.
++    pub fn hos_coop_site_null_x8_x8_20(c: *mut Ctx) -> c_int;
++    /// host/coop_bridge.c: a co-op guard site (patches 0023/0076); 0, or 1 for the jump.
++    pub fn hos_coop_site_null_x8_x8_50(c: *mut Ctx) -> c_int;
+     /// host/coop_bridge.c: `coop.padSticks`, the Player's pad read handed to the co-op module (pad site 21); 0.
+     pub fn hos_coop_site_pad_sticks(c: *mut Ctx) -> c_int;
+ 
+diff --git a/game/crates/host-sys/src/sites.rs b/game/crates/host-sys/src/sites.rs
+index 3e960f17e..f23530f70 100644
+--- a/game/crates/host-sys/src/sites.rs
++++ b/game/crates/host-sys/src/sites.rs
+@@ -57,6 +57,50 @@ site_fns! {
+     coop_pad_buttons => hos_coop_site_pad_buttons;
+     /// `coop.padOffSticks`: the Player's pad read, to the co-op module (host/coop_bridge.c).
+     coop_pad_off_sticks => hos_coop_site_pad_off_sticks;
++    /// A co-op guard (host/coop_bridge.c).
++    heap_null => hos_coop_site_heap_null;
++    /// A co-op guard (host/coop_bridge.c).
++    null_b8_x0_23 => hos_coop_site_null_b8_x0_23;
++    /// A co-op guard (host/coop_bridge.c).
++    null_b8_x0_2c => hos_coop_site_null_b8_x0_2c;
++    /// A co-op guard (host/coop_bridge.c).
++    null_b8_x0_2e => hos_coop_site_null_b8_x0_2e;
++    /// A co-op guard (host/coop_bridge.c).
++    null_b8_x0_30 => hos_coop_site_null_b8_x0_30;
++    /// A co-op guard (host/coop_bridge.c).
++    null_b8_x0_32 => hos_coop_site_null_b8_x0_32;
++    /// A co-op guard (host/coop_bridge.c).
++    null_b8_x0_7c1 => hos_coop_site_null_b8_x0_7c1;
++    /// A co-op guard (host/coop_bridge.c).
++    null_b8_x0_e39 => hos_coop_site_null_b8_x0_e39;
++    /// A co-op guard (host/coop_bridge.c).
++    null_b8_x0_e48 => hos_coop_site_null_b8_x0_e48;
++    /// A co-op guard (host/coop_bridge.c).
++    null_b8_x0_e5a => hos_coop_site_null_b8_x0_e5a;
++    /// A co-op guard (host/coop_bridge.c).
++    null_b8_x0_e5b => hos_coop_site_null_b8_x0_e5b;
++    /// A co-op guard (host/coop_bridge.c).
++    null_b8_x0_e5c => hos_coop_site_null_b8_x0_e5c;
++    /// A co-op guard (host/coop_bridge.c).
++    null_b8_x0_e5f => hos_coop_site_null_b8_x0_e5f;
++    /// A co-op guard (host/coop_bridge.c).
++    null_w20_x0_e58 => hos_coop_site_null_w20_x0_e58;
++    /// A co-op guard (host/coop_bridge.c).
++    null_w8_x0_1be0 => hos_coop_site_null_w8_x0_1be0;
++    /// A co-op guard (host/coop_bridge.c).
++    null_w8_x0_72c => hos_coop_site_null_w8_x0_72c;
++    /// A co-op guard (host/coop_bridge.c).
++    null_w8_x0_7d8 => hos_coop_site_null_w8_x0_7d8;
++    /// A co-op guard (host/coop_bridge.c).
++    null_w8_x0_e44 => hos_coop_site_null_w8_x0_e44;
++    /// A co-op guard (host/coop_bridge.c).
++    null_x8_x0_18 => hos_coop_site_null_x8_x0_18;
++    /// A co-op guard (host/coop_bridge.c).
++    null_x8_x8_1c8 => hos_coop_site_null_x8_x8_1c8;
++    /// A co-op guard (host/coop_bridge.c).
++    null_x8_x8_20 => hos_coop_site_null_x8_x8_20;
++    /// A co-op guard (host/coop_bridge.c).
++    null_x8_x8_50 => hos_coop_site_null_x8_x8_50;
+     /// `coop.padSticks`: the Player's pad read, to the co-op module (host/coop_bridge.c).
+     coop_pad_sticks => hos_coop_site_pad_sticks;
+     /// `present.eventPoll` and `present.eventPollLoop`: the game's present poll answered at once with the render thread,
+diff --git a/game/sites/sites.toml b/game/sites/sites.toml
+index 0fa5807b5..ffcbf0ef1 100644
+--- a/game/sites/sites.toml
++++ b/game/sites/sites.toml
+@@ -4219,3 +4219,398 @@ signature = "bd4e8662 b9402a68"   # (ldr s2, [x19, #0xe84]: s0/s1 move stick, s1
+ offset = 0x4c8
+ at = "after"
+ builds.e0f3ccfa = { fn = "f_80594ab0" }
++
++# Co-op guards (oot-remake-multiplayer patches 0023 + 0076; host/coop_bridge.c): a co-op puppet has no Player
++# component and no slot-10 component, so game loads through them read 0 (the emulator's answer) instead of faulting; a pool
++# heap the game could not make takes the function's own null return.
++[[site]]
++name = "coop.null.at82ac1c"
++engine = "hos_coop_site_null_x8_x0_18"
++doc = "A load through the Player component after main+0x82acc0 (main+0x82ac1c); a null base reads 0, as on the emulator (v3 0023)"
++shape = "data"
++thread = "worker"
++args = ["x0:ptr:base"]
++signature = "9400002a f9400c08"
++signature_offset = 0x18
++offset = 0x1c
++at = "replace"
++builds.e0f3ccfa = { fn = "f_8084ac00" }
++
++[[site]]
++name = "coop.null.at84a070"
++engine = "hos_coop_site_null_b8_x0_2c"
++doc = "A load through the Player component after main+0x82acc0 (main+0x84a070); a null base reads 0, as on the emulator (v3 0023)"
++shape = "data"
++thread = "worker"
++args = ["x0:ptr:base"]
++signature = "3940b008 3727fe88"
++signature_offset = 0xd0
++offset = 0xd0
++at = "replace"
++builds.e0f3ccfa = { fn = "f_80869fa0" }
++
++[[site]]
++name = "coop.null.at26cf2a4"
++engine = "hos_coop_site_null_w20_x0_e58"
++doc = "A load through the Player component after main+0x82acc0 (main+0x26cf2a4); a null base reads 0, as on the emulator (v3 0023)"
++shape = "data"
++thread = "worker"
++args = ["x0:ptr:base"]
++signature = "b94e5814 aa1303e0"
++signature_offset = 0x44
++offset = 0x44
++at = "replace"
++builds.e0f3ccfa = { fn = "f_826ef260" }
++
++[[site]]
++name = "coop.null.at2731e50"
++engine = "hos_coop_site_null_b8_x0_e5f"
++doc = "A load through the Player component after main+0x82acc0 (main+0x2731e50); a null base reads 0, as on the emulator (v3 0023)"
++shape = "data"
++thread = "worker"
++args = ["x0:ptr:base"]
++signature = "39797c08 37200088"
++signature_offset = 0x40
++offset = 0x40
++at = "replace"
++builds.e0f3ccfa = { fn = "f_82751e10" }
++
++[[site]]
++name = "coop.null.at2733184"
++engine = "hos_coop_site_null_b8_x0_e5a"
++doc = "A load through the Player component after main+0x82acc0 (main+0x2733184); a null base reads 0, as on the emulator (v3 0023)"
++shape = "data"
++thread = "worker"
++args = ["x0:ptr:base"]
++signature = "39796808 3637fde8"
++signature_offset = 0x64
++offset = 0x64
++at = "replace"
++builds.e0f3ccfa = { fn = "f_82753120" }
++
++[[site]]
++name = "coop.null.at2794cf8"
++engine = "hos_coop_site_null_b8_x0_32"
++doc = "A load through the Player component after main+0x82acc0 (main+0x2794cf8); a null base reads 0, as on the emulator (v3 0023)"
++shape = "data"
++thread = "worker"
++args = ["x0:ptr:base"]
++signature = "3940c808 3607f948"
++signature_offset = 0x108
++offset = 0x108
++at = "replace"
++builds.e0f3ccfa = { fn = "f_827b4bf0" }
++
++[[site]]
++name = "coop.null.at27d470c"
++engine = "hos_coop_site_null_w8_x0_1be0"
++doc = "A load through the Player component after main+0x82acc0 (main+0x27d470c); a null base reads 0, as on the emulator (v3 0023)"
++shape = "data"
++thread = "worker"
++args = ["x0:ptr:base"]
++signature = "b95be008 7100191f"
++signature_offset = 0x1c
++offset = 0x1c
++at = "replace"
++builds.e0f3ccfa = { fn = "f_827f46f0" }
++
++[[site]]
++name = "coop.null.at27e4f6c"
++engine = "hos_coop_site_null_x8_x0_18"
++doc = "A load through the Player component after main+0x82acc0 (main+0x27e4f6c); a null base reads 0, as on the emulator (v3 0023)"
++shape = "data"
++thread = "worker"
++args = ["x0:ptr:base"]
++signature = "f9400c08 52800060"
++signature_offset = 0x4c
++offset = 0x4c
++at = "replace"
++builds.e0f3ccfa = { fn = "f_82804f20" }
++
++[[site]]
++name = "coop.null.at27fa83c"
++engine = "hos_coop_site_null_w8_x0_e44"
++doc = "A load through the Player component after main+0x82acc0 (main+0x27fa83c); a null base reads 0, as on the emulator (v3 0023)"
++shape = "data"
++thread = "worker"
++args = ["x0:ptr:base"]
++signature = "b94e4408 37f80188"
++signature_offset = 0x1c
++offset = 0x1c
++at = "replace"
++builds.e0f3ccfa = { fn = "f_8281a820" }
++
++[[site]]
++name = "coop.null.at27fca9c"
++engine = "hos_coop_site_null_b8_x0_e48"
++doc = "A load through the Player component after main+0x82acc0 (main+0x27fca9c); a null base reads 0, as on the emulator (v3 0023)"
++shape = "data"
++thread = "worker"
++args = ["x0:ptr:base"]
++signature = "39792008 372801c8"
++signature_offset = 0x4c
++offset = 0x4c
++at = "replace"
++builds.e0f3ccfa = { fn = "f_8281ca50" }
++
++[[site]]
++name = "coop.null.at27fed04"
++engine = "hos_coop_site_null_b8_x0_e39"
++doc = "A load through the Player component after main+0x82acc0 (main+0x27fed04); a null base reads 0, as on the emulator (v3 0023)"
++shape = "data"
++thread = "worker"
++args = ["x0:ptr:base"]
++signature = "3978e408 36300068"
++signature_offset = 0x74
++offset = 0x74
++at = "replace"
++builds.e0f3ccfa = { fn = "f_8281ec90" }
++
++[[site]]
++name = "coop.null.at27ff61c"
++engine = "hos_coop_site_null_b8_x0_e39"
++doc = "A load through the Player component after main+0x82acc0 (main+0x27ff61c); a null base reads 0, as on the emulator (v3 0023)"
++shape = "data"
++thread = "worker"
++args = ["x0:ptr:base"]
++signature = "9780adaa 3978e408"
++signature_offset = 0x48
++offset = 0x4c
++at = "replace"
++builds.e0f3ccfa = { fn = "f_8281f5d0" }
++
++[[site]]
++name = "coop.null.at280c6ec"
++engine = "hos_coop_site_null_b8_x0_2e"
++doc = "A load through the Player component after main+0x82acc0 (main+0x280c6ec); a null base reads 0, as on the emulator (v3 0023)"
++shape = "data"
++thread = "worker"
++args = ["x0:ptr:base"]
++signature = "3940b808 362800a8"
++signature_offset = 0x1c
++offset = 0x1c
++at = "replace"
++builds.e0f3ccfa = { fn = "f_8282c6d0" }
++
++[[site]]
++name = "coop.null.at2b3093c"
++engine = "hos_coop_site_null_b8_x0_30"
++doc = "A load through the Player component after main+0x82acc0 (main+0x2b3093c); a null base reads 0, as on the emulator (v3 0023)"
++shape = "data"
++thread = "worker"
++args = ["x0:ptr:base"]
++signature = "3940c008 37180288"
++signature_offset = 0xdc
++offset = 0xdc
++at = "replace"
++builds.e0f3ccfa = { fn = "f_82b50860" }
++
++[[site]]
++name = "coop.null.at2b30b70"
++engine = "hos_coop_site_null_w8_x0_72c"
++doc = "A load through the Player component after main+0x82acc0 (main+0x2b30b70); a null base reads 0, as on the emulator (v3 0023)"
++shape = "data"
++thread = "worker"
++args = ["x0:ptr:base"]
++signature = "b9472c08 51000508"
++signature_offset = 0xd0
++offset = 0xd0
++at = "replace"
++builds.e0f3ccfa = { fn = "f_82b50aa0" }
++
++[[site]]
++name = "coop.null.at2b37314"
++engine = "hos_coop_site_null_x8_x0_18"
++doc = "A load through the Player component after main+0x82acc0 (main+0x2b37314); a null base reads 0, as on the emulator (v3 0023)"
++shape = "data"
++thread = "worker"
++args = ["x0:ptr:base"]
++signature = "9773ce6c f9400c08"
++signature_offset = 0x20
++offset = 0x24
++at = "replace"
++builds.e0f3ccfa = { fn = "f_82b572f0" }
++
++[[site]]
++name = "coop.null.at2dceef8"
++engine = "hos_coop_site_null_w8_x0_7d8"
++doc = "A load through the Player component after main+0x82acc0 (main+0x2dceef8); a null base reads 0, as on the emulator (v3 0023)"
++shape = "data"
++thread = "worker"
++args = ["x0:ptr:base"]
++signature = "b947d808 3100051f"
++signature_offset = 0x98
++offset = 0x98
++at = "replace"
++builds.e0f3ccfa = { fn = "f_82deee60" }
++
++[[site]]
++name = "coop.null.at2eae030"
++engine = "hos_coop_site_null_w8_x0_7d8"
++doc = "A load through the Player component after main+0x82acc0 (main+0x2eae030); a null base reads 0, as on the emulator (v3 0023)"
++shape = "data"
++thread = "worker"
++args = ["x0:ptr:base"]
++signature = "b947d808 51001508"
++signature_offset = 0x30
++offset = 0x30
++at = "replace"
++builds.e0f3ccfa = { fn = "f_82ece000" }
++
++[[site]]
++name = "coop.null.at2f49fd0"
++engine = "hos_coop_site_null_w8_x0_7d8"
++doc = "A load through the Player component after main+0x82acc0 (main+0x2f49fd0); a null base reads 0, as on the emulator (v3 0023)"
++shape = "data"
++thread = "worker"
++args = ["x0:ptr:base"]
++signature = "b947d808 7100111f"
++signature_offset = 0x1f0
++offset = 0x1f0
++at = "replace"
++builds.e0f3ccfa = { fn = "f_82f69de0" }
++
++[[site]]
++name = "coop.null.at2f49fe4"
++engine = "hos_coop_site_null_b8_x0_23"
++doc = "A load through the Player component after main+0x82acc0 (main+0x2f49fe4); a null base reads 0, as on the emulator (v3 0023)"
++shape = "data"
++thread = "worker"
++args = ["x0:ptr:base"]
++signature = "39408c08 37380588"
++signature_offset = 0x204
++offset = 0x204
++at = "replace"
++builds.e0f3ccfa = { fn = "f_82f69de0" }
++
++[[site]]
++name = "coop.null.at2f9f9c0"
++engine = "hos_coop_site_null_b8_x0_e5c"
++doc = "A load through the Player component after main+0x82acc0 (main+0x2f9f9c0); a null base reads 0, as on the emulator (v3 0023)"
++shape = "data"
++thread = "worker"
++args = ["x0:ptr:base"]
++signature = "39797008 371800a8"
++signature_offset = 0x40
++offset = 0x40
++at = "replace"
++builds.e0f3ccfa = { fn = "f_82fbf980" }
++
++[[site]]
++name = "coop.null.at2fa0e44"
++engine = "hos_coop_site_null_b8_x0_e5b"
++doc = "A load through the Player component after main+0x82acc0 (main+0x2fa0e44); a null base reads 0, as on the emulator (v3 0023)"
++shape = "data"
++thread = "worker"
++args = ["x0:ptr:base"]
++signature = "39796c08 36000388"
++signature_offset = 0x244
++offset = 0x244
++at = "replace"
++builds.e0f3ccfa = { fn = "f_82fc0c00" }
++
++[[site]]
++name = "coop.null.at2fa0ee8"
++engine = "hos_coop_site_null_b8_x0_e5b"
++doc = "A load through the Player component after main+0x82acc0 (main+0x2fa0ee8); a null base reads 0, as on the emulator (v3 0023)"
++shape = "data"
++thread = "worker"
++args = ["x0:ptr:base"]
++signature = "39796c08 361ff8a8"
++signature_offset = 0x2e8
++offset = 0x2e8
++at = "replace"
++builds.e0f3ccfa = { fn = "f_82fc0c00" }
++
++[[site]]
++name = "coop.null.at30507a0"
++engine = "hos_coop_site_null_b8_x0_2c"
++doc = "A load through the Player component after main+0x82acc0 (main+0x30507a0); a null base reads 0, as on the emulator (v3 0023)"
++shape = "data"
++thread = "worker"
++args = ["x0:ptr:base"]
++signature = "3940b008 37200228"
++signature_offset = 0x160
++offset = 0x160
++at = "replace"
++builds.e0f3ccfa = { fn = "f_83070640" }
++
++[[site]]
++name = "coop.null.at3050874"
++engine = "hos_coop_site_null_b8_x0_2c"
++doc = "A load through the Player component after main+0x82acc0 (main+0x3050874); a null base reads 0, as on the emulator (v3 0023)"
++shape = "data"
++thread = "worker"
++args = ["x0:ptr:base"]
++signature = "3940b008 372001e8"
++signature_offset = 0x44
++offset = 0x44
++at = "replace"
++builds.e0f3ccfa = { fn = "f_83070830" }
++
++[[site]]
++name = "coop.null.at27975f0"
++engine = "hos_coop_site_null_b8_x0_7c1"
++doc = "A load through the Player component after main+0x82acc0 (main+0x27975f0); a null base reads 0, as on the emulator (v3 0023)"
++shape = "data"
++thread = "worker"
++args = ["x0:ptr:base"]
++signature = "d65f0fff 395f0408"
++signature_offset = 0x3c
++offset = 0x40
++at = "replace"
++builds.e0f3ccfa = { fn = "f_827b75b0" }
++
++[[site]]
++name = "coop.null.at4b85e4"
++engine = "hos_coop_site_null_x8_x8_50"
++doc = "A load through slot 10's chain (main+0x4b85e4); a null base reads 0, as on the emulator (v3 0023)"
++shape = "data"
++thread = "worker"
++args = ["x8:ptr:base"]
++signature = "94a524d9 f9413a68 f9402908"
++signature_offset = 0x12c
++offset = 0x134
++at = "replace"
++builds.e0f3ccfa = { fn = "f_804d84b0" }
++
++[[site]]
++name = "coop.null.at4b85e8"
++engine = "hos_coop_site_null_x8_x8_20"
++doc = "A load through slot 10's chain (main+0x4b85e8); a null base reads 0, as on the emulator (v3 0023)"
++shape = "data"
++thread = "worker"
++args = ["x8:ptr:base"]
++signature = "94a524d9 f9413a68 f9402908 f9401108"
++signature_offset = 0x12c
++offset = 0x138
++at = "replace"
++builds.e0f3ccfa = { fn = "f_804d84b0" }
++
++[[site]]
++name = "coop.null.at4b85ec"
++engine = "hos_coop_site_null_x8_x8_1c8"
++doc = "A load through slot 10's chain (main+0x4b85ec); a null base reads 0, as on the emulator (v3 0023)"
++shape = "data"
++thread = "worker"
++args = ["x8:ptr:base"]
++signature = "f940e508 b4000088 b940d109 7100053f 54000aea"
++signature_offset = 0x13c
++offset = 0x13c
++at = "replace"
++builds.e0f3ccfa = { fn = "f_804d84b0" }
++
++[[site]]
++name = "coop.heapNull"
++engine = "hos_coop_site_heap_null"
++doc = "The pool heap create's result is about to be written through; 0 (not made) takes the function's own null return (v3 0076)"
++shape = "data"
++thread = "worker"
++args = ["x0:ptr:heap"]
++signature = "97fffd5c 9102a008"
++signature_offset = 0xc0
++offset = 0xc4
++to = 0x254
++at = "jump"
++builds.e0f3ccfa = { fn = "f_809e0a80" }
++
+diff --git a/host/coop_bridge.c b/host/coop_bridge.c
+index d9c81aafe..a66eed1c3 100644
+--- a/host/coop_bridge.c
++++ b/host/coop_bridge.c
+@@ -346,3 +346,162 @@ int hos_coop_site_pad_buttons(Ctx *c) { return pad_site(c, 20u); }
+ int hos_coop_site_pad_sticks(Ctx *c) { return pad_site(c, 21u); }
+ int hos_coop_site_pad_off_buttons(Ctx *c) { return pad_site(c, 22u); }
+ int hos_coop_site_pad_off_sticks(Ctx *c) { return pad_site(c, 23u); }
++
++/* ---- Co-op guards (v3 patches 0023 + 0076; game/sites/sites.toml coop.null.*, coop.heapNull). v3 0077 (the draw slot guard)
++   is not here: its three replace sites in f_8007b520 lost the GPU device on v4 (2 of 2 runs, none of them changing a
++   register), so it waits for a design on v4's renderer ----
++   0023: a co-op puppet (CoopPuppet_*) has no Player component (main+0x82acc0 returns 0) and no slot-10 component; game
++   code run for it loads through those null pointers. Each `replace` site does the load itself, or, with a base below
++   1 MB (the guest's unmapped first MB), puts 0 in its register: what the emulator reads. Link runs as shipped. The null
++   page (coop_null_page.c) stays for loads not listed. One handler per load shape (dest, base, offset, size). */
++#define COOP_NULL_BELOW 0x100000ull
++static void null_said(volatile long *said, Ctx *c, int rn, unsigned imm) {
++    (void)c;
++    if (__atomic_fetch_add(said, 1, __ATOMIC_RELAXED) < 4)
++        hos_log("coop: null guard: a read through a null x%d (+%#x) gives 0, as on the emulator (patch 0023)", rn, imm);
++}
++int hos_coop_site_null_x8_x0_18(Ctx *c) {   /* (ldr x8, [x0, #0x18]) */
++    if (c->x[0] < COOP_NULL_BELOW) { c->x[8] = 0; { static volatile long said; null_said(&said, c, 0, 0x18); } return 0; }
++    c->x[8] = *(uint64_t *)A64_PTR(c->x[0] + 0x18);
++    return 0;
++}
++
++int hos_coop_site_null_b8_x0_2c(Ctx *c) {   /* (ldrb w8, [x0, #0x2c]) */
++    if (c->x[0] < COOP_NULL_BELOW) { c->x[8] = 0; { static volatile long said; null_said(&said, c, 0, 0x2c); } return 0; }
++    c->x[8] = *(uint8_t *)A64_PTR(c->x[0] + 0x2c);
++    return 0;
++}
++
++int hos_coop_site_null_w20_x0_e58(Ctx *c) {   /* (ldr w20, [x0, #0xe58]) */
++    if (c->x[0] < COOP_NULL_BELOW) { c->x[20] = 0; { static volatile long said; null_said(&said, c, 0, 0xe58); } return 0; }
++    c->x[20] = *(uint32_t *)A64_PTR(c->x[0] + 0xe58);
++    return 0;
++}
++
++int hos_coop_site_null_b8_x0_e5f(Ctx *c) {   /* (ldrb w8, [x0, #0xe5f]) */
++    if (c->x[0] < COOP_NULL_BELOW) { c->x[8] = 0; { static volatile long said; null_said(&said, c, 0, 0xe5f); } return 0; }
++    c->x[8] = *(uint8_t *)A64_PTR(c->x[0] + 0xe5f);
++    return 0;
++}
++
++int hos_coop_site_null_b8_x0_e5a(Ctx *c) {   /* (ldrb w8, [x0, #0xe5a]) */
++    if (c->x[0] < COOP_NULL_BELOW) { c->x[8] = 0; { static volatile long said; null_said(&said, c, 0, 0xe5a); } return 0; }
++    c->x[8] = *(uint8_t *)A64_PTR(c->x[0] + 0xe5a);
++    return 0;
++}
++
++int hos_coop_site_null_b8_x0_32(Ctx *c) {   /* (ldrb w8, [x0, #0x32]) */
++    if (c->x[0] < COOP_NULL_BELOW) { c->x[8] = 0; { static volatile long said; null_said(&said, c, 0, 0x32); } return 0; }
++    c->x[8] = *(uint8_t *)A64_PTR(c->x[0] + 0x32);
++    return 0;
++}
++
++int hos_coop_site_null_w8_x0_1be0(Ctx *c) {   /* (ldr w8, [x0, #0x1be0]) */
++    if (c->x[0] < COOP_NULL_BELOW) { c->x[8] = 0; { static volatile long said; null_said(&said, c, 0, 0x1be0); } return 0; }
++    c->x[8] = *(uint32_t *)A64_PTR(c->x[0] + 0x1be0);
++    return 0;
++}
++
++int hos_coop_site_null_w8_x0_e44(Ctx *c) {   /* (ldr w8, [x0, #0xe44]) */
++    if (c->x[0] < COOP_NULL_BELOW) { c->x[8] = 0; { static volatile long said; null_said(&said, c, 0, 0xe44); } return 0; }
++    c->x[8] = *(uint32_t *)A64_PTR(c->x[0] + 0xe44);
++    return 0;
++}
++
++int hos_coop_site_null_b8_x0_e48(Ctx *c) {   /* (ldrb w8, [x0, #0xe48]) */
++    if (c->x[0] < COOP_NULL_BELOW) { c->x[8] = 0; { static volatile long said; null_said(&said, c, 0, 0xe48); } return 0; }
++    c->x[8] = *(uint8_t *)A64_PTR(c->x[0] + 0xe48);
++    return 0;
++}
++
++int hos_coop_site_null_b8_x0_e39(Ctx *c) {   /* (ldrb w8, [x0, #0xe39]) */
++    if (c->x[0] < COOP_NULL_BELOW) { c->x[8] = 0; { static volatile long said; null_said(&said, c, 0, 0xe39); } return 0; }
++    c->x[8] = *(uint8_t *)A64_PTR(c->x[0] + 0xe39);
++    return 0;
++}
++
++int hos_coop_site_null_b8_x0_2e(Ctx *c) {   /* (ldrb w8, [x0, #0x2e]) */
++    if (c->x[0] < COOP_NULL_BELOW) { c->x[8] = 0; { static volatile long said; null_said(&said, c, 0, 0x2e); } return 0; }
++    c->x[8] = *(uint8_t *)A64_PTR(c->x[0] + 0x2e);
++    return 0;
++}
++
++int hos_coop_site_null_b8_x0_30(Ctx *c) {   /* (ldrb w8, [x0, #0x30]) */
++    if (c->x[0] < COOP_NULL_BELOW) { c->x[8] = 0; { static volatile long said; null_said(&said, c, 0, 0x30); } return 0; }
++    c->x[8] = *(uint8_t *)A64_PTR(c->x[0] + 0x30);
++    return 0;
++}
++
++int hos_coop_site_null_w8_x0_72c(Ctx *c) {   /* (ldr w8, [x0, #0x72c]) */
++    if (c->x[0] < COOP_NULL_BELOW) { c->x[8] = 0; { static volatile long said; null_said(&said, c, 0, 0x72c); } return 0; }
++    c->x[8] = *(uint32_t *)A64_PTR(c->x[0] + 0x72c);
++    return 0;
++}
++
++int hos_coop_site_null_w8_x0_7d8(Ctx *c) {   /* (ldr w8, [x0, #0x7d8]) */
++    if (c->x[0] < COOP_NULL_BELOW) { c->x[8] = 0; { static volatile long said; null_said(&said, c, 0, 0x7d8); } return 0; }
++    c->x[8] = *(uint32_t *)A64_PTR(c->x[0] + 0x7d8);
++    return 0;
++}
++
++int hos_coop_site_null_b8_x0_23(Ctx *c) {   /* (ldrb w8, [x0, #0x23]) */
++    if (c->x[0] < COOP_NULL_BELOW) { c->x[8] = 0; { static volatile long said; null_said(&said, c, 0, 0x23); } return 0; }
++    c->x[8] = *(uint8_t *)A64_PTR(c->x[0] + 0x23);
++    return 0;
++}
++
++int hos_coop_site_null_b8_x0_e5c(Ctx *c) {   /* (ldrb w8, [x0, #0xe5c]) */
++    if (c->x[0] < COOP_NULL_BELOW) { c->x[8] = 0; { static volatile long said; null_said(&said, c, 0, 0xe5c); } return 0; }
++    c->x[8] = *(uint8_t *)A64_PTR(c->x[0] + 0xe5c);
++    return 0;
++}
++
++int hos_coop_site_null_b8_x0_e5b(Ctx *c) {   /* (ldrb w8, [x0, #0xe5b]) */
++    if (c->x[0] < COOP_NULL_BELOW) { c->x[8] = 0; { static volatile long said; null_said(&said, c, 0, 0xe5b); } return 0; }
++    c->x[8] = *(uint8_t *)A64_PTR(c->x[0] + 0xe5b);
++    return 0;
++}
++
++int hos_coop_site_null_b8_x0_7c1(Ctx *c) {   /* (ldrb w8, [x0, #0x7c1]) */
++    if (c->x[0] < COOP_NULL_BELOW) { c->x[8] = 0; { static volatile long said; null_said(&said, c, 0, 0x7c1); } return 0; }
++    c->x[8] = *(uint8_t *)A64_PTR(c->x[0] + 0x7c1);
++    return 0;
++}
++
++int hos_coop_site_null_x8_x8_50(Ctx *c) {   /* (ldr x8, [x8, #0x50]) */
++    if (c->x[8] < COOP_NULL_BELOW) { c->x[8] = 0; { static volatile long said; null_said(&said, c, 8, 0x50); } return 0; }
++    c->x[8] = *(uint64_t *)A64_PTR(c->x[8] + 0x50);
++    return 0;
++}
++
++int hos_coop_site_null_x8_x8_20(Ctx *c) {   /* (ldr x8, [x8, #0x20]) */
++    if (c->x[8] < COOP_NULL_BELOW) { c->x[8] = 0; { static volatile long said; null_said(&said, c, 8, 0x20); } return 0; }
++    c->x[8] = *(uint64_t *)A64_PTR(c->x[8] + 0x20);
++    return 0;
++}
++
++int hos_coop_site_null_x8_x8_1c8(Ctx *c) {   /* (ldr x8, [x8, #0x1c8]) */
++    if (c->x[8] < COOP_NULL_BELOW) { c->x[8] = 0; { static volatile long said; null_said(&said, c, 8, 0x1c8); } return 0; }
++    c->x[8] = *(uint64_t *)A64_PTR(c->x[8] + 0x1c8);
++    return 0;
++}
++
++/* 0076 (rows 448, 500): f_809e0a80 makes a pool heap on demand; its create (bl at +0xc0) returns 0 when the parent has
++   no room, and +0xc4 writes through it unchecked (guest 0xa8). coop.heapNull (`jump` to +0x254, `mov x21, xzr`, the
++   function's own null return for kind -1): same sp, the normal epilogue, nothing stored, so the next ask makes the pool.
++   One log line each time (at most 8 a run): the kind (w20), the parent (x22), the two callers' return addresses. */
++int hos_coop_site_heap_null(Ctx *c) {
++    if (c->x[0] != 0) return 0;
++    static volatile long said;
++    if (__atomic_fetch_add(&said, 1, __ATOMIC_RELAXED) < 8) {
++        uint64_t f = c->x[29], l1 = 0, l2 = 0;
++        if (f) {
++            memcpy(&l1, A64_PTR(f + 8), 8), l1 &= 0xffffffffffull;
++            memcpy(&f, A64_PTR(f), 8);
++            if (f) memcpy(&l2, A64_PTR(f + 8), 8), l2 &= 0xffffffffffull;
++        }
++        hos_log("coop: heap: pool kind %#x not made (parent %#llx, caller lr %#llx, %#llx): the game's null return taken",
++                (unsigned)(uint32_t)c->x[20], (unsigned long long)c->x[22], (unsigned long long)l1, (unsigned long long)l2);
++    }
++    return 1;
++}
+diff --git a/host/game_host.h b/host/game_host.h
+index 3aa2f6cf1..2f63c4ab4 100644
+--- a/host/game_host.h
++++ b/host/game_host.h
+@@ -209,6 +209,28 @@ int hos_coop_site_pad_buttons(Ctx *c);       /* (coop.pad*: the Player's pad rea
+ int hos_coop_site_pad_sticks(Ctx *c);
+ int hos_coop_site_pad_off_buttons(Ctx *c);
+ int hos_coop_site_pad_off_sticks(Ctx *c);
++int hos_coop_site_heap_null(Ctx *c);
++int hos_coop_site_null_b8_x0_23(Ctx *c);
++int hos_coop_site_null_b8_x0_2c(Ctx *c);
++int hos_coop_site_null_b8_x0_2e(Ctx *c);
++int hos_coop_site_null_b8_x0_30(Ctx *c);
++int hos_coop_site_null_b8_x0_32(Ctx *c);
++int hos_coop_site_null_b8_x0_7c1(Ctx *c);
++int hos_coop_site_null_b8_x0_e39(Ctx *c);
++int hos_coop_site_null_b8_x0_e48(Ctx *c);
++int hos_coop_site_null_b8_x0_e5a(Ctx *c);
++int hos_coop_site_null_b8_x0_e5b(Ctx *c);
++int hos_coop_site_null_b8_x0_e5c(Ctx *c);
++int hos_coop_site_null_b8_x0_e5f(Ctx *c);
++int hos_coop_site_null_w20_x0_e58(Ctx *c);
++int hos_coop_site_null_w8_x0_1be0(Ctx *c);
++int hos_coop_site_null_w8_x0_72c(Ctx *c);
++int hos_coop_site_null_w8_x0_7d8(Ctx *c);
++int hos_coop_site_null_w8_x0_e44(Ctx *c);
++int hos_coop_site_null_x8_x0_18(Ctx *c);
++int hos_coop_site_null_x8_x8_1c8(Ctx *c);
++int hos_coop_site_null_x8_x8_20(Ctx *c);
++int hos_coop_site_null_x8_x8_50(Ctx *c);
+ /* host/hos_zstd.c: `zstd.frames`' whole-buffer decode. */
+ int hos_zstd_frames(Ctx *c);
+ 

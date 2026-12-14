@@ -1,0 +1,240 @@
+coop: v4 the map, room and save areas see only our Link (row 521 seat case; design-fix-seat-area phase 1)
+
+Base: Longshot v4.1.0 + patches-v4 0001-0029. Apply with: git apply hookshot/patches-v4/0030-coop-v4-area-own-link.patch
+
+A local co-op seat's Link is a real Player_<Age>; the game's player-only areas ask the AINB query
+QueryPhysicsIsAnyHitSensorCheckLayer (f_808507c0, main+0x8307c0) "does ANY body on layer Player touch me", so a seat
+walking alone into Lon Lon Ranch / another dungeon room changed everyone's map name, banner, minimap floor, visited
+pages and saves ("vibrating map"). Site coop.areaOwnLink (replace at main+0x830988, `ldr w9, [x9]`, the node's layer):
+the game's load, or 0xffffffff (the game's own "next contact") when the contact's body (x0) is in the module's seat
+body list (export hos_coop_seat_bodies, host/hos_coop_seat_bodies.h) AND the node's owner area is LocationArea,
+LocationArea_LonLonRanch, DungeonRoomArea, TemporarySaveArea or ForbidSetWarpPointArea. Exits, doors, camera, BGM,
+AreaCanCallPierre and every other body run as shipped. host/coop_native_guard.c: hos_coop_seat_body (looked up once
+like hos_coop_seat_link). Rebuilds the game.
+
+diff --git a/builder/crates/sites/tests/site_owners.txt b/builder/crates/sites/tests/site_owners.txt
+index c09724880..e1d6f980e 100644
+--- a/builder/crates/sites/tests/site_owners.txt
++++ b/builder/crates/sites/tests/site_owners.txt
+@@ -415,3 +415,4 @@ coop.screens.fadeKeep	core
+ coop.title.setup	core
+ coop.title.step	core
+ coop.title.gone	core
++coop.areaOwnLink	core
+diff --git a/game/crates/game-core/src/engine.rs b/game/crates/game-core/src/engine.rs
+index ef3c70509..f691ea3c5 100644
+--- a/game/crates/game-core/src/engine.rs
++++ b/game/crates/game-core/src/engine.rs
+@@ -183,6 +183,8 @@ pub fn callbacks() -> Vec<EngineCallback> {
+         EngineCallback { site: "coop.title.setup", handler: Handler::C(host_sys::sites::coop_title_setup()) },
+         EngineCallback { site: "coop.title.step", handler: Handler::C(host_sys::sites::coop_title_step()) },
+         EngineCallback { site: "coop.title.gone", handler: Handler::C(host_sys::sites::coop_title_gone()) },
++        // (co-op's map, room and save areas see only our Link, patches-v4 0030: host/coop_bridge.c)
++        EngineCallback { site: "coop.areaOwnLink", handler: Handler::C(host_sys::sites::coop_area_own_link()) },
+         // (the gameplay angle scaled by the mods' field-of-view factors; the mods' cameras' field of view)
+         rust("camera.lens", on_camera_lens),
+         // (heart protection, the Debug tab's, whichever mod set it: the Damage taken mod's handler scales before it)
+diff --git a/game/crates/host-sys/src/ffi.rs b/game/crates/host-sys/src/ffi.rs
+index e676f86b1..a4198b31d 100644
+--- a/game/crates/host-sys/src/ffi.rs
++++ b/game/crates/host-sys/src/ffi.rs
+@@ -260,6 +260,8 @@ unsafe extern "C" {
+     pub fn hos_coop_site_null_x8_x8_50(c: *mut Ctx) -> c_int;
+     /// host/coop_bridge.c: `coop.padSticks`, the Player's pad read handed to the co-op module (pad site 21); 0.
+     pub fn hos_coop_site_pad_sticks(c: *mut Ctx) -> c_int;
++    /// host/coop_bridge.c: `coop.areaOwnLink`, the area query's layer (0xffffffff: a seat's body, an own-Link area); 0.
++    pub fn hos_coop_site_area_own_link(c: *mut Ctx) -> c_int;
+ 
+     // ---- waits, virtual cores and the scheduling trace (host/hos_thread.c, host/hos_chain.c: hos.h) ----
+     /// 1 when this system has a wait on a word (WaitOnAddress); 0: [`hos_wait_on`] returns at once.
+diff --git a/game/crates/host-sys/src/sites.rs b/game/crates/host-sys/src/sites.rs
+index c8a6d2cfd..16a5774d6 100644
+--- a/game/crates/host-sys/src/sites.rs
++++ b/game/crates/host-sys/src/sites.rs
+@@ -151,6 +151,8 @@ site_fns! {
+     null_x8_x8_50 => hos_coop_site_null_x8_x8_50;
+     /// `coop.padSticks`: the Player's pad read, to the co-op module (host/coop_bridge.c).
+     coop_pad_sticks => hos_coop_site_pad_sticks;
++    /// `coop.areaOwnLink`: the map, room and save areas see only our Link (host/coop_bridge.c).
++    coop_area_own_link => hos_coop_site_area_own_link;
+     /// `present.eventPoll` and `present.eventPollLoop`: the game's present poll answered at once with the render thread,
+     /// else the call made (host/nvn_native.c).
+     present_event_poll => hos_site_present_event_poll;
+diff --git a/game/sites/sites.toml b/game/sites/sites.toml
+index c9054dabb..de4e6b0f0 100644
+--- a/game/sites/sites.toml
++++ b/game/sites/sites.toml
+@@ -5297,3 +5297,22 @@ signature = "aa0003f3 9759f0c7"   # (mov x19, x0; bl #0x80aa2ad0)
+ offset = 0x10
+ at = "after"
+ builds.e0f3ccfa = { fn = "f_834267a0" }
++
++# Co-op (oot-remake-multiplayer patches-v4 0030, row 521 seat case, design-fix-seat-area): the AINB query
++# QueryPhysicsIsAnyHitSensorCheckLayer's execute f_808507c0 (main+0x8307c0) walks its area's sensor contacts and answers 1
++# when a contact's body (x0 = 0x830a70(item)) is on the node's layer ([[x19+0x30]&~3], here w9); a local co-op seat's
++# Link is a real Player, so it entered LocationArea / DungeonRoomArea / ... for everyone. The handler makes the game's
++# load, or 0xffffffff (never a 6-bit layer: the game's own "next contact") for a seat body in one of the five own-Link
++# areas (host/coop_bridge.c). x8 (the body's layer word) is live: the handler writes only x9.
++[[site]]
++name = "coop.areaOwnLink"
++engine = "hos_coop_site_area_own_link"
++doc = "An area's player query is about to load its node's layer (w9) for one contact (x0 its body); a seat's body in a map/room/save area gets none"
++shape = "data"
++thread = "worker"
++args = ["x0:ptr:body", "x19:ptr:node", "x9:ptr:layer"]
++signature = "f940a808 f9401a69 b9400908 927ef529 b9400129 12001508 6b09011f 540000a1"   # (ldr x8, [x0, #0x150]; ldr x9, [x19, #0x30]; ldr w8, [x8, #8]; and x9, x9, #~3; ldr w9, [x9]; and w8, w8, #0x3f; cmp w8, w9; b.ne)
++signature_offset = 0x1b8
++offset = 0x1c8
++at = "replace"
++builds.e0f3ccfa = { fn = "f_808507c0" }
+diff --git a/host/coop_bridge.c b/host/coop_bridge.c
+index c9990a81c..22e839bed 100644
+--- a/host/coop_bridge.c
++++ b/host/coop_bridge.c
+@@ -1112,3 +1112,50 @@ int hos_coop_site_fade_keep(Ctx *c) {
+                 (long)kept);
+     return 1;
+ }
++
++/* (patches-v4 0030, row 521 seat case, design-fix-seat-area) coop.areaOwnLink: `replace` of `ldr w9, [x9]` (the node's
++   Layer) in QueryPhysicsIsAnyHitSensorCheckLayer's execute f_808507c0 (main+0x8307c0), once per contact of the area's
++   sensor (x0 the contact's other body, x19 the query node). The game's load, except 0xffffffff (never equal to the
++   body's 6-bit layer: the game takes its own "next contact" branch) when the body is a local co-op seat's Link's
++   (hos_coop_seat_body, the module's list) AND the node's owner actor [[[x19+8]+8]+0x1f0] is one of the five areas
++   whose effect is the one map/room/save: its name [actor+0x260]. Our Link's contact in the same area still counts;
++   exits, doors, camera, BGM, AreaCanCallPierre and every other actor and body run as shipped. Remote copies' sensors
++   are NoHit already (design-fix-521 1c). The name is read only after a body hit (solo and online play: a load and a
++   compare of none listed). */
++int hos_coop_seat_body(uint64_t body);   /* host/coop_native_guard.c */
++static const char *const own_link_areas[] = {"LocationArea", "LocationArea_LonLonRanch", "DungeonRoomArea",
++                                             "TemporarySaveArea", "ForbidSetWarpPointArea"};
++static const char *area_name(uint64_t node) {
++    if (node < 0x100000) return NULL;
++    uint64_t a = COOP_U64(node + 8);
++    if (a < 0x100000) return NULL;
++    a = COOP_U64(a + 8);
++    if (a < 0x100000) return NULL;
++    a = COOP_U64(a + 0x1f0);
++    if (a < 0x100000) return NULL;
++    const uint64_t n = COOP_U64(a + 0x260);
++    return n >= 0x100000 ? (const char *)A64_PTR(n) : NULL;
++}
++int hos_coop_site_area_own_link(Ctx *c) {
++    c->x[9] = COOP_U32(c->x[9]);   /* (ldr w9, [x9]: a w register, the top half 0) */
++    const uint64_t body = c->x[0];
++    if (body < 0x100000 || !hos_coop_seat_body(body)) return 0;
++    const char *name = area_name(c->x[19]);
++    int own = 0;
++    if (name) {
++        for (size_t i = 0; i < sizeof own_link_areas / sizeof own_link_areas[0]; i++) {
++            if (!strncmp(name, own_link_areas[i], 64)) own = 1;
++        }
++    }
++    static volatile long said_own, said_other;
++    if (own) {
++        if (__atomic_fetch_add(&said_own, 1, __ATOMIC_RELAXED) < 4)
++            hos_log("coop: area: a seat's Link is not in %s for us (only our Link enters it; body %#llx)", name,
++                    (unsigned long long)body);
++        c->x[9] = 0xffffffffu;
++    } else if (__atomic_fetch_add(&said_other, 1, __ATOMIC_RELAXED) < 4) {
++        hos_log("coop: area: a seat's Link touches %.64s (not a map/room/save area: as shipped; body %#llx)",
++                name ? name : "(no name)", (unsigned long long)body);
++    }
++    return 0;
++}
+diff --git a/host/coop_native_guard.c b/host/coop_native_guard.c
+index 6a11f0f1b..c1309c7d5 100644
+--- a/host/coop_native_guard.c
++++ b/host/coop_native_guard.c
+@@ -13,6 +13,7 @@
+ #endif
+ #include "hos_coop_native_guard.h"
+ #include "hos_coop_seat_links.h"   /* (patch 0078) */
++#include "hos_coop_seat_bodies.h"  /* (patches-v4 0030) */
+ #include <stddef.h>
+ #ifdef _WIN32
+ #define WIN32_LEAN_AND_MEAN
+@@ -85,3 +86,37 @@ int hos_coop_seat_link(uint64_t table) {
+     }
+     return 0;
+ }
++
++/* (patches-v4 0030, row 521 seat case) a local co-op seat's Link's rigid body: the module's export hos_coop_seat_bodies
++   (hos_coop_seat_bodies.h, HOS_COOP_SEAT_SLOTS * HOS_COOP_SEAT_BODY_SLOTS words, 0 = none), looked up once as above;
++   without the module or the export no body is a seat's (a module from before 0030 has no such export).
++   coop.areaOwnLink (host/coop_bridge.c) asks it for each contact of a player-only area. */
++static const uint64_t *seat_bodies;   /* (atomic) the module's seat body words, once looked up */
++static int seat_bodies_looked;        /* (atomic) 1 once that lookup was made with the module on */
++
++static const uint64_t *find_seat_bodies(void) {
++    if (__atomic_load_n(&seat_bodies_looked, __ATOMIC_ACQUIRE)) return __atomic_load_n(&seat_bodies, __ATOMIC_RELAXED);
++    if (!hos_coop_world_on()) return NULL;
++#ifdef _WIN32
++    HMODULE m = GetModuleHandleA("hookshot_coop.dll");
++    hos_coop_seat_bodies_fn f = m ? (hos_coop_seat_bodies_fn)(void *)GetProcAddress(m, "hos_coop_seat_bodies") : NULL;
++#else
++    void *m = dlopen("hookshot_coop.so", RTLD_NOW | RTLD_NOLOAD);
++    hos_coop_seat_bodies_fn f = (hos_coop_seat_bodies_fn)(m ? dlsym(m, "hos_coop_seat_bodies")
++                                                            : dlsym(RTLD_DEFAULT, "hos_coop_seat_bodies"));
++#endif
++    const uint64_t *w = f ? f() : NULL;
++    __atomic_store_n(&seat_bodies, w, __ATOMIC_RELAXED);
++    __atomic_store_n(&seat_bodies_looked, 1, __ATOMIC_RELEASE);
++    return w;
++}
++
++int hos_coop_seat_body(uint64_t body) {
++    if (!body) return 0;
++    const uint64_t *w = find_seat_bodies();
++    if (!w) return 0;
++    for (int i = 0; i < HOS_COOP_SEAT_SLOTS * HOS_COOP_SEAT_BODY_SLOTS; i++) {
++        if (__atomic_load_n(&w[i], __ATOMIC_RELAXED) == body) return 1;
++    }
++    return 0;
++}
+diff --git a/host/game_host.h b/host/game_host.h
+index 9d323f378..079760147 100644
+--- a/host/game_host.h
++++ b/host/game_host.h
+@@ -266,6 +266,7 @@ int hos_coop_site_null_x8_x0_18(Ctx *c);
+ int hos_coop_site_null_x8_x8_1c8(Ctx *c);
+ int hos_coop_site_null_x8_x8_20(Ctx *c);
+ int hos_coop_site_null_x8_x8_50(Ctx *c);
++int hos_coop_site_area_own_link(Ctx *c);   /* (coop.areaOwnLink, patches-v4 0030: only our Link enters the map areas) */
+ /* host/hos_zstd.c: `zstd.frames`' whole-buffer decode. */
+ int hos_zstd_frames(Ctx *c);
+ 
+diff --git a/host/hos_coop_seat_bodies.h b/host/hos_coop_seat_bodies.h
+new file mode 100644
+index 000000000..da18d38a4
+--- /dev/null
++++ b/host/hos_coop_seat_bodies.h
+@@ -0,0 +1,28 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later
++   The local co-op seats' Links' rigid bodies on Hookshot (oot-remake-multiplayer, its patch-v4 0030, row 521 seat case).
++
++   The game's player-only areas (LocationArea, LocationArea_LonLonRanch, DungeonRoomArea, TemporarySaveArea,
++   ForbidSetWarpPointArea) gate their map name, banner, dungeon room, autosave, temporary save and warp-point forbid on
++   the AINB query QueryPhysicsIsAnyHitSensorCheckLayer (main+0x8307c0 of e0f3ccfaf50065ae): "does ANY body on layer
++   Player touch me". A local co-op seat's Link is the game's own Player_<Age>, so a seat walking alone into Lon Lon Ranch
++   moved everyone's map. Patch 0030's site coop.areaOwnLink (main+0x830988, the node's layer load) answers "no match"
++   for a contact whose body is one of these words, for those five areas only (host/coop_bridge.c); every other area
++   (exits, doors, camera, BGM) and every other body run as shipped.
++
++   The module's export hos_coop_seat_bodies() gives HOS_COOP_SEAT_SLOTS * HOS_COOP_SEAT_BODY_SLOTS words (seat k's at
++   (k-1) * HOS_COOP_SEAT_BODY_SLOTS: its Link's entity and sensor bodies; 0 = none), never our own Link's. The module
++   writes them atomically each Director pass (lichii/hook/coop_native_guard.h, SetSeatBodies / Clear); Hookshot reads
++   them with relaxed atomic loads and only compares them (never reads through one). The words live as long as the
++   module (never unloaded). Hookshot's host/hos_coop_seat_bodies.h is the same file. Plain C. */
++#ifndef HOS_COOP_SEAT_BODIES_H
++#define HOS_COOP_SEAT_BODIES_H
++
++#include <stdint.h>
++
++#include "hos_coop_seat_links.h"   /* (HOS_COOP_SEAT_SLOTS) */
++
++#define HOS_COOP_SEAT_BODY_SLOTS 32
++
++typedef const uint64_t *(*hos_coop_seat_bodies_fn)(void);   /* the module's list of seat Links' bodies */
++
++#endif

@@ -1,0 +1,101 @@
+coop: v4 P0 host bridge loads hookshot_coop beside the game and logs one line
+
+Base: Longshot v4.1.0 (73526462ec8e38f7a9a5abdb7300331e9cf8d5dc). Apply with: git apply hookshot/patches-v4/0001-coop-v4-bridge.patch
+diff --git a/host/coop_bridge.c b/host/coop_bridge.c
+new file mode 100644
+index 000000000..88924ad53
+--- /dev/null
++++ b/host/coop_bridge.c
+@@ -0,0 +1,79 @@
++/* Co-op (oot-remake-multiplayer, GPL-3.0; its docs/hookshot.md): the bridge between the game and the co-op module, v4 P0.
++
++   At start (host/hos_main.c, once the log is open) this loads hookshot_coop.dll (hookshot_coop.so) from beside the game,
++   unless HOS_COOP is 0/off, finds the module's exports and says so in the log. P0 only proves the load: the module's
++   hos_coop_start is not called yet (it needs the guest memory, game calls and frame hook of the full bridge, P1).
++   Without the module (no file) nothing happens and nothing is logged. */
++#include "hos.h"
++#include <stdlib.h>
++#include <string.h>
++#include <wchar.h>
++#ifdef _WIN32
++#define WIN32_LEAN_AND_MEAN
++#include <windows.h>
++#else
++#include <dlfcn.h>
++#include <limits.h>
++#include <unistd.h>
++#endif
++
++#ifdef _WIN32
++#define COOP_DLL "hookshot_coop.dll"
++#define COOP_DLL_W L"hookshot_coop.dll"
++#else
++#define COOP_DLL "hookshot_coop.so"
++#endif
++
++#ifdef _WIN32
++typedef HMODULE coop_lib;
++#define COOP_PATH_MAX (MAX_PATH * 3)
++#define coop_sym(m, n) ((void *)GetProcAddress((m), (n)))
++#else
++typedef void *coop_lib;   /* (Linux: plain dlopen/dlsym, not the win32 shim of host/posix) */
++#define COOP_PATH_MAX PATH_MAX
++#define coop_sym(m, n) dlsym((m), (n))
++#endif
++
++static coop_lib coop_module;
++
++void hos_coop_boot(void) {
++    const char *e = getenv("HOS_COOP");
++    if (e && (!strcmp(e, "0") || !strcmp(e, "off") || !strcmp(e, "OFF") || !strcmp(e, "no") || !strcmp(e, "false"))) {
++        hos_log("coop: off (HOS_COOP=%s)", e);
++        return;
++    }
++    char path[COOP_PATH_MAX];
++#ifdef _WIN32
++    wchar_t wpath[MAX_PATH];
++    const DWORD wn = GetModuleFileNameW(NULL, wpath, MAX_PATH);
++    wchar_t *wslash = wn && wn < MAX_PATH ? wcsrchr(wpath, L'\\') : NULL;
++    if (!wslash || (size_t)(wslash + 1 - wpath) + sizeof COOP_DLL > MAX_PATH) return;
++    memcpy(wslash, L"\\" COOP_DLL_W, sizeof(L"\\" COOP_DLL_W));
++    if (!WideCharToMultiByte(CP_UTF8, 0, wpath, -1, path, sizeof path, NULL, NULL)) return;
++    if (GetFileAttributesW(wpath) == INVALID_FILE_ATTRIBUTES) return;   /* (not a co-op game folder: nothing to say) */
++    coop_lib m = LoadLibraryW(wpath);
++#else
++    const ssize_t n = readlink("/proc/self/exe", path, sizeof path - 1);
++    if (n <= 0) return;
++    path[n] = 0;
++    char *slash = strrchr(path, '/');
++    if (!slash || (size_t)(slash + 1 - path) + sizeof COOP_DLL > sizeof path) return;
++    memcpy(slash, "/" COOP_DLL, sizeof "/" COOP_DLL);
++    if (access(path, F_OK) != 0) return;   /* (not a co-op game folder: nothing to say) */
++    coop_lib m = dlopen(path, RTLD_NOW | RTLD_LOCAL);
++#endif
++    if (!m) {
++#ifdef _WIN32
++        hos_log("coop: %s did not load (%lu): co-op off", path, (unsigned long)GetLastError());
++#else
++        const char *why = dlerror();
++        hos_log("coop: %s did not load (%s): co-op off", path, why ? why : "?");
++#endif
++        return;
++    }
++    coop_module = m;
++    const int start = coop_sym(m, "hos_coop_start") != NULL, frame = coop_sym(m, "hos_coop_frame") != NULL,
++              hold = coop_sym(m, "hos_coop_hold") != NULL, stop = coop_sym(m, "hos_coop_stop") != NULL;
++    hos_log("coop: module loaded (%s): v4 P0 bridge, exports start=%d frame=%d hold=%d stop=%d; start not called (P1)", path,
++            start, frame, hold, stop);
++}
+diff --git a/host/hos_main.c b/host/hos_main.c
+index b33c6b10f..3e821da8b 100644
+--- a/host/hos_main.c
++++ b/host/hos_main.c
+@@ -692,6 +692,8 @@ static int game_main(int argc, char **argv) {
+                           review round three)) */
+     hos_game_layout_log();
+     driver_env_log();
++    void hos_coop_boot(void);   /* (oot-remake-multiplayer) host/coop_bridge.c: our co-op module loaded, one log line */
++    hos_coop_boot();
+ #ifndef __EMSCRIPTEN__
+     {   /* (longshot) what the process sandbox did before the log was open (host/sandbox_linux.c, host/sandbox_windows.c), and
+            the game side told whether this run is confined: a player's script mod starts only when files and the network both

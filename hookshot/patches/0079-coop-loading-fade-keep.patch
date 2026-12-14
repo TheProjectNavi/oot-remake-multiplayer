@@ -1,0 +1,161 @@
+From 1d20372c782f3e2801316edfb6669da878765667 Mon Sep 17 00:00:00 2001
+From: coop-fetch <coop-fetch@localhost>
+Date: Sat, 5 Dec 2026 23:30:00 +0000
+Subject: [PATCH] Co-op loading screen keep: LoadingFade_00 made once and never
+ unloaded
+
+oot-remake-multiplayer's rows 516 to 518 (an endless black screen at a
+loading zone, the game running on): every loading zone makes
+LoadingFade_00 again (GameSystemActor's ReserveBancChange:
+OneShotLoadScreen, then ExecuteWaitLoadScreen), and the Sequence graphs
+let it go after each load (CloseLoadingFade), after an event
+(AfterEvent) and at the start (Opening). Each make needs one
+1,572,864-byte block of StaticScreenHeap; once the heap has none (after
+Character Select's CharacterMenu_00 stays made: 1,494,480 bytes the
+largest), the make returns 0 (patch 0076) and ExecuteWaitLoadScreen,
+which only polls the screen's slot, waits forever.
+
+Every screen unload comes to main+0xe44720. nx2/coop_loading_fade_keep.py:
+Lifter.unless (patch 0023) at main+0xe44764 (the lookup's -1 test, the
+maker's lock held): when the name hash in x21 is LoadingFade_00's
+(0x012ea343, MurmurHash3 seed 0), go to main+0xe447cc, the function's
+own way out for a name the table does not have (unlock, return). The
+screen is then made by the first load (the heap still whole) and kept
+(about 12 KB); every later make finds it made and stops. Every other
+screen unloads as shipped. One log line the first time, then one each
+64th. Build e0f3ccfa only, words checked. Called from nx2/coop_hooks.py
+install().
+---
+ nx2/coop_hooks.py             |   2 +
+ nx2/coop_loading_fade_keep.py | 106 ++++++++++++++++++++++++++++++++++
+ 2 files changed, 108 insertions(+)
+ create mode 100644 nx2/coop_loading_fade_keep.py
+
+diff --git a/nx2/coop_hooks.py b/nx2/coop_hooks.py
+index bd2f039..0cd6765 100644
+--- a/nx2/coop_hooks.py
++++ b/nx2/coop_hooks.py
+@@ -75,6 +75,8 @@ def install(lifter, img, build_id):
+     coop_puppet_bow_guard.install(lifter, img, build_id)
+     import coop_heap_null_guard   # (patch 0076: a pool heap the game could not make takes the game's null return)
+     coop_heap_null_guard.install(lifter, img, build_id)
++    import coop_loading_fade_keep   # (patch 0079: the loading screen made once and never unloaded)
++    coop_loading_fade_keep.install(lifter, img, build_id)
+     import coop_cmdbuf_slot_guard   # (patch 0077: a draw job ends its own command buffer on the slot it started with)
+     coop_cmdbuf_slot_guard.install(lifter, img, build_id)
+     import coop_platform_lift   # (patch 0003: looping platforms' pause counters)
+diff --git a/nx2/coop_loading_fade_keep.py b/nx2/coop_loading_fade_keep.py
+new file mode 100644
+index 0000000..37d2e20
+--- /dev/null
++++ b/nx2/coop_loading_fade_keep.py
+@@ -0,0 +1,106 @@
++"""Co-op's guard that keeps the loading screen made (oot-remake-multiplayer's patch 0079, its docs/hookshot.md
++"Loading screen kept"; rows 516 to 518, the endless black screen at loading zones).
++
++Every loading zone makes the loading screen LoadingFade_00 again: GameSystemActor's ReserveBancChange module runs
++OneShotLoadScreen (main+0x28e8a80) and then ExecuteWaitLoadScreen (enter main+0x2888f00, update main+0x2888f80),
++and the game's Sequence graphs let it go after each load (CloseLoadingFade: SeqOneShotUnloadScreen), after an event
++(AfterEvent: SeqExecuteCloseAndUnloadScreen) and at the game's start (Opening: SeqOneShotUnloadScreen). Each make
++asks StaticScreenHeap (29244 KB, shared by every screen) for one 1,572,864-byte block (its HeapInitialSize). Once the
++heap has no such block (seen: 1,494,480 bytes the largest after Character Select's CharacterMenu_00, which its own
++graphs never unload once its page is closed), the make returns 0 (patch 0076 takes the game's null return), and
++ExecuteWaitLoadScreen only polls the screen's slot, never asking for it again: the scene change waits forever while
++the game runs on. 0.13.4's LifetimeGroup NoUnload row (tools/puppet_pack/form_swap_ui.py) cannot help: the graphs'
++unload nodes let the screen go whatever its row says (4 Hz screen watch, 0.13.5: made and let go at every load).
++
++Every one of those unloads, from any graph or actor script, comes to main+0xe44720 (the screens' unload: maker, name hash,
++w2), directly (SeqOneShotUnloadScreen main+0xe446f0) or through main+0x3bc7240 (its 8 callers, the close-and-unload
++nodes among them). It locks the maker (+0x20), looks the hash up (rows +0x48, slot 11) and, for a made screen, clears
++its slot and destroys it. The guard: at main+0xe44764 (the lookup's -1 test, the lock held), when the hash in x21
++(mov x21, x1 at main+0xe44740) is MurmurHash3 x86_32 of "LoadingFade_00" with seed 0 (0x012ea343, the game's name
++hash, main+0x1739e0), go to main+0xe447cc: the function's own way out for a name the table does not have (unlock,
++return). So the loading screen is made once, by the first load of the run (the heap still whole), and kept (about 12
++KB once its heap is adjusted). Every later make finds it made and stops there (OneShotLoadScreen and both
++SeqOneShotLoadScreen classes test the slot first), ExecuteWaitLoadScreen ends on its first step, and the graphs'
++SeqSelectorScreenOpenCloseState (main+0x33036a0) takes the same Closed branch for a closed screen as for none. Every
++other screen unloads as shipped.
++
++One log line the first time an unload is kept, then one each 64th time (a few a run): co-op's log shows it works.
++
++The words are checked and the build id; another game version leaves the guard out.
++"""
++
++MAIN = 0x80020000
++BUILD_ID = "e0f3ccfaf50065ae4ea01eb5aeb13b1a45da3348"
++SITE = 0xe44764           # cmn w0, #1: the looked-up index tested, the maker's lock held
++KEEP = 0xe447cc           # add x0, x19, #0x20: the unlock and return (the way out for a name not in the table)
++LOADING_FADE = "LoadingFade_00"
++LOADING_FADE_HASH = 0x012EA343   # MurmurHash3 x86_32(LOADING_FADE, seed 0): the game's screen name hash
++WORDS = ((0xe44734, 0xAA0003F3),   # mov x19, x0: the maker (its lock at +0x20 taken here, given back at KEEP)
++         (0xe44738, 0x91008000),   # add x0, x0, #0x20: the maker's lock
++         (0xe44740, 0xAA0103F5),   # mov x21, x1: the name hash
++         (0xe44744, 0x94B7F747),   # bl main+0x3c42460: lock
++         (0xe44764, 0x3100041F),   # cmn w0, #1
++         (0xe44768, 0x54000320),   # b.eq main+0xe447cc: not in the table -> unlock and return
++         (0xe447b0, 0xF828D95F),   # str xzr, [x10, w8, sxtw #3]: the slot cleared (what the guard skips)
++         (0xe447cc, 0x91008260),   # add x0, x19, #0x20
++         (0xe447e0, 0x14B7F724))   # b main+0x3c42470: unlock (tail call)
++COND = "(uint32_t)c->x[21] == 0x%08xu" % LOADING_FADE_HASH
++TEXT = ("{ extern void hos_log(const char *fmt, ...); static volatile long kept; "
++        "if ((kept++ & 63) == 0) { hos_log(\"coop: screens: %s kept: an unload of it skipped (%%ld so far; \"\n"
++        "\"nx2/coop_loading_fade_keep.py)\", (long)kept); } "
++        "goto L_%08x; }   /* (nx2/coop_loading_fade_keep.py) */") % (LOADING_FADE, MAIN + KEEP)
++
++
++def murmur3_32(data, seed=0):
++    """MurmurHash3 x86_32, as the game's main+0x1739e0 hashes a screen's name."""
++    c1, c2 = 0xCC9E2D51, 0x1B873593
++    h = seed
++    n = len(data)
++    for i in range(0, n - n % 4, 4):
++        k = int.from_bytes(data[i:i + 4], "little")
++        k = (k * c1) & 0xFFFFFFFF
++        k = ((k << 15) | (k >> 17)) & 0xFFFFFFFF
++        h ^= (k * c2) & 0xFFFFFFFF
++        h = ((h << 13) | (h >> 19)) & 0xFFFFFFFF
++        h = (h * 5 + 0xE6546B64) & 0xFFFFFFFF
++    tail = data[n - n % 4:]
++    k = 0
++    for i in reversed(range(len(tail))):
++        k = (k << 8) | tail[i]
++    if tail:
++        k = (k * c1) & 0xFFFFFFFF
++        k = ((k << 15) | (k >> 17)) & 0xFFFFFFFF
++        h ^= (k * c2) & 0xFFFFFFFF
++    h ^= n
++    h ^= h >> 16
++    h = (h * 0x85EBCA6B) & 0xFFFFFFFF
++    h ^= h >> 13
++    h = (h * 0xC2B2AE35) & 0xFFFFFFFF
++    return h ^ (h >> 16)
++
++
++def install(lifter, img, build_id):
++    """The guard into lifter.unless (patch 0023); nothing when the build or a word differs. Returns 1 when it went in."""
++    if build_id != BUILD_ID:
++        print("co-op loading screen keep: build %s is not %s: left out" % (build_id or "?", BUILD_ID))
++        return 0
++    if murmur3_32(LOADING_FADE.encode()) != LOADING_FADE_HASH:
++        print("co-op loading screen keep: the name hash does not match: left out")
++        return 0
++    for off, want in WORDS:
++        try:
++            have = img.word(MAIN + off)
++        except Exception:
++            have = None
++        if have != want:
++            print("co-op loading screen keep: main+%#x holds %s, not %08x: left out" % (
++                off, "?" if have is None else "%08x" % have, want))
++            return 0
++    pc = MAIN + SITE
++    if pc in lifter.unless:
++        print("co-op loading screen keep: main+%#x is guarded already: left out" % SITE)
++        return 0
++    lifter.unless[pc] = (COND, TEXT)
++    print("co-op loading screen keep: at main+%#x (%s is never unloaded: main+%#x, the way out)" % (
++        SITE, LOADING_FADE, KEEP))
++    return 1
+-- 
+2.45.0.windows.1
+

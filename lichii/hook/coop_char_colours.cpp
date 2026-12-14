@@ -332,6 +332,207 @@ Wardrobe& TheWardrobe() {
     return w;
 }
 
+std::array<float, 3> NaviBodyParam(std::uint32_t rgb) {
+    return Floats({static_cast<std::uint8_t>(rgb >> 16 & 0xFF), static_cast<std::uint8_t>(rgb >> 8 & 0xFF),
+                   static_cast<std::uint8_t>(rgb & 0xFF)});
+}
+
+namespace {
+
+std::uint64_t Read64(const Game& g, std::uint64_t a) {
+    std::uint64_t v = 0;
+    return a != 0 && g.read(a, &v, sizeof v) ? v : 0;
+}
+
+// The first model unit of an actor with one model component (our Navi, a horse); 0: none now.
+std::uint64_t FirstUnit(const Game& g, std::uint64_t actor) {
+    const std::uint64_t component = Read64(g, Read64(g, actor + kActorComponents) + 8);
+    const std::uint64_t model = Read64(g, component + 0x18);
+    std::int32_t units = 0;
+    if (model == 0 || !g.read(model + 0x20, &units, sizeof units) || units <= 0 || units > 64) return 0;
+    const std::uint64_t first = Read64(g, Read64(g, model + 0x28));
+    const std::uint64_t unit = first != 0 ? Read64(g, first) : 0;
+    return unit != 0 && Read64(g, unit) != 0 ? unit : 0;
+}
+
+// A material parameter's live four floats (as Dresser::SetFloats reads them).
+std::optional<std::array<float, 4>> LiveFloats(const Game& g, std::uint64_t unit, std::int16_t mat, std::int16_t param) {
+    const std::uint64_t ptrs = Read64(g, unit + 0x110);
+    const std::uint64_t index = static_cast<std::uint64_t>(mat);
+    const std::uint64_t objects = Read64(g, unit + 0x108);
+    const std::uint64_t object = ptrs != 0 ? Read64(g, ptrs + 8 * index) : (objects != 0 ? objects + 0x80 * index : 0);
+    const std::uint64_t m = Read64(g, object);
+    const std::uint64_t info = Read64(g, Read64(g, Read64(g, m + 0x10)) + 0x20);
+    const std::uint64_t values = Read64(g, m + 0x58);
+    if (m == 0 || info == 0 || values == 0) return std::nullopt;
+    std::uint16_t offset = 0;
+    if (!g.read(info + 0x18 * static_cast<std::uint64_t>(param) + 0x10, &offset, sizeof offset)) return std::nullopt;
+    std::array<float, 4> now{};
+    if (!g.read(values + offset, now.data(), sizeof now)) return std::nullopt;
+    return now;
+}
+
+}  // namespace
+
+std::size_t NaviBody::Frame(const Game& g, std::uint64_t actor, std::uint64_t cell, std::optional<std::uint32_t> rgb) {
+    if (!rgb && !ours_) return 0;   // Default: the game's own, untouched
+    if (actor == 0 || cell == 0 || !g.read || !g.write || !g.call) return 0;
+    const std::uint64_t unit = FirstUnit(g, actor);
+    if (unit == 0) return 0;
+    if (unit != unit_ || cell != cell_) {   // another Navi (a load) or cell: look up again; the file's values stay
+        unit_ = unit;
+        looked_up_ = false;
+        names_written_ = names_written_ && cell == cell_;
+        cell_ = cell;
+    }
+    std::size_t calls = 0;
+    const auto call = [&](std::uint64_t f, const std::array<std::uint64_t, 8>& x) -> std::optional<std::uint64_t> {
+        if (f == 0) return std::nullopt;
+        calls++;
+        return g.call(f, x);
+    };
+    const auto method = [&](std::uint64_t offset) { return Read64(g, Read64(g, unit) + offset); };
+    if (!names_written_) {
+        std::array<char, kNaviNameSlot * 3> names{};
+        const auto put = [&names](std::size_t slot, const char* s) {
+            std::memcpy(&names[kNaviNameSlot * slot], s, std::min<std::size_t>(std::strlen(s), kNaviNameSlot - 1));
+        };
+        put(0, materials_[0]);
+        put(1, materials_[1]);
+        put(2, kNaviBodyParam);
+        if (!g.write(cell + kCellNames, names.data(), names.size())) return calls;
+        names_written_ = true;
+    }
+    if (!looked_up_) {
+        const auto count = call(method(kUnitMaterialCount), {unit});
+        if (!count) return calls;
+        const std::uint64_t materials = std::min<std::uint64_t>(*count & 0xFFFFFFFFu, 256);
+        const auto by_name = [&](std::uint64_t offset, std::size_t name, std::int16_t mat) -> std::int16_t {
+            const std::uint64_t ptr = cell + kCellNames + kNaviNameSlot * name;
+            if (!g.write(cell + kCellName, &ptr, sizeof ptr)) return -1;
+            std::array<std::uint64_t, 8> x{unit};
+            if (mat >= 0) {
+                x[1] = static_cast<std::uint64_t>(static_cast<std::int64_t>(mat)), x[2] = cell + kCellName;
+            } else {
+                x[1] = cell + kCellName;
+            }
+            const auto v = call(method(offset), x);
+            return v ? static_cast<std::int16_t>(*v & 0xFFFF) : static_cast<std::int16_t>(-1);
+        };
+        for (std::size_t i = 0; i < mat_.size(); i++) {
+            mat_[i] = by_name(kUnitMaterialByName, i, -1);
+            if (mat_[i] >= 0 && static_cast<std::uint64_t>(mat_[i]) >= materials) mat_[i] = -1;
+            param_[i] = mat_[i] >= 0 ? by_name(kUnitParamByName, 2, mat_[i]) : static_cast<std::int16_t>(-1);
+        }
+        looked_up_ = true;
+    }
+    bool all_file = true;
+    for (std::size_t i = 0; i < mat_.size(); i++) {
+        if (mat_[i] < 0 || param_[i] < 0) continue;
+        const auto live = LiveFloats(g, unit, mat_[i], param_[i]);
+        if (!live) continue;
+        const std::array<float, 4> now = *live;
+        if (!file_[i]) file_[i] = now;   // (before our first set: the file's own)
+        std::array<float, 4> want = *file_[i];
+        if (rgb) {
+            const auto c = NaviBodyParam(*rgb);
+            std::copy(c.begin(), c.end(), want.begin());
+        }
+        if (now == want) continue;
+        all_file = false;
+        if (!g.write(cell + kCellFloats, want.data(), sizeof want)) continue;
+        call(method(kUnitSetFloats), {unit, static_cast<std::uint64_t>(static_cast<std::int64_t>(mat_[i])),
+                                      static_cast<std::uint64_t>(static_cast<std::int64_t>(param_[i])), cell + kCellFloats});
+    }
+    // (a colour on: ours; none and both back at the file's values: done, nothing more until a colour is chosen)
+    ours_ = rgb.has_value() || !all_file;
+    return calls;
+}
+
+NaviBody& TheNaviBody() {
+    static NaviBody n;
+    return n;
+}
+
+std::size_t HorseLook::Frame(const Game& g, std::uint64_t actor, std::uint64_t cell, const HorseColours& colours) {
+    if (!colours.Any() && !Active()) return 0;   // Default: the game's own, untouched
+    if (actor == 0 || cell == 0 || !g.read || !g.write || !g.call) return 0;
+    const std::uint64_t unit = FirstUnit(g, actor);
+    if (unit == 0) return 0;
+    if (unit != unit_) {   // another horse (a load, a copy made again): look up again; the file's values stay
+        unit_ = unit;
+        looked_up_ = false;
+    }
+    std::size_t calls = 0;
+    const auto call = [&](std::uint64_t offset, const std::array<std::uint64_t, 8>& x) -> std::optional<std::uint64_t> {
+        const std::uint64_t f = Read64(g, Read64(g, unit) + offset);
+        if (f == 0) return std::nullopt;
+        calls++;
+        return g.call(f, x);
+    };
+    if (!looked_up_) {
+        const auto count = call(kUnitMaterialCount, {unit});
+        if (!count) return calls;
+        const std::uint64_t materials = std::min<std::uint64_t>(*count & 0xFFFFFFFFu, 256);
+        // One name at a time in the cell: the by-name calls take a pointer to its address.
+        const auto by_name = [&](std::uint64_t offset, const char* name, std::int16_t mat) -> std::int16_t {
+            std::array<char, kNaviNameSlot> text{};
+            std::memcpy(text.data(), name, std::min<std::size_t>(std::strlen(name), text.size() - 1));
+            const std::uint64_t ptr = cell + kCellNames;
+            if (!g.write(ptr, text.data(), text.size()) || !g.write(cell + kCellName, &ptr, sizeof ptr)) return -1;
+            std::array<std::uint64_t, 8> x{unit};
+            if (mat >= 0) {
+                x[1] = static_cast<std::uint64_t>(mat), x[2] = cell + kCellName;
+            } else {
+                x[1] = cell + kCellName;
+            }
+            const auto v = call(offset, x);
+            return v ? static_cast<std::int16_t>(*v & 0xFFFF) : static_cast<std::int16_t>(-1);
+        };
+        for (std::size_t i = 0; i < kHorseSlots.size(); i++) {
+            std::int16_t mat = by_name(kUnitMaterialByName, kHorseSlots[i].material, -1);
+            if (mat >= 0 && static_cast<std::uint64_t>(mat) >= materials) mat = -1;
+            mat_[i] = mat;
+            param_[i] = mat >= 0 ? by_name(kUnitParamByName, kHorseSlots[i].param, mat) : static_cast<std::int16_t>(-1);
+        }
+        looked_up_ = true;
+    }
+    for (std::size_t i = 0; i < kHorseSlots.size(); i++) {
+        const std::optional<std::uint32_t> rgb = colours.Of(kHorseSlots[i].part);
+        // (a part with no colour and nothing of ours on it is never written: the game's own, its hit flash too)
+        if ((!rgb && !set_[i]) || mat_[i] < 0 || param_[i] < 0) continue;
+        const auto now = LiveFloats(g, unit, mat_[i], param_[i]);
+        if (!now) continue;
+        if (!file_[i]) file_[i] = *now;   // (before our first set: the file's own)
+        std::array<float, 4> want = *file_[i];
+        if (rgb) {
+            const auto put = [&want](const std::array<float, 3>& c) { std::copy(c.begin(), c.end(), want.begin()); };
+            switch (kHorseSlots[i].value) {
+            case HorseValue::blend:
+                put(NaviBodyParam(*rgb));   // (each channel / 255)
+                want[3] = kHorseBlend;
+                break;
+            case HorseValue::hair0: put(HairParam(*rgb)[0]); break;
+            case HorseValue::hair1: put(HairParam(*rgb)[1]); break;
+            case HorseValue::eye: put(EyeParam(*rgb)); break;
+            }
+        }
+        if (*now == want) {
+            set_[i] = rgb.has_value();   // (back at the file's value: done with this one)
+            continue;
+        }
+        if (!g.write(cell + kCellFloats, want.data(), sizeof want)) continue;
+        set_[i] = true;
+        call(kUnitSetFloats, {unit, static_cast<std::uint64_t>(mat_[i]), static_cast<std::uint64_t>(param_[i]),
+                              cell + kCellFloats});
+    }
+    return calls;
+}
+
+bool HorseLook::Active() const {
+    return std::any_of(set_.begin(), set_.end(), [](bool set) { return set; });
+}
+
 Result Dress(const Game& game, State& state, std::uint32_t custom, bool put_back, int iris_shift,
              std::size_t max_calls) {
     Result r;
@@ -362,18 +563,20 @@ std::uint8_t Rows(const State& state) {
     return any ? static_cast<std::uint8_t>(rows | kRowGear | kRowsKnown) : std::uint8_t{0};
 }
 
-std::size_t SetGearShown(const Game& game, std::uint64_t actor, bool shown) {
-    if (!game.read || !game.write) return 0;
+namespace {
+// The pieces the actor wears in the mod's handles (kGearHandles), each with its handle's id and its flag word.
+// (the mod's cz_gear: a handle's id must be its piece's, and a piece being made or deleted, state 7..11 at +0x2c,
+// is left alone)
+template <typename Fn>
+void ForEachGearPiece(const Game& game, std::uint64_t actor, Fn&& fn) {
+    if (!game.read || !game.write) return;
     const auto r64 = [&](std::uint64_t a) {
         std::uint64_t v = 0;
         return a != 0 && game.read(a, &v, sizeof v) ? v : std::uint64_t{0};
     };
     const auto r32 = [&](std::uint64_t a, std::uint32_t& v) { return a != 0 && game.read(a, &v, sizeof v); };
     const std::uint64_t equipment = r64(r64(actor + kActorComponents) + kActorEquipment);
-    if (equipment == 0) return 0;
-    std::size_t changed = 0;
-    // (the mod's cz_gear: a handle's id must be its piece's, and a piece being made or deleted, state 7..11 at +0x2c,
-    // is left alone)
+    if (equipment == 0) return;
     for (std::uint32_t k = 0; k < kGearCount; k++) {
         if (((kGearHandles >> k) & 1u) == 0) continue;
         const std::uint64_t handle = equipment + kGearFirst + kGearStride * k;
@@ -384,10 +587,58 @@ std::size_t SetGearShown(const Game& game, std::uint64_t actor, bool shown) {
         const std::uint64_t piece = r64(link + 0x40);
         if (piece == 0 || !r32(piece + 0x2c, state) || state - 7u < 5u) continue;
         if (!r32(piece + kActorFlags, flags)) continue;
-        const std::uint32_t want = shown ? (flags | kShownBit) : (flags & ~kShownBit);
-        if (want != flags && game.write(piece + kActorFlags, &want, sizeof want)) changed++;
+        fn(GearPiece{piece, id}, flags, k);
     }
+}
+bool WriteFlags(const Game& game, std::uint64_t piece, std::uint32_t flags) {
+    return game.write(piece + kActorFlags, &flags, sizeof flags);
+}
+}  // namespace
+
+std::size_t SetGearShown(const Game& game, std::uint64_t actor, bool shown) {
+    std::size_t changed = 0;
+    ForEachGearPiece(game, actor, [&](const GearPiece& p, std::uint32_t flags, std::uint32_t) {
+        const std::uint32_t want = shown ? (flags | kShownBit) : (flags & ~kShownBit);
+        if (want != flags && WriteFlags(game, p.piece, want)) changed++;
+    });
     return changed;
+}
+
+std::size_t HideGear(const Game& game, std::uint64_t actor, std::vector<GearPiece>& ours) {
+    std::vector<GearPiece> worn;
+    std::size_t hidden = 0;
+    ForEachGearPiece(game, actor, [&](const GearPiece& p, std::uint32_t flags, std::uint32_t) {
+        const bool was_ours = std::find(ours.begin(), ours.end(), p) != ours.end();
+        if ((flags & kShownBit) != 0) {
+            if (!WriteFlags(game, p.piece, flags & ~kShownBit)) return;
+            hidden++;
+            worn.push_back(p);
+        } else if (was_ours) {
+            worn.push_back(p);   // (still hidden by us; one the game hid itself is never ours)
+        }
+    });
+    ours = std::move(worn);
+    return hidden;
+}
+
+std::vector<WornPiece> Worn(const Game& game, std::uint64_t actor) {
+    std::vector<WornPiece> out;
+    ForEachGearPiece(game, actor, [&](const GearPiece& p, std::uint32_t, std::uint32_t handle) {
+        out.push_back(WornPiece{handle, p});
+    });
+    return out;
+}
+
+std::size_t ShowOurGear(const Game& game, std::uint64_t actor, std::vector<GearPiece>& ours) {
+    std::size_t shown = 0;
+    if (!ours.empty()) {
+        ForEachGearPiece(game, actor, [&](const GearPiece& p, std::uint32_t flags, std::uint32_t) {
+            if ((flags & kShownBit) != 0 || std::find(ours.begin(), ours.end(), p) == ours.end()) return;
+            if (WriteFlags(game, p.piece, flags | kShownBit)) shown++;
+        });
+    }
+    ours.clear();
+    return shown;
 }
 
 std::uint8_t NearestHair(std::uint32_t rgb) {
@@ -459,6 +710,9 @@ ModelColours ForModel(bool link_model, const std::function<std::optional<std::ui
     ModelColours out;
     if (link_model) {
         out.eyes = get(kLinkEyesPart), out.hair = get(kLinkHairPart);
+        // (look-link-cs: Link's equipment Hidden in the nibble a character's takes. His hair, vest and leather are
+        // never a palette here: co-op's texture overrides paint them, C #132)
+        if (get(kLinkGearPart)) out.custom |= 1u << 8;
         return out;
     }
     bool any = false;
@@ -538,18 +792,36 @@ std::size_t Wardrobe::Frame(const Game& game, const std::vector<Target>& targets
         k.seen = true;
         // Another block, or another actor made at this address: its model is not the one looked up.
         if (k.state.cell != t.cell || k.model != t.model) {
+            // (gear-link: the pieces we hid are kept: the same actor still wears them, and a switch to a look
+            // without Hidden must show them again, or they stayed hidden for good)
+            std::vector<GearPiece> hidden = std::move(k.gear_hidden);
+            const bool said = k.gear_said;
             k = Kept{};
             k.state.actor = t.actor;
             k.state.cell = t.cell;
             k.model = t.model;
             k.seen = true;
+            k.gear_hidden = std::move(hidden);
+            k.gear_said = said;
         }
         // npc-customize, Equipment Hidden: the game shows a piece again when it uses it, so it is hidden every frame
         // (as the mod did from its per-frame code); shown again once, when Hidden ends. Reads and the flag word only.
+        // gear-link (Link's part 29 too, ForModel): only the pieces we hid are shown again.
         const bool hide = Options::Of(t.custom).gear == 1;
-        if (hide || k.gear_hidden) {
-            SetGearShown(game, t.actor, !hide);
-            k.gear_hidden = hide;
+        const char* who = t.own ? "your model" : t.picture ? "the menu's model" : "a puppet";
+        if (hide) {
+            const std::size_t n = HideGear(game, t.actor, k.gear_hidden);
+            if (say && n != 0 && !k.gear_said) {
+                say(std::string("characters: equipment hidden on ") + who + " (" + std::to_string(n) + " piece(s))");
+            }
+            k.gear_said = k.gear_said || n != 0;
+        } else if (!k.gear_hidden.empty() || k.gear_said) {
+            const std::size_t n = ShowOurGear(game, t.actor, k.gear_hidden);
+            if (say) {
+                say(std::string("characters: equipment shown again on ") + who + " (" + std::to_string(n) +
+                    " piece(s))");
+            }
+            k.gear_said = false;
         }
         if (t.mods_routine || calls >= kCallsPerFrame || now_ms < k.retry_ms) continue;
         // Your own character's model, and its picture on the Customize screen, looked up even with nothing to put on,

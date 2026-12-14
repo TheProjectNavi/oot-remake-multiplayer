@@ -7,7 +7,9 @@
 #include <string>
 #include <vector>
 
+#include "coop_puppet_sound.h"
 #include "coop_voice.h"
+#include "coop_pad_claims.h"
 
 using namespace CoopVoice;
 
@@ -28,7 +30,7 @@ TEST_CASE("voice settings: defaults, then LICHII_COOP_VOICE*") {
     std::vector<std::string> errors;
     const Settings d = From({}, errors);
     CHECK(errors.empty());
-    CHECK(d.mode == coop::voice::Mode::off);  // voice chat is off until the player turns it on
+    CHECK(d.mode == coop::voice::Mode::off);  // off by default (row 401, owner 2026-12-02): no line, no microphone
     CHECK(d.test == Test::none);
     CHECK(d.key == 0x56u);
     CHECK(d.range_m == doctest::Approx(30.0f));
@@ -87,14 +89,20 @@ TEST_CASE("voice settings: the engine's, and where a voice comes from") {
 }
 
 TEST_CASE("voice off: no microphone and nobody heard, and the settings row turns it on and off") {
-    const Settings off;  // the default
+    CHECK(Settings{}.mode == coop::voice::Mode::off);   // the default since row 401: off
+    CHECK_FALSE(MicWanted(Settings{}, true, true, true));   // a fresh player in a session: no microphone (row 401)
+    CHECK(EngineSettings(Settings{}, true).deafened);       // and nobody heard
+    CHECK(WithEnabled(Settings{}, true).mode == coop::voice::Mode::open_mic);   // the row's On: open mic, as chosen
+    const Settings off = WithEnabled(WithEnabled(Settings{}, true), false);    // the settings row's Off
     CHECK_FALSE(MicWanted(off, true, true, true));
+    CHECK_FALSE(MicWanted(WithEnabled(Settings{}, true), false, false, false));   // on, but no session: no microphone
     CHECK(EngineSettings(off, true).deafened);
     CHECK(EngineSettings(off, true).gate.mode == coop::voice::Mode::off);
     const Settings on = WithEnabled(off, true);
     CHECK(on.mode == coop::voice::Mode::open_mic);   // turned on: open mic
     CHECK_FALSE(EngineSettings(on, true).deafened);
     CHECK(WithEnabled(on, false) == off);
+    CHECK(WithEnabled(off, true) == WithEnabled(Settings{}, true));   // only the mode changed
     Settings ptt = on;
     ptt.mode = coop::voice::Mode::push_to_talk;
     ptt.volume = 0.5f;
@@ -199,14 +207,102 @@ TEST_CASE("voice microphone: push to talk opens it only while the key is held or
 
 TEST_CASE("voice: the tip when voice chat is turned on names the mode and where to change it") {
     Settings s;
+    s.mode = coop::voice::Mode::off;
     CHECK(TurnedOnTip(s).empty());   // off: no tip
     s.mode = coop::voice::Mode::open_mic;
-    CHECK(TurnedOnTip(s) == "Voice chat on: open mic (change to push-to-talk in Settings)");
+    // (design-voice-linux P2: open mic's echo is the speakers' sound coming back, so the tip says headphones)
+    CHECK(TurnedOnTip(s) == "Voice chat on: open mic (on speakers use headphones, or push to talk in Settings)");
     s.mode = coop::voice::Mode::push_to_talk;
     CHECK(TurnedOnTip(s) == "Voice chat on: hold V to talk (change to open mic in Settings)");
     s.key = 0x14;   // Caps Lock: no letter to name
     CHECK(TurnedOnTip(s).find("hold the push-to-talk key") != std::string::npos);
     CHECK(KeyName('7') == "7");
+}
+
+TEST_CASE("voice: push to talk on a pad button too (design-voice-linux P3)") {
+    std::vector<std::string> errors;
+    CHECK(From({}, errors).pad == 0);   // the default: none (every pad button is also the game's)
+    CHECK(From({{"LICHII_COOP_VOICE_PAD", "none"}}, errors).pad == 0);
+    CHECK(From({{"LICHII_COOP_VOICE_PAD", "zl"}}, errors).pad == (1ull << 8));
+    CHECK(From({{"LICHII_COOP_VOICE_PAD", "R3"}}, errors).pad == (1ull << 5));
+    CHECK(From({{"LICHII_COOP_VOICE_PAD", "rstick"}}, errors).pad == (1ull << 5));
+    CHECK(From({{"LICHII_COOP_VOICE_PAD", "DDown"}}, errors).pad == (1ull << 15));
+    CHECK(errors.empty());
+    CHECK(From({{"LICHII_COOP_VOICE_PAD", "L4"}}, errors).pad == 0);   // the Deck's back grips: Steam Input's, not the game's
+    REQUIRE(errors.size() == 1);
+    CHECK(errors[0].find("LICHII_COOP_VOICE_PAD 'L4'") == 0);
+    CHECK(PadButtonName(1ull << 5) == "R3");
+    CHECK(PadButtonName(0).empty());
+
+    Settings ptt;
+    ptt.mode = coop::voice::Mode::push_to_talk;
+    // none set: the pad never counts, the key as before
+    CHECK_FALSE(PushToTalkHeld(ptt, false, ~std::uint64_t{0}));
+    CHECK(PushToTalkHeld(ptt, true, std::nullopt));
+    ptt.pad = 1ull << 8;   // ZL
+    CHECK(PushToTalkHeld(ptt, false, std::uint64_t{(1ull << 8) | 1ull}));   // the pad bit held: talking
+    CHECK_FALSE(PushToTalkHeld(ptt, false, std::uint64_t{1ull}));          // another button: not
+    CHECK_FALSE(PushToTalkHeld(ptt, false, std::nullopt));                 // no pad word from the game: key only
+    CHECK(PushToTalkHeld(ptt, true, std::nullopt));
+    CHECK(PushToTalkHeld(ptt, true, std::uint64_t{1ull << 8}));            // key and pad both
+    Settings open = ptt;
+    open.mode = coop::voice::Mode::open_mic;
+    CHECK_FALSE(PushToTalkHeld(open, true, std::uint64_t{1ull << 8}));     // open mic: the gate decides, no key
+    Settings off = ptt;
+    off.mode = coop::voice::Mode::off;
+    CHECK_FALSE(PushToTalkHeld(off, true, std::uint64_t{1ull << 8}));      // voice off: never
+    CHECK(TurnedOnTip(ptt) == "Voice chat on: hold V or ZL to talk (change to open mic in Settings)");
+}
+
+TEST_CASE("voice: a push to talk pad button that is the forms button is not read while forms are on (R5b)") {
+    using CoopPadClaims::VoicePadBit;
+    constexpr std::uint64_t l3 = 1ull << 4, r3 = 1ull << 5, zl = 1ull << 8;
+    CHECK(VoicePadBit(l3, l3, true) == 0);    // (the default forms button)
+    CHECK(VoicePadBit(r3, r3, true) == 0);    // (Right stick chosen)
+    CHECK(VoicePadBit(r3, l3, true) == r3);   // (another button: the voice's)
+    CHECK(VoicePadBit(zl, r3, true) == zl);
+    CHECK(VoicePadBit(l3, l3, false) == l3);  // (forms off: as before)
+    CHECK(VoicePadBit(0, l3, true) == 0);     // (no pad button set)
+    // The pad button so cleared: push to talk on the key only.
+    Settings s;
+    s.mode = coop::voice::Mode::push_to_talk;
+    s.pad = VoicePadBit(l3, l3, true);
+    CHECK_FALSE(PushToTalkHeld(s, false, l3));
+    CHECK(PushToTalkHeld(s, true, l3));
+}
+
+TEST_CASE("voice: local co-op on one PC: voice only in game 1 (design-voice-linux P2)") {
+    Settings open;
+    open.mode = coop::voice::Mode::open_mic;
+    CHECK(ForLocalSeat(open, 0).mode == coop::voice::Mode::open_mic);   // not a local seat: as set
+    CHECK(ForLocalSeat(open, 1).mode == coop::voice::Mode::open_mic);   // game 1: as set
+    for (int player = 2; player <= 9; ++player) {
+        const Settings seat = ForLocalSeat(open, player);
+        CHECK(seat.mode == coop::voice::Mode::off);           // games 2..N: off, whatever the file says
+        CHECK_FALSE(MicWanted(seat, true, true, true));       // never a microphone
+        CHECK(EngineSettings(seat, true).deafened);           // nobody heard (game 1 plays the voices)
+        CHECK(TurnedOnTip(seat).empty());                     // and no tip
+    }
+    Settings ptt = open;
+    ptt.mode = coop::voice::Mode::push_to_talk;
+    ptt.key = 'B';
+    const Settings seat = ForLocalSeat(ptt, 3);
+    CHECK(seat.key == 'B');                                   // only the mode changes
+    CHECK(seat.mode == coop::voice::Mode::off);
+}
+
+TEST_CASE("voice: the start's off line: a local seat says game 1 has voice, never the settings rows (review note 1a)") {
+    for (const int player : {0, 1}) {
+        const std::string line = OffAtStartLine(player);
+        CHECK(line.find("LICHII_COOP_VOICE=off or no line") != std::string::npos);
+        CHECK(line.find("turned on in the co-op settings") != std::string::npos);
+    }
+    for (int player = 2; player <= 9; ++player) {
+        const std::string line = OffAtStartLine(player);
+        CHECK(line.rfind("coop: voice: off: local seat, game 1 has voice", 0) == 0);
+        CHECK(line.find("player " + std::to_string(player)) != std::string::npos);
+        CHECK(line.find("until it is turned on") == std::string::npos);   // (turning it on there does nothing)
+    }
 }
 
 TEST_CASE("voice: the HUD icon: none while voice is off, muted wins, lit while talking, ours dim when quiet") {
@@ -242,4 +338,84 @@ TEST_CASE("voice microphone: chosen by its name, kept on one line, a missing one
     Settings a, b;
     b.mic = "Webcam";
     CHECK_FALSE(a == b);   // a change of microphone is a change of settings
+}
+
+TEST_CASE("voice: row 229: the microphone's state, the first that holds") {
+    MicFacts f;
+    CHECK(MicStatusFrom(f) == MicStatus::unknown);   // not opened yet
+    f.heard = true;
+    CHECK(MicStatusFrom(f) == MicStatus::ok);
+    f.heard = false, f.silent = true;
+    CHECK(MicStatusFrom(f) == MicStatus::silent);
+    f.start_failed = true;
+    CHECK(MicStatusFrom(f) == MicStatus::not_started);
+    f.game_mic = 0;   // Default and the Insert menu's Microphone Off: that is why
+    CHECK(MicStatusFrom(f) == MicStatus::game_off);
+    f.default_mic = false;   // a microphone of its own: the Insert menu does not count
+    CHECK(MicStatusFrom(f) == MicStatus::not_started);
+    f.chosen_missing = true;
+    CHECK(MicStatusFrom(f) == MicStatus::not_connected);
+    f.backend = false;
+    CHECK(MicStatusFrom(f) == MicStatus::no_voice);
+    MicFacts on;
+    on.game_mic = 1, on.heard = true;
+    CHECK(MicStatusFrom(on) == MicStatus::ok);
+    // Every state that reaches nobody says so in both places; ok and unknown say nothing.
+    for (MicStatus s : {MicStatus::no_voice, MicStatus::not_connected, MicStatus::game_off, MicStatus::not_started,
+                        MicStatus::silent}) {
+        CHECK_FALSE(MicStatusNote(s).empty());
+        CHECK_FALSE(MicStatusWords(s).empty());
+        CHECK(MicStatusWords(s).size() <= 22);
+    }
+    CHECK(MicStatusWords(MicStatus::ok).empty());
+    CHECK(MicStatusNote(MicStatus::unknown).empty());
+    CHECK(MicStatusNote(MicStatus::game_off).find("Audio: Microphone") != std::string::npos);
+}
+
+TEST_CASE("voice: row 229: silence on an open microphone") {
+    SilenceWatch w;
+    const std::int16_t zeros[960] = {};
+    w.feed(zeros, 960, 10'000'000);
+    CHECK_FALSE(w.silent);   // closed: nothing counts
+    w.open(1'000'000);
+    w.feed(zeros, 960, 3'000'000);
+    CHECK_FALSE(w.silent);   // not its time yet
+    w.feed(nullptr, 0, 5'000'000);   // no samples at all for 4 s: silence too
+    CHECK(w.silent);
+    std::int16_t hiss[960] = {};
+    hiss[500] = -40;   // a real microphone's own noise
+    w.feed(hiss, 960, 5'100'000);
+    CHECK(w.heard);
+    CHECK_FALSE(w.silent);
+    w.feed(zeros, 960, 20'000'000);   // a noise-cancelling headset's zeros between words: still heard
+    CHECK(w.heard);
+    CHECK_FALSE(w.silent);
+    w.close();
+    w.open(30'000'000);   // muted since: each opening asks again
+    CHECK_FALSE(w.heard);
+    const std::int16_t quiet[4] = {3, -3, 2, 0};   // at most kQuiet: nothing
+    w.feed(quiet, 4, 34'000'000);
+    CHECK(w.silent);
+}
+
+TEST_CASE("puppet sound: row 510 F3: a walking real Player copy's steps line, once per copy after 3 s of Move") {
+    CoopPuppetSound::StepsWatch w;
+    CHECK_FALSE(w.Frame(0x100, true, 1000));
+    CHECK_FALSE(w.Frame(0x100, true, 3999));
+    CHECK_FALSE(w.Frame(0x100, false, 4000));  // stopped: the 3 s start again
+    CHECK_FALSE(w.Frame(0x100, true, 5000));
+    CHECK_FALSE(w.Frame(0x100, true, 7999));
+    CHECK(w.Frame(0x100, true, 8000));
+    CHECK_FALSE(w.Frame(0x100, true, 20000));  // once per copy
+    CHECK_FALSE(w.Frame(0x200, true, 20000));  // a new copy: watched again
+    CHECK(w.Frame(0x200, true, 23000));
+    const std::string silent = CoopPuppetSound::StepsLine(2, 0xabc, "Player_Child", "");
+    CHECK(silent == "P2 native copy steps: user 0xabc 'Player_Child' plays '' (nothing while it moves: its steps are "
+                    "silent here)");
+    CHECK(CoopPuppetSound::StepsLine(3, 0x1, "Player_Adult", "FootStep_Grass") ==
+          "P3 native copy steps: user 0x1 'Player_Adult' plays 'FootStep_Grass'");
+    // Row 510: the names started from their game, to tell the copy's own steps apart.
+    CHECK(CoopPuppetSound::StepsLine(3, 0x1, "Player_Adult", "FootStep_Grass,Pl_Voice", "Pl_Voice") ==
+          "P3 native copy steps: user 0x1 'Player_Adult' plays 'FootStep_Grass,Pl_Voice' (started from their game: "
+          "'Pl_Voice')");
 }

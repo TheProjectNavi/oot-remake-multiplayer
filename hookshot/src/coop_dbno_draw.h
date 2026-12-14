@@ -15,7 +15,7 @@
 
 namespace CoopDbnoDraw {
 
-// Who and what, without the numbers: "You are down", "Saria is reviving you", "Hold A to revive Saria",
+// Who and what, without the numbers: "You are down", "Saria is reviving you", "Hold B to revive Saria",
 // "Reviving Saria", "Watching Saria  A: next player".
 std::string Caption(const CoopDbno::View& view);
 
@@ -23,14 +23,15 @@ std::string Caption(const CoopDbno::View& view);
 std::string Progress(float progress);
 
 // The whole line: the caption, then the clock while a clock runs (downed, reviving), then the progress while a revive
-// is held. Spectating: the caption only.
+// is held; downed with nobody reviving and a teammate up (row 330), "Hold A: give up" (held: "Giving up 50%").
+// Spectating: the caption only.
 std::string Line(const CoopDbno::View& view);
 
-// The line for the game's banner (SimpleInfo_00, one line of `columns` columns, CoopNativeUi::Columns: a wide letter
-// 2): always fits, and the live part (the clock, the revive's share, "A: next player") is never cut. Too long (a
+// The line for the game's banner (SimpleInfo_00, one line at most `width` wide, CoopNativeUi::Width: the game's font,
+// kBannerWidth): always fits, and the live part (the clock, the revive's share, "A: next player") is never cut. Too long (a
 // 16-letter name, a wide-letter name, a long translation): "(out of sight)" goes first, then the name is cut with
 // "...", then the words before the live part.
-std::string BannerLine(const CoopDbno::View& view, std::size_t columns);
+std::string BannerLine(const CoopDbno::View& view, std::size_t width);
 
 // Whether the game's banner is held for `view` now (`now_ms` any steady clock). Downed and reviving: always (short:
 // the bleed-out clock). Spectating can last minutes, and notices wait while the banner is held, so it is held only
@@ -46,6 +47,29 @@ private:
     std::string name_;
     bool elsewhere_ = false;
     std::uint64_t since_ms_ = 0;
+};
+
+// owner5c symptom 7: the banner's text is set at most every kBannerTextMs (the pace of the downed game's DBNO_STATE,
+// kStateSendRevivingUs), at once when the caption changes (who, what: Caption). A banner text set every frame blinks
+// (row 404: the downed player's line, cured by the told share); the reviver's ring counts every frame since
+// design-interactions-smooth P4, and the give-up share always did, so each of those lines blinked. The ring and the
+// drawn line still move every frame; only the banner's text steps, ten times a second.
+inline constexpr std::uint64_t kBannerTextMs = 100;
+class BannerPace {
+public:
+    // The text to hold on the banner now: `line` (BannerLine of `view`) when the caption changed or kBannerTextMs
+    // passed since the text taken last, else that text.
+    const std::string& Text(const CoopDbno::View& view, std::string line, std::uint64_t now_ms);
+    // The caption changed at the last Text (for the log).
+    bool CaptionChanged() const { return caption_changed_; }
+    void Reset() { taken_ = false; }
+
+private:
+    bool taken_ = false;
+    bool caption_changed_ = false;
+    std::string caption_;
+    std::string text_;
+    std::uint64_t at_ms_ = 0;
 };
 
 // The line's size: the game look's size, smaller until it fits in 90% of the picture's width (never under 12 px).

@@ -560,7 +560,9 @@ private:
 template <typename T>
 class Delayed {
 public:
-    static constexpr std::size_t kKeep = 48;  // 0.8 s at 60 samples a second
+    // Row 391: as presence's kSampleBuffer (64): the longest show delay (600 ms) at the fastest send rate
+    // (one per 14 ms); 48 ran out at internet delays and At() then gave an animation from before the shown time.
+    static constexpr std::size_t kKeep = 64;
 
     void Push(std::uint64_t time_us, T value) {
         if (!items_.empty() && time_us < items_.back().first) {

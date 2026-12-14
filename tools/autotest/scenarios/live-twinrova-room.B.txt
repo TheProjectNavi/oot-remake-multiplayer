@@ -1,0 +1,15 @@
+# live-twinrova-room B (see the A file): the lane's child save to the Twinrova room (same boot as hs-twinrova-orders2).
+mark start
+warp TwinrovaStage TwinrovaStage
+wait 1200
+mark title
+press A
+wait 180
+press A
+wait 180
+press A
+wait 300
+press A
+loadsave 5400   # smoke-b-in-load: the save load checked (A every 2 s until this game's own load line, else SETUP-FAIL)
+wait 2400
+mark b-in

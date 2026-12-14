@@ -109,6 +109,10 @@ class OneWayKeeper {
   bool hud_refresh_ = false;        // take_hud_refresh
   std::map<FlagKey, int> refused_;  // row 140: refused writes in a row
   std::vector<FlagKey> left_;     // take_left
+  // Rows 363 / 360 (map-blink-363): left to the game once in this save load: never written back again until the
+  // next save load (or reset). Row 140's "until it gives it again" let a save whose flags disagree (the game giving
+  // and taking the item back by itself, solo too) fight the keeper forever; now the game's value wins and is saved.
+  std::set<FlagKey> settled_;
   GameTicks ticks_;
   int now_ = 0;  // ticks counted in play (for put_)
   int no_scene_ = 0;

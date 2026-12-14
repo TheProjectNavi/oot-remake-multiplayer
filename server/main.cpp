@@ -28,6 +28,7 @@
 #include <sys/stat.h>
 #endif
 
+#include "coop/version.hpp"
 #include "coop/protocol/join_password.hpp"
 #include "coop/protocol/official_mark.hpp"
 #include "coop/protocol/messages.hpp"
@@ -214,11 +215,18 @@ int run_relay(const coop::server::CommandLine& line, const std::string& key) {
     if (now - last_note >= std::chrono::minutes(1)) {
       last_note = now;
       const RelayStats& s = relay.relay().stats();
-      if (s.to_host != shown.to_host || s.to_guest != shown.to_guest) {
+      const bool asked = s.lookups_ok != shown.lookups_ok || s.lookups_wrong != shown.lookups_wrong ||
+                         s.lookups_limited != shown.lookups_limited || s.lookups_full != shown.lookups_full ||
+                         s.flows_full != shown.flows_full;
+      if (s.to_host != shown.to_host || s.to_guest != shown.to_guest || asked) {
+        // (the lookups too: a guest whose code or room was wrong shows here, not only when the relay stops)
         say("relay: " + std::to_string(relay.relay().sessions()) + " host(s), " +
             std::to_string(relay.relay().flows()) + " guest(s); forwarded " + std::to_string(s.to_host) +
             " to hosts, " + std::to_string(s.to_guest) + " to guests; turned away " +
-            std::to_string(s.not_let_in) + " without a code");
+            std::to_string(s.not_let_in) + " without a code; codes right " + std::to_string(s.lookups_ok) +
+            ", wrong " + std::to_string(s.lookups_wrong) + ", over the limit " + std::to_string(s.lookups_limited) +
+            ", host full " + std::to_string(s.lookups_full) + "; guest flows not taken (host full) " +
+            std::to_string(s.flows_full));
         shown = s;
       }
     }
@@ -227,7 +235,8 @@ int run_relay(const coop::server::CommandLine& line, const std::string& key) {
   const RelayStats& s = relay.relay().stats();
   say("relay stopping; forwarded " + std::to_string(s.to_host) + " to hosts, " + std::to_string(s.to_guest) +
       " to guests; codes right " + std::to_string(s.lookups_ok) + ", wrong " + std::to_string(s.lookups_wrong) +
-      ", over the limit " + std::to_string(s.lookups_limited));
+      ", over the limit " + std::to_string(s.lookups_limited) + ", host full " + std::to_string(s.lookups_full) +
+      "; guest flows not taken (host full) " + std::to_string(s.flows_full));
   return 0;
 }
 
@@ -252,6 +261,11 @@ int main(int argc, char** argv) {
   using namespace coop::server;
 
   std::vector<std::string> args(argv + 1, argv + argc);
+  // The co-op version this server was built (or a release kit stamped) with: coop/version.hpp.
+  if (args.size() == 1 && args[0] == "--version") {
+    std::printf("coop_server %s\n", coop::version_text());
+    return 0;
+  }
   std::string error;
   auto line = parse_command_line(args, error);
   if (!line) {
@@ -298,13 +312,16 @@ int main(int argc, char** argv) {
   // A bad connection made on purpose: tests only, never a player's server.
   if (line->test_delay.on()) {
     if (environment("OOT_COOP_TEST") != "1") {
-      std::fprintf(stderr, "coop_server: --test-delay-ms / --test-jitter-ms are for tests only (set "
+      std::fprintf(stderr, "coop_server: --test-delay-ms / --test-jitter-ms / --test-loss-pct / --test-rate-kbps are for tests only (set "
                            "OOT_COOP_TEST=1). The server was not started.\n");
       return 2;
     }
-    std::printf("coop_server: TEST DELAY on: %u ms round trip (half each way), jitter +-%u ms each way\n",
+    std::printf("coop_server: TEST DELAY on: %u ms round trip (half each way), jitter +-%u ms each way, "
+                "loss %u%% of unreliable each way, rate %u kbit/s each way (0: none)\n",
                 static_cast<unsigned>(line->test_delay.round_trip_ms),
-                static_cast<unsigned>(line->test_delay.jitter_ms));
+                static_cast<unsigned>(line->test_delay.jitter_ms),
+                static_cast<unsigned>(line->test_delay.loss_pct),
+                static_cast<unsigned>(line->test_delay.rate_kbps));
     std::fflush(stdout);
   }
 #ifdef _WIN32
@@ -350,6 +367,8 @@ int main(int argc, char** argv) {
     }
     config.session.join_password = line->password;
     config.session.pvp = line->pvp;
+    config.session.party_wait = line->party_wait;
+    config.session.difficulty = line->difficulty;
     config.session.dbno.on = line->dbno;
     config.session.approve_joins = line->approve_joins;
     config.session.dedicated = line->dedicated;

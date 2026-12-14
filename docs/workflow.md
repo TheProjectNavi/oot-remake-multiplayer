@@ -17,7 +17,7 @@ Only coordinators start and stop sessions. A worker that needs help, a decision 
 ## How a chunk of work goes
 
 1. The coordinator plans a chunk: a set of branches that ship together, each with a brief.
-2. Each worker writes its change with unit tests and pushes its branch. There are **no per-branch builds and no per-branch game runs**: CI building and running the unit tests is the proof at this step.
+2. Each worker writes its change with unit tests and pushes its branch. There are **no per-branch builds and no per-branch game runs**: CI building and running the unit tests is the proof at this step. A push that touches the Hookshot module's files (`hookshot/src`, `lichii/hook`, the patches, `coop`, `server`, CMake) also gets the module's compile with the shipping MSVC (Visual Studio 2022, cl 19.44: `windows-hook`, [testing.md](testing.md#ci)), on its own and in every batch Build.
 3. A reviewer reviews each branch. Fixes go back to the branch's author.
 4. The integrator merges the reviewed branches into `integrate-pN`, builds everything once and runs **one real in-game test turn** (`tools/autotest`, two kits) that covers every branch's "check in game" list, and reports a result per check ([testing.md](testing.md)).
 5. A failed check goes back to its branch's author; the fix joins the next chunk unless it blocks the release.

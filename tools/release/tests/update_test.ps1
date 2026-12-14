@@ -29,6 +29,23 @@ Check ((Compare-KitVersion 'v0.10.1' 'v0.1.0-beta10') -eq 1) 'v0.10.1 is newer t
 Check ((Compare-KitVersion 'v0.1.0-beta10' 'v0.10.1') -eq -1) 'an old v0.1.0-<build> tag is older than v0.10.1'
 Check ((Compare-KitVersion 'v0.11.0' 'v0.10.1') -eq 1) 'v0.11.0 is newer than v0.10.1'
 Check ((Compare-KitVersion 'v0.11.1' 'v0.11.0') -eq 1) 'a hotfix v0.11.1 is newer than v0.11.0'
+# 0.12.0, the release after 0.11.12: newer than every 0.11.x (two-digit hotfix parts too), older than a later 0.12.x.
+Check ((Compare-KitVersion 'v0.12.0' 'v0.11.12') -eq 1) 'v0.12.0 is newer than v0.11.12'
+Check ((Compare-KitVersion 'v0.11.12' 'v0.12.0') -eq -1) 'v0.11.12 is older than v0.12.0'
+Check ((Compare-KitVersion 'v0.12.0' 'v0.11.99') -eq 1) 'v0.12.0 is newer than any v0.11.x'
+Check ((Compare-KitVersion 'v0.12.0-test-1234abcd' 'v0.11.12') -eq 1) 'a v0.12.0 test kit is newer than v0.11.12'
+Check ((Compare-KitVersion 'v0.13.0' 'v0.12.0') -eq 1) 'v0.13.0 is newer than v0.12.0'
+$r0120 = Select-KitRelease @(
+    [pscustomobject]@{ tag_name = 'v0.11.12'; draft = $false; html_url = 'p/v0.11.12'; assets = @(
+        [pscustomobject]@{ name = 'Squadala-v0.11.12-windows.zip'; browser_download_url = 'dl/a'; size = 1 },
+        [pscustomobject]@{ name = 'Squadala-v0.11.12-windows.zip.sha256'; browser_download_url = 'dl/b'; size = 1 }) },
+    [pscustomobject]@{ tag_name = 'v0.12.0'; draft = $false; html_url = 'p/v0.12.0'; assets = @(
+        [pscustomobject]@{ name = 'Squadala-v0.12.0-windows.zip'; browser_download_url = 'dl/c'; size = 1 },
+        [pscustomobject]@{ name = 'Squadala-v0.12.0-windows.zip.sha256'; browser_download_url = 'dl/d'; size = 1 }) },
+    [pscustomobject]@{ tag_name = 'v0.11.9'; draft = $false; html_url = 'p/v0.11.9'; assets = @(
+        [pscustomobject]@{ name = 'Squadala-v0.11.9-windows.zip'; browser_download_url = 'dl/e'; size = 1 },
+        [pscustomobject]@{ name = 'Squadala-v0.11.9-windows.zip.sha256'; browser_download_url = 'dl/f'; size = 1 }) })
+Check ($r0120 -and $r0120.Tag -eq 'v0.12.0') 'the newest release of v0.11.12, v0.12.0 and v0.11.9 is v0.12.0'
 
 $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ('oot-coop-update-test-' + [Guid]::NewGuid().ToString('N').Substring(0, 8))
 New-Item -ItemType Directory -Force -Path $tmp | Out-Null
@@ -118,7 +135,7 @@ try {
     $mk = [System.IO.File]::ReadAllText((Join-Path $release 'make_kit_hookshot.ps1'))
     Check ($mk.Contains('$name = if ($Release) { "Squadala-$Release" }') -and $mk.Contains('$zip = Join-Path $OutRoot "$name-windows.zip"') -and
            $mk.Contains('"$hash  $name-windows.zip`n"') -and -not $mk.Contains('oldName')) 'make_kit_hookshot.ps1 writes Squadala-<tag>-windows.zip with its .sha256, no oot-coop-<tag>.zip'
-    Check ($mk.Contains("`$KitTop = @('Start Squadala.bat', 'README.txt',") -and -not (Test-Path -LiteralPath (Join-Path $release 'kit\Start OoT Co-op.bat'))) 'make_kit_hookshot.ps1: the kit has one start file, Start Squadala.bat'
+    Check ($mk.Contains("`$KitTop = @('Start Squadala.bat', 'Start Squadala Local Co-op.bat', 'collect-logs.cmd')") -and -not (Test-Path -LiteralPath (Join-Path $release 'kit\Start OoT Co-op.bat'))) 'make_kit_hookshot.ps1: the kit has one start file, Start Squadala.bat'
 
     # --- The player's files
     foreach ($p in 'emulator\user\config\coop.ini', 'emulator\user\keys\prod.keys', 'emulator\user\load\0400486024DEC000\coop-puppet\x',
@@ -142,6 +159,35 @@ try {
     Check ($m -contains '# Time of day follows the host. To turn it off:') 'with its comment'
     Check (-not ($m -contains '# The puppet')) 'without the comment of a switch the player has'
     Check (-not ($m -contains '# No Navi:')) 'without the comment of a switch the player has behind #'
+    # Row 309: an older kit's 'pvp = off' becomes on once, when the new template has the marker; after that the
+    # player's own off stays off.
+    $tpl = [string[]]@('# PvP', 'pvp = on', '# Leave it as it is.', 'options_migrated = 0121')
+    $m = Merge-KitOptions ([string[]]@('# mine', 'pvp = off')) $tpl 'v0.13.0'
+    Check ($m -contains 'pvp = on' -and -not ($m -contains 'pvp = off')) 'migration 0121: an older kit''s pvp = off becomes on'
+    Check (@($m | Where-Object { $_ -match '^pvp' }).Count -eq 1 -and $m -contains 'options_migrated = 0121') 'migration 0121: one pvp line, the marker added'
+    $later = [string[]]@($m | ForEach-Object { if ($_ -eq 'pvp = on') { 'pvp = off' } else { $_ } })
+    $m2 = Merge-KitOptions $later $tpl 'v0.12.2'
+    Check ($m2 -contains 'pvp = off' -and $m2.Count -eq $later.Count) 'migration 0121: once only (the player''s later off stays off)'
+    # Row 438, 0.13.2: the native player on again: once (marker options_native_on = 0132), a '=0' / '=off' (0.13.0's
+    # forced line) becomes '=1'; '=1' stays; a kit without the line gets the template's '=1'; after the marker a
+    # player's own '=0' stays (once only); the old 0130 marker changes nothing.
+    $tplN = [string[]]@('LICHII_COOP_NATIVE_PLAYER=1', 'options_migrated = 0121', 'options_native_on = 0132')
+    foreach ($off in @('LICHII_COOP_NATIVE_PLAYER=0', 'LICHII_COOP_NATIVE_PLAYER = off')) {
+        $n = Merge-KitOptions ([string[]]@('# mine', $off, 'options_migrated = 0121', 'options_migrated_native = 0130')) $tplN 'v0.13.2'
+        Check ($n -contains 'LICHII_COOP_NATIVE_PLAYER=1' -and -not ($n -contains $off)) "migration 0132: $off becomes =1"
+        Check (@($n | Where-Object { $_ -match 'NATIVE_PLAYER' }).Count -eq 1) "migration 0132: one native player line ($off)"
+        Check ($n -contains 'options_native_on = 0132' -and $n -contains 'options_migrated_native = 0130') "migration 0132: the marker added, the old one kept ($off)"
+    }
+    $n = Merge-KitOptions ([string[]]@('# mine', 'LICHII_COOP_NATIVE_PLAYER=1')) $tplN 'v0.13.2'
+    Check ($n -contains 'LICHII_COOP_NATIVE_PLAYER=1' -and @($n | Where-Object { $_ -match 'NATIVE_PLAYER' }).Count -eq 1) 'migration 0132: =1 stays'
+    $n = Merge-KitOptions ([string[]]@('# mine')) $tplN 'v0.13.2'
+    Check ($n -contains 'LICHII_COOP_NATIVE_PLAYER=1') 'migration 0132: an older kit without the line gets it on (=1)'
+    $n2 = Merge-KitOptions ([string[]]@('LICHII_COOP_NATIVE_PLAYER=0', 'options_migrated = 0121', 'options_native_on = 0132')) $tplN 'v0.13.3'
+    Check ($n2 -contains 'LICHII_COOP_NATIVE_PLAYER=0') 'migration 0132: once only (the player''s later 0 stays 0)'
+    $n3 = Merge-KitOptions ([string[]]@('LICHII_COOP_NATIVE_PLAYER=0')) ([string[]]@('LICHII_COOP_NATIVE_PLAYER=1', 'options_migrated_native = 0130')) 'v0.13.0'
+    Check ($n3 -contains 'LICHII_COOP_NATIVE_PLAYER=0') 'migration 0132: no 0132 marker in the template: the player''s line is never changed'
+    $m3 = Merge-KitOptions ([string[]]@('pvp = off')) ([string[]]@('pvp = on')) 'v0.12.0'
+    Check ($m3 -contains 'pvp = off') 'no marker in the template: the player''s line is never changed'
     $same = Merge-KitOptions $mine ([string[]]@('LICHII_COOP_PUPPET=1')) 'v0.1.0-beta3'
     Check ($same.Count -eq $mine.Count) 'nothing new, nothing added'
     # Any key, not only known names (an older updater knew a list and never added server_allow).
@@ -195,7 +241,7 @@ try {
     $order = Get-KitInstallOrder @('VERSION.txt', 'Host.bat', 'MANIFEST.txt', 'emulator\lichii.exe', 'scripts\play.ps1')
     Check ($order[-1] -eq 'VERSION.txt') 'VERSION.txt is written last'
     Check ($order[-2] -eq 'MANIFEST.txt') 'MANIFEST.txt just before it'
-    Check ($order.Count -eq 5 -and $order[0] -eq 'Host.bat') 'the rest keep their order'
+    Check ($order.Count -eq 5 -and $order[0] -eq 'emulator\lichii.exe' -and $order[1] -eq 'scripts\play.ps1' -and $order[2] -eq 'Host.bat') 'the rest: files in folders first, then the top launchers (stop-safe order, design-kit-cleanup R2 item 2)'
     foreach ($p in 'tools\gone.txt', 'emulator\old.dll', 'a/b.txt') { Check (Test-KitRelativePath $p) "a plain kit path: $p" }
     foreach ($p in '..\outside.txt', 'tools\..\..\x', 'C:\Windows\x', '\\server\share\x', '\root.txt', 'tools\.\x', 'a\\b', '') {
         Check (-not (Test-KitRelativePath $p)) "not a plain kit path: '$p'"
@@ -347,6 +393,13 @@ try {
     Check (($out -join ' ') -match 'new version is out: v0\.1\.0-beta3') '-Check names the new version'
     $out = & $ps -NoProfile -ExecutionPolicy Bypass -File $updater -Kit $kit -Check -Api (Join-Path $tmp 'missing.json') 2>&1
     Check ($LASTEXITCODE -eq 0 -and ($out -join ' ') -match 'Could not check') '-Check says when the list cannot be read'
+    # A dated test kit (VERSION.txt with no release tag) is told nothing: no notice from -Check, no 'newer' from -Status.
+    $dkit = Join-Path $tmp 'kit-dated'; New-OldKit $dkit
+    Write-File "$dkit\VERSION.txt" "kit: oot-coop-20261109-1805`r`nbuilt: x`r`n"
+    $out = & $ps -NoProfile -ExecutionPolicy Bypass -File $updater -Kit $dkit -Check -Api $good 2>&1
+    Check ($LASTEXITCODE -eq 0 -and -not (($out -join ' ') -match 'new version')) 'a dated test kit: -Check says no new version'
+    $out = & $ps -NoProfile -ExecutionPolicy Bypass -File $updater -Kit $dkit -Status -Api $good 2>&1
+    Check (($out -join ' ').Trim() -eq 'current') 'a dated test kit: -Status says current, not newer'
 
     # A file that cannot be replaced: everything is put back.
     $kit = Join-Path $tmp 'kit3'; New-OldKit $kit
@@ -699,7 +752,7 @@ try {
     Check ((Test-KitPlayerPath 'previous\v0.11.0\scripts\start.ps1') -and (Test-KitPlayerPath 'stay-on-version.txt')) 'revert: previous\ and stay-on-version.txt are never the kit''s files'
     & $playerKept 'revert, after the update'
     # 2. Revert.bat: back to 0.11.0, with the plain warning.
-    Write-File "$rk\Revert.bat" ([System.IO.File]::ReadAllText((Join-Path $release 'kit\Revert.bat')))
+    Write-File "$rk\Revert.bat" ([System.IO.File]::ReadAllText((Join-Path $release 'kit\Tools\Revert.bat')))
     & (Join-Path $release 'make_update_bat.ps1') -Out "$rk\Update.bat"
     $updBat = [System.IO.File]::ReadAllText("$rk\Update.bat")
     $out = cmd.exe /c "$rk\Revert.bat -Api $l1 <NUL" 2>&1   # (the temp folder: no spaces)
@@ -834,7 +887,7 @@ try {
             New-SqKit $k $from $true ($from -eq 'v0.11.3')
             Write-File "$k\hookshot\game\save\slot_00\progress.sav" 'my save'
             Write-File "$k\coop-options.ini" "auto_update = ask`r`nmine = 1`r`n"
-            Write-File "$k\Revert.bat" ([System.IO.File]::ReadAllText((Join-Path $release 'kit\Revert.bat')))
+            Write-File "$k\Revert.bat" ([System.IO.File]::ReadAllText((Join-Path $release 'kit\Tools\Revert.bat')))
             Copy-Item -LiteralPath $updater -Destination "$k\scripts\update.ps1" -Force
             & (Join-Path $release 'make_update_bat.ps1') -Out "$k\Update.bat"
             $other = Join-Path $one "other-$from"; New-SqKit $other 'v0.11.3' $true $true
@@ -939,6 +992,24 @@ try {
     $ek = Join-Path $tmp 'repair-emu'
     New-Item -ItemType Directory -Force -Path "$ek\emulator" | Out-Null
     Check ((Invoke-KitGameRepair $ek) -eq 0) 'repair: a kit with no Longshot game has nothing to repair'
+    # Longshot 4 kits (design-longshot4-install I4): no 0.13 game repair on them; their game change is the program's.
+    $v4a = Join-Path $tmp 'v4-kit-a'
+    Copy-Item -LiteralPath $gk -Destination $v4a -Recurse
+    Remove-Item -LiteralPath "$v4a\repaired.txt" -ErrorAction SilentlyContinue
+    Write-File "$v4a\longshot4\squadala-program.json" '{"made_for":"v4.0.0","bases":[]}'
+    Write-File "$v4a\longshot4\Longshot.exe" 'program 1'
+    Write-File "$v4a\scripts\longshot-install.ps1" '# install'
+    Check ((Test-KitV4Kit $v4a) -and -not (Test-KitV4Kit $gk)) 'v4 kit: longshot4\squadala-program.json marks it'
+    Check ((Invoke-KitGameRepair $v4a) -eq 0 -and -not (Test-Path "$v4a\repaired.txt")) 'repair: a Longshot 4 kit never runs the 0.13 hookshot-build.ps1 -Repair'
+    $v4b = Join-Path $tmp 'v4-kit-b'
+    Copy-Item -LiteralPath $v4a -Destination $v4b -Recurse
+    Remove-Item -LiteralPath "$v4b\hookshot\PIN" -ErrorAction SilentlyContinue
+    Check ((Test-KitNewKit $v4b) -eq '' -and (Test-KitFolder $v4b)) 'v4 kit: installable and a kit without hookshot\PIN (phase I6)'
+    Check ((Get-KitGameChange $v4a $v4b) -eq 'same') 'game change: v4 -> v4, same program -> same (co-op files only)'
+    Write-File "$v4b\longshot4\Longshot.exe" 'program 2'
+    Check ((Get-KitGameChange $v4a $v4b) -eq 'program') 'game change: v4 -> v4, another program -> program'
+    Check ((Get-KitGameChange $gk $v4b) -eq 'longshot4') 'game change: a 0.13 kit -> a v4 kit -> longshot4'
+    Check ((Get-KitGameChangeText 'longshot4' 'v0.14.0') -match 'Longshot 4' -and (Get-KitGameChangeText 'program' 'v0.14.1') -match '3 minutes') 'game change texts for v4'
     # Whole Update.bat runs: the kit is the newest already -> still repaired; -Check, -Status and -Launch never repair.
     Write-File "$gk\scripts\hookshot-build.ps1" $stub
     $out = & $ps -NoProfile -ExecutionPolicy Bypass -File $updater -Kit $gk -Yes -Api $l2 2>&1
@@ -961,6 +1032,37 @@ $fn = $cmText.Substring($cmText.IndexOf('function Disable-KitQuickEdit'))
 Check ($fn.Length -gt 100 -and $upText.Contains($fn)) 'QuickEdit: update.ps1 has the same Disable-KitQuickEdit as console-mode.ps1'
 $qe = & $ps -NoProfile -ExecutionPolicy Bypass -Command ". '$(Join-Path $release 'kit\scripts\console-mode.ps1')'; Disable-KitQuickEdit; Disable-KitQuickEdit" 2>&1
 Check ($LASTEXITCODE -eq 0 -and ($qe -join ',') -in 'False,False', 'True,True') "QuickEdit: no throw, twice in one session [$($qe -join ',')]"
+
+# Row 505 case 3: a Steam folder on a drive that is gone now (update.ps1 runs alone, without kit-paths.ps1's Join-Path).
+$free505 = [char[]](68..90) | Where-Object { -not (Get-PSDrive -Name "$_" -PSProvider FileSystem -ErrorAction SilentlyContinue) } | Select-Object -First 1
+if ($free505) {
+    $env:OOT_COOP_STEAM_DIR = "$($free505):\Steam"
+    $r = $null; $threw = ''
+    try { $r = @(Get-KitSteamLists) } catch { $threw = "$_" } finally { Remove-Item env:OOT_COOP_STEAM_DIR -ErrorAction SilentlyContinue }
+    Check (-not $threw -and $r.Count -eq 0) "row 505: Steam on a gone drive -> no Steam lists, no throw [$threw]"
+}
+
+# fix-update-disk-size-0141: only the newest 2 backup-*\ stay (this update's always), at the top and in home.
+$lbRoot = Join-Path ([System.IO.Path]::GetTempPath()) ('kit-lb-' + [Guid]::NewGuid().ToString('N').Substring(0, 8))
+try {
+    $i = 0
+    foreach ($n in 'backup-v0.11.0', 'backup-v0.12.0', 'backup-v0.13.6', "$KitHomeName\backup-v0.13.7", "$KitHomeName\backup-v0.13.8") {
+        $d = Join-Path $lbRoot $n
+        New-Item -ItemType Directory -Force -Path $d | Out-Null
+        [System.IO.File]::WriteAllText((Join-Path $d 'Host.bat'), 'x')
+        (Get-Item -LiteralPath $d).LastWriteTime = (Get-Date).AddDays(-10 + $i); $i++
+    }
+    New-Item -ItemType Directory -Force -Path (Join-Path $lbRoot 'logs\backup-not-a-kit-one') | Out-Null
+    # (this update's backup is the oldest by time here: it stays anyway)
+    Limit-KitBackups $lbRoot (Join-Path $lbRoot 'backup-v0.11.0')
+    $left = @(Get-ChildItem -LiteralPath $lbRoot -Directory -Filter 'backup-*' | ForEach-Object Name) -join ','
+    Check ($left -eq 'backup-v0.11.0,backup-v0.13.6') "backups: top keeps this update's and the newest other ($left)"
+    $leftH = @(Get-ChildItem -LiteralPath (Join-Path $lbRoot $KitHomeName) -Directory -Filter 'backup-*' | ForEach-Object Name) -join ','
+    Check ($leftH -eq 'backup-v0.13.7,backup-v0.13.8') "backups: home's two stay ($leftH)"
+    Check (Test-Path (Join-Path $lbRoot 'logs\backup-not-a-kit-one')) 'backups: only folders directly in the kit or home'
+} finally {
+    Remove-Item -LiteralPath $lbRoot -Recurse -Force -ErrorAction SilentlyContinue
+}
 
 if ($failed) { Write-Host "$failed failed"; exit 1 }
 Write-Host 'all passed'

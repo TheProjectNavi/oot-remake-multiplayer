@@ -6,32 +6,45 @@
 # player's PC from their own game file.
 #
 #   tools/release/make_kit_linux.sh --module build/hookshot/hookshot_coop.so --server build/server/coop_server \
-#       --licenses build [--release v0.1.0-beta1] [--out dist] [--no-zip]
+#       --licenses build [--release v0.1.0-beta1] [--out dist] [--no-zip] [--builders squadala-builders.json]
 #
+# --builders: the squadala-builders.json of this release (CI's squadala-builder workflow): the kit then installs Squadala
+# onto the player's Longshot 4 (scripts/longshot-install.sh), and carries a static zstd for its delta, built here from
+# PIN-v4's zstd-pack source (needs curl, make and a C compiler). None: the kit builds the game as before.
 # --licenses: the CMake build folder that fetched ENet and fmt (_deps/enet-src, _deps/fmt-src): their
 # licence texts go in data/licenses/.
-# Out: <out>/Squadala-<release>-linux/ and, unless --no-zip, <out>/Squadala-<release>-linux.zip and its .sha256 (the
+# --layout clean|old: default linux-longshot/LAYOUT.txt (old = the Linux bridge, flat as up to 0.14.0).
+# --commit: the co-op commit for VERSION.txt and SOURCE.txt (default: this checkout's HEAD; tools/dev/kit.ps1 runs this
+# script from an export of the candidate, which has no .git).
+# Out: <out>/Squadala-<release>-linux/ and, unless --no-zip, <out>/Squadala-<release>-linux.zip and its checksum, -linux.sha256 (clean) or .zip.sha256 (old) (the
 # names scripts/update.sh looks for). No oot-coop-<release>-linux.zip copy from v0.11.4 on: the update.sh of the kits
 # up to v0.11.2 knows only that name, so it takes v0.11.3 (the last release with it), whose update.sh takes this one. The zip keeps the scripts' executable bit;
 # a player whose unzip drops it still starts the kit with `bash start-squadala.sh` (README.txt).
 #
 # The kit:
 #   start-squadala.sh (the one start file; its old name start-oot-coop.sh is gone from v0.11.4 on: update.sh --tidy
-#   points the menu and Steam entries at start-squadala.sh), revert.sh (back to the version before the last update), README.txt, VERSION.txt, MANIFEST.txt
-#   scripts/      start.sh, build.sh, update.sh, collect-logs.sh, lib.sh, apply_patch.py, coop.ini.template
+#   points the menu and Steam entries at start-squadala.sh), revert.sh (back to the version before the last update), uninstall-character-select.sh and reinstall-character-select.sh
+#   (Snail's mod out of the game, or made again: scripts/character-select.sh sets the answer, then the start runs),
+#   uninstall-squadala.sh (Squadala off this PC: scripts/uninstall.sh), choose-game-file.sh (start-squadala.sh --choose-game),
+#   README.txt, VERSION.txt, MANIFEST.txt
+#   scripts/      start.sh, build.sh, charsel.sh, update.sh, collect-logs.sh, lib.sh, longshot-find.sh, longshot-install.sh, local-coop.sh, uninstall.sh,
+#                 local_place.py, apply_patch.py, coop.ini.template, squadala-builders.json and zstd (with --builders)
 #   data/         coop-options.ini, server/coop_server, longshot/ (PIN, LINUX.txt, patches/, hookshot_coop.so),
 #                 tools/puppet_pack/, docs/ (SETUP-LINUX.md, KNOWN-ISSUES.md), licenses/
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/../.." && pwd)
-module='' server='' licenses='' release='' out=$repo/dist zip=1
+module='' server='' licenses='' release='' builders='' out=$repo/dist zip=1 layout='' commit=''
 while (($#)); do
     case $1 in
         --module) module=$2; shift ;;
         --server) server=$2; shift ;;
         --licenses) licenses=$2; shift ;;
         --release) release=$2; shift ;;
+        --builders) builders=$2; shift ;;
         --out) out=$2; shift ;;
         --no-zip) zip=0 ;;
+        --layout) layout=$2; shift ;;
+        --commit) commit=$2; shift ;;
         *) echo "make_kit_linux: unknown option $1" >&2; exit 2 ;;
     esac
     shift
@@ -40,6 +53,7 @@ die() { echo "make_kit_linux: $*" >&2; exit 1; }
 [[ -f $module ]] || die "--module: no hookshot_coop.so at '$module'"
 [[ -f $server ]] || die "--server: no coop_server at '$server'"
 [[ -d $licenses ]] || die "--licenses: no build folder at '$licenses'"
+[[ -z $builders ]] || grep -q '"linux-x64"' "$builders" 2>/dev/null || die "--builders: no list with a linux-x64 program at '$builders'"
 kind=$(file -b "$module" 2>/dev/null)   # ("ELF 64-bit LSB shared object, x86-64, ...")
 [[ $kind == *'ELF 64-bit'* && $kind == *'shared object'* && $kind == *x86-64* ]] || die "$module is not an x86-64 Linux shared object"
 file -b "$server" 2>/dev/null | grep -q 'ELF 64-bit.*x86-64' || die "$server is not an x86-64 Linux program"
@@ -57,26 +71,63 @@ linux_pin=$repo/hookshot/LINUX.txt
 
 name=Squadala-${release:-dev}-linux
 mkdir -p "$out" && out=$(cd "$out" && pwd)   # absolute: the zip step below runs inside it
-kit=$out/$name
-rm -rf "$kit"
+# The layout (design reports/design-kit-cleanup.md, phase K6; scripts/kit-layout.sh): "clean" = top holds
+# start-squadala.sh, start-squadala-local-coop.sh, collect-logs.sh, Tools/ and "Squadala files" (kit = home, every other file); "old" = the flat
+# layout up to 0.14.0, built as the Linux bridge (its update.sh takes clean zips). One place says which: LAYOUT.txt.
+[[ -n $layout ]] || layout=$(tr -d '\r' <"$src/LAYOUT.txt" | sed -n 's/^layout=//p')
+[[ $layout == clean || $layout == old ]] || die "--layout: clean or old (linux-longshot/LAYOUT.txt), not '$layout'"
+top=$out/$name
+kit=$top
+[[ $layout == clean ]] && kit="$top/Squadala files"
+rm -rf "$top"
 mkdir -p "$kit/scripts" "$kit/data/server" "$kit/data/longshot/patches" "$kit/data/tools/puppet_pack" \
     "$kit/data/docs" "$kit/data/licenses"
 text() {   # text FROM TO: LF line ends
     mkdir -p "$(dirname "$2")"
     tr -d '\r' <"$1" >"$2"
 }
-text "$src/start-squadala.sh" "$kit/start-squadala.sh"
-text "$src/README.txt" "$kit/README.txt"
-text "$src/revert.sh" "$kit/revert.sh"
-for f in start.sh build.sh update.sh collect-logs.sh lib.sh; do text "$src/scripts/$f" "$kit/scripts/$f"; done
+text "$src/start-squadala.sh" "$top/start-squadala.sh"
+text "$src/start-squadala-local-coop.sh" "$top/start-squadala-local-coop.sh"   # (local co-op: design-linux-local-coop P1)
+tools=$top/Tools
+if [[ $layout == clean ]]; then
+    text "$src/collect-logs.sh" "$top/collect-logs.sh"
+    text "$src/Tools/README.txt" "$tools/README.txt"
+else
+    # (the bridge: the old top, README.txt worded for it; no top collect-logs.sh, as up to 0.14.0)
+    tools=$top
+    tr -d '\r' <"$src/Tools/README.txt" | sed -e '/^This folder: /d' -e 's#"Squadala files/\([^"]*\)"#\1#g' -e 's#Tools/##g' >"$top/README.txt"
+fi
+for f in revert.sh uninstall-character-select.sh reinstall-character-select.sh uninstall-squadala.sh choose-game-file.sh; do text "$src/Tools/$f" "$tools/$f"; done
+for f in start.sh build.sh charsel.sh update.sh collect-logs.sh lib.sh kit-layout.sh character-select.sh longshot-find.sh longshot-install.sh local-coop.sh uninstall.sh; do
+    text "$src/scripts/$f" "$kit/scripts/$f"
+done
+if [[ -n $builders ]]; then
+    text "$builders" "$kit/scripts/squadala-builders.json"
+    # The zstd that applies the delta (as the Windows kit's scripts\zstd.exe): built static from PIN-v4's pinned source.
+    read -r zurl _ zsha < <(sed -n 's/^zstd-pack=//p' "$repo/hookshot/PIN-v4" | tr -d '\r') || true
+    [[ -n ${zsha:-} ]] || die 'hookshot/PIN-v4 has no zstd-pack=<url> sha256 <hex>'
+    ztmp=$(mktemp -d) || die 'mktemp failed'
+    curl -fsSL --retry 3 -o "$ztmp/zstd.tar.gz" "$zurl" || die "download of $zurl failed"
+    echo "$zsha  $ztmp/zstd.tar.gz" | sha256sum -c --quiet - || die "$zurl: SHA-256 differs from PIN-v4"
+    mkdir "$ztmp/src" && tar -xzf "$ztmp/zstd.tar.gz" -C "$ztmp/src" --strip-components=1
+    make -s -C "$ztmp/src/programs" -j4 zstd-release HAVE_ZLIB=0 HAVE_LZMA=0 HAVE_LZ4=0 LDFLAGS=-static >"$ztmp/make.log" 2>&1 ||
+        { tail -n 20 "$ztmp/make.log" >&2; die 'zstd did not build'; }
+    install -m 755 "$ztmp/src/programs/zstd" "$kit/scripts/zstd"
+    strip "$kit/scripts/zstd"
+    cp -- "$ztmp/src/LICENSE" "$kit/data/licenses/zstd-BSD.txt"
+    rm -rf "$ztmp"
+fi
 text "$repo/tools/release/kit/scripts/apply_patch.py" "$kit/scripts/apply_patch.py"
 text "$repo/tools/release/kit/scripts/discord_status.py" "$kit/scripts/discord_status.py"
 text "$src/scripts/problem_report.py" "$kit/scripts/problem_report.py"
+text "$src/scripts/local_place.py" "$kit/scripts/local_place.py"   # (local co-op window places: design-linux-local-coop P2)
 text "$repo/tools/release/kit/scripts/problem-send-url.txt" "$kit/scripts/problem-send-url.txt"
+text "$repo/tools/release/kit/scripts/game-core-files.txt" "$kit/scripts/game-core-files.txt"   # (C2-3: the core build, build.sh game_mismatch)
 text "$repo/tools/release/kit/coop.ini.template" "$kit/scripts/coop.ini.template"
 text "$repo/tools/release/kit/coop-options.ini" "$kit/data/coop-options.ini"
 cp -- "$repo/tools/release/kit/assets/squadala-icon.png" "$kit/data/squadala-icon.png"   # (the window and menu icon, start.sh)
-chmod 755 "$kit/start-squadala.sh" "$kit/revert.sh" "$kit"/scripts/*.sh
+chmod 755 "$top/start-squadala.sh" "$top/start-squadala-local-coop.sh" "$tools"/*.sh "$kit"/scripts/*.sh
+[[ $layout == old ]] || chmod 755 "$top/collect-logs.sh"
 install -m 755 "$server" "$kit/data/server/coop_server"
 install -m 644 "$module" "$kit/data/longshot/hookshot_coop.so"
 text "$pin" "$kit/data/longshot/PIN"
@@ -95,7 +146,7 @@ done
 # The puppet pack tool: make_kit_hookshot.ps1's list, plus every module build.py imports.
 pack=$repo/tools/puppet_pack
 files=(ainb.py build.py __init__.py byml.py dumpcheck.py dungeon_rooms.py hud.py nup.py rstb.py sarc.py texture.py
-    title_menu.py tunic.py tunic_extra.py zs.py self_tunic.py merge_tables.py)   # (self_tunic.py, merge_tables.py: start.sh)
+    title_menu.py tunic.py tunic_extra.py zs.py self_tunic.py merge_tables.py part_check.py charsel_arms.py)   # (self_tunic.py, merge_tables.py: start.sh; part_check.py: build.sh, charsel_arms.py: build.sh row 314, row 280)
 # Followed through every module they import, and theirs (title_menu.py -> ui_pack.py -> msbt.py): one missing from
 # the kit stops build.py at its first import, and the pack is never made on the players' PCs.
 imports_of() {   # the modules a file imports from its own package, one per line
@@ -129,6 +180,10 @@ for f in $(printf '%s\n' "${!seen[@]}" | sort); do
         for d in "$pack/$sub/data"/*; do [[ -f $d ]] && cp -- "$d" "$kit/data/tools/puppet_pack/$sub/data/"; done
     done < <(grep -o 'os\.path\.join(HERE, *"[A-Za-z0-9_]*", *"data")' "$pack/$f" | sed 's/.*HERE, *"\([A-Za-z0-9_]*\)".*/\1/' | sort -u)
 done
+# Every top-level data file (*.json) beside the modules, byte for byte: voices.py reads voice_table.json from its own
+# folder and none of the rules above copies it (row 489: no released kit 0.12.0-0.13.1 had it, so Character Select
+# made no voices), as kit_pack.ps1's Copy-KitPack. The same set is in the pack's stale check (build.sh pack_stamp).
+for j in "$pack"/*.json; do [[ -f $j ]] && cp -- "$j" "$kit/data/tools/puppet_pack/"; done
 # Self-check (as kit_pack.ps1's Test-KitPackData): every file of every pack data folder in the repo is in the kit byte
 # for byte, and every strings/*.txt, or no kit is made.
 miss=()
@@ -138,8 +193,12 @@ for d in "$pack"/*/data/*; do
     cmp -s -- "$d" "$kit/data/tools/puppet_pack/$rel" || miss+=("$rel")
 done
 for s in "$pack"/strings/*.txt; do [[ -f $kit/data/tools/puppet_pack/strings/$(basename "$s") ]] || miss+=("strings/$(basename "$s")"); done
+for j in "$pack"/*.json; do   # voice_table.json (row 489)
+    [[ -f $j ]] || continue
+    cmp -s -- "$j" "$kit/data/tools/puppet_pack/$(basename "$j")" || miss+=("$(basename "$j")")
+done
 ((${#miss[@]} == 0)) || die "the kit misses pack data (or it differs): ${miss[*]}"
-echo "Pack data self-check: OK (every tools/puppet_pack/*/data file in the kit, byte for byte)"
+echo "Pack data self-check: OK (every tools/puppet_pack/*/data file and top-level *.json in the kit, byte for byte)"
 text "$repo/docs/setup-linux.md" "$kit/data/docs/SETUP-LINUX.md"
 text "$repo/docs/known-issues.md" "$kit/data/docs/KNOWN-ISSUES.md"
 cp -- "$repo/LICENSE" "$kit/data/licenses/oot-remake-multiplayer-GPL-3.0.txt"
@@ -147,7 +206,13 @@ text "$repo/THIRD_PARTY_NOTICES.md" "$kit/data/licenses/THIRD_PARTY_NOTICES.md"
 cp -- "$enet_licence" "$kit/data/licenses/ENet-MIT.txt"
 cp -- "$fmt_licence" "$kit/data/licenses/fmt-MIT.txt"
 
-commit=$(git -C "$repo" rev-parse HEAD)
+[[ -z $commit || $commit =~ ^[0-9a-f]{40}$ ]] || die "--commit: a full commit sha, not '$commit'"
+branch=export dirty=''
+if [[ -z $commit ]]; then
+    commit=$(git -C "$repo" rev-parse HEAD)
+    branch=$(git -C "$repo" rev-parse --abbrev-ref HEAD)
+    if [[ -n $(git -C "$repo" status --porcelain --untracked-files=no) ]]; then dirty=' with uncommitted changes'; fi
+fi
 ls_commit=$(sed -n 's/^commit=//p' "$pin")
 ls_tag=$(sed -n 's/^tag=//p' "$pin")
 cat >"$kit/data/licenses/SOURCE.txt" <<EOF
@@ -169,36 +234,42 @@ cat >"$kit/VERSION.txt" <<EOF
 kit: $name${release:+ (release $release)}
 kind: longshot-linux
 built: $(date '+%Y-%m-%d %H:%M:%S %z')
-co-op repo: $commit ($(git -C "$repo" rev-parse --abbrev-ref HEAD))$( [[ -n $(git -C "$repo" status --porcelain --untracked-files=no) ]] && echo ' with uncommitted changes')
+co-op repo: $commit ($branch)$dirty
 longshot pin: $ls_commit ($ls_tag)
 hookshot_coop.so: $(sha16 "$module") (sha256, first 16)
 coop_server: $(sha16 "$server") (sha256, first 16)
 EOF
 
 # Nothing of the game, of an emulator or of anyone's data, and no compiled Python.
-find "$kit" -name __pycache__ -prune -exec rm -rf {} +
-bad=$(find "$kit" -type f \( -iname '*.keys' -o -iname '*.nsp' -o -iname '*.nup' -o -iname '*.xci' -o -iname '*.nca' \
+find "$top" -name __pycache__ -prune -exec rm -rf {} +
+bad=$(find "$top" -type f \( -iname '*.keys' -o -iname '*.nsp' -o -iname '*.nup' -o -iname '*.xci' -o -iname '*.nca' \
     -o -iname '*.nro' -o -iname '*.nso' -o -iname '*.zs' -o -iname '*.pack' -o -iname '*.bfres' -o -iname '*.sarc' \
     -o -iname '*.AppImage' -o -iname 'lichii*' -o -iname '*.exe' -o -iname '*.dll' -o -iname '*.bat' -o -iname '*.cmd' -o -iname '*.ps1' \) | head -n5)
 [[ -z $bad ]] || die "the kit holds files that must not ship: $bad"
 home=${HOME%/}
-if [[ -n $home && $home != / ]] && grep -rlF -- "$home/" "$kit" >/dev/null 2>&1; then
-    die "the build PC's home folder appears in: $(grep -rlF -- "$home/" "$kit" | head -n3 | tr '\n' ' ')"
+if [[ -n $home && $home != / ]] && grep -rlF -- "$home/" "$top" >/dev/null 2>&1; then
+    die "the build PC's home folder appears in: $(grep -rlF -- "$home/" "$top" | head -n3 | tr '\n' ' ')"
 fi
 
 # MANIFEST.txt: the kit's own files (the player's coop-options.ini is in it: the updater merges it).
 # The temp file lives OUTSIDE the kit: inside it, it listed itself (v0.11.2 to v0.11.4 kits name MANIFEST.txt.tmp).
+# Its lines name every file TOP-relative ("Squadala files/scripts/start.sh" in a clean kit: how update.sh knows one).
 mtmp=$(mktemp) || die 'mktemp failed'
-(cd "$kit" && { echo MANIFEST.txt; find . -type f ! -name MANIFEST.txt | sed 's|^\./||'; } | LC_ALL=C sort) >"$mtmp"
+mrel=${kit#"$top"}; mrel=${mrel#/}${mrel:+/}MANIFEST.txt
+(cd "$top" && { echo "$mrel"; find . -type f ! -path "./$mrel" | sed 's|^\./||'; } | LC_ALL=C sort) >"$mtmp"
 { echo "# Files of $name, for scripts/update.sh. Do not edit."; cat "$mtmp"; } >"$kit/MANIFEST.txt"
 rm -f "$mtmp"
 
 if ((zip)); then
     command -v zip >/dev/null || die 'zip is not installed (sudo apt install zip)'
     z=$out/$name.zip
-    rm -f "$z" "$z.sha256"
+    # The checksum: Squadala-<tag>-linux.sha256 for a clean zip (the updaters up to 0.14.0 do not see it, so they take
+    # the last old-layout zip, the bridge); Squadala-<tag>-linux.zip.sha256 for an old-layout one (design R2 item 5).
+    s=$z.sha256
+    [[ $layout == clean ]] && s=$out/$name.sha256
+    rm -f "$z" "$z.sha256" "$out/$name.sha256"
     (cd "$out" && zip -q -r -X "$z" "$name")
-    printf '%s  %s\n' "$(sha256sum "$z" | cut -d' ' -f1)" "${z##*/}" >"$z.sha256"
-    echo "Zip: $z ($(du -h "$z" | cut -f1)), SHA-256 $(cut -d' ' -f1 "$z.sha256")"
+    printf '%s  %s\n' "$(sha256sum "$z" | cut -d' ' -f1)" "${z##*/}" >"$s"
+    echo "Zip: $z ($(du -h "$z" | cut -f1)), SHA-256 $(cut -d' ' -f1 "$s") in ${s##*/} ($layout layout)"
 fi
-echo "Kit: $kit"
+echo "Kit: $top"

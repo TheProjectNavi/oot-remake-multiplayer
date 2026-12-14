@@ -1,0 +1,82 @@
+coop: v4 Twinrova's Mirror Shield query wrap (v3 0083): coop.wrap.bossShield, wrap 13, hos_coop_wrap_13 phase 0/1 as 0014's
+
+Base: Longshot v4.1.0 (73526462e) + patches-v4 0001-0034. Apply with: git apply hookshot/patches-v4/0037-coop-v4-boss-shield-wrap.patch
+
+fix-twinrova-0140 (oot-remake-multiplayer lichii/hook/coop_boss_shield.h): main+0x3062350 (f_83082350), an actor's Mirror
+Shield state, is called only by the calc of the AI query QueryKotakeKoumeGetBattleTargetMirrorShieldState
+(main+0x2a455e0), which Twinrova's battle manager asks for its target; the battle state after a shield blast waits on it.
+It runs inside hos_coop_wrap_13: the function always runs, and at phase 1 the module answers the carried state of the
+player whose copy is the target (the shield that charged and fired is that player's own, in their game). Self-contained:
+one site after coop.wrap.bossOrder in sites.toml and site_owners.txt, one COOP_WRAPPER line after 0031's, bit 13 in
+hos_coop_wrap_mask. Signature at +0x14 (the link read and its resolve call), unique in build e0f3ccfa. Rebuilds the game.
+
+diff --git a/builder/crates/sites/tests/site_owners.txt b/builder/crates/sites/tests/site_owners.txt
+index 64dd74528..81efa0a39 100644
+--- a/builder/crates/sites/tests/site_owners.txt
++++ b/builder/crates/sites/tests/site_owners.txt
+@@ -376,6 +376,7 @@ coop.wrap.saveLoadStart	core
+ coop.wrap.tempLoadStart	core
+ coop.wrap.gameOverSave	core
+ coop.wrap.bossOrder	core
++coop.wrap.bossShield	core
+ coop.wrap.paneText	core
+ coop.wrap.paneBody	core
+ coop.wrap.paneAlias	core
+diff --git a/game/sites/sites.toml b/game/sites/sites.toml
+index 7c8e4c31d..faebfd42b 100644
+--- a/game/sites/sites.toml
++++ b/game/sites/sites.toml
+@@ -4801,6 +4801,20 @@ signature_offset = 0x18
+ signature = "91010000 aa0103f4 9422010c"
+ builds.e0f3ccfa = { fn = "f_82743f80" }
+ 
++# Co-op Twinrova's Mirror Shield query (oot-remake-multiplayer patches-v4 0037 = v3 patch 0083, nx2/coop_world_wraps.py
++# WRAPS id 13): the game function runs inside hos_coop_wrap_13 (host/coop_bridge.c), as patches-v4 0014's wraps.
++
++[[site]]
++name = "coop.wrap.bossShield"
++doc = "v3 0083, wrap 13 (main+0x3062350): an actor's Mirror Shield state, called only by the calc of the AI query QueryKotakeKoumeGetBattleTargetMirrorShieldState (main+0x2a455e0), which Twinrova's battle manager asks for its target. x0 points at the target's link; w0 the state. The function always runs (phase 0 answers 0); at phase 1 the module answers the carried state of the player whose copy is the target (host/hos_coop_boss_shield.h)"
++at = "wrap"
++wrapper = "hos_coop_wrap_13"
++shape = "event"
++thread = "worker"
++signature_offset = 0x14
++signature = "f9400000 910043e8 974c5e4d f9400be8"   # (ldr x0, [x0]; add x8, sp, #0x10; bl main+0x379ca0; ldr x8, [sp, #0x10])
++builds.e0f3ccfa = { fn = "f_83082350" }
++
+ [[site]]
+ name = "coop.wrap.paneText"
+ doc = "v3 0041, wrap 25 (main+0x439520): a text pane's set-message call (x0 the pane, x1 a reference {+0 the text, +8 its length in bytes}): every text the game shows in a layout's text pane, the message window's too. The text box keeps the pointer, so the module copies the text at the call, for the play-test bridge only (oot-remake-multiplayer's docs/playtest.md 'Text boxes'). Phase 0 reads only, never skips"
+diff --git a/host/coop_bridge.c b/host/coop_bridge.c
+index 4a94d173b..a84c4006f 100644
+--- a/host/coop_bridge.c
++++ b/host/coop_bridge.c
+@@ -939,6 +939,8 @@ COOP_WRAPPER(36) COOP_WRAPPER(37) COOP_WRAPPER(39) COOP_WRAPPER(41) COOP_WRAPPER
+ COOP_WRAPPER(45) COOP_WRAPPER(46) COOP_WRAPPER(47)
+ /* coop.wrap.bossTile (patches-v4 0031 = v3 0081): Ganondorf's floor tiles' message handler. */
+ COOP_WRAPPER(11)
++/* coop.wrap.bossShield (patches-v4 0037 = v3 0083): Twinrova's battle manager's Mirror Shield query. */
++COOP_WRAPPER(13)
+ 
+ /* Co-op world sync, part 2 (patches-v4 0015 = v3 0003 0007 0029 0074 0060 0062 0063 0079: the lift's C hooks, the same
+    C on v4 sites). Each v3 `Lifter.after` text is an `after` site's handler; a v3 goto out of one is a `jump` site (1 =
+diff --git a/host/coop_world.c b/host/coop_world.c
+index f270c6df5..9d7a4109c 100644
+--- a/host/coop_world.c
++++ b/host/coop_world.c
+@@ -32,11 +32,13 @@
+ /* Bits 1-10, 24-31, 33-37, 39, 41-47 = the coop.wrap.* sites (patches-v4 0014: v3 0005 0013 0014 0024 0036 0041 0042 0045
+    0046 0051 0052 0054 0055 0056 0058 0064 0066 0067 0069 0070 0075), each placed in every build (host/coop_bridge.c
+    hos_coop_wrap_<id>). Bit 11 = patches-v4 0031 (v3 0081): coop.wrap.bossTile, Ganondorf's floor tiles. Bit 12 =
+-   patches-v4 0033 (v3 0082): coop.poseWorld1..5, the skeletons' world build (entry sites, all five placed in every build). */
++   patches-v4 0033 (v3 0082): coop.poseWorld1..5, the skeletons' world build (entry sites, all five placed in every build).
++   Bit 13 = patches-v4 0037 (v3 0083): coop.wrap.bossShield, Twinrova's battle manager's Mirror Shield query. */
+ #define COOP_BITS(lo, hi) ((((1ull << ((hi) - (lo) + 1)) - 1)) << (lo))
+ const uint64_t hos_coop_wrap_mask = (1ull << 16) | (1ull << 17) | (1ull << 18) | (1ull << 19) | (1ull << 32) | (1ull << 38) |
+                                     (1ull << 40) | COOP_BITS(1, 10) | COOP_BITS(24, 31) | COOP_BITS(33, 37) |
+-                                    (1ull << 39) | COOP_BITS(41, 47) | (1ull << 11) | (1ull << 12);
++                                    (1ull << 39) | COOP_BITS(41, 47) | (1ull << 11) | (1ull << 12) |
++                                    (1ull << 13);
+ 
+ static hos_coop_world_fn world;   /* (atomic) the module's exports, once it said it is on */
+ static hos_coop_wrap_fn wrap;

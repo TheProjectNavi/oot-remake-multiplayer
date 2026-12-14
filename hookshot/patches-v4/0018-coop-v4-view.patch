@@ -1,0 +1,156 @@
+coop: v4 camera view and close for the module (design-longshot4-ui rows 0019 + 0072): camera.view asks hos_coop_view first; hos_coop_set_quit hands hos_quit
+
+Base: Longshot v4.1.0 + patches-v4 0001-0015 (0016 and 0017 when present). Apply with: git apply hookshot/patches-v4/0018-coop-v4-view.patch
+
+diff --git a/game/crates/game-core/src/debug.rs b/game/crates/game-core/src/debug.rs
+index 0fb239704..81e1568b0 100644
+--- a/game/crates/game-core/src/debug.rs
++++ b/game/crates/game-core/src/debug.rs
+@@ -1053,6 +1053,28 @@ fn mod_view(view: u64) -> bool {
+     true
+ }
+ 
++/// Co-op's camera (oot-remake-multiplayer patches-v4 0018; v3 patch 0019's hos_oot_free_view): the co-op module may
++/// frame the gameplay view from the game's eye and target (the Multiplayer tab's Customize page turning around your own
++/// Link, a downed player spectating another, a form's body); its view is written in place of the game's matrix, as a
++/// mod's is. Asked first, each gameplay view, also when it frames nothing (it notes the view the frame is drawn with).
++/// `true` when it wrote one.
++fn coop_view(view: u64) -> bool {
++    let (Some(mut eye), Some(mut target)) =
++        (read_vec3_f64(view, layout::VIEW_EYE), read_vec3_f64(view, layout::VIEW_TARGET))
++    else {
++        return false;
++    };
++    if !eye.iter().chain(&target).all(|v| v.is_finite()) || !host_sys::sites::coop_view(&mut eye, &mut target) {
++        return false;
++    }
++    let (x, y, z) = (eye[0] - target[0], eye[1] - target[1], eye[2] - target[2]);
++    if !eye.iter().chain(&target).all(|v| v.is_finite()) || x.hypot(y).hypot(z) < 1e-6 {
++        return false;
++    }
++    write_matrix(view + layout::VIEW_MATRIX, &view_matrix(eye, view_axes(x.atan2(z), y.atan2(x.hypot(z)))));
++    true
++}
++
+ /// The view matrix the frame is drawn with, once every writer has had its turn (the game's, the free camera's or a
+ /// mod's), for the mods' world roots and projections (`game_record_matrix`). With nothing watched, one load.
+ fn record_matrix(view: u64) {
+@@ -1068,15 +1090,15 @@ fn record_matrix(view: u64) {
+ }
+ 
+ /// camera.view (`hos_game_free_view`): each view the game builds, after its own camera update. Only camera zero's
+-/// gameplay view (the same matrix routine serves other cameras): a mod's view wins over the free camera (which starts
+-/// again after it), then the free camera's, then the matrix is recorded for the mods.
++/// gameplay view (the same matrix routine serves other cameras): co-op's view wins (patches-v4 0018), then a mod's over
++/// the free camera (which starts again after either), then the free camera's, then the matrix is recorded for the mods.
+ pub fn free_view(view: u64) {
+     if !is_gameplay_view(view) || gameplay_view() != Some(view) {
+         return;
+     }
+     let mut fc = lock(&FREE);
+     let out = view + layout::VIEW_MATRIX;
+-    if mod_view(view) {
++    if coop_view(view) || mod_view(view) {
+         fc.step(0, out);
+     } else {
+         fc.step(if free_camera() { view } else { 0 }, out);
+diff --git a/game/crates/host-sys/src/ffi.rs b/game/crates/host-sys/src/ffi.rs
+index 9332eae7d..925539796 100644
+--- a/game/crates/host-sys/src/ffi.rs
++++ b/game/crates/host-sys/src/ffi.rs
+@@ -167,6 +167,9 @@ unsafe extern "C" {
+     pub fn hos_coop_site_pose_play2(c: *mut Ctx) -> c_int;
+     /// host/coop_bridge.c: `coop.poseSlot`, the co-op module's pose play (wrap 40); 1 returns with x0 as the module set it.
+     pub fn hos_coop_site_pose_slot(c: *mut Ctx) -> c_int;
++    /// host/coop_bridge.c: camera zero's gameplay view (`camera.view`), the game's eye and target (metres, y up), to
++    /// the co-op module's camera (hos_coop_view.h); 1 when it replaced them.
++    pub fn hos_coop_view_hook(eye: *mut f64, target: *mut f64) -> c_int;
+     /// host/coop_bridge.c: `coop.world.counterStart` (patches-v4 0015, world sync).
+     pub fn hos_coop_site_counter_start(c: *mut Ctx) -> c_int;
+     /// host/coop_bridge.c: `coop.actor.createRequest` (patches-v4 0015, world sync).
+diff --git a/game/crates/host-sys/src/sites.rs b/game/crates/host-sys/src/sites.rs
+index 542ba43bd..c8a6d2cfd 100644
+--- a/game/crates/host-sys/src/sites.rs
++++ b/game/crates/host-sys/src/sites.rs
+@@ -169,3 +169,21 @@ site_fns! {
+     /// (host/nvn_native.c, which keeps that state).
+     defer_native_output_rebuild => hos_defer_native_output_rebuild;
+ }
++
++/// Co-op's camera (host/coop_bridge.c `hos_coop_view_hook`, oot-remake-multiplayer patches-v4 0018): camera zero's
++/// gameplay view's eye and target (metres, the world's axes, y up), which the co-op module may replace (the Multiplayer
++/// tab's Customize page turning around your own Link). `true` when it did; always `false` in the stand-in host and
++/// with no co-op module.
++#[must_use]
++pub fn coop_view(eye: &mut [f64; 3], target: &mut [f64; 3]) -> bool {
++    #[cfg(not(feature = "fake"))]
++    {
++        // SAFETY: two arrays of three doubles each, ours for the call; the bridge checks the module is running.
++        unsafe { crate::ffi::hos_coop_view_hook(eye.as_mut_ptr(), target.as_mut_ptr()) != 0 }
++    }
++    #[cfg(feature = "fake")]
++    {
++        let _ = (eye, target);
++        false
++    }
++}
+diff --git a/host/coop_bridge.c b/host/coop_bridge.c
+index f94871b1b..8ecf91d7c 100644
+--- a/host/coop_bridge.c
++++ b/host/coop_bridge.c
+@@ -44,6 +44,8 @@ static hos_coop_start_fn coop_start;
+ static hos_coop_frame_fn coop_frame;
+ static hos_coop_hold_fn coop_hold;
+ static hos_coop_stop_fn coop_stop;
++typedef int (*coop_view_fn)(double eye[3], double target[3]);   /* (hos_coop_view.h, patches-v4 0018) */
++static coop_view_fn coop_view;                                   /* (atomic) set once the module started */
+ static char game_dir[COOP_PATH_MAX];      /* (UTF-8) */
+ static char module_path[COOP_PATH_MAX];   /* (UTF-8, for the log) */
+ 
+@@ -241,10 +243,33 @@ static void start(void) {
+         return;
+     }
+     atexit(at_exit);
++    {   /* (patches-v4 0018, design-longshot4-ui rows 0019 + 0072) the module's optional camera export and its restart's
++           close: hos_coop_view (hos_coop_view.h) asked at camera.view; hos_coop_set_quit handed the host's clean close
++           with an exit code (hos_close.c hos_quit), for its restart through the kit's start file */
++        void hos_quit(int code);
++        typedef void (*set_quit_fn)(void (*quit)(int code));
++        const set_quit_fn set_quit = (set_quit_fn)coop_sym(coop_module, "hos_coop_set_quit");
++        if (set_quit) set_quit(hos_quit);
++        __atomic_store_n(&coop_view, (coop_view_fn)coop_sym(coop_module, "hos_coop_view"), __ATOMIC_RELEASE);
++        hos_log("coop: module exports view=%d set_quit=%d", __atomic_load_n(&coop_view, __ATOMIC_ACQUIRE) != NULL,
++                set_quit != NULL);
++    }
+     hos_log("coop: module started (%s)", module_path);
+     __atomic_store_n(&state, 2, __ATOMIC_RELEASE);
+ }
+ 
++/* camera.view (game/crates/game-core/src/debug.rs free_view, patches-v4 0018; v3 patch 0019's hos_oot_free_view): camera
++   zero's gameplay view each time the game builds it, before a mod's camera and the free camera. The module may frame it
++   (hos_coop_view.h: the Multiplayer tab's Customize page around your own Link, a downed player spectating, a form's
++   body): 1 = eye and target replaced, the game side writes the view's matrix from them. 0: the game's camera. */
++int hos_coop_view_hook(double *eye, double *target) {
++    const coop_view_fn view = __atomic_load_n(&coop_view, __ATOMIC_ACQUIRE);
++    if (!view || !eye || !target || !enter()) return 0;
++    const int r = view(eye, target);
++    leave();
++    return r != 0;
++}
++
+ static void frame(Ctx *c, int site) {
+     int s = __atomic_load_n(&state, __ATOMIC_ACQUIRE);
+     if (s == 0) {
+diff --git a/host/game_host.h b/host/game_host.h
+index 520697073..0740538d8 100644
+--- a/host/game_host.h
++++ b/host/game_host.h
+@@ -224,6 +224,8 @@ int hos_coop_site_bow_guard(Ctx *c);
+ int hos_coop_site_pose_play(Ctx *c);
+ int hos_coop_site_pose_play2(Ctx *c);
+ int hos_coop_site_pose_slot(Ctx *c);
++/* (patches-v4 0018) camera.view: the co-op module may frame camera zero's gameplay view; 1 = eye and target replaced */
++int hos_coop_view_hook(double *eye, double *target);
+ int hos_coop_site_counter_start(Ctx *c);   /* (coop.world.counterStart: co-op world sync, patches-v4 0015) */
+ int hos_coop_site_create_request(Ctx *c);   /* (coop.actor.createRequest: co-op world sync, patches-v4 0015) */
+ int hos_coop_site_delete_request(Ctx *c);   /* (coop.actor.deleteRequest: co-op world sync, patches-v4 0015) */

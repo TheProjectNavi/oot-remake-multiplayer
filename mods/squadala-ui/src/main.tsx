@@ -1,0 +1,450 @@
+// The Squadala window (design-longshot4-ui section 2.1): co-op's tabs as the module says them, in a window docked at
+// the screen's start edge. The mod is a renderer with no co-op logic: it connects to the module's endpoint
+// (proto.ts endpoints), draws each `page`, and sends the player's presses back as `input` (hos_coop_menu_input).
+//
+// Selection (open point 2): the module owns `selected`; the engine owns the focus. Each row is one focus stop with a
+// focusKey of its own; the row the focus reaches says `input select` to the module, and the page's selected row has
+// autoFocus, so the page wins when the two disagree. HEADING and NOTE rows are text, never focused.
+// CHOICE and TOGGLE rows (open point 1): the kit's Choice over three options, the value in the middle (proto.ts
+// choiceStep): Left and Right are the module's Left and Right.
+// Back: the engine closes a focused window on Esc and B. The mod then sends `input back`; when the module took it
+// (a page to go back to, a field's typing to end), the window opens again on the page it now shows; when not, it
+// stays closed and the tab is hidden, as Back with nowhere to go closed Hookshot's menu.
+// Picture (row 0019): a tab's flat picture is a Canvas square over the help card; a live one draws nothing there: the
+// window tells the module the game's picture right of it (`rect`), and the module turns the camera around Link there.
+// Wants (rows 0037, 0072): `longshot` opens Longshot's Insert menu (settingsHost.open); `restart` asks once more in the
+// window, then the module restarts through the kit (`how` kit) or Longshot's builder restarts the game (`how` longshot,
+// modsHost.restartToApply).
+import ipc from "longshot/ipc";
+import settingsHost from "longshot/settings-host";
+import modsHost from "longshot/mods-host";
+import { every } from "longshot/time";
+import { frame as gameFrame } from "longshot/game";
+import { info as logInfo } from "longshot/log";
+import { action } from "longshot/input";
+import { ButtonPrompt, Canvas, Pressable, Scroll, Text, Window, mount, screen, styles } from "longshot/ui";
+import type { Mounted, UiNode } from "longshot/ui";
+import { Choice, Column, Row as KitRow, Tabs, TextInput } from "longshot/ui/kit";
+import {
+  CAPS, CHOICE, DIM_OPACITY, Frames, HEADING, NOTE, TOGGLE, VERSION, choiceStep, endpoints, frame, liveRect, rgba,
+  shapePoints, tintLook,
+} from "./proto.ts";
+import { handle } from "./mods.ts";
+import type { FromModule, InputEv, Page, Picture, Row } from "./proto.ts";
+
+const MOD_VERSION = "0.1.0";
+const TITLE = "Navi";   // (Navi: the window shows as Navi)
+const RETRY_SECONDS = 2;
+// Rounds of endpoints with no module answering before the window stops saying "Connecting" and says co-op is not in this
+// game (fix-linux-no-mp-menu-fr-0141): the bridge loads the module at the game's first frame and its endpoint is up
+// within seconds, so 10 rounds (about 20 s) counted from the first game frame with none is a game with no module (the
+// builder or Longshot started on its own, or the module did not load). Rounds before the first game frame (a slow
+// first start: ROM load, shader builds) never count: longshot/time is wall time and runs while loading.
+const NO_MODULE_ROUNDS = 10;
+const NO_MODULE_NOTE = "Co-op is not running in this game. Start it with the Squadala kit.";
+const PICTURE_SIZE = 320;   // (virtual px: the flat picture's square over the help card)
+const CHROME = 8;           // (virtual px the window's border adds round its body)
+
+const s = styles({
+  body: { flexDirection: "column", gap: 12, padding: 16, size: { width: 720 } },
+  row: { flexDirection: "row", alignItems: "center", justifyContent: "spaceBetween", padding: 8, gap: 16 },
+  name: { flexGrow: 1 },
+  value: { color: "$muted" },
+  fixed: { opacity: 0.5 },
+  heading: { color: "$accent", fontWeight: "bold" },
+  note: { color: "$muted" },
+  // G6: a HEADING with a value (the chat's name row: the name in its colour, the time right, dim)
+  headingRow: { flexDirection: "row", alignItems: "center", justifyContent: "spaceBetween", gap: 16 },
+  time: { opacity: DIM_OPACITY },
+  // G6: an `end` page's rows (the chat): they scroll in this room, kept at the newest while the player is there
+  log: { maxSize: { height: 560 }, flexDirection: "column", gap: 4 },
+  help: { flexDirection: "column", gap: 6, padding: 12, border: 2, borderColor: "$border", borderRadius: "$radius" },
+  helpTitle: { fontWeight: "bold" },
+  gold: { color: "#e8c050" },
+  prompts: { flexDirection: "row", gap: 16, alignItems: "center" },
+  picture: { size: { width: PICTURE_SIZE, height: PICTURE_SIZE }, alignSelf: "center" },
+  question: { flexDirection: "column", gap: 12, padding: 12 },
+});
+
+// ---- the link ----
+
+interface State {
+  connected: boolean;
+  mismatch: boolean;
+  tabs: string[];
+  tab: number;
+  pages: Map<number, Page>;
+  pictures: Map<number, Picture>;
+  /** The module's restart question (`want restart`), while the window asks it */
+  question: { text: string; how: "kit" | "longshot" } | null;
+}
+const state: State = {
+  connected: false, mismatch: false, tabs: [], tab: 0, pages: new Map(), pictures: new Map(), question: null,
+};
+
+let conn: ReturnType<typeof ipc.connect> | null = null;
+let tried = 0;          // the endpoint tried now (endpoints()'s index)
+let waiting = false;    // between two rounds of endpoints
+let emptyRounds = 0;    // rounds since the last answer in which no endpoint answered (NO_MODULE_ROUNDS)
+let gameRunning = false; // the game has had its first frame (the bridge loads the module there): rounds count from then
+const firstFrame = gameFrame.on(() => { gameRunning = true; firstFrame.off(); });
+let seq = 0;
+const backs = new Map<number, number>();   // a Back's seq: its tab
+
+function send(msg: object): void {
+  const f = frame(msg);
+  if (f && conn && !conn.send(f)) dropped();
+}
+
+function connectNext(): void {
+  const list = endpoints(ipc.pid);
+  if (tried >= list.length) {   // (none answered: again in a while; the module may not be up yet)
+    tried = 0;
+    waiting = true;
+    if (gameRunning && ++emptyRounds === NO_MODULE_ROUNDS) {   // (once: the log line a player's log answers "was co-op in this game?" with)
+      logInfo(`squadala: no co-op module answered at ${list.join(", ")} for ${NO_MODULE_ROUNDS * RETRY_SECONDS} s: ` +
+        "this game has no co-op (started without the kit, or the module did not load)");
+      render();
+    }
+    return;
+  }
+  const c = ipc.connect(list[tried]);
+  conn = c;
+  const frames = new Frames();
+  c.closed.on(() => {
+    if (conn !== c) return;
+    if (state.connected) {
+      dropped();
+    } else {
+      conn = null;
+      tried++;
+      connectNext();
+    }
+  });
+  c.data.on((bytes) => {
+    if (conn !== c) return;
+    for (const m of frames.push(bytes)) receive(m as FromModule);
+    if (frames.broken) {
+      c.close();
+      dropped();
+    }
+  });
+  send({ t: "hello", v: VERSION, mod: MOD_VERSION, lang: "", pid: ipc.pid, caps: CAPS });
+  rectSent = "";
+  if (win?.isOpen) {   // (a reconnect: the window still open)
+    send({ t: "show", tab: state.tab });
+    sendRect();
+  }
+}
+
+function dropped(): void {
+  const c = conn;
+  conn = null;
+  if (c) {
+    try { c.close(); } catch { /* (already released) */ }
+  }
+  state.connected = false;
+  tried = 0;
+  waiting = true;
+  render();
+}
+
+every(RETRY_SECONDS, () => {
+  if (waiting && conn === null) {
+    waiting = false;
+    connectNext();
+  }
+});
+
+function receive(m: FromModule): void {
+  switch (m.t) {
+    case "hello_r":
+      state.connected = true;
+      emptyRounds = 0;
+      state.mismatch = m.v !== VERSION;
+      state.tabs = m.tabs;
+      break;
+    case "tabs":
+      state.tabs = m.tabs;
+      if (state.tab >= m.tabs.length) state.tab = 0;
+      break;
+    case "page":
+      state.pages.set(m.tab, m);
+      break;
+    case "picture":
+      state.pictures.set(m.tab, m);
+      break;
+    case "input_r": {
+      const tab = backs.get(m.seq);
+      if (tab !== undefined) {
+        backs.delete(m.seq);
+        if (m.taken) openWindow(tab, true);   // (somewhere to go back to: the window stays)
+        else send({ t: "hide", tab });
+      }
+      break;
+    }
+    case "want":
+      if (m.what === "open" && m.tab !== undefined) openWindow(m.tab, true);
+      else if (m.what === "close") closeWindow(false);
+      else if (m.what === "longshot") openLongshot();
+      else if (m.what === "restart") {
+        state.question = { text: m.text || "Restart the game now?", how: m.how === "kit" ? "kit" : "longshot" };
+        openWindow(state.tab, true);
+      }
+      break;
+    case "mods_set":
+    case "mods_move":
+      // (the Mods page's edits through mods-host, src/mods.ts; the answer whenever it settles, never dropped)
+      void handle(modsHost, m as unknown as Record<string, unknown>).then((r) => send(r));
+      return;
+    default:
+      break;
+  }
+  render();
+}
+
+function press(ev: InputEv, arg = 0, arg2 = 0): number {
+  const n = ++seq;
+  send({ t: "input", seq: n, tab: state.tab, ev, arg, arg2 });
+  return n;
+}
+
+// ---- the wants ----
+
+/** Longshot's own Insert menu (row 0037: the pause tab's Longshot Settings), as its key opens it */
+function openLongshot(): void {
+  try {
+    settingsHost.open();
+  } catch (e) {
+    logInfo(`squadala: Longshot's menu did not open: ${e}`);
+  }
+}
+
+/** The restart question answered (row 0072): yes restarts through the kit (the module) or Longshot's builder */
+function answer(yes: boolean): void {
+  const q = state.question;
+  state.question = null;
+  if (!q) return;
+  send({ t: "restart", answer: yes ? "yes" : "no" });
+  if (yes && q.how === "longshot") {
+    modsHost.restartToApply().catch((e: unknown) => logInfo(`squadala: the restart was not taken: ${e}`));
+  }
+  render();
+}
+
+// ---- the live picture's place (row 0019) ----
+
+let bodyWidth = 0;    // (the window's body, virtual px, as laid out)
+let rectSent = "";    // (the last `rect`, to send only a change)
+
+function sendRect(): void {
+  const open = !!win?.isOpen && state.connected;
+  const r = open ? liveRect(bodyWidth + CHROME, screen()) : null;
+  const msg = r ? { t: "rect", tab: state.tab, ...r, open: true }
+    : { t: "rect", tab: state.tab, x0: 0, y0: 0, x1: 0, y1: 0, aspect: 0, open: false };
+  const key = JSON.stringify(msg);
+  if (key === rectSent) return;
+  rectSent = key;
+  send(msg);
+}
+
+every(1, () => {   // (no event says the game's window changed size: read it again)
+  if (win?.isOpen) sendRect();
+});
+
+// ---- the window ----
+
+let win: Mounted | null = null;
+let version = 0;
+let closing = false;   // (the mod closes it itself: no Back)
+
+function openWindow(tab: number, focus: boolean): void {
+  if (tab < 0 || (state.tabs.length > 0 && tab >= state.tabs.length)) return;
+  const changed = tab !== state.tab || !win?.isOpen;
+  state.tab = tab;
+  if (!win) win = mount(<Squadala v={++version} />, { open: true, focus });
+  else if (!win.isOpen) win.open();
+  if (changed) send({ t: "show", tab });
+  render();
+  sendRect();
+}
+
+function closeWindow(hide: boolean): void {
+  if (!win) return;
+  closing = true;
+  win.unmount();
+  win = null;
+  closing = false;
+  if (hide) send({ t: "hide", tab: state.tab });
+  sendRect();
+}
+
+/** The engine closed it (Esc, B, its close box, the Open Squadala key): the module's Back */
+function onClosed(): void {
+  if (closing) return;
+  win?.unmount();
+  win = null;
+  sendRect();
+  if (state.question) {   // (B or Esc on the question: not now, and the page stays)
+    answer(false);
+    openWindow(state.tab, true);
+    return;
+  }
+  if (!state.connected) return;
+  const n = press("back");
+  backs.set(n, state.tab);
+}
+
+action("open").pressed.on(() => {
+  if (win?.isOpen) closeWindow(true);
+  else openWindow(state.tab, true);
+});
+
+function render(): void {
+  if (win) win.update(<Squadala v={++version} />);   // (a new prop: the same props would not render again)
+}
+
+function Squadala(_: { v: number }): UiNode {
+  return (
+    <Window title={TITLE} dock="start" closeOn="open" onClose={onClosed}>
+      <Column style={s.body} onLayout={(size) => {
+        if (size.width !== bodyWidth) {
+          bodyWidth = size.width;
+          sendRect();
+        }
+      }}>
+        {!state.connected
+          ? <Text style={s.note}>{emptyRounds >= NO_MODULE_ROUNDS ? NO_MODULE_NOTE : "Connecting to co-op..."}</Text>
+          : state.mismatch ? <Text style={s.note}>Squadala needs its matching game build.</Text>
+          : state.question ? <QuestionView text={state.question.text} />
+          : <Tabs titles={state.tabs} selected={state.tab} onChange={(i) => openWindow(i, false)}>
+              {state.tabs.map((_, i) => (i === state.tab
+                ? <PageView key={i} page={state.pages.get(i)} picture={state.pictures.get(i)} /> : <Column key={i} />))}
+            </Tabs>}
+      </Column>
+    </Window>
+  );
+}
+
+/** The module's restart question (row 0072): Restart now (focused: the player asked twice already) or Not now */
+function QuestionView({ text }: { text: string }): UiNode {
+  return (
+    <Column style={s.question}>
+      <Text style={s.helpTitle}>{text}</Text>
+      <Pressable style={s.row} focusKey="restart:yes" autoFocus label="Restart now" onPress={() => answer(true)}>
+        <Text style={s.name}>Restart now</Text>
+      </Pressable>
+      <Pressable style={s.row} focusKey="restart:no" label="Not now" onPress={() => answer(false)}>
+        <Text style={s.name}>Not now</Text>
+      </Pressable>
+    </Column>
+  );
+}
+
+/** A tab's flat picture (row 0019): its shapes in a square, drawn in order; a live one shows the game beside the
+ *  window instead, so nothing is drawn here */
+function PictureView({ picture }: { picture: Picture | undefined }): UiNode {
+  if (!picture || picture.live || picture.shapes.length === 0) return null;
+  return (
+    <Canvas style={s.picture} onDraw={(d) => {
+      for (const shape of picture.shapes) {
+        const points = shapePoints(shape, PICTURE_SIZE);
+        if (!points) continue;
+        const color = rgba(shape[0]);
+        if (shape[1]) d.path({ points, closed: true, stroke: color, lineWidth: 2 });
+        else d.path({ points, closed: true, fill: color });
+      }
+    }} />
+  );
+}
+
+function PageView({ page, picture }: { page: Page | undefined; picture: Picture | undefined }): UiNode {
+  if (!page) return <Text style={s.note}>...</Text>;
+  return (
+    <Column style={{ gap: 4 }}>
+      {page.end ? (   // (G6: the chat opens at its newest rows and follows them; the window owns the scroll, 3.3)
+        <Scroll style={s.log} follow="end" selected={page.selected >= 0 ? page.selected : undefined}
+          page={`end:${page.tab}`}>
+          {page.rows.map((r, i) => <RowView key={`${page.tab}:${i}`} row={r} index={i} page={page} />)}
+        </Scroll>
+      ) : page.rows.map((r, i) => <RowView key={`${page.tab}:${i}`} row={r} index={i} page={page} />)}
+      <PictureView picture={picture} />
+      {(page.help_title || page.help || page.hint || page.gold) ? (
+        <Column style={s.help}>
+          {page.help_title ? <Text style={s.helpTitle}>{page.help_title}</Text> : null}
+          {page.help ? <Text>{page.help}</Text> : null}
+          {page.hint ? <Text style={s.note}>{page.hint}</Text> : null}
+          {page.gold ? <Text style={s.gold}>{page.gold}</Text> : null}
+        </Column>
+      ) : null}
+      <KitRow style={s.prompts}>
+        {page.change ? <KitRow style={{ gap: 6 }}><ButtonPrompt action="leftright" /><Text>{page.change}</Text></KitRow> : null}
+        {page.confirm ? <KitRow style={{ gap: 6 }}><ButtonPrompt action="confirm" /><Text>{page.confirm}</Text></KitRow> : null}
+        {page.back ? <KitRow style={{ gap: 6 }}><ButtonPrompt action="back" /><Text>{page.back}</Text></KitRow> : null}
+      </KitRow>
+    </Column>
+  );
+}
+
+function RowView({ row, index, page }: { row: Row; index: number; page: Page }): UiNode {
+  const tint = tintLook(row, page);   // (G6: a player's colour, gold, or dim; null: the window's own)
+  if (row.kind === HEADING) {
+    // (design-menu-ux 3.4.2: a HEADING may carry a value, drawn right and dim: the chat's time)
+    const name = <Text style={tint ? [s.heading, tint] : s.heading}>{row.name}</Text>;
+    return row.value ? <KitRow style={s.headingRow}>{name}<Text style={s.time}>{row.value}</Text></KitRow> : name;
+  }
+  if (row.kind === NOTE) {
+    // (on an `end` page a NOTE is a message's text: the window's own text colour, as the native list draws it white;
+    // elsewhere a page's note, muted)
+    const base = page.end ? null : s.note;
+    return <Text style={tint ? [base, tint] : base}>{row.name}</Text>;
+  }
+  const key = `row:${page.tab}:${index}`;
+  const selected = page.selected === index;
+  const focus = () => {
+    if (page.selected !== index) press("select", index);
+  };
+  const look = row.fixed ? [s.row, s.fixed] : s.row;
+  if (page.typing && selected) {   // (the module's field: a real text field, IME and paste the engine's)
+    return (
+      <KitRow style={look}>
+        <Text style={s.name}>{row.name}</Text>
+        <TextInput value={row.value} label={row.name} focusKey={key} autoFocus
+          onChange={(v) => send({ t: "text", seq: ++seq, tab: page.tab, row: index, value: v })}
+          onSubmit={() => press("confirm")} />
+      </KitRow>
+    );
+  }
+  if (row.kind === CHOICE || row.kind === TOGGLE) {
+    const value = row.kind === TOGGLE ? (row.on ? "On" : "Off") : row.value;
+    return (
+      <KitRow style={look}>
+        <Text style={s.name}>{row.name}</Text>
+        <Choice options={[`‹ ${value}`, value, `${value} ›`]} value={1} label={row.name} focusKey={key}
+          autoFocus={selected} onFocus={focus}
+          onChange={(i) => {
+            const step = choiceStep(i);
+            if (step) press(step);
+            else press("confirm");
+          }} />
+      </KitRow>
+    );
+  }
+  // ACTION (and any kind a newer module adds): Confirm does it; a value with `right` shows a chevron (row 0031)
+  return (
+    <Pressable style={look} focusKey={key} autoFocus={selected} label={row.name} onFocus={focus}
+      onPress={() => {
+        if (page.selected !== index) press("select", index);
+        press("confirm");
+      }}>
+      <Text style={tint ? [s.name, tint] : s.name}>{row.name}</Text>
+      {row.value ? <Text style={s.value}>{row.right ? `${row.value} ›` : row.value}</Text>
+        : row.right ? <Text style={s.value}>{"›"}</Text> : null}
+    </Pressable>
+  );
+}
+
+// An edit made anywhere (v4's own Mods tab too): the module reads profile.json again.
+modsHost.profileChanged.on(() => send({ t: "mods_changed" }));
+
+connectNext();

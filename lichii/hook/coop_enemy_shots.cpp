@@ -15,7 +15,8 @@ namespace {
 // Actor names from the game's Pack/Actor (build e0f3ccfaf50065ae). Beams,
 // breath and auras (BeamosBeam, Enemy_DungeonBoss_Barinade_Beam,
 // DungeonBossVolvagia_FireBreath, Bubble_Green_Bullet_Aura) are not shots:
-// they last and follow their maker, so they are left to each game.
+// they last and follow their maker, so they are left to each game
+// (IsLastingBeam: not shared by the objects sync either).
 // Enemy_Scrub_Business_Seed is not a shot: it is the business scrub that
 // sells seeds (it has its own talk, Event/EventFlow), each game's own shop
 // (CoopObjects::IsOwnPuzzle, GitHub 253).
@@ -60,13 +61,14 @@ constexpr std::array<Shot, 5> kBossShots{{
 // Ganondorf's and Ganon's balls, shocks and shockwaves, King Dodongo's fire breath, and the Moblin's club
 // shockwave (a ground wave like Phantom Ganon's).
 // FlareDancer_Bullet_ (FireBall, FireDanceBall, made by Enemy_MiddleBoss_FlareDancer_FireBody; enemy survey
-// 2026-11-21). Never split: Octorok_Bullet and ScrubDeku_DekuNut (the player shot at sends them back).
-constexpr std::array<std::string_view, 12> kSplit{{"PhantomGanon_Bullet_Thunder", "DungeonBossPhantomGanon_Bullet_",
+// 2026-11-21). PoeHyrule_Bullet_ (the Poe's fireball) the same: each player gets their own. Gohma has no shot
+// (her ActorHolderParam makes only Enemy_DungeonBoss_Gohma_Egg: made minions), Volvagia's rocks (the arena's, each game's own) and the beams are not shots. Never split: Octorok_Bullet and ScrubDeku_DekuNut (the player shot at sends them back).
+constexpr std::array<std::string_view, 13> kSplit{{"PhantomGanon_Bullet_Thunder", "DungeonBossPhantomGanon_Bullet_",
                                                     "DungeonBossGanondrof_Bullet_", "Twinrova_Bullet_",
                                                     "KotakeKoumeTwinrova_Bullet_", "Ganondorf_Bullet_", "Ganon_Bullet_",
                                                     "DungeonBossGanon_Bullet_", "DungeonBossDodongo_Bullet_",
                                                     "Enemy_MoblinClub_ShockWave", "Dodongo_Bullet_",
-                                                    "FlareDancer_Bullet_"}};
+                                                    "FlareDancer_Bullet_", "PoeHyrule_Bullet_"}};
 
 const Shot* Find(std::string_view name) {
     if (name.ends_with("_MirrorShieldReflect")) {
@@ -116,6 +118,15 @@ std::atomic<std::uint64_t> g_stopped{0};
 
 bool IsEnemyShot(std::string_view name) {
     return Find(name) != nullptr;
+}
+
+bool IsLastingBeam(std::string_view name) {
+    for (const std::string_view beam : {std::string_view{"BeamosBeam"}, std::string_view{"Enemy_DungeonBoss_Barinade_Beam"},
+                                        std::string_view{"DungeonBossVolvagia_FireBreath"},
+                                        std::string_view{"Bubble_Green_Bullet_Aura"}}) {
+        if (name == beam) return true;
+    }
+    return false;
 }
 
 bool IsRallyBall(std::string_view name) {

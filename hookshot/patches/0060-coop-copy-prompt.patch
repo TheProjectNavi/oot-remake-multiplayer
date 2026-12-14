@@ -1,0 +1,116 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: coop-fetch <coop-fetch@localhost>
+Date: Mon, 30 Nov 2026 23:59:00 +0000
+Subject: [PATCH] Co-op copy prompt: another player's real Player never sets or
+ clears the action prompt
+
+oot-remake-multiplayer's row 362 (the host got no Grab prompt at the
+Forest Temple turning-room bars): a native copy has the Player component,
+so the game's actor update runs the Player step main+0x2e73160 for it too,
+and that step sets (main+0x340bdf0) or clears (main+0x444a90, x0 = 0) the
+one action-button prompt of the HUD with no check that the Player is the
+viewer's. A copy updated after our Link cleared our prompt every frame.
+nx2/coop_copy_prompt.py puts Lifter.unless (patch 0023) on
+main+0x2e73d84 of main e0f3ccfa (the one way into both calls; words and
+build id checked): when x19's actor's component table is a copy's
+(hos_coop_native_copy, patch 0053) it goes to main+0x2e73d9c, after both
+calls; else the load runs as shipped.
+---
+ nx2/coop_copy_prompt.py | 76 +++++++++++++++++++++++++++++++++++++++++
+ nx2/coop_hooks.py       |  2 ++
+ 2 files changed, 78 insertions(+)
+ create mode 100644 nx2/coop_copy_prompt.py
+
+diff --git a/nx2/coop_copy_prompt.py b/nx2/coop_copy_prompt.py
+new file mode 100644
+index 000000000..5fc3a0b43
+--- /dev/null
++++ b/nx2/coop_copy_prompt.py
+@@ -0,0 +1,76 @@
++"""Co-op: another player's real Player never sets or clears the viewer's action-button prompt (oot-remake-multiplayer's
++patch 0060, row 362: the host got no Grab prompt at the Forest Temple turning-room bars).
++
++A native copy (another player's Link as a real Player_<Age>, docs/native-player.md) has the Player component
++([actor+0x270]+0x358), so the game's actor update (main+0x2c1d740, the bl at main+0x2c1e2fc) runs the Player step
++main+0x2e73160 for it as for the viewer's Link. Near its middle that step shows the action the Player could do on the
++ONE action-button prompt of the HUD (singleton GOT main+0x4c7e098, key 0x2d9798a8): [x19+0x1850] is the action, stored
++to +0x1854; an action in the step's set goes to main+0x340bdf0 (the set, bl at main+0x2e73f78), no action (and the
++other branches) to main+0x444a90 with x0 = 0 (the clear, bl at main+0x2e73d98). Nothing in the step asks whether this
++Player is the viewer's, and these two are the only calls of the set and clear from any Player code (the other callers,
++main+0x28c1b58 and main+0x28f8524, are event nodes with mode 1). So a copy updated after the viewer's Link cleared
++the viewer's prompt every frame (and a copy near a door or bar would show ITS action on the viewer's HUD). The host
++sees the most copies, so the host lost the prompt most (row 362).
++
++Every way into the set or the clear passes main+0x2e73d84 (`ldr w9, [x19, #0x1c2c]`: the falls from main+0x2e73d80
++and the branches from main+0x2e74b64/b84/b94 for actions >= 0x1d). The guard (a64_lift.py Lifter.unless, patch 0023)
++runs there: when x19's actor's component table is one the module lists as a copy (host/coop_native_guard.c,
++hos_coop_native_copy, patch 0053), it goes to main+0x2e73d9c, the instruction after both calls (where the set's
++branch at main+0x2e73f7c also goes), so the copy keeps its own +0x1854 and the HUD is the viewer's alone. Else the
++load runs as shipped. The viewer's Link, puppets and every other actor run as shipped; without the module or its
++list nothing changes.
++
++The words and the build id are checked; another game version, or a site another patch guards, leaves it out.
++"""
++
++MAIN = 0x80020000
++BUILD_ID = "e0f3ccfaf50065ae4ea01eb5aeb13b1a45da3348"
++NULL_BELOW = 0x100000    # (as nx2/coop_null_guards.py: the guest's first MB is unmapped)
++SITE = 0x2e73d84         # ldr w9, [x19, #0x1c2c]
++SKIP = 0x2e73d9c         # ldr x21, [x19, #0x18]: after the set and the clear
++WORDS = ((0x2e73d80, 0xb9185668),   # str w8, [x19, #0x1854]: the shown action
++         (0x2e73d84, 0xb95c2e69),   # ldr w9, [x19, #0x1c2c]
++         (0x2e73d88, 0x372067a9),   # tbnz w9, #4, main+0x2e74a7c (-> set 0x1d)
++         (0x2e73d8c, 0x372867c9),   # tbnz w9, #5, main+0x2e74a84 (-> set 0x22)
++         (0x2e73d90, 0x35000d48),   # cbnz w8, main+0x2e73f38 (-> set)
++         (0x2e73d94, 0xaa1f03e0),   # mov x0, xzr
++         (0x2e73d98, 0x9757433e),   # bl main+0x444a90: the clear
++         (0x2e73d9c, 0xf9400e75),   # ldr x21, [x19, #0x18]: SKIP
++         (0x2e73f74, 0xaa1f03e1),   # mov x1, xzr
++         (0x2e73f78, 0x94165f9e),   # bl main+0x340bdf0: the set
++         (0x2e73f7c, 0x17ffff88))   # b main+0x2e73d9c
++
++
++def text():
++    """(condition, C instead) for Lifter.unless"""
++    return ("c->x[19] >= 0x%xULL" % NULL_BELOW,
++            "{ extern int hos_coop_native_copy(uint64_t table); "
++            "const uint64_t coop_a = *(uint64_t *)A64_PTR(c->x[19] + 0x18); "
++            "const uint64_t coop_t = coop_a >= 0x%xULL ? *(uint64_t *)A64_PTR(coop_a + 0x270) : 0; "
++            "if (coop_t >= 0x%xULL && hos_coop_native_copy(coop_t)) { extern void hos_log(const char *fmt, ...); "
++            "static volatile long said; if (said++ < 4) hos_log(\"coop: copy prompt: another player's real Player \"\n"
++            "\"%%#llx leaves the action prompt to our Link (nx2/coop_copy_prompt.py)\", (unsigned long long)coop_a); "
++            "goto L_%08x; } "
++            "c->x[9] = (uint64_t)*(uint32_t *)A64_PTR(c->x[19] + 0x1c2c); }"
++            % (NULL_BELOW, NULL_BELOW, MAIN + SKIP))
++
++
++def install(lifter, img, build_id):
++    """The guard into lifter.unless; nothing when the build or a word differs. Returns 1 when it went in."""
++    if build_id != BUILD_ID:
++        print("co-op copy prompt: build %s is not %s: left out" % (build_id or "?", BUILD_ID))
++        return 0
++    for off, want in WORDS:
++        try:
++            have = img.word(MAIN + off)
++        except Exception:
++            have = None
++        if have != want:
++            print("co-op copy prompt: main+%#x is not the code it was made for: left out" % off)
++            return 0
++    if MAIN + SITE in lifter.unless:
++        print("co-op copy prompt: main+%#x has a guard already: left out" % SITE)
++        return 0
++    lifter.unless[MAIN + SITE] = text()
++    print("co-op copy prompt: another player's real Player leaves the action prompt to our Link (main+%#x)" % SITE)
++    return 1
+diff --git a/nx2/coop_hooks.py b/nx2/coop_hooks.py
+index 2beed755b..5895f90ca 100644
+--- a/nx2/coop_hooks.py
++++ b/nx2/coop_hooks.py
+@@ -81,4 +81,6 @@ def install(lifter, img, build_id):
+     coop_node_lift.install(lifter, img, build_id)
+     import coop_native_guard   # (patch 0053: another player's real Player is not the player for contact queries)
+     coop_native_guard.install(lifter, img, build_id)
++    import coop_copy_prompt   # (patch 0060: another player's real Player leaves the action prompt to our Link)
++    coop_copy_prompt.install(lifter, img, build_id)
+     return len(FRAME_SITES) + 1

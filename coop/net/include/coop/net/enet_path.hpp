@@ -77,6 +77,12 @@ inline bool remember_small_path(enet_uint32 host, bool loopback_too = false) {
 inline constexpr std::uint32_t kDisconnectSmallDatagrams = 0x534D4C4Cu;  // "SMLL"
 // Disconnect data from the server: "too much waited to go to you" (enet_waiting.hpp kMaxOutgoingBytes, row 260).
 inline constexpr std::uint32_t kDisconnectBacklog = 0x534C4F57u;  // "SLOW"
+// Disconnect data from the server: "the host ended the session" (HostService::stop: its Leave, not a crash or a lost
+// line), so its games stop instead of trying again (RefuseReason::host_ended, defaults-0130).
+inline constexpr std::uint32_t kDisconnectHostEnded = 0x48454E44u;  // "HEND"
+// Disconnect data from the server: "a reliable message for you could not be sent" (ENet refused it: EnetServer::send_now,
+// fix-net-silent-drops-0143). What it holds has a hole now; the normal rejoin brings the whole state again.
+inline constexpr std::uint32_t kDisconnectSendRefused = 0x52534E44u;  // "RSND"
 
 // True when a datagram of `command` alone (ENet header, its command header
 // and its data) is larger than kSmallDatagramBytes: resending it at a small

@@ -154,6 +154,7 @@ struct World {
     o.port = 0;
     o.bind = 0x7F000001u;  // 127.0.0.1 only: a test listens on no other address
     o.session.join_password = password;
+    o.session.seed_gate = false;  // (these games send no MOD_LIST)
     return o;
   }
 

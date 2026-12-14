@@ -90,9 +90,9 @@ TEST_CASE("presence: duplicates are dropped") {
   CHECK(p.player(2)->samples().size() == 1);
 }
 
-TEST_CASE("presence: only the last 16 samples are kept, older ones refused when full") {
+TEST_CASE("presence: only the last kSampleBuffer samples are kept, older ones refused when full") {
   Presence p = two_players();
-  for (std::uint32_t i = 0; i < 20; ++i) p.on_sample(sample(2, (i + 1) * 16 * kMs, i, {0, 0, 0}));
+  for (std::uint32_t i = 0; i < kSampleBuffer + 4; ++i) p.on_sample(sample(2, (i + 1) * 16 * kMs, i, {0, 0, 0}));
   const auto& s = p.player(2)->samples();
   REQUIRE(s.size() == kSampleBuffer);
   CHECK(s.front().time.sequence == 4);
@@ -580,4 +580,56 @@ TEST_CASE("presence holds 16 players (protocol 11): a WELCOME of 15 and joins up
   CHECK(all.back() == 15);
   CHECK(p.on_left(proto::PlayerLeft{15}));
   CHECK(p.players().size() == 14);
+}
+
+// Row 391 (owner rc4: puppets' 'target jump 1.0-1.4 m' out and back): a sender's velocity is its last
+// frame's; when its game stopped between two samples the curve must not run past the second one.
+TEST_CASE("presence: Hermite never overshoots a sample whose player stopped (row 391)") {
+  Presence p = two_players();
+  // Running at 7 m/s, then the next sample 200 ms later only 0.05 m on, still.
+  p.on_sample(sample(2, 1000 * kMs, 0, {0, 0, 0}, Vec3{7, 0, 0}));
+  p.on_sample(sample(2, 1200 * kMs, 1, {0.05f, 0, 0}, Vec3{0, 0, 0}));
+  float before = 0.0f;
+  for (std::uint64_t t = 1000; t <= 1200; t += 5) {
+    const auto pose = p.player(2)->pose_at(t * kMs, p.settings());
+    REQUIRE(pose);
+    CHECK(pose->position[0] <= 0.05f + 1e-6f);  // the plain curve reached ~0.25 m here
+    CHECK(pose->position[0] >= before - 1e-6f);  // and never comes back
+    before = pose->position[0];
+  }
+  // An axis that did not move stays put although the sample said it moved.
+  p.on_sample(sample(2, 1400 * kMs, 2, {0.05f, 0, 0}, Vec3{0, 0, 3}));
+  p.on_sample(sample(2, 1600 * kMs, 3, {0.05f, 0, 0}, Vec3{0, 0, 0}));
+  for (std::uint64_t t = 1400; t <= 1600; t += 20) {
+    CHECK(p.player(2)->pose_at(t * kMs, p.settings())->position[2] == doctest::Approx(0.0f));
+  }
+}
+
+TEST_CASE("presence: limit_tangents keeps fitting tangents and cuts overshooting ones (row 391)") {
+  double a = 0.0;
+  double b = 0.0;
+  limit_tangents(1.0, 1.0, 1.0, a, b);  // a steady run: unchanged
+  CHECK(a == 1.0);
+  CHECK(b == 1.0);
+  limit_tangents(1.0, 10.0, 0.0, a, b);  // far too long for the chord: cut to 3
+  CHECK(a == doctest::Approx(3.0));
+  CHECK(b == 0.0);
+  limit_tangents(1.0, -1.0, 2.0, a, b);  // against the chord: 0
+  CHECK(a == 0.0);
+  CHECK(b == 2.0);
+  limit_tangents(0.0, 5.0, 5.0, a, b);  // no move: flat
+  CHECK(a == 0.0);
+  CHECK(b == 0.0);
+}
+
+TEST_CASE("presence: a 600 ms show delay at 60 samples a second still finds its samples (row 391)") {
+  Presence p = two_players();
+  for (std::uint32_t i = 0; i < 60; ++i) {
+    p.on_sample(sample(2, 1000 * kMs + i * 16 * kMs, i, {static_cast<float>(i), 0, 0}));
+  }
+  // 600 ms before the newest (1944 ms): inside what is kept.
+  const auto pose = p.player(2)->pose_at(1344 * kMs, p.settings());
+  REQUIRE(pose);
+  CHECK(pose->how == How::interpolated);
+  CHECK(pose->position[0] == doctest::Approx(21.5f));
 }

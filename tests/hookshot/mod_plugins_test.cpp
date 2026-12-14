@@ -4,18 +4,21 @@
 // at the start, keys taken, hooks, settings, crashes switched off, and API
 // version 2's menu screens (choose, reload, hold only inside on_screen).
 #include <doctest/doctest.h>
+#include "coop_test_paths.hpp"
 
 #include <cstddef>
 #include <cstdint>
+#include <algorithm>
+#include <array>
 #include <cstring>
+#include <limits>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <map>
-#include <optional>
 #include <stdexcept>
+#include <utility>
 #include <string>
-#include <tuple>
 #include <vector>
 
 #include "mod_temp.h"
@@ -67,6 +70,12 @@ int StartA(const CoopModApi* api) {
     api->on_setting(api, [](void*, const char* k, const char* v) {
         g.calls.push_back(std::string("setting a ") + k + "=" + v);
     }, nullptr);
+    if (api->version >= 4) {  // (API v4) the data channel: alpha hears the others' values of its own id
+        api->on_data(api, [](void*, std::uint8_t player, const char* key, const void* value, std::size_t len) {
+            g.calls.push_back("data a " + std::to_string(player) + " " + key + "=" +
+                              std::string(static_cast<const char*>(value), len));
+        }, nullptr);
+    }
     api->hook(api, 3, [](void*, std::uint32_t, int phase, std::uint64_t* x) {
         g.calls.push_back("hook a " + std::to_string(phase) + " " + std::to_string(x[0]));
         x[0] += 1;
@@ -127,40 +136,6 @@ int StartCrash(const CoopModApi* api) {
     return 1;
 }
 
-// (API v5, Navi) A mod with a menu tab: its page (two rows, the second selected) and the presses it took.
-struct MenuSeen {
-    std::vector<std::string> presses;
-    int crash_page = 0;
-    int bad_name = 0;
-    CoopModMenuRow rows[2] = {{"Items", "3", COOP_MOD_MENU_ACTION, 0, 0, 0, 0, {}},
-                              {"Wear", "", COOP_MOD_MENU_TOGGLE, 1, 0, 0, 0, {}}};
-};
-MenuSeen menu_seen;
-
-int MenuPageFn(void*, CoopModMenuPage* out) {
-    if (menu_seen.crash_page) throw std::runtime_error("boom");
-    out->rows_n = 2;
-    out->rows = menu_seen.rows;
-    out->selected = 1;
-    out->help_title = "RPG";
-    out->help = "help";
-    return 1;
-}
-int MenuInputFn(void*, int event, int arg, int arg2) {
-    menu_seen.presses.push_back(std::to_string(event) + " " + std::to_string(arg) + " " + std::to_string(arg2));
-    return event == COOP_MOD_MENU_BACK ? 0 : 1;
-}
-int StartMenu(const CoopModApi* api) {
-    if (menu_seen.bad_name) {
-        CHECK(api->on_menu(api, "", MenuPageFn, MenuInputFn, nullptr) == 0);
-        CHECK(api->on_menu(api, std::string(25, 'x').c_str(), MenuPageFn, MenuInputFn, nullptr) == 0);
-        CHECK(api->on_menu(api, "RPG", MenuPageFn, nullptr, nullptr) == 0);
-    }
-    CHECK(api->on_menu(api, "RPG", MenuPageFn, MenuInputFn, nullptr) == 1);
-    CHECK(api->on_menu(api, "Second", MenuPageFn, MenuInputFn, nullptr) == 0);   // (one a mod)
-    return 1;
-}
-
 // The fake libraries: a file's stem names the exports it has.
 struct Fake {
     std::map<std::string, void*> exports;
@@ -172,7 +147,6 @@ std::map<std::string, Fake>& Fakes() {
         {"no", {{{COOP_MOD_START_EXPORT, reinterpret_cast<void*>(&StartNo)}}}},
         {"crash", {{{COOP_MOD_START_EXPORT, reinterpret_cast<void*>(&StartCrash)}}}},
         {"empty", {}},
-        {"menu", {{{COOP_MOD_START_EXPORT, reinterpret_cast<void*>(&StartMenu)}}}},
     };
     return f;
 }
@@ -544,7 +518,7 @@ TEST_CASE("mod plugins: the sample mod (hookshot/samples/hello-mod) through the 
 
 TEST_CASE("mod plugins v2: each menu screen reaches the mods that asked, with its kind, focus and save list") {
     Run r;
-    CHECK(g.api[1]->version >= 3);   // (3 brought focused_ready; Navi's 4 keeps it)
+    CHECK(g.api[1]->version == COOP_MOD_API_VERSION);
     CHECK(g.api[1]->size >= offsetof(CoopModApi, hold_input) + sizeof(void*));
     CHECK(r.host->WantsScreens());
     g.calls.clear();
@@ -776,223 +750,200 @@ TEST_CASE("mod plugins v2: a hold made again on the next screen moves with it") 
     CHECK(r.host->HeldButtons() == COOP_MOD_HOLD_ALL);
 }
 
-// ---- (API v4, Navi) players and shared values ----
-
-namespace {
-
-// The fake game's session and store, for the v4 tests.
-struct Shared {
-    CoopModPlugins::Game::Players players;
-    std::map<std::tuple<std::uint8_t, std::string, std::string>, std::vector<std::uint8_t>> values;  // player, mod, key
-    std::vector<std::string> sets;   // "mod/key=size" each share the game took
-    bool take = true;                // the store takes a share (false: over its limits)
-};
-Shared sh;
-
-void V4(Run& run) {
-    sh = Shared{};
-    run.game.players = [] { return sh.players; };
-    run.game.share = [](const std::string& mod, const std::string& key, std::vector<std::uint8_t> value) {
-        if (!sh.take) return false;
-        sh.sets.push_back(mod + "/" + key + "=" + std::to_string(value.size()));
-        const auto k = std::make_tuple(sh.players.me, mod, key);
-        if (value.empty()) {
-            sh.values.erase(k);
-        } else {
-            sh.values[k] = std::move(value);
-        }
-        return true;
-    };
-    run.game.shared = [](std::uint8_t player, const std::string& mod,
-                         const std::string& key) -> std::optional<std::vector<std::uint8_t>> {
-        const auto it = sh.values.find(std::make_tuple(player, mod, key));
-        if (it == sh.values.end()) return std::nullopt;
-        return it->second;
-    };
-}
-
-void InSession() {
-    sh.players.in_session = true;
-    sh.players.me = 2;
-    sh.players.host = 1;
-    sh.players.players = {{1, "Host"}, {2, "Taz"}, {5, "Zelda fan"}};
-}
-
-}  // namespace
-
-TEST_CASE("mod plugins v4: the table says version 4 and has the new calls") {
-    Run r(V4);
-    const CoopModApi* a = g.api[0];
-    CHECK(a->version >= 4u);
-    CHECK(a->size >= offsetof(CoopModApi, shared) + sizeof(a->shared));
-    CHECK(a->players != nullptr);
-    CHECK(a->player_name != nullptr);
-    CHECK(a->share != nullptr);
-    CHECK(a->shared != nullptr);
-}
-
-TEST_CASE("mod plugins v4: players alone, in a session, and a struct too small or missing") {
-    Run r(V4);
-    const CoopModApi* a = g.api[0];
-    CoopModPlayers p{};
-    p.size = sizeof p;
-    p.me = 9;   // (filled over: nothing of the mod's is left)
-    CHECK(a->players(a, &p) == 1);
-    CHECK(p.size == sizeof p);
-    CHECK(p.in_session == 0);
-    CHECK(p.me == 0);
-    CHECK(p.count == 0);
-
-    InSession();
-    CHECK(a->players(a, &p) == 1);
-    CHECK(p.in_session == 1);
-    CHECK(p.me == 2);
-    CHECK(p.host == 1);
-    REQUIRE(p.count == 3);
-    CHECK(p.numbers[0] == 1);
-    CHECK(p.numbers[1] == 2);
-    CHECK(p.numbers[2] == 5);
-
-    CoopModPlayers small{};
-    small.size = sizeof small - 1;
-    CHECK(a->players(a, &small) == 0);
-    CHECK(a->players(a, nullptr) == 0);
-    CHECK(a->players(nullptr, &p) == 0);
-
-    sh.players.me = 0;   // (a client not welcomed yet: no session, whatever else it says)
-    CHECK(a->players(a, &p) == 1);
-    CHECK(p.in_session == 0);
-    CHECK(p.count == 0);
-}
-
-TEST_CASE("mod plugins v4: players never writes past 16 numbers") {
-    Run r(V4);
-    InSession();
-    sh.players.players.clear();
-    for (int n = 1; n <= 20; ++n) sh.players.players.emplace_back(static_cast<std::uint8_t>(n), "p");
-    CoopModPlayers p{};
-    p.size = sizeof p;
-    CHECK(g.api[0]->players(g.api[0], &p) == 1);
-    CHECK(p.count == COOP_MOD_MAX_PLAYERS);
-    CHECK(p.numbers[15] == 16);
-}
-
-TEST_CASE("mod plugins v4: player_name gives the nickname, cut to the room given, and -1 for no such player") {
-    Run r(V4);
-    const CoopModApi* a = g.api[0];
-    char name[32];
-    CHECK(a->player_name(a, 2, name, sizeof name) == -1);   // (alone)
-    InSession();
-    CHECK(a->player_name(a, 2, name, sizeof name) == 3);
-    CHECK(std::string(name) == "Taz");
-    CHECK(a->player_name(a, 5, name, 5) == 9);   // its whole length, and what fits with the 0
-    CHECK(std::string(name) == "Zeld");
-    CHECK(a->player_name(a, 5, nullptr, 0) == 9);
-    CHECK(a->player_name(a, 3, name, sizeof name) == -1);
-    CHECK(a->player_name(a, 0, name, sizeof name) == -1);
-}
-
-TEST_CASE("mod plugins v4: share takes a good key and value under the mod's own id, and refuses the rest") {
-    Run r(V4);
-    InSession();
-    const CoopModApi* a = g.api[0];
-    const std::uint8_t v[3] = {1, 2, 3};
-    CHECK(a->share(a, "inv_1", v, 3) == 1);
-    CHECK(sh.sets == std::vector<std::string>{"alpha/inv_1=3"});
-    CHECK(a->share(a, "Inv", v, 3) == 0);        // (capitals)
-    CHECK(a->share(a, "in-v", v, 3) == 0);       // (a dash)
-    CHECK(a->share(a, "", v, 3) == 0);
-    CHECK(a->share(a, nullptr, v, 3) == 0);
-    CHECK(a->share(a, std::string(33, 'k').c_str(), v, 3) == 0);
-    CHECK(a->share(a, std::string(32, 'k').c_str(), v, 3) == 1);
-    std::uint8_t big[65] = {};
-    CHECK(a->share(a, "big", big, 65) == 0);
-    CHECK(a->share(a, "big", big, 64) == 1);
-    CHECK(a->share(a, "nul", nullptr, 2) == 0);   // (a size with no bytes)
-    CHECK(a->share(a, "inv_1", nullptr, 0) == 1); // (clears it)
-    CHECK(sh.values.count(std::make_tuple(std::uint8_t{2}, std::string("alpha"), std::string("inv_1"))) == 0);
-    sh.take = false;   // (the store is full: its limits)
-    CHECK(a->share(a, "more", v, 3) == 0);
-    CHECK(a->share(nullptr, "inv_1", v, 3) == 0);
-}
-
-TEST_CASE("mod plugins v4: shared reads a player's value of this same mod only, with its length") {
-    Run r(V4);
-    InSession();
+// (API v4) The data channel (issue 250): a fake game side stands in for lichii/hook/coop_mod_data.
+TEST_CASE("mod plugins v4: data_set and data_get go under the mod's own id, on_data hears only its own id") {
+    std::map<std::string, std::string> kept;  // "player/mod/key" -> value
+    std::vector<Game::DataChange> changes;
+    Run r([&](Run& run) {
+        run.game.data_set = [&](const std::string& id, const std::string& key, const std::vector<std::uint8_t>& v) {
+            if (key == "bad.key") return std::string("not a key");
+            kept["0/" + id + "/" + key] = std::string(v.begin(), v.end());
+            return std::string();
+        };
+        run.game.data_get = [&](std::uint8_t player, const std::string& id, const std::string& key)
+            -> std::optional<std::vector<std::uint8_t>> {
+            const auto it = kept.find(std::to_string(player) + "/" + id + "/" + key);
+            if (it == kept.end()) return std::nullopt;
+            return std::vector<std::uint8_t>(it->second.begin(), it->second.end());
+        };
+        run.game.players = [] {
+            return std::vector<Game::PlayerInfo>{{1, false, "Zelda"}, {2, true, std::string(80, 'L')}};
+        };
+        run.game.my_number = [] { return std::uint8_t{2}; };
+        run.game.take_data = [&] { return std::exchange(changes, {}); };
+    });
     const CoopModApi* a = g.api[0];
     const CoopModApi* b = g.api[1];
-    sh.values[std::make_tuple(std::uint8_t{5}, std::string("alpha"), std::string("offer"))] = {9, 8, 7, 6};
-    sh.values[std::make_tuple(std::uint8_t{5}, std::string("bee"), std::string("offer"))] = {1};
-    std::uint8_t out[8] = {};
-    CHECK(a->shared(a, 5, "offer", out, sizeof out) == 4);
-    CHECK(out[0] == 9);
-    CHECK(out[3] == 6);
-    CHECK(b->shared(b, 5, "offer", out, sizeof out) == 1);   // (bee's own, never alpha's)
-    CHECK(out[0] == 1);
-    std::uint8_t two[2] = {};
-    CHECK(a->shared(a, 5, "offer", two, 2) == 4);   // (the whole length; what fits is copied)
-    CHECK(two[0] == 9);
-    CHECK(two[1] == 8);
-    CHECK(a->shared(a, 5, "offer", nullptr, 0) == 4);
-    CHECK(a->shared(a, 3, "offer", out, sizeof out) == -1);
-    CHECK(a->shared(a, 0, "offer", out, sizeof out) == -1);   // (0: our own, and we have none yet)
-    CHECK(a->shared(a, 5, "Offer", out, sizeof out) == -1);
-    CHECK(a->shared(a, 5, "none", out, sizeof out) == -1);
-    // Our own, as share left it.
-    const std::uint8_t mine[2] = {4, 2};
-    CHECK(a->share(a, "offer", mine, 2) == 1);
-    CHECK(a->shared(a, 2, "offer", out, sizeof out) == 2);
-    CHECK(out[0] == 4);
+    REQUIRE(a->version >= 4);
+    CHECK(a->data_set(a, "skin", "malon", 5) == 1);
+    CHECK(kept["0/alpha/skin"] == "malon");
+    CHECK(b->data_set_text(b, "skin", "ruto") == 1);  // bee's own, apart from alpha's
+    CHECK(kept["0/bee/skin"] == "ruto");
+    char buf[8] = {};
+    CHECK(a->data_get(a, 0, "skin", buf, sizeof buf) == 5);
+    CHECK(std::string(buf, 5) == "malon");
+    CHECK(a->data_get(a, 0, "skin", nullptr, 0) == 5);   // the length only
+    CHECK(a->data_get_text(a, 0, "skin", buf, 4) == 5);  // cut, with its 0
+    CHECK(std::string(buf) == "mal");
+    CHECK(a->data_get(a, 1, "skin", buf, sizeof buf) == -1);
+    CHECK(a->data_get_text(a, 1, "skin", buf, sizeof buf) == -1);
+    CHECK(buf[0] == 0);
+
+    // Refusals answer 0 with one line each, said once.
+    const std::string long_value(COOP_MOD_DATA_MAX_BYTES + 1, 'x');
+    CHECK(a->data_set(a, "big", long_value.data(), long_value.size()) == 0);
+    CHECK(a->data_set_text(a, "big", long_value.c_str()) == 0);
+    CHECK(r.Count("mod alpha: data_set(\"big\") refused: longer than 64 bytes") == 1);
+    CHECK(a->data_set(a, "bad.key", "1", 1) == 0);
+    CHECK(r.Logged("refused: not a key"));
+    CHECK(a->data_set(a, "skin", nullptr, 3) == 0);
+    CHECK(a->data_set(a, "skin", nullptr, 0) == 1);  // a clear
+    CHECK(kept["0/alpha/skin"].empty());
+
+    CoopModPlayer players[1];
+    CHECK(a->players(a, players, 1) == 2);  // two in the session, one asked for
+    CHECK(players[0].number == 1);
+    CHECK(players[0].self == 0);
+    CHECK(std::string(players[0].name) == "Zelda");
+    CoopModPlayer all[2];
+    CHECK(a->players(a, all, 2) == 2);
+    CHECK(all[1].self == 1);
+    CHECK(std::string(all[1].name).size() == sizeof all[1].name - 1);  // cut to fit, with its 0
+    CHECK(a->my_number(a) == 2);
+
+    // The others' changes reach only the mod of their id, at the frame, before its frame callback.
+    changes = {{1, "alpha", "skin", {'z', 'e'}}, {1, "nobody", "skin", {'q'}}, {3, "alpha", "wave", {}}};
+    g.calls.clear();
+    r.host->Frame();
+    CHECK(g.calls == std::vector<std::string>{"data a 1 skin=ze", "data a 3 wave=", "frame a", "frame b", "frame crash"});
 }
 
-TEST_CASE("mod plugins v4: a runtime without sessions answers alone and refuses shares") {
-    Run r;   // (no players, share or shared given)
+TEST_CASE("mod plugins v4: without the game's data channel the calls answer as alone") {
+    Run r;
     const CoopModApi* a = g.api[0];
-    CoopModPlayers p{};
-    p.size = sizeof p;
-    CHECK(a->players(a, &p) == 1);
-    CHECK(p.in_session == 0);
-    char name[8];
-    CHECK(a->player_name(a, 1, name, sizeof name) == -1);
-    const std::uint8_t v = 1;
-    CHECK(a->share(a, "k", &v, 1) == 0);
-    CHECK(a->shared(a, 1, "k", name, sizeof name) == -1);
+    CHECK(a->data_set(a, "skin", "x", 1) == 0);
+    CHECK(r.Logged("refused: this runtime has no data channel"));
+    CHECK(a->data_get(a, 0, "skin", nullptr, 0) == -1);
+    CHECK(a->players(a, nullptr, 0) == 0);
+    CHECK(a->my_number(a) == 0);
 }
 
+// ---- API v5: labels (design-mod-balloon-text-api phase 1) ----
 
-// ---- (API v5, Navi) a mod's menu tab ----
-
-TEST_CASE("mod plugins v5: a mod's menu tab: named, its page read, the presses handed on") {
-    menu_seen = MenuSeen{};
-    Run r([](Run& run) { run.folder.Code("3-menu", "menu", "menu.dll"); });
-    CHECK(g.api[0]->version >= 5u);
-    REQUIRE(r.host->MenuTabs() == std::vector<std::string>{"RPG"});
-    CoopModMenuPage page{};
-    page.size = sizeof page;
-    REQUIRE(r.host->MenuPage(0, &page));
-    CHECK(page.size == sizeof page);
-    REQUIRE(page.rows_n == 2);
-    CHECK(std::string(page.rows[0].name) == "Items");
-    CHECK(page.rows[1].kind == COOP_MOD_MENU_TOGGLE);
-    CHECK(page.selected == 1);
-    CHECK(std::string(page.help_title) == "RPG");
-    CHECK(r.host->MenuInput(0, COOP_MOD_MENU_CONFIRM, 1, 0));
-    CHECK_FALSE(r.host->MenuInput(0, COOP_MOD_MENU_BACK, 0, 0));   // (nothing to go back to: the menu closes)
-    CHECK(menu_seen.presses == std::vector<std::string>{"4 1 0", "5 0 0"});
-    CHECK_FALSE(r.host->MenuPage(1, &page));   // (no second tab)
-    CHECK_FALSE(r.host->MenuInput(7, 0, 0, 0));
+TEST_CASE("mod plugins v5: version 5, the label calls appended after version 4's table, the loader's version the same") {
+    Run r;
+    const CoopModApi* a = g.api[0];
+    CHECK(COOP_MOD_API_VERSION == 5u);
+    CHECK(a->version == 5u);
+    CHECK(CoopMods::kApiVersion == static_cast<int>(COOP_MOD_API_VERSION));
+    // version 4's table ended with data_get_text: label_set starts where it ended, label_clear after it
+    CHECK(offsetof(CoopModApi, label_set) == offsetof(CoopModApi, data_get_text) + sizeof(void*));
+    CHECK(offsetof(CoopModApi, label_clear) == offsetof(CoopModApi, label_set) + sizeof(void*));
+    CHECK(sizeof(CoopModApi) == offsetof(CoopModApi, label_clear) + sizeof(void*));
+    CHECK(a->size == sizeof(CoopModApi));
+    CHECK(a->label_set != nullptr);
+    CHECK(a->label_clear != nullptr);
+    CHECK(COOP_MOD_LABEL_SLOTS == 8u);
+    CHECK(COOP_MOD_LABEL_MAX_BYTES == 48u);
 }
 
-TEST_CASE("mod plugins v5: a bad tab is refused, and a mod that crashes in its page is switched off") {
-    menu_seen = MenuSeen{};
-    menu_seen.bad_name = 1;
-    Run r([](Run& run) { run.folder.Code("3-menu", "menu", "menu.dll"); });
-    CHECK(r.Logged("asked for a menu tab it cannot have"));
-    REQUIRE(r.host->MenuTabs().size() == 1);
-    menu_seen.crash_page = 1;
-    CoopModMenuPage page{};
-    page.size = sizeof page;
-    CHECK_FALSE(r.host->MenuPage(0, &page));
-    CHECK(r.Logged("crashed in its menu page"));
-    CHECK(r.host->MenuTabs().empty());   // (off: its tab is gone)
+TEST_CASE("mod plugins v5: a mod.json asking a newer api than this table is refused, 5 loads") {
+    Run r([](Run& run) {
+        run.folder.Code("3-five", "five", "b.dll", R"(, "api": 5)");
+        run.folder.Code("2-six", "six", "a.dll", R"(, "api": 6)");
+    });
+    const auto running = r.host->Running();
+    CHECK(std::find(running.begin(), running.end(), "five") != running.end());
+    CHECK(std::find(running.begin(), running.end(), "six") == running.end());
+}
+
+TEST_CASE("mod plugins v5: label_set keeps a label per slot, replaced when set again, bad calls answer 0, said once") {
+    Run r;
+    const CoopModApi* a = g.api[0];
+    const CoopModApi* b = g.api[1];
+    CHECK(r.host->Labels().empty());
+    CHECK(a->label_set(a, 0, "hi", 0xFF40C0FFu, 1.0f, 2.0f, 3.0f) == 1);
+    CHECK(b->label_set(b, 7, "bee", 0x112233u, 4.0f, 5.0f, 6.0f) == 1);
+    CHECK(a->label_set(a, 3, "three", 0x010203u, 0.0f, 0.0f, 0.0f) == 1);
+    auto snap = r.host->Labels();
+    REQUIRE(snap.labels.size() == 3);
+    CHECK(snap.gone.empty());
+    // load order, then slot
+    CHECK(snap.labels[0].mod_id == "alpha");
+    CHECK(snap.labels[0].slot == 0);
+    CHECK(snap.labels[0].text == "hi");
+    CHECK(snap.labels[0].rgb == 0x40C0FFu);
+    CHECK(snap.labels[0].at == std::array<float, 3>{1.0f, 2.0f, 3.0f});
+    CHECK(snap.labels[1].slot == 3);
+    CHECK(snap.labels[2].mod_id == "bee");
+    CHECK(snap.labels[2].slot == 7);
+    CHECK(snap.labels[2].mod == 2);   // (nope is between them in the load order)
+    // set again: replaced (text, colour, place)
+    CHECK(a->label_set(a, 0, "moved", 0x0000FFu, 9.0f, 8.0f, 7.0f) == 1);
+    snap = r.host->Labels();
+    CHECK(snap.labels[0].text == "moved");
+    CHECK(snap.labels[0].at == std::array<float, 3>{9.0f, 8.0f, 7.0f});
+    // refused: 0, one line per reason
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    CHECK(a->label_set(a, 8, "x", 0, 0, 0, 0) == 0);
+    CHECK(a->label_set(a, 8, "x", 0, 0, 0, 0) == 0);
+    CHECK(a->label_set(a, 1, nullptr, 0, 0, 0, 0) == 0);
+    CHECK(a->label_set(a, 1, "", 0, 0, 0, 0) == 0);
+    CHECK(a->label_set(a, 1, "\x0E\x01", 0, 0, 0, 0) == 0);   // nothing left once cleaned
+    CHECK(a->label_set(a, 1, std::string(49, 'x').c_str(), 0, 0, 0, 0) == 0);
+    CHECK(a->label_set(a, 1, std::string(48, 'x').c_str(), 0, 0, 0, 0) == 1);
+    CHECK(a->label_set(a, 2, "x", 0, nan, 0, 0) == 0);
+    CHECK(a->label_set(a, 2, "x", 0, 0, 0, std::numeric_limits<float>::infinity()) == 0);
+    CHECK(r.Count("mod alpha: label_set refused: a slot is 0 to 7 (said once)") == 1);
+    CHECK(r.Count("mod alpha: label_set refused: no text") == 1);
+    CHECK(r.Count("mod alpha: label_set refused: the text is empty") == 1);
+    CHECK(r.Count("mod alpha: label_set refused: longer than 48 bytes") == 1);
+    CHECK(r.Count("mod alpha: label_set refused: the point is not finite") == 1);
+    CHECK(r.host->Labels().labels.size() == 4);
+}
+
+TEST_CASE("mod plugins v5: label_clear, a drop and a crash take labels away with why, Stop takes them all") {
+    Run r;
+    const CoopModApi* a = g.api[0];
+    const CoopModApi* b = g.api[1];
+    const CoopModApi* c = g.api[3];   // the mod that crashes in its frame callback
+    CHECK(a->label_set(a, 0, "a0", 0, 0, 0, 0) == 1);
+    CHECK(a->label_set(a, 1, "a1", 0, 0, 0, 0) == 1);
+    CHECK(b->label_set(b, 0, "b0", 0, 0, 0, 0) == 1);
+    CHECK(c->label_set(c, 0, "c0", 0, 0, 0, 0) == 1);
+    CHECK(r.host->Labels().labels.size() == 4);
+    CHECK(a->label_clear(a, 1) == 1);
+    CHECK(a->label_clear(a, 1) == 0);
+    CHECK(a->label_clear(a, 9) == 0);
+    auto snap = r.host->Labels();
+    CHECK(snap.labels.size() == 3);
+    REQUIRE(snap.gone.size() == 1);
+    CHECK(snap.gone[0].mod_id == "alpha");
+    CHECK(snap.gone[0].slot == 1);
+    CHECK(snap.gone[0].why == "cleared");
+    CHECK(r.host->Labels().gone.empty());   // (said once)
+    // the crash mod switched off: its label goes at the next snapshot, "mod off"; it cannot set one again
+    r.host->Frame();
+    snap = r.host->Labels();
+    CHECK(snap.labels.size() == 2);
+    REQUIRE(snap.gone.size() == 1);
+    CHECK(snap.gone[0].mod_id == "crash");
+    CHECK(snap.gone[0].why == "mod off");
+    CHECK(c->label_set(c, 0, "c0", 0, 0, 0, 0) == 0);
+    // one dropped (phase 2's actor gone), then all (a scene change)
+    r.host->DropLabel(2, 0, "actor gone");
+    snap = r.host->Labels();
+    CHECK(snap.labels.size() == 1);
+    REQUIRE(snap.gone.size() == 1);
+    CHECK(snap.gone[0].why == "actor gone");
+    CHECK(b->label_set(b, 0, "b0", 0, 0, 0, 0) == 1);
+    r.host->DropLabels("scene change");
+    snap = r.host->Labels();
+    CHECK(snap.labels.empty());
+    CHECK(snap.gone.size() == 2);
+    // Stop: none left, none kept after
+    CHECK(a->label_set(a, 0, "a0", 0, 0, 0, 0) == 1);
+    r.host->Stop();
+    CHECK(r.host->Labels().empty());
+    CHECK(a->label_set(a, 0, "a0", 0, 0, 0, 0) == 0);
 }

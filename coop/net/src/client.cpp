@@ -1,5 +1,7 @@
 #include "coop/net/client.hpp"
 
+#include "coop/protocol/race.hpp"
+
 // ENet pulls in windows.h on Windows; keep its min and max macros out.
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -16,6 +18,7 @@
 #include <utility>
 #include <vector>
 
+#include "coop/net/enet_late_round.hpp"
 #include "coop/net/enet_path.hpp"
 #include "coop/net/enet_throttle.hpp"
 #include "coop/net/enet_waiting.hpp"
@@ -64,6 +67,9 @@ constexpr std::uint64_t kPongIntervalUs = 125'000;
 // when its time is up; we wait this much longer for that REFUSED.
 constexpr std::uint64_t kKnockMarginUs = 5'000'000;
 
+// Seed gate: how often an attempt asks again for ClientConfig::seeds while the game still hashes its mods.
+constexpr std::uint64_t kSeedPollUs = 250'000;
+
 // Time passed since `then`; 0 when an injected clock stepped back.
 constexpr std::uint64_t elapsed(std::uint64_t now, std::uint64_t then) {
   return now >= then ? now - then : 0;
@@ -91,6 +97,14 @@ using proto::valid_flag;
 FlagKey key_of(const proto::FlagEntry& flag) { return flag.key; }
 
 }  // namespace
+
+bool raise_network_thread_priority() {
+#ifdef _WIN32
+  return SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) != 0;  // (enet.h brings windows.h)
+#else
+  return false;
+#endif
+}
 
 std::uint32_t packet_flags(std::uint8_t channel) {
   return channel < proto::kChannelPlayerSamples
@@ -120,9 +134,11 @@ std::string_view to_string(EventKind kind) {
     case EventKind::reconnected: return "reconnected";
     case EventKind::message: return "message";
     case EventKind::chat: return "chat";
+    case EventKind::whisper: return "whisper";
     case EventKind::player_joined: return "player joined";
     case EventKind::player_left: return "player left";
     case EventKind::player_status: return "player status";
+    case EventKind::player_renamed: return "player renamed";
     case EventKind::flag_state: return "flag state";
     case EventKind::flag_snapshot: return "flag snapshot";
     case EventKind::flag_reset: return "flag reset";
@@ -133,6 +149,7 @@ std::string_view to_string(EventKind kind) {
     case EventKind::host_changed: return "host changed";
     case EventKind::player_equip: return "player equip";
     case EventKind::waiting_for_host: return "waiting for host";
+    case EventKind::checking_seeds: return "checking seeds";
   }
   return "unknown";
 }
@@ -156,9 +173,16 @@ std::string_view refuse_reason_text(proto::RefuseReason reason) {
     case proto::RefuseReason::not_let_in:
       return "the host did not let you in (they said no, did not answer in time, or left): "
              "ask them, then join again";
+    case proto::RefuseReason::wrong_world:
+      return "the host plays another randomizer seed than this game (or none, or this game plays one the host "
+             "does not): only games on the host's seed join";
+    case proto::RefuseReason::world_not_ready:
+      return "the host's game is still checking its randomizer seed: join again in a moment";
     case proto::RefuseReason::wrong_coop_version:
       return "another co-op version: this game and the host's are different releases; "
              "run Update.bat in the older kit so both have the newest";
+    case proto::RefuseReason::host_ended:
+      return "the host ended the session";
     case proto::RefuseReason::not_encrypted:
       return "the server did not ask for the join password, so the game did not join it "
              "unencrypted (every session has a password and is encrypted): the host's server "
@@ -231,6 +255,23 @@ void Client::stop() {
 }
 
 void Client::begin_attempt() {
+  // Seed gate: HELLO names the seeds this game plays; until they are hashed, no connection (the server would
+  // turn a seed it cannot check away).
+  hello_seeds_.reset();
+  if (config_.seeds) {
+    hello_seeds_ = config_.seeds();
+    if (!hello_seeds_) {
+      if (!std::exchange(seed_wait_said_, true)) {
+        Event event;
+        event.kind = EventKind::checking_seeds;
+        push(std::move(event));
+      }
+      state_ = State::waiting_retry;
+      retry_at_us_ = now_us() + kSeedPollUs;
+      return;
+    }
+  }
+  seed_wait_said_ = false;
   attempt_started_us_ = now_us();
   held_until_us_ = 0;
   cipher_.reset();
@@ -297,11 +338,36 @@ void Client::end_attempt(DropReason reason) {
   state_ = State::waiting_retry;
 }
 
+std::uint32_t link_timeout_ms(const ClientConfig& config) {
+  return std::max(config.timeout_ms, config.host_silence_timeout_ms);
+}
+
+std::uint64_t Client::late_rounds_kept() const { return late_round_ ? late_round_->kept_total() : 0; }
+
+std::uint32_t Client::last_late_round_ms() const { return late_round_ ? late_round_->last_late_ms() : 0; }
+
 void Client::service(std::uint32_t wait_ms) {
   if (host_ == nullptr || state_ == State::idle || state_ == State::stopped ||
       state_ == State::refused) {
     return;
   }
+
+  // fix-net-host-stall-guest-drop-0143: once connected, the link waits out a hosting game that stands still (its
+  // server thread stands still with it, loading or not): ClientConfig::host_silence_timeout_ms. A new attempt
+  // (begin_attempt) starts again at timeout_ms.
+  if (peer_ != nullptr && state_ == State::connected) {
+    const auto want = static_cast<enet_uint32>(link_timeout_ms(config_));
+    if (peer_->timeoutMinimum != want || peer_->timeoutMaximum != want) enet_peer_timeout(peer_, 0, want, want);
+  }
+
+  // fix-net-stall-drop-0143: a round that began late reads the socket before ENet judges the link (ENet checks its
+  // time-outs first in enet_host_service); the time-outs go back when the round ends, however it ends.
+  if (!late_round_) late_round_ = std::make_unique<LateRound>();
+  late_round_->begin(host_, enet_time_get());
+  struct RoundEnd {
+    LateRound& round;
+    ~RoundEnd() { round.end(enet_time_get()); }
+  } round_end{*late_round_};
 
   ENetEvent event;
   std::uint32_t wait = wait_ms;
@@ -315,6 +381,7 @@ void Client::service(std::uint32_t wait_ms) {
         if (event.peer == peer_ && state_ == State::connecting) {
           steady_throttle(peer_);  // report 37: ENet's throttle never falls (enet_throttle.hpp)
           proto::Hello hello = config_.hello;
+          if (hello_seeds_) hello.seeds = *hello_seeds_;  // (seed gate)
           last_receive_us_ = now_us();  // the server answered the connect
           // The token of our last place, shown before HELLO: with it the
           // server lets this connection take over our own quiet place.
@@ -333,6 +400,7 @@ void Client::service(std::uint32_t wait_ms) {
           if (claimed && proto::encode(hello, hello_packet_) == proto::Error::none &&
               send_packet(hello_packet_, proto::channel_of(hello))) {
             hello_sent_us_ = now_us();
+            hello_name_ = hello.nickname;
             challenge_answered_ = false;
             state_ = State::handshaking;
           } else {
@@ -376,10 +444,14 @@ void Client::service(std::uint32_t wait_ms) {
           peer_ = nullptr;  // ENet has already reset it
           const bool to_small = event.data == kDisconnectSmallDatagrams;
           if (to_small) use_small_datagrams();
-          if (state_ == State::connecting || state_ == State::handshaking ||
+          if (event.data == kDisconnectHostEnded &&
+              (state_ == State::handshaking || state_ == State::connected)) {
+            refuse_for_good(proto::RefuseReason::host_ended);   // (the host's own stop: no tries, defaults-0130)
+          } else if (state_ == State::connecting || state_ == State::handshaking ||
               state_ == State::connected) {
             end_attempt(to_small                          ? DropReason::small_path
                         : event.data == kDisconnectBacklog ? DropReason::backlog
+                        : event.data == kDisconnectSendRefused ? DropReason::send_refused
                                                            : DropReason::connection_lost);
           }
         }
@@ -457,6 +529,7 @@ LinkInfo Client::link() const {
 
 void Client::on_receive(const std::uint8_t* data, std::size_t size,
                         std::uint8_t channel) {
+  received_by_type_.add(std::span<const std::uint8_t>(data, size));
   proto::Message message;
   if (proto::decode(std::span<const std::uint8_t>(data, size), message) !=
           proto::Error::none ||
@@ -521,9 +594,13 @@ void Client::on_receive(const std::uint8_t* data, std::size_t size,
         enet_peer_disconnect_now(peer_, 0);
         peer_ = nullptr;
       }
-      // Our own crashed build may still hold the name for a moment (see
-      // name_taken_retry_ms): ask again before giving up.
-      if (refused->reason == proto::RefuseReason::name_taken &&
+      // Our own old connection may still hold the name for a moment (see
+      // name_taken_retry_ms): ask again before giving up. Only a client that
+      // was welcomed before or holds a rejoin token can have one; for any
+      // other the holder is someone else (or a live twin) and waiting is
+      // wasted: reported at once, so the menu's "name (2)" join follows. A
+      // restarted game takes its place by its player key on the first HELLO.
+      if (refused->reason == proto::RefuseReason::name_taken && (ever_welcomed_ || rejoin_token_) &&
           config_.name_taken_retry_for_ms != 0 && config_.name_taken_retry_ms != 0) {
         const std::uint64_t now = now_us();
         if (name_taken_since_us_ == 0) name_taken_since_us_ = now;
@@ -542,6 +619,7 @@ void Client::on_receive(const std::uint8_t* data, std::size_t size,
       event.refuse_reason = refused->reason;
       event.reconnecting = ever_welcomed_;
       event.same_network_key = used_same_network_key_;
+      event.world = refused->world;  // seed gate: what the host plays (wrong_world)
       push(std::move(event));
     } else if (channel == proto::kChannelProgress &&
                early_.size() < config_.max_early_messages) {
@@ -562,6 +640,14 @@ void Client::on_receive(const std::uint8_t* data, std::size_t size,
 }
 
 void Client::on_connected_message(proto::Message message, std::uint8_t channel) {
+  // Race mode (coop/protocol/race.hpp): the host's setting, as the server relays it; the world stays ours.
+  if (const auto* mods = std::get_if<proto::ModSettings>(&message)) {
+    if (const auto race = proto::race_of(mods->settings)) race_ = *race;
+  }
+  if (race_ && proto::race_private(message)) {
+    ++race_dropped_;
+    return;
+  }
   if (const auto* pong = std::get_if<proto::Pong>(&message)) {
     // Only an echo of a PING sent on this connection counts.
     const std::uint64_t now = now_us();
@@ -699,12 +785,34 @@ bool Client::apply_room(const proto::Message& message, std::uint8_t channel,
     event.kind = EventKind::player_equip;
     event.player = equip->player_number;
     event.equipment = *known->equipment;
+  } else if (const auto* name = std::get_if<proto::PlayerName>(&message)) {
+    Player* known = player_entry(name->player_number);
+    if (known == nullptr) return false;
+    event.kind = EventKind::player_renamed;
+    event.player = name->player_number;
+    event.nickname = name->nickname;
+    event.text = known->nickname;
+    known->nickname = name->nickname;
+    if (known->self) {  // the server's answer, one for each name asked, in order
+      if (!names_asked_.empty()) {
+        event.rename_refused = names_asked_.front() != name->nickname;
+        names_asked_.pop_front();
+      }
+      if (names_asked_.empty()) config_.hello.nickname = name->nickname;  // the next join asks for this one
+    }
   } else if (const auto* chat = std::get_if<proto::Chat>(&message)) {
     const Player* known = find_player(chat->player_number);
     if (known == nullptr || known->self) return false;
     event.kind = EventKind::chat;
     event.player = chat->player_number;
     event.text = chat->text;
+  } else if (const auto* whisper = std::get_if<proto::Whisper>(&message)) {
+    const Player* known = find_player(whisper->player_number);
+    if (known == nullptr || known->self) return false;
+    event.kind = EventKind::whisper;
+    event.player = whisper->player_number;
+    event.whisper_to = whisper->target;
+    event.text = whisper->text;
   } else {
     return true;  // not a room message
   }
@@ -724,7 +832,7 @@ void Client::on_welcome(const proto::Welcome& welcome) {
   clear_shared();
   Player self;
   self.number = welcome.player_number;
-  self.nickname = config_.hello.nickname;
+  self.nickname = hello_name_;
   self.self = true;
   players_.push_back(std::move(self));
   for (const proto::PlayerInfo& info : welcome.players) {
@@ -751,6 +859,12 @@ void Client::on_welcome(const proto::Welcome& welcome) {
   ever_welcomed_ = true;
   push(std::move(event));
 
+  // A name set while this HELLO was out (set_nickname): the session is told now.
+  names_asked_.clear();
+  if (config_.hello.nickname != hello_name_ && send(proto::PlayerName{proto::kPlayerSelf, config_.hello.nickname})) {
+    names_asked_.push_back(config_.hello.nickname);
+  }
+
   std::vector<EarlyMessage> early = std::move(early_);
   early_.clear();
   for (EarlyMessage& e : early) on_connected_message(std::move(e.message), e.channel);
@@ -776,6 +890,9 @@ bool Client::send_on(const proto::Message& message, std::uint8_t channel) {
     return false;
   }
   if (!send_raw(message, channel)) return false;
+  if (const auto* mods = std::get_if<proto::ModSettings>(&message)) {  // the host's own race setting
+    if (const auto race = proto::race_of(mods->settings)) race_ = *race;
+  }
   if (const auto* status = std::get_if<proto::PlayerStatus>(&message)) {
     if (Player* self = player_entry(player_number_)) self->status = status->flags;
   }
@@ -788,21 +905,47 @@ bool Client::send_on(const proto::Message& message, std::uint8_t channel) {
   return true;
 }
 
+bool Client::set_nickname(const std::string& nickname) {
+  std::vector<std::uint8_t> bytes;
+  const proto::PlayerName change{proto::kPlayerSelf, nickname};
+  if (proto::encode(change, bytes) != proto::Error::none) return false;
+  if (nickname == config_.hello.nickname) return true;
+  config_.hello.nickname = nickname;
+  if (state_ == State::connected && send(change)) names_asked_.push_back(nickname);
+  return true;
+}
+
 bool Client::send_chat(std::string_view text) {
   const std::size_t chars = utf8_chars(text);
   if (chars == 0 || chars > kMaxChatChars) return false;
   return send(proto::Chat{proto::kPlayerSelf, std::string(text)});
 }
 
-void Client::refuse_unencrypted() {
+bool Client::send_whisper(std::uint8_t number, std::string_view text) {
+  const std::size_t chars = utf8_chars(text);
+  if (chars == 0 || chars > kMaxChatChars) return false;
+  const Player* to = find_player(number);
+  if (to == nullptr || to->self) return false;
+  return send(proto::Whisper{proto::kPlayerSelf, number, std::string(text)});
+}
+
+void Client::refuse_unencrypted() { refuse_for_good(proto::RefuseReason::not_encrypted); }
+
+void Client::refuse_for_good(proto::RefuseReason reason) {
   if (peer_ != nullptr) {
     enet_peer_disconnect_now(peer_, 0);
     peer_ = nullptr;
   }
+  if (reason == proto::RefuseReason::host_ended) {   // (as a kick: the room is gone)
+    players_.clear();
+    clear_shared();
+    early_.clear();
+  }
   state_ = State::refused;
   Event event;
   event.kind = EventKind::refused;
-  event.refuse_reason = proto::RefuseReason::not_encrypted;
+  event.refuse_reason = reason;
+  event.reconnecting = ever_welcomed_;
   push(std::move(event));
 }
 
@@ -839,6 +982,10 @@ bool Client::answer_challenge(const proto::JoinChallenge& challenge,
 }
 
 bool Client::send_raw(const proto::Message& message, std::uint8_t channel) {
+  if (race_ && proto::race_private(message)) {  // race mode: kept in our game, done as far as the caller goes
+    ++race_dropped_;
+    return true;
+  }
   std::vector<std::uint8_t> bytes;
   if (proto::encode(message, bytes) != proto::Error::none) return false;
   return send_packet(bytes, channel);
@@ -857,6 +1004,7 @@ bool Client::send_packet(std::span<const std::uint8_t> plain, std::uint8_t chann
   if ((flags & ENET_PACKET_FLAG_RELIABLE) == 0 && link_.outgoing_bytes > kSlowPeerBytes) {
     // Row 260: a backlog to the server: an unreliable message (the next one replaces it) is not queued.
     ++link_.unreliable_skipped;
+    ++skipped_untaken_;
     return false;
   }
   ENetPacket* packet = enet_packet_create(bytes.data(), bytes.size(), flags);
@@ -869,7 +1017,19 @@ bool Client::send_packet(std::span<const std::uint8_t> plain, std::uint8_t chann
       std::min<std::size_t>(std::size_t{link_.outgoing_bytes} + bytes.size(), 0xffffffffu));
   link_.largest_sent = std::max<std::uint32_t>(link_.largest_sent,
                                                static_cast<std::uint32_t>(bytes.size()));
+  sent_by_type_.add(plain);
   return true;
+}
+
+Traffic Client::traffic() {
+  Traffic out;
+  out.sent = sent_by_type_.take();
+  out.received = received_by_type_.take();
+  out.refused = rejected_ - rejected_taken_;  // rejected_ only grows
+  rejected_taken_ = rejected_;
+  out.skipped = skipped_untaken_;  // (link_.unreliable_skipped starts again at each connection)
+  skipped_untaken_ = 0;
+  return out;
 }
 
 void Client::push(Event event) { events_.push_back(std::move(event)); }
@@ -906,23 +1066,36 @@ void Client::clear_shared() {
   our_join_.reset();
   their_joins_.clear();
   pending_.clear();
+  kept_deltas_.clear();
+  kept_snapshot_sent_ = false;
   host_number_ = 0;
+  race_ = false;  // a new session: off until its host's settings say on
 }
 
 void Client::settle_pending(std::span<const proto::FlagEntry> flags) {
-  for (const proto::FlagEntry& flag : flags) pending_.erase(key_of(flag));
+  for (const proto::FlagEntry& flag : flags) {
+    pending_.erase(key_of(flag));
+  }
 }
 
 bool Client::on_host(std::uint8_t number) {
   if (number == host_number_) return false;
   host_number_ = number;
+  kept_deltas_.clear();
+  kept_snapshot_sent_ = false;
   if (pending_.empty()) return true;
   std::vector<proto::FlagEntry> list;
   list.reserve(pending_.size());
   for (const auto& entry : pending_) list.push_back(entry.second);
   if (number == player_number_) {
     // We are the truth now: what our game asked for is what it keeps. Our
-    // count deltas are in our game already; our snapshot carries them.
+    // count deltas are in our game already; our snapshot carries them. No
+    // host answered them (its total would have settled them before this
+    // HOST, on the same channel), so the server's table lacks them: kept, to
+    // be added to its value if it answers our snapshot with that.
+    for (const proto::FlagEntry& flag : list) {
+      if (is_delta(flag)) kept_deltas_[key_of(flag)] = flag;
+    }
     std::erase_if(list, is_delta);
     if (list.empty()) {
       pending_.clear();
@@ -987,16 +1160,19 @@ bool Client::set_flags(std::span<const proto::FlagEntry> flags) {
   if (host) {
     store_flags(list);
   } else {
-    for (const proto::FlagEntry& flag : list) {
-      auto [it, fresh] = pending_.try_emplace(key_of(flag), flag);
-      if (fresh) continue;
-      if (is_delta(flag) && is_delta(it->second)) {
-        // Both unanswered: a resend must carry both.
-        it->second.value = add_delta(it->second.value, flag.value);
-      } else {
-        it->second = flag;
+    const auto keep = [&list](std::map<FlagKey, proto::FlagEntry>& kept) {
+      for (const proto::FlagEntry& flag : list) {
+        auto [it, fresh] = kept.try_emplace(key_of(flag), flag);
+        if (fresh) continue;
+        if (is_delta(flag) && is_delta(it->second)) {
+          // Both unanswered: a resend must carry both.
+          it->second.value = add_delta(it->second.value, flag.value);
+        } else {
+          it->second = flag;
+        }
       }
-    }
+    };
+    keep(pending_);
   }
   return true;
 }
@@ -1022,6 +1198,10 @@ bool Client::send_flag_reset(std::span<const proto::FlagEntry> flags) {
 
 bool Client::send_flag_snapshot(std::span<const proto::FlagEntry> flags) {
   if (!is_host()) return false;
+  // Kept deltas ride on the first snapshot after we became host only: a
+  // later one (a new save's table) never has them added.
+  if (kept_snapshot_sent_) kept_deltas_.clear();
+  kept_snapshot_sent_ = true;
   const auto parts = proto::split_snapshot(flags);
   if (!parts) return false;
   for (const proto::FlagSnapshot& part : *parts) {
@@ -1121,11 +1301,26 @@ bool Client::apply_shared(const proto::Message& message, std::uint8_t channel,
     // PLAYER_LEFT (channel 0) is already in, or us (the server's value on a
     // clash with our snapshot).
     if (host_number_ == 0 || state->player_number != host_number_) return false;
-    store_flags(state->flags);
-    settle_pending(state->flags);
+    std::vector<proto::FlagEntry> flags = state->flags;
+    if (state->player_number == player_number_ && kept_snapshot_sent_ && !kept_deltas_.empty()) {
+      // The server's value on a clash with our snapshot: it lacks our count
+      // deltas no host answered (on_host). Added once, and stated back, so
+      // everyone has our game's total.
+      std::vector<proto::FlagEntry> restated;
+      for (proto::FlagEntry& flag : flags) {
+        const auto kept = kept_deltas_.find(key_of(flag));
+        if (kept == kept_deltas_.end() || flag.kind != proto::FlagKind::int32) continue;
+        flag.value = add_delta(flag.value, kept->second.value);
+        kept_deltas_.erase(kept);
+        restated.push_back(flag);
+      }
+      if (!restated.empty()) send_flags(restated, true);
+    }
+    store_flags(flags);
+    settle_pending(flags);
     event.kind = EventKind::flag_state;
     event.player = state->player_number;
-    event.flags = state->flags;
+    event.flags = std::move(flags);
   } else if (const auto* set = std::get_if<proto::FlagSet>(&message)) {
     // The server relays FLAG_SET to the host only, the host's own included.
     // The asker may have left by now (PLAYER_LEFT is on channel 0); the

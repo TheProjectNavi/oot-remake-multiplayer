@@ -1,0 +1,85 @@
+coop: v4 Navi's own pick wrap (v3 0086): coop.wrap.naviPick, wrap 48, hos_coop_wrap_48 phase 0/1 as 0014's
+
+Base: Longshot v4.1.0 (73526462e) + patches-v4 0001-0041. Apply with: git apply hookshot/patches-v4/0042-coop-v4-navi-pick.patch
+
+fix-navi-swap-0140-2 (oot-remake-multiplayer lichii/hook/coop_navi_pos.h "Navi's OWN pick", src/hos_coop_navi_pick.h):
+main+0xbc3e0 (f_800dc3e0), an attention receiver's n-th target of one category (x0 the receiver, x1 -> the category,
+x2 the link, w3 n), is what Navi's update (main+0x497ea0) refills her own target with every frame, at main+0x498070
+(f_804b8070: bl f_800dc3e0, 97f090dc; return f_804b8074) with category 1 (the lock-on list) and n = 0. It runs inside
+hos_coop_wrap_48: for that call only, when entry 0 is another player's body our ZL lock does not hold, the module
+raises w3 at phase 0 to the next valid entry that is not one; the function always runs (phase 0 answers 0). The lift
+sets x30 to the guest return address before every bl (lift/src/lib.rs set_link), so the module's return-address test
+(MainBase + 0x498074) holds as on v3. Self-contained: one site after coop.wrap.naviPos in sites.toml and
+site_owners.txt, one COOP_WRAPPER line after 0037's, bit 48 in hos_coop_wrap_mask. Signature at +0x18 (ldr w8, [x1];
+mov w21, w3; mov x19, x2), unique in build e0f3ccfa; the function's words equal v3 0086's row. Rebuilds the game.
+
+diff --git a/builder/crates/sites/tests/site_owners.txt b/builder/crates/sites/tests/site_owners.txt
+index 4060b5a42..a5656941c 100644
+--- a/builder/crates/sites/tests/site_owners.txt
++++ b/builder/crates/sites/tests/site_owners.txt
+@@ -398,6 +398,7 @@ coop.wrap.eventPauseQuick	core
+ coop.wrap.eventVeto	core
+ coop.wrap.killCount	core
+ coop.wrap.naviPos	core
++coop.wrap.naviPick	core
+ coop.world.counterStart	core
+ coop.actor.createRequest	core
+ coop.actor.deleteRequest	core
+diff --git a/game/sites/sites.toml b/game/sites/sites.toml
+index c324a0380..adbcc2dd3 100644
+--- a/game/sites/sites.toml
++++ b/game/sites/sites.toml
+@@ -5035,6 +5035,20 @@ signature_offset = 0x24
+ signature = "a90b4ff4 910203fd f00240a8"
+ builds.e0f3ccfa = { fn = "f_80487340" }
+ 
++# Co-op Navi's own pick (oot-remake-multiplayer patches-v4 0042 = v3 patch 0086, nx2/coop_world_wraps.py WRAPS id 48):
++# the game function runs inside hos_coop_wrap_48 (host/coop_bridge.c), as patches-v4 0014's wraps.
++
++[[site]]
++name = "coop.wrap.naviPick"
++doc = "v3 0086, wrap 48 (main+0xbc3e0): an attention receiver's n-th target of one category as an ActorLink (x0 the receiver, x1 -> the u32 category, x2 the link, w3 n). Navi's update (main+0x497ea0) refills her own target with it at main+0x498070 (bl, return main+0x498074), category 1 (the lock-on list), n 0. For that call only, when entry 0 is another player's body our ZL lock does not hold, the module raises w3 at phase 0 to the next valid entry that is not one (host/hos_coop_navi_pick.h); the function always runs (phase 0 answers 0)"
++at = "wrap"
++wrapper = "hos_coop_wrap_48"
++shape = "event"
++thread = "worker"
++signature_offset = 0x18
++signature = "b9400028 2a0303f5 aa0203f3"   # (ldr w8, [x1]; mov w21, w3; mov x19, x2: the category read, n kept)
++builds.e0f3ccfa = { fn = "f_800dc3e0" }
++
+ # Co-op world sync, part 2 (oot-remake-multiplayer patches-v4 0015 = v3 0003 0007 0029 0074 0060 0062 0063 0079: the
+ # lift's C hooks). Each v3 `Lifter.after` text is an `after` site here, a v3 goto out of one is a `jump` site, a v3
+ # `Lifter.unless` is a `replace` (its instruction made in C when the guard does not hold). The handlers are in
+diff --git a/host/coop_bridge.c b/host/coop_bridge.c
+index 8eee04a09..ea68b55cf 100644
+--- a/host/coop_bridge.c
++++ b/host/coop_bridge.c
+@@ -1005,6 +1005,8 @@ COOP_WRAPPER(45) COOP_WRAPPER(46) COOP_WRAPPER(47)
+ COOP_WRAPPER(11)
+ /* coop.wrap.bossShield (patches-v4 0037 = v3 0083): Twinrova's battle manager's Mirror Shield query. */
+ COOP_WRAPPER(13)
++/* coop.wrap.naviPick (patches-v4 0042 = v3 0086): Navi's own pick of our Link's lock-on list. */
++COOP_WRAPPER(48)
+ 
+ /* Co-op world sync, part 2 (patches-v4 0015 = v3 0003 0007 0029 0074 0060 0062 0063 0079: the lift's C hooks, the same
+    C on v4 sites). Each v3 `Lifter.after` text is an `after` site's handler; a v3 goto out of one is a `jump` site (1 =
+diff --git a/host/coop_world.c b/host/coop_world.c
+index 9d7a4109c..1c7a7cecc 100644
+--- a/host/coop_world.c
++++ b/host/coop_world.c
+@@ -33,12 +33,13 @@
+    0046 0051 0052 0054 0055 0056 0058 0064 0066 0067 0069 0070 0075), each placed in every build (host/coop_bridge.c
+    hos_coop_wrap_<id>). Bit 11 = patches-v4 0031 (v3 0081): coop.wrap.bossTile, Ganondorf's floor tiles. Bit 12 =
+    patches-v4 0033 (v3 0082): coop.poseWorld1..5, the skeletons' world build (entry sites, all five placed in every build).
+-   Bit 13 = patches-v4 0037 (v3 0083): coop.wrap.bossShield, Twinrova's battle manager's Mirror Shield query. */
++   Bit 13 = patches-v4 0037 (v3 0083): coop.wrap.bossShield, Twinrova's battle manager's Mirror Shield query.
++   Bit 48 = patches-v4 0042 (v3 0086): coop.wrap.naviPick, Navi's own pick of our Link's lock-on list. */
+ #define COOP_BITS(lo, hi) ((((1ull << ((hi) - (lo) + 1)) - 1)) << (lo))
+ const uint64_t hos_coop_wrap_mask = (1ull << 16) | (1ull << 17) | (1ull << 18) | (1ull << 19) | (1ull << 32) | (1ull << 38) |
+                                     (1ull << 40) | COOP_BITS(1, 10) | COOP_BITS(24, 31) | COOP_BITS(33, 37) |
+                                     (1ull << 39) | COOP_BITS(41, 47) | (1ull << 11) | (1ull << 12) |
+-                                    (1ull << 13);
++                                    (1ull << 13) | (1ull << 48);
+ 
+ static hos_coop_world_fn world;   /* (atomic) the module's exports, once it said it is on */
+ static hos_coop_wrap_fn wrap;

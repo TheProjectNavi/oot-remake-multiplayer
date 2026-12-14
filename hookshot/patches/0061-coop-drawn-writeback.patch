@@ -1,0 +1,483 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: coop-fetch <coop-fetch@localhost>
+Date: Tue, 1 Dec 2026 08:28:00 +0000
+Subject: [PATCH] Co-op drawn write-back: a left-out GPU write over a drawn
+ texture still reaches guest memory
+
+oot-remake-multiplayer's row 379 (a picture flashing on screen at random,
+at the pause menu's opening in the owner's logs): a GPU buffer write over a
+finalized 1920 x 1080 target the GPU drew (0x10001518e00) makes the texture
+cache upload that texture again, whole, from guest memory ("upload over a
+drawn image ... a GPU buffer wrote it"). A written binding over
+RX_VK_WB_MAX_KB (1 MB) past its probation has its write-back left out
+(wb_learn.h), so guest memory held neither the GPU's write nor the drawn
+texels, and the target came back as whatever that memory last held until
+the game drew it again.
+
+GpuWriteHistory::record now reports the parts of a write over live images
+the GPU drew; texture_gpu_wrote passes them on, and gpu_buffer_bind writes
+those parts back even when the rest of the binding is left out, for images
+drawn before the present the write is in (a transient target aliased in the
+same frame is drawn again before it is sampled: no per-frame write-back,
+row 322). The image's next upload takes only the parts written since its
+draw (GOB blocks, CPU route), so its other drawn texels stay. Large writes
+over no drawn texture (the culling lists) stay left out. The write-backs
+left out line counts the parts so written back. An upload drops the parts
+it took, so a target never drawn again does not gather parts until the
+whole image is taken; more parts than 16 merge into one covering part.
+---
+ gpu/vk/drawn_parts.h       | 38 ++++++++++++++++++
+ gpu/vk/gpu_write_history.h | 98 +++++++++++++++++++++++++++++++++++++++++-----
+ gpu/vk/vk_memory.cpp       | 25 ++++++++++--
+ gpu/vk/vk_texture.cpp      | 65 +++++++++++++++++++++++++-----
+ gpu/vk/vk_texture.h        |  6 ++-
+ 5 files changed, 208 insertions(+), 24 deletions(-)
+
+diff --git a/gpu/vk/drawn_parts.h b/gpu/vk/drawn_parts.h
+new file mode 100644
+index 000000000..6c4c7e40a
+--- /dev/null
++++ b/gpu/vk/drawn_parts.h
+@@ -0,0 +1,38 @@
++// (oot-remake-multiplayer row 379) The GOB blocks of a block-linear 2D level that byte ranges of its storage reach.
++// An image the GPU drew holds its texels only in the image; when buffer writes replace some of its bytes, only the
++// blocks those bytes are in are uploaded from guest memory (vk_texture.cpp, upload_inner), the rest keeps the drawn texels.
++#pragma once
++#include <algorithm>
++#include <cstdint>
++#include <utility>
++#include <vector>
++
++namespace mkwvk::drawn_parts {
++struct Rect {
++    uint32_t row, col0, col1;   // (a GOB-block row from the level's start; GOB columns [col0, col1))
++};
++/// ranges: byte offsets from the texture's start (sorted or not). The level starts at src_off, has nrows rows of
++/// row_bytes each, and a GOB column of a row is block_bytes (512 << tile_h). out: one rect per row and run of columns.
++inline void blocks(const std::vector<std::pair<uint64_t, uint64_t>>& ranges, uint64_t src_off, uint64_t row_bytes,
++                   uint32_t nrows, uint64_t block_bytes, std::vector<Rect>& out) {
++    out.clear();
++    if (!row_bytes || !block_bytes || !nrows) return;
++    const uint64_t end = src_off + row_bytes * nrows;
++    for (const auto& [rlo, rhi] : ranges) {
++        const uint64_t lo = std::max(rlo, src_off), hi = std::min(rhi, end);
++        if (lo >= hi) continue;
++        for (uint64_t r = (lo - src_off) / row_bytes; r <= (hi - 1 - src_off) / row_bytes; r++) {
++            const uint64_t row_lo = src_off + r * row_bytes;
++            const uint64_t a = std::max(lo, row_lo) - row_lo, b = std::min(hi, row_lo + row_bytes) - row_lo;
++            out.push_back({(uint32_t)r, (uint32_t)(a / block_bytes), (uint32_t)((b + block_bytes - 1) / block_bytes)});
++        }
++    }
++    std::sort(out.begin(), out.end(), [](const Rect& x, const Rect& y) { return x.row != y.row ? x.row < y.row : x.col0 < y.col0; });
++    size_t n = 0;
++    for (const auto& r : out) {
++        if (n && out[n - 1].row == r.row && r.col0 <= out[n - 1].col1) out[n - 1].col1 = std::max(out[n - 1].col1, r.col1);
++        else out[n++] = r;
++    }
++    out.resize(n);
++}
++}  // namespace mkwvk::drawn_parts
+diff --git a/gpu/vk/gpu_write_history.h b/gpu/vk/gpu_write_history.h
+index 714a877fa..0c2003a38 100644
+--- a/gpu/vk/gpu_write_history.h
++++ b/gpu/vk/gpu_write_history.h
+@@ -7,6 +7,8 @@
+ #include <iterator>
+ #include <map>
+ #include <tuple>
++#include <utility>
++#include <vector>
+ 
+ namespace mkwvk {
+ class GpuWriteHistory {
+@@ -31,9 +33,19 @@ class GpuWriteHistory {
+     // images at creation. (segment: 0 since one thread replays every command buffer.)
+     // A first successful replacement transfers ownership back to guest memory.
+     using Position = std::tuple<uint64_t, uint64_t, uint64_t>;  // timeline, segment, order within segment
++    // (row 379) parts: the bytes buffer writes replaced after the last draw, each with its timeline value (image
++    // offsets), so the image's next upload takes only those and keeps the drawn texels elsewhere; an upload drops the
++    // parts it took (uploaded_parts). More than kMaxParts: one part covering them all. parts_whole (a write from another
++    // segment after the draw): the whole image is taken. draw_frame: the present the last draw was in
++    static constexpr std::size_t kMaxParts = 16;
++    struct Part {
++        uint64_t lo, hi, value;
++    };
+     struct Image {
+-        uint64_t end = 0, first_write = 0;
++        uint64_t end = 0, first_write = 0, draw_frame = 0;
+         Position draw{}, write{};
++        std::vector<Part> parts;
++        bool parts_whole = false;
+     };
+     using ImageKey = std::pair<uint64_t, uint32_t>;  // storage start, live texture id
+     struct ImageIndex {
+@@ -51,7 +63,28 @@ class GpuWriteHistory {
+         if (size <= (256ull << 20)) return 2;
+         return 3;
+     }
+-    void note_images(uint64_t lo, uint64_t hi, const Position& write) {
++    static void add_part(Image& image, uint64_t lo, uint64_t hi, uint64_t value) {
++        if (image.parts_whole) return;
++        for (auto& p : image.parts)   // (the same submission writing on: one part)
++            if (p.value == value && lo <= p.hi && p.lo <= hi) {
++                p.lo = std::min(p.lo, lo), p.hi = std::max(p.hi, hi);
++                return;
++            }
++        if (image.parts.size() == kMaxParts) {   // (too many: one part covering them all, done when the newest is; never
++            Part all{lo, hi, value};              // the whole image, which brought the drawn texels' old picture back)
++            for (const auto& p : image.parts)
++                all.lo = std::min(all.lo, p.lo), all.hi = std::max(all.hi, p.hi), all.value = std::max(all.value, p.value);
++            image.parts.assign(1, all);
++            return;
++        }
++        image.parts.push_back({lo, hi, value});
++    }
++    // (drawn: when given, the part of [lo, hi) over each image the GPU drew before present `frame` is added to it. Those
++    // bytes must reach guest memory: the image's next upload reads them there. One drawn in this present is left out: a
++    // transient heap's target a buffer aliases later in the same frame is drawn again before it is sampled (row 322:
++    // no write-back every frame))
++    void note_images(uint64_t lo, uint64_t hi, const Position& write, std::vector<std::pair<uint64_t, uint64_t>>* drawn,
++                     uint64_t frame) {
+         for (auto& index : images) {
+             if (index.ranges.empty() || hi <= index.ranges.begin()->first.first) continue;
+             const uint64_t start = lo < index.longest ? 0 : lo - index.longest + 1;
+@@ -60,10 +93,14 @@ class GpuWriteHistory {
+             for (; it != index.ranges.end() && it->first.first < hi; ++it) {
+                 auto& image = it->second;
+                 if (lo >= image.end) continue;
++                const uint64_t plo = std::max(lo, it->first.first), phi = std::min(hi, image.end);
++                if (drawn && std::get<0>(image.draw) && image.draw_frame < frame) drawn->push_back({plo, phi});
+                 image.write = std::max(image.write, write);
+                 const auto value = std::get<0>(write);
+-                if (image.draw < write && (!image.first_write || value < image.first_write))
+-                    image.first_write = value;
++                if (image.draw < write) {
++                    if (!image.first_write || value < image.first_write) image.first_write = value;
++                    add_part(image, plo - it->first.first, phi - it->first.first, value);
++                }
+             }
+         }
+     }
+@@ -106,10 +143,12 @@ public:
+     void watch(uint32_t id, uint64_t lo, uint64_t hi) {
+         if (!id || lo >= hi) return;
+         auto& index = images[size_class(hi - lo)];
+-        index.ranges.try_emplace({lo, id}, Image{hi});
++        Image image;
++        image.end = hi;
++        index.ranges.try_emplace({lo, id}, std::move(image));
+         index.longest = std::max(index.longest, hi - lo);
+     }
+-    void drew(uint32_t id, uint64_t lo, uint64_t hi, uint64_t value, uint64_t segment = 0) {
++    void drew(uint32_t id, uint64_t lo, uint64_t hi, uint64_t value, uint64_t segment = 0, uint64_t frame = 0) {
+         if (!id || lo >= hi) return;
+         auto& ranges = images[size_class(hi - lo)].ranges;
+         auto it = ranges.find({lo, id});
+@@ -118,15 +157,22 @@ public:
+         const Position draw{value, segment, ++sequence};
+         if (draw < image.draw) return;  // an earlier segment recorded on a later worker
+         image.draw = draw;
++        image.draw_frame = frame;
+         image.first_write = image.write > draw ? std::get<0>(image.write) : 0;
++        // (a write ordered after this draw, from another segment: which bytes is not known here, the whole image)
++        image.parts.clear();
++        image.parts_whole = image.first_write != 0;
+     }
+     void forget(uint32_t id, uint64_t lo, uint64_t hi) {
+         if (id && lo < hi) images[size_class(hi - lo)].ranges.erase({lo, id});
+     }
+ 
+-    void record(uint64_t lo, uint64_t hi, uint64_t value, uint64_t segment = 0) {
++    // A GPU buffer write [lo, hi) in timeline `value`. drawn (optional): the parts of it over live images the GPU drew are
++    // added there (unsorted, may overlap), for the caller to write back to guest memory whatever its own size rules say
++    void record(uint64_t lo, uint64_t hi, uint64_t value, uint64_t segment = 0,
++                std::vector<std::pair<uint64_t, uint64_t>>* drawn = nullptr, uint64_t frame = UINT64_MAX) {
+         if (lo >= hi) return;
+-        note_images(lo, hi, Position{value, segment, ++sequence});
++        note_images(lo, hi, Position{value, segment, ++sequence}, drawn, frame);
+         if (pending_ranges == max_ranges) {
+             overflow_first = std::min(overflow_first, value);
+             overflow_last = std::max(overflow_last, value);
+@@ -171,13 +217,47 @@ public:
+         }
+     }
+ 
++    // (row 379) the parts of drawn image `id` at [lo, hi) the buffer writes replaced since its last draw, done by
++    // timeline `upto` (image offsets, into out): true when they are known, false when the whole image is to be taken
++    // (too many parts, or a write from another segment). Parts still running are left for the next upload: newest()
++    // returns the newest done part, so it rises when they are done
++    bool written_parts(uint64_t lo, uint64_t hi, uint32_t id, uint64_t upto, std::vector<std::pair<uint64_t, uint64_t>>& out) const {
++        out.clear();
++        if (lo >= hi || !id) return false;
++        const auto& ranges = images[size_class(hi - lo)].ranges;
++        auto it = ranges.find({lo, id});
++        if (it == ranges.end() || it->second.parts_whole || it->second.parts.empty()) return false;
++        for (const auto& p : it->second.parts)
++            if (p.value <= upto && p.value <= completed) out.push_back({p.lo, p.hi});
++        std::sort(out.begin(), out.end());
++        return !out.empty();
++    }
++
++    // (row 379) drawn image `id` at [lo, hi) was uploaded with every write done by timeline `upto`: those parts are in it
++    // now, so they are dropped (a target never drawn again would else gather kMaxParts of them over a few pause opens)
++    void uploaded_parts(uint64_t lo, uint64_t hi, uint32_t id, uint64_t upto) {
++        if (lo >= hi || !id) return;
++        auto& ranges = images[size_class(hi - lo)].ranges;
++        auto it = ranges.find({lo, id});
++        if (it == ranges.end()) return;
++        auto& parts = it->second.parts;
++        parts.erase(std::remove_if(parts.begin(), parts.end(),
++                                   [&](const Part& p) { return p.value <= upto && p.value <= completed; }),
++                    parts.end());
++    }
++
+     uint64_t newest(uint64_t lo, uint64_t hi, uint32_t drawn_id = 0) const {
+         if (lo >= hi) return 0;
+         if (drawn_id) {
+             const auto& ranges = images[size_class(hi - lo)].ranges;
+             auto it = ranges.find({lo, drawn_id});
+             if (it == ranges.end() || it->second.first_write > completed) return 0;
+-            return it->second.first_write;
++            // (parts known: the newest done one, so a later write over the still drawn image is taken too)
++            uint64_t part = 0;
++            if (!it->second.parts_whole)
++                for (const auto& p : it->second.parts)
++                    if (p.value <= completed) part = std::max(part, p.value);
++            return std::max(it->second.first_write, part);
+         }
+         auto it = finished.upper_bound(lo);
+         if (it != finished.begin()) --it;
+diff --git a/gpu/vk/vk_memory.cpp b/gpu/vk/vk_memory.cpp
+index 314df75bb..0fd412384 100644
+--- a/gpu/vk/vk_memory.cpp
++++ b/gpu/vk/vk_memory.cpp
+@@ -5063,6 +5063,8 @@ void mirror_sync(Pool& p) {
+ std::mutex wb_learn_mu;
+ wb_learn::Table wb_table;
+ int64_t st_wb_left, st_wb_left_bytes, st_wb_stale;
++// (row 379: the parts of left-out bindings written back all the same, over textures the GPU drew; gpu_buffer_bind, pools_mu)
++std::atomic<int64_t> st_wb_drawn{0}, st_wb_drawn_bytes{0};
+ uint64_t wb_cap() {
+     static const uint64_t v = [] {
+         // (hookshot) Default to 1024 KB cap to prevent ~68 MB/frame of unread culling write-backs over PCIe
+@@ -5109,8 +5111,10 @@ static void wb_learn_report() {   // (memory_end_submission, every 600 submits)
+     if (!wb_cap()) return;
+     std::lock_guard lk(wb_learn_mu);
+     logf("vk: write-backs left out (600 submits): %lld, %.1f MB; %zu bindings followed, %zu ranges the CPU read, %llu resets; CPU reads "
+-         "or writes of one left out: %lld so far", (long long)st_wb_left, st_wb_left_bytes / 1048576.0, wb_table.seen(), wb_table.reads(),
+-         (unsigned long long)wb_table.resets(), (long long)st_wb_stale);
++         "or writes of one left out: %lld so far; written back all the same over textures the GPU drew: %lld parts, %.1f MB",
++         (long long)st_wb_left, st_wb_left_bytes / 1048576.0, wb_table.seen(), wb_table.reads(),
++         (unsigned long long)wb_table.resets(), (long long)st_wb_stale, (long long)st_wb_drawn.exchange(0),
++         st_wb_drawn_bytes.exchange(0) / 1048576.0);
+     st_wb_left = st_wb_left_bytes = 0;
+ }
+ // (longshot, diagnostics) RX_VK_LOG_WB_SKIPS=1: the written bindings left out, by guest range, every 600 submits
+@@ -5427,7 +5431,10 @@ void note_direct_write(Pool& p, uint64_t off, uint64_t size) {   // (pools_mu he
+ }
+ 
+ BufferRef gpu_buffer_bind(uint64_t gpu, uint64_t size, bool written) {
+-    if (written) texture_gpu_wrote(gpu, size);
++    // (drawn: the parts of a write over live textures the GPU drew, GPU addresses; their write-back below is never left out)
++    static thread_local std::vector<std::pair<uint64_t, uint64_t>> drawn;
++    drawn.clear();
++    if (written) texture_gpu_wrote(gpu, size, &drawn);
+     // (below 1 TB a GPU address is the guest address itself, and a pool holds the whole range or nothing: the host's
+     // two translations are for the virtual pools above)
+     uint64_t guest = gpu;
+@@ -5558,6 +5565,18 @@ BufferRef gpu_buffer_bind(uint64_t gpu, uint64_t size, bool written) {
+         if (!wb_leave_out(wlo, whi, keep)) writebacks.push_back({p, off, whi - p->lo});
+         else {
+             for (const auto& [klo, khi] : keep) writebacks.push_back({p, klo - p->lo, khi - p->lo});
++            // (oot-remake-multiplayer row 379, a picture flashing at the pause menu's opening) but never the part over a
++            // texture the GPU drew: that texture is uploaded again from guest memory once this submission is done
++            // (texture_touch, "a GPU buffer wrote it"), and its drawn texels are not there either. Left out, the whole
++            // 1920 x 1080 target came back as whatever guest memory last held, for a frame. Only those parts, so the
++            // large culling lists and per-frame buffers stay left out (the frame-time spikes they cost)
++            for (const auto& [dlo, dhi] : drawn) {
++                const uint64_t glo = std::max(wlo, guest + (dlo - gpu)), ghi = std::min(whi, guest + (dhi - gpu));
++                if (glo >= ghi) continue;
++                writebacks.push_back({p, glo - p->lo, ghi - p->lo});
++                st_wb_drawn.fetch_add(1, std::memory_order_relaxed);
++                st_wb_drawn_bytes.fetch_add((int64_t)(ghi - glo), std::memory_order_relaxed);
++            }
+             if (wb_skips_log()) wb_skip_note(wlo, whi);
+         }
+     }
+diff --git a/gpu/vk/vk_texture.cpp b/gpu/vk/vk_texture.cpp
+index 48a608af1..ab816557b 100644
+--- a/gpu/vk/vk_texture.cpp
++++ b/gpu/vk/vk_texture.cpp
+@@ -71,6 +71,7 @@
+ #include "linux_pressure.h"
+ #include "evict_reason.h"
+ #include "gpu_write_history.h"
++#include "drawn_parts.h"
+ #include "wrote_regions.h"
+ #include "keep_rendered.h"
+ #include "guest_holes.h"
+@@ -2334,6 +2335,9 @@ bool upload_never(const Texture& tex) {
+            // rendered, not uploaded)
+            tex.aspect == (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
+ }
++// (row 379) the upload in hand is of an image the GPU drew, of only the bytes buffer writes replaced (its dirty ranges):
++// only the GOB blocks they are in are copied, from the CPU route, so the rest keeps the drawn texels it alone holds
++thread_local bool tl_drawn_exact = false;
+ bool upload_inner(Texture& tex, const Ranges* dirty) {
+     PROF(PROF_UPLOAD);
+     if (upload_never(tex)) return false;
+@@ -2364,7 +2368,7 @@ bool upload_inner(Texture& tex, const Ranges* dirty) {
+     // (the GPU's unswizzle reads guest memory as it is: not where the capture kept the storage as it was at its submit)
+     // (patch 0020: a texture a co-op module overrides is read through guest_bytes, on the CPU)
+     const bool coop_over = coop_texture::overridden(tex.gpu, total);
+-    if (!coop_over && !(tex.gpu < (1ull << 40) && memory_has_shadow(tex.gpu, total)) &&
++    if (!tl_drawn_exact && !coop_over && !(tex.gpu < (1ull << 40) && memory_has_shadow(tex.gpu, total)) &&
+         upload_unswizzle_gpu(tex, total, dirty))
+         return up_route = UP_GPU, true;
+     const bool linear = nvn_tex_is_linear(&tex.d);
+@@ -2372,7 +2376,7 @@ bool upload_inner(Texture& tex, const Ranges* dirty) {
+     const VkFormat src_vf = tex.d.format ? vk_format(tex.nvn_format).format : tex.format;
+     widened(src_vf, &widen_from);
+     bool large_zero_checked = false;
+-    if (!coop_over && upload_all_zero(tex, total, dirty, widen_from != 0, large_zero_checked)) return true;
++    if (!tl_drawn_exact && !coop_over && upload_all_zero(tex, total, dirty, widen_from != 0, large_zero_checked)) return true;
+     {   // (RX_VK_DEPTH_ZERO) a depth buffer read before the GPU drew it, its storage all zero: cleared on the GPU, not
+         // unswizzled on the CPU (upload_all_zero takes only storage 32 MB and more; these are 1-9 MB in a virtual pool).
+         // In Kokiri 15 of 25 such reads were of zero storage: the shadow maps the game draws at one size (816 x 816) and
+@@ -2621,7 +2625,27 @@ bool upload_inner(Texture& tex, const Ranges* dirty) {
+                 c.imageSubresource = {aspect, level, tex.type == VK_IMAGE_TYPE_3D ? 0 : layer, 1};
+                 c.imageOffset = {0, (int32_t)(y0 * (uint32_t)tex.block_h), 0};
+                 c.imageExtent = {g.w, px_h, g.d};
+-                copies.push_back(c);
++                if (tl_drawn_exact && dirty && !linear && !tex.astc && !widen_from && g.td == 1 && !g.tile_d && !tex.sparse &&
++                    tex.block_w == 1 && tex.block_h == 1 && src_bpb > 0 && 64 % src_bpb == 0 && out_bpb % 4 == 0) {
++                    // (row 379: only the GOB blocks the written bytes are in, each a 64-byte wide column of a block row)
++                    static thread_local std::vector<drawn_parts::Rect> rects;
++                    drawn_parts::blocks(*dirty, src_off, row_bytes, nrows, 512ull << g.tile_h, rects);
++                    const uint32_t col_px = 64u / (uint32_t)src_bpb;
++                    for (const auto& r : rects) {
++                        if (r.row < row0 || r.row >= row0 + nrow) continue;
++                        const uint32_t ry = (r.row - row0) * rows_per;   // (blocks, from y0)
++                        if (ry >= th) continue;
++                        const uint32_t x = r.col0 * col_px;
++                        if (x >= g.w) continue;
++                        VkBufferImageCopy e = c;
++                        e.bufferOffset = st.offset + ((uint64_t)ry * g.tw + x) * (uint64_t)out_bpb;
++                        e.imageOffset = {(int32_t)x, (int32_t)(y0 + ry), 0};
++                        e.imageExtent = {std::min(g.w - x, (r.col1 - r.col0) * col_px), std::min(th - ry, rows_per), 1};
++                        copies.push_back(e);
++                    }
++                } else {
++                    copies.push_back(c);
++                }
+             }
+         }
+     }
+@@ -3948,8 +3972,24 @@ Texture* texture_touch(Texture* tex, bool for_sampling) {
+                  tex->layers, tex->nvn_format, (unsigned long long)(frame_no - 1), (unsigned long long)frame_no,
+                  tex->released ? "finalized" : "live", (unsigned long long)kb, dirty.size(), gpu_dirty ? ", a GPU buffer wrote it" : "");
+     }
++    // (row 379) a drawn image buffer writes replaced parts of: only those parts (and what the CPU wrote since), from guest
++    // memory where gpu_buffer_bind wrote them back; its other texels are only in the image. Uploaded whole, an old
++    // picture came back over the 1920 x 1080 target at the pause menu's opening
++    bool drawn_partial = false;
++    if (gpu_dirty && tex->gpu_written && !tex->sparse) {
++        {
++            std::lock_guard lk(gpu_wrote_mu);
++            drawn_partial = gpu_wrote.written_parts(tex->gpu, tex->gpu + std::max<uint64_t>(tex->guest_size, 1), tex->id,
++                                                    gpu_dirty, dirty);
++        }
++        static thread_local Ranges cpu;
++        if (drawn_partial && texture_dirty(*tex, since, cpu)) dirty.insert(dirty.end(), cpu.begin(), cpu.end());
++    }
++    const bool was_drawn = tex->gpu_written, was_released = tex->released;
+     const auto up0 = std::chrono::steady_clock::now();
+-    const bool up_ok = upload(*tex, partial || sparse_written ? &dirty : nullptr);
++    tl_drawn_exact = drawn_partial;
++    const bool up_ok = upload(*tex, partial || sparse_written || drawn_partial ? &dirty : nullptr);
++    tl_drawn_exact = false;
+     {   // (an upload over 15 ms: what it was, 60 of them)
+         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - up0).count();
+         static int slow_logged;
+@@ -3968,11 +4008,15 @@ Texture* texture_touch(Texture* tex, bool for_sampling) {
+     if (up_ok) {
+         if (gpu_dirty) {
+             tex->gpu_wrote_seen = gpu_dirty;
++            if (was_drawn) {   // (row 379: the parts it took are in the image now; only later ones are taken next time)
++                std::lock_guard lk(gpu_wrote_mu);
++                gpu_wrote.uploaded_parts(tex->gpu, tex->gpu + std::max<uint64_t>(tex->guest_size, 1), tex->id, gpu_dirty);
++            }
+             static int logged;
+             if (logged++ < 40)
+                 logf("vk: texture #%u %#llx %ux%u NVN %#x: the GPU wrote its storage (submission %llu): uploaded again (%s)",
+                      tex->id, (unsigned long long)tex->gpu, tex->width, tex->height, tex->nvn_format,
+-                     (unsigned long long)gpu_dirty, (partial || sparse_written) ? "partial" : "whole");
++                     (unsigned long long)gpu_dirty, drawn_partial ? "the parts written, over its drawn texels" : (partial || sparse_written) ? "partial" : "whole");
+         }
+         // (its storage joins the submit-time capture: what the game writes into it after a submit is not taken for it)
+         // (any size: the capture copies only the pages the CPU wrote, and the big CPU-streamed textures were read as the
+@@ -4021,8 +4065,9 @@ Texture* texture_touch(Texture* tex, bool for_sampling) {
+         }
+         tex->uploaded = true;
+         tex->upload_gen = gen;
+-        tex->gpu_written = false;
+-        tex->released = false;
++        // (row 379: after a partial upload over drawn texels the image still holds the only copy of the rest)
++        tex->gpu_written = drawn_partial && was_drawn;
++        tex->released = drawn_partial && was_released;
+         tex->retry_frame = 0;
+     } else if (upload_never(*tex)) {
+         tex->uploaded = true;   // (nothing to try again)
+@@ -4906,7 +4951,7 @@ static void note_drawn_storage(Texture* tex) {
+     const uint64_t end = tex->gpu + tex->guest_size;
+     if (tex->gpu_written && !tex->released && tex->gpu_draw_value == rec_value && !wrote_regions::any(tex->gpu, end)) return;
+     std::lock_guard lk(gpu_wrote_mu);
+-    gpu_wrote.drew(tex->id, tex->gpu, end, rec_value);
++    gpu_wrote.drew(tex->id, tex->gpu, end, rec_value, 0, frame_no);
+     tex->gpu_draw_value = rec_value;
+ }
+ void texture_written(Texture* tex, const char* why) {
+@@ -4946,7 +4991,7 @@ bool texture_touch_quick(Texture* tex, bool for_sampling) {
+     if (tex->gpu_written && !tex->released && !tex->only_cleared) return true;
+     return tex->uploaded && tex->checked_epoch == epoch;
+ }
+-void texture_gpu_wrote(uint64_t gpu, uint64_t size) {
++void texture_gpu_wrote(uint64_t gpu, uint64_t size, std::vector<std::pair<uint64_t, uint64_t>>* drawn) {
+     if (!gpu || !size) return;
+     const uint64_t lo = gpu, hi = gpu + size;
+     {   // (RX_VK_WATCH_GPU_WRITE=<lo hex>[:<hi hex>]: the GPU buffer writes reaching that range, by program, 60 lines)
+@@ -4968,7 +5013,7 @@ void texture_gpu_wrote(uint64_t gpu, uint64_t size) {
+     }
+     wrote_regions::mark(lo, hi);   // (before the map has it: gpu_wrote_into asks the regions first, without the lock)
+     std::lock_guard lk(gpu_wrote_mu);
+-    gpu_wrote.record(lo, hi, rec_value);
++    gpu_wrote.record(lo, hi, rec_value, 0, drawn, frame_no);   // (drawn: the parts over textures the GPU drew, for their write-back)
+ }
+ /// A completed buffer write into the texture's storage since its last successful upload.
+ uint64_t gpu_wrote_into(const Texture& tex) {
+diff --git a/gpu/vk/vk_texture.h b/gpu/vk/vk_texture.h
+index 2a3e2a975..38e6caf73 100644
+--- a/gpu/vk/vk_texture.h
++++ b/gpu/vk/vk_texture.h
+@@ -15,6 +15,7 @@
+ #include <cstdint>
+ #include <unordered_map>
+ #include <vector>
++#include <utility>
+ 
+ #include "vk_internal.h"
+ 
+@@ -201,8 +202,9 @@ unsigned view_layer(const nvn_view* v);
+ /// The GPU wrote it (in the submission being recorded)
+ void texture_written(Texture* tex, const char* why = "?");   // (why: who wrote it)
+ /// The GPU writes [gpu, gpu + size) in the submission being recorded (a storage buffer, a buffer copy): textures over
+-/// it are uploaded again from guest memory once that submission is done
+-void texture_gpu_wrote(uint64_t gpu, uint64_t size);
++/// it are uploaded again from guest memory once that submission is done. drawn (optional): the parts of it over live
++/// textures the GPU drew are added there (GPU addresses, unsorted): their write-back must not be left out (vk_memory.cpp)
++void texture_gpu_wrote(uint64_t gpu, uint64_t size, std::vector<std::pair<uint64_t, uint64_t>>* drawn = nullptr);
+ /// The program the replay draws or dispatches with next (RX_VK_WATCH_TEX / RX_VK_WATCH_DIM logs name it)
+ void texture_watch_prog(uint64_t prog);
+ /// A pass renders into it (first_render_frame)
+-- 
+2.56.0.windows.4

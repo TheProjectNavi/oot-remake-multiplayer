@@ -126,7 +126,11 @@ TEST_CASE("settings: the module's HosCoopSetting and HosCoopApi keep patch 0032'
     static_assert(offsetof(HosCoopSetting, fixed) == 160 + 5 * sizeof(int));
     static_assert(offsetof(HosCoopApi, setting) == offsetof(HosCoopApi, scratch) + sizeof(void*));
     static_assert(offsetof(HosCoopApi, setting_set) == offsetof(HosCoopApi, setting) + sizeof(void*));
-    static_assert(sizeof(HosCoopApi) == offsetof(HosCoopApi, setting_set) + sizeof(void*));
+    // Patch 0071 (local pace) adds frame_cap after setting_set as the last field.
+    static_assert(offsetof(HosCoopApi, frame_cap) == offsetof(HosCoopApi, setting_set) + sizeof(void*));
+    // patches-v4 0022 (design-longshot4-p4 R1) adds host_sym after frame_cap as the last field.
+    static_assert(offsetof(HosCoopApi, host_sym) == offsetof(HosCoopApi, frame_cap) + sizeof(void*));
+    static_assert(sizeof(HosCoopApi) == offsetof(HosCoopApi, host_sym) + sizeof(void*));
     CHECK(true);
 }
 
@@ -151,4 +155,21 @@ TEST_CASE("settings: a text field filled to its size without its 0 is cut at its
     const auto row = CoopLongshotSettings::FromGame(s);
     CHECK(row.name.size() == sizeof s.name);
     CHECK(row.key == "k");
+}
+
+// design-longshot4-ui 0028: the Settings page asks for one row by key (Skip title screen, kSkipTitleKey).
+TEST_CASE("settings: a row found by its key, none for a key no row has or without the game's table") {
+    const HosCoopApi api = FakeApi();
+    CoopLongshotSettings::Init(&api);
+    const auto msaa = CoopLongshotSettings::Find("msaa");
+    REQUIRE(msaa.has_value());
+    CHECK(msaa->value == 4);
+    CHECK_FALSE(CoopLongshotSettings::Find("skip_title_screen").has_value());
+    CHECK_FALSE(CoopLongshotSettings::Find("").has_value());
+    g_rows[1] = Row(CoopLongshotSettings::kSkipTitleKey, "Skip title screen", "On", "gameplay", 1, 0, 1);
+    const auto skip = CoopLongshotSettings::Find(CoopLongshotSettings::kSkipTitleKey);
+    REQUIRE(skip.has_value());
+    CHECK(skip->value == 1);
+    CoopLongshotSettings::Init(nullptr);
+    CHECK_FALSE(CoopLongshotSettings::Find("msaa").has_value());
 }

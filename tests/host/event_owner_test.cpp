@@ -110,13 +110,54 @@ TEST_CASE("event owner: the revive and PvP rules (G1 review)") {
   CHECK_FALSE(our_link_in_event(true, EventWhose::ocarina));  // PvP: hittable while playing
 }
 
-TEST_CASE("event owner: a downed Link's body follows only our Link's own event (down-crawl + G1)") {
-  // body.event (coop_dbno_game.cpp) = our_link_in_event: our own event drives the downed body;
-  // another player's replay and our free Ocarina leave it crawling.
-  CHECK(our_link_in_event(true, EventWhose::ours));
-  CHECK_FALSE(our_link_in_event(true, EventWhose::others));
+TEST_CASE("event owner: a downed Link's body follows our own event and our free Ocarina (down-crawl + G1 + U13)") {
+  // body.event (coop_dbno_game.cpp) = event_holds_downed_link: our own event and (U13, report 530) our free
+  // Ocarina drive the downed body; another player's replay leaves it crawling.
+  CHECK(event_holds_downed_link(true, EventWhose::ours));
+  CHECK(event_holds_downed_link(true, EventWhose::ocarina));  // U13: no Crawl under the Ocarina's event
+  CHECK_FALSE(event_holds_downed_link(true, EventWhose::others));
+  CHECK_FALSE(event_holds_downed_link(false, EventWhose::ours));
+  CHECK_FALSE(event_holds_downed_link(false, EventWhose::ocarina));
+  // U13: B for the game only while our free play's event runs, decided by its own request (round 2).
+  CHECK(free_ocarina_out(true, EventWhose::ocarina, true));
+  CHECK_FALSE(free_ocarina_out(true, EventWhose::ocarina, false));  // by our Link's animation: a staged song event
+  CHECK_FALSE(free_ocarina_out(true, EventWhose::ours, true));
+  CHECK_FALSE(free_ocarina_out(true, EventWhose::others, true));
+  CHECK_FALSE(free_ocarina_out(false, EventWhose::ocarina, true));
+}
+
+TEST_CASE("event owner: U13 round 2, a staged song event read as ocarina by the animation never gets B") {
+  using By = EventOwnerTracker::By;
+  // geno-20261119 216393-216659: Malon's Epona lesson, our Link an event member; its kind went back and forth
+  // between "ours (by membership)" and "our free Ocarina (by our Link's animation)". No free-play request.
+  EventOwnerTracker t;
+  t.Frame(false, false);
+  CHECK(t.Frame(true, true, std::string_view("EvtWait")) == EventWhose::ours);
+  CHECK_FALSE(t.FreePlayByRequest());
+  CHECK(t.Frame(true, true, std::string_view("DemoOcarina")) == EventWhose::ocarina);
+  CHECK(t.Decided() == By::animation);
+  CHECK_FALSE(t.FreePlayByRequest());
+  CHECK_FALSE(free_ocarina_out(true, t.Frame(true, true, std::string_view("DemoOcarina")), t.FreePlayByRequest()));
+  t.Frame(false, false);
+  // The real free play: its Dm_SY_Ocarina request decides it, B goes to the game.
+  t.GameAsked("Dm_SY_Ocarina");
+  const auto whose = t.Frame(true, true, std::string_view("EvtWait"));
+  CHECK(t.FreePlayByRequest());
+  CHECK(free_ocarina_out(true, whose, t.FreePlayByRequest()));
+  // A song's reaction taken in that run: a real event, no B.
+  t.GameAsked("Npc_Bonooru_BlewOcarinaByPlayer");
+  CHECK(t.Frame(true, true, std::string_view("DemoOcarina")) == EventWhose::ocarina);  // the animation still says so
+  CHECK(t.Decided() == By::animation);
+  CHECK_FALSE(t.FreePlayByRequest());
+  t.Frame(false, false);
+  CHECK_FALSE(t.FreePlayByRequest());
+  // PlayOcarina_Base stays the free Ocarina for G1 but gets no B: a teaching prompt using it is not ruled out.
+  t.GameAsked("PlayOcarina_Base");
+  CHECK(t.Frame(true, true, std::string_view("EvtWait")) == EventWhose::ocarina);
+  CHECK(t.Decided() == By::request);
+  CHECK_FALSE(t.FreePlayByRequest());
+  // PvP keeps hitting an Ocarina player (unchanged).
   CHECK_FALSE(our_link_in_event(true, EventWhose::ocarina));
-  CHECK_FALSE(our_link_in_event(false, EventWhose::ours));
 }
 
 TEST_CASE("event owner: issue 86, the free Ocarina's take-out holds and hides nobody") {

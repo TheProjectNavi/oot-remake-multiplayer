@@ -1,0 +1,103 @@
+coop: v4 command buffer calls with no command buffer answered (row 502; v3 0077's cause on v4)
+
+Base: Longshot v4.1.0 (73526462e) + patches-v4 0001-0034. Apply with: git apply hookshot/patches-v4/0035-coop-v4-cmdbuf-null.patch
+
+Row 502 (a crash as a player puts on the Goron or Zora Tunic in co-op): the game's pass draw job f_8007b520
+(main+0x5b520, dump/main.plain) takes a slot of the renderer's slot table T ([renderer+0x798]); an index past the table
+becomes slot 0 (main+0x5c038). At its end it works the slot out again (main+0x5bbc0..0x5bbe8) and ends the recording of
+whatever [slot+0x38] holds (main+0x5bc10 .. 0x5bc54, then three more command buffer calls on it at 0x5bc6c, 0x5bc84,
+0x5bcc8). Two jobs on slot 0 at once: the first to finish clears it and the second passes no command buffer. v4 lifts
+the same game code, and its nvnCommandBufferEndRecording (host/nvn_native.c) takes CB(P(0)) with no check: a null
+host pointer, a crash. So v4 has the cause.
+v3's fix (0077, three replace sites inside f_8007b520) lost the GPU device on v4 in 2 of 2 runs with no guard firing
+(p1-longshot4.md). This one puts no site in the game: nvn_native_proc hands out every nvnCommandBuffer* proc through
+cmdbuf_null_guard, which calls the proc as before unless x0 is 0; then EndRecording answers one empty recording (BEGIN,
+END; a live handle never swept, so a later submit or call of it runs nothing instead of dying on handle 0) and the
+rest answer 0. Log, at most one line every 10 s:
+  nvn: <proc> with no command buffer (lr <lr>, <n> more since the last line): answered <h>, row 502 guard
+and from the draw job (lr in main+0x5b520..0x5c100, x26 = T, x22 = the slot) T's counters:
+  ; coop: draw slots: taken <b8> of <ea> a frame set, total <d0>, most <ec>, frame set <e1> of <e0>, slot index <i> (H1|H2)
+(design-fix-502 section 6 step 3: taken > a frame set's slots = the table ran out, H1). Limit, as 0077's: the two jobs
+still share slot 0's fields that frame, so one pass can be missing for one frame. Host only: no game rebuild beyond
+the exe.
+
+diff --git a/host/nvn_native.c b/host/nvn_native.c
+index cf28a67ca..b83007e48 100644
+--- a/host/nvn_native.c
++++ b/host/nvn_native.c
+@@ -3922,6 +3922,63 @@ static void unimplemented(Ctx *c, void *name) {
+     ReleaseSRWLockExclusive(&lock);
+     RET(strstr((const char *)name, "Initialize") ? 1 : 0);
+ }
++/* (oot-remake-multiplayer row 502, patches-v4 0035) A command buffer call with no command buffer. The game's pass draw
++   job (f_8007b520, main+0x5b520) takes a slot of its renderer's slot table T ([renderer+0x798]) and keeps its own
++   command buffer in it; at its end it works the slot out again and ends whatever the slot holds. A frame that takes
++   more slots than the table has gives every job past the end slot 0: two at once, and the first to finish clears it,
++   so the second ends no command buffer (lr main+0x5bc58, then three more calls on it). CB(P(0)) was a null host
++   pointer there: a crash (a player changing tunics in co-op, row 502). Such a call is now answered as by a command
++   buffer with nothing in it: EndRecording hands out one empty recording (BEGIN, END; live, never swept: a submit or a
++   call of it runs nothing), the rest answer 0. One line at most every 10 s; from the draw job, T's counters too:
++   taken > a frame set's slots = the table ran out (H1), else the frame set moved under the job (H2). */
++static uint64_t empty_recording;
++static uint64_t empty_recording_handle(void) {
++    static SRWLOCK once = SRWLOCK_INIT;
++    uint64_t h = __atomic_load_n(&empty_recording, __ATOMIC_ACQUIRE);
++    if (h) return h;
++    AcquireSRWLockExclusive(&once);
++    if (!(h = empty_recording)) {
++        uint8_t two[16];
++        put_hdr(two, NOP_BEGIN, 8);
++        put_hdr(two + 8, NOP_END, 8);
++        h = (uint64_t)(uintptr_t)flatten(two, sizeof two);
++        AcquireSRWLockExclusive(&copy_lock);
++        live_handle_add(h);
++        ReleaseSRWLockExclusive(&copy_lock);
++        __atomic_store_n(&empty_recording, h, __ATOMIC_RELEASE);
++    }
++    ReleaseSRWLockExclusive(&once);
++    return h;
++}
++static void cmdbuf_null_log(Ctx *c, const char *name, uint64_t answer) {
++    static volatile LONG64 last_ns, quiet;
++    const int64_t now = hos_now_ns(), last = __atomic_load_n(&last_ns, __ATOMIC_RELAXED);
++    if (last && now - last < 10000000000ll) { InterlockedIncrement64(&quiet); return; }
++    if (InterlockedCompareExchange64(&last_ns, now, last) != last) { InterlockedIncrement64(&quiet); return; }
++    const uint64_t lr = c->x[30];
++    char slots[200] = "";
++    if (lr >= 0x8007b520ull && lr < 0x8007c100ull) {   /* (the pass draw job: x26 = T, x22 = the slot it ends) */
++        const uint8_t *t = (const uint8_t *)hos_guest_range(c->x[26] + 0xb8, 0x38);
++        if (t) {
++            uint32_t taken, total; uint64_t arr; uint16_t per, most;
++            memcpy(&taken, t, 4), memcpy(&total, t + 0x18, 4), memcpy(&arr, t + 0x20, 8);
++            memcpy(&per, t + 0x32, 2), memcpy(&most, t + 0x34, 2);
++            const long long slot = c->x[22] >= arr ? (long long)((c->x[22] - arr) / 0x98) : -1;
++            snprintf(slots, sizeof slots, "; coop: draw slots: taken %u of %u a frame set, total %u, most %u, frame set %u of %u, "
++                     "slot index %lld (%s)", taken, per, total, most, t[0x29], t[0x28], slot,
++                     taken > per ? "H1: the table ran out" : "H2: the frame set moved");
++        }
++    }
++    hos_log("nvn: %s with no command buffer (lr %#llx, %lld more since the last line): answered %#llx, row 502 guard%s", name,
++            (unsigned long long)lr, (long long)InterlockedExchange64(&quiet, 0), (unsigned long long)answer, slots);
++}
++static void cmdbuf_null_guard(Ctx *c, void *f_) {
++    const nvn_impl *f = (const nvn_impl *)f_;
++    if (c->x[0]) { f->fn(c, NULL); return; }
++    const uint64_t answer = strcmp(f->name, "nvnCommandBufferEndRecording") ? 0 : empty_recording_handle();
++    cmdbuf_null_log(c, f->name, answer);
++    RET(answer);
++}
+ static int cmp_impl(const void *a, const void *b) { return strcmp(((const nvn_impl *)a)->name, ((const nvn_impl *)b)->name); }
+ uint64_t nvn_native_proc(const char *name) {
+     static nvn_impl *sorted;
+@@ -3941,7 +3998,10 @@ uint64_t nvn_native_proc(const char *name) {
+     uint64_t a;
+     if (f) {
+         const size_t i = (size_t)(f - sorted);
+-        if (!addr[i]) addr[i] = hos_hostcall(f->name, f->fn, NULL);
++        /* (row 502, 0035: every command buffer call through the guard above, which answers a null one) */
++        if (!addr[i])
++            addr[i] = strncmp(f->name, "nvnCommandBuffer", 16) ? hos_hostcall(f->name, f->fn, NULL)
++                                                              : hos_hostcall(f->name, cmdbuf_null_guard, (void *)f);
+         a = addr[i];
+     } else {   /* asked for, maybe never called: it stops the game only when called */
+         static struct { char *name; uint64_t a; } *un;

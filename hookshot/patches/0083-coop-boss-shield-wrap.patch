@@ -1,0 +1,72 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: coop-fetch <coop-fetch@localhost>
+Date: Wed, 9 Dec 2026 08:00:00 +0000
+Subject: [PATCH] Co-op boss shield wrap: Twinrova's Mirror Shield query to the
+ module
+
+One more wrapped game function in patch 0005's table
+(nx2/coop_world_wraps.py WRAPS; its id in host/hos_coop_boss_shield.h), for
+oot-remake-multiplayer's fix-twinrova-0140 (docs/dungeons-boss.md "Mirror
+Shield state"):
+- 13: main+0x3062350, an actor's Mirror Shield state, called only by the calc
+  of the AI query QueryKotakeKoumeGetBattleTargetMirrorShieldState
+  (main+0x2a455e0), which Twinrova's battle manager asks for its target.
+The owner's game runs the manager; the shield that charged and fired is the
+player's own, in their game. The function always runs; at phase 1 the module
+answers the carried state of the player whose copy is the target. Nothing else
+changes: the wrap machinery, the checks (build id, first words) and the hello's
+bits are 0005's.
+---
+ host/hos_coop_boss_shield.h | 23 +++++++++++++++++++++++
+ nx2/coop_world_wraps.py     |  5 +++++
+ 2 files changed, 28 insertions(+)
+ create mode 100644 host/hos_coop_boss_shield.h
+
+diff --git a/host/hos_coop_boss_shield.h b/host/hos_coop_boss_shield.h
+new file mode 100644
+index 00000000..49ac412d
+--- /dev/null
++++ b/host/hos_coop_boss_shield.h
+@@ -0,0 +1,23 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later
++   Twinrova's Mirror Shield query, on Hookshot (oot-remake-multiplayer, lichii/hook/coop_boss_shield.h, fix-twinrova-0140).
++
++   One wrapped game function more in the one wrap table (patch 0005's nx2/coop_world_wraps.py WRAPS; the ids are in
++   the one wrap space of hos_coop_world.h). Patch 0083 adds its row and this file (Hookshot's host/hos_coop_boss_shield.h
++   is the same file); on Longshot v4 patches-v4 0037 adds the site coop.wrap.bossShield. The module's hos_coop_wrap gets
++   it; Hookshot announces it in HOS_COOP_WORLD_HELLO's bits. The row:
++     (13, 0x3062350, (0xd503237f, 0xd10103ff, 0xa9027bfd, 0xf9001bf3)),  # pacibsp; sub sp, #0x40; stp x29, x30; str x19
++   Phase 0 always answers 0 (the game's function runs); phase 1 may change x0, the state it returns. Plain C. */
++#ifndef HOS_COOP_BOSS_SHIELD_H
++#define HOS_COOP_BOSS_SHIELD_H
++
++/* main+0x3062350, the Mirror Shield state of an actor: its one caller is the calc of the AI query
++   QueryKotakeKoumeGetBattleTargetMirrorShieldState (main+0x2a455e0, the call at +0x68), which Twinrova's battle
++   manager (Enemy_KotakeKoumeBattleManager) asks for its target. x0 points at the target's link pointer P (P+8 the
++   holder: [holder+0x40] the actor while u32 [holder+0x48] is P's u32 +0x10); the function takes the actor's
++   EquipmentUser ([[actor+0x270]+0x200]), its slot 4 (the shield, a link at +0x20+0x18*4) and returns the shield's u32
++   [[[shield+0x270]+0x3c8]+0x31c]; 0 with no shield. The battle state after a shield blast waits on it. In co-op the
++   shield that charged and fired is the player's own, in their game: phase 1 answers that player's carried state when
++   the target is their copy. */
++#define HOS_COOP_WRAP_BOSS_SHIELD 13u
++
++#endif
+diff --git a/nx2/coop_world_wraps.py b/nx2/coop_world_wraps.py
+index 1d14aa0c..d54470b5 100644
+--- a/nx2/coop_world_wraps.py
++++ b/nx2/coop_world_wraps.py
+@@ -156,6 +156,11 @@ WRAPS = (
+     (12, 0x14e0a80, (0xd503237f, 0xd10203ff, 0xa9047bfd, 0xf9002bf7, 0xa90657f6, 0xa9074ff4)),  # pacibsp; sub sp, sp, #0x80; stp x29, x30, [sp, #0x40]; str x23, [sp, #0x50]; stp x22, x21, [sp, #0x60]; stp x20, x19, [sp, #0x70]
+     (12, 0x14e0d00, (0xd503237f, 0xd10283ff, 0xa9057bfd, 0xa90667fa, 0xa9075ff8, 0xa90857f6)),  # pacibsp; sub sp, sp, #0xa0; stp x29, x30, [sp, #0x50]; stp x26, x25, [sp, #0x60]; stp x24, x23, [sp, #0x70]; stp x22, x21, [sp, #0x80]
+     (12, 0x14e0ff0, (0xd503237f, 0xd10183ff, 0xa9037bfd, 0xf90023f5, 0xa9054ff4, 0x9100c3fd)),  # pacibsp; sub sp, sp, #0x60; stp x29, x30, [sp, #0x30]; str x21, [sp, #0x40]; stp x20, x19, [sp, #0x50]; add x29, sp, #0x30
++    # HOS_COOP_WRAP_BOSS_SHIELD (patch 0083, fix-twinrova-0140): an actor's Mirror Shield state, asked only by the
++    # calc of QueryKotakeKoumeGetBattleTargetMirrorShieldState (Twinrova's battle manager, for its target). x0 points at
++    # the target's link. The function always runs; at phase 1 the module answers the carried state of the player whose
++    # copy is the target (the shield that charged and fired is theirs, in their game)
++    (13, 0x3062350, (0xd503237f, 0xd10103ff, 0xa9027bfd, 0xf9001bf3)),  # pacibsp; sub sp, sp, #0x40; stp x29, x30, [sp, #0x20]; str x19, [sp, #0x30]
+ )
+ 
+ 
+-- 
+2.56.0.windows.4
+

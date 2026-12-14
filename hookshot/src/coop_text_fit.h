@@ -73,6 +73,49 @@ inline std::string Fit(const std::string& t, std::size_t n) {
     return t.substr(0, PrefixEnd(t, n - 3, 2 * n - 6)) + "...";
 }
 
+// `head` + `tail` in `n` letters (and bytes) as Fit counts them, the tail kept whole: whole when both fit, else the head
+// cut (Fit's "...") before the tail. "" when the tail leaves no room for a head of 4 letters (the caller picks what
+// shows then). One rule for every text that ends in a tag the player must read whole: a list heading's page line
+// (CoopListPages::Heading), a setting's " (restart)" (menu-restart-c41: the tag was taken from a fixed budget and cut
+// "Intel shader compiles" where it fitted in 0.11.12).
+inline std::string FitTail(const std::string& head, const std::string& tail, std::size_t n) {
+    const std::string whole = head + tail;
+    if (whole.size() <= n && Halves(whole) <= 2 * n) return whole;
+    const std::size_t tail_bytes = tail.size(), tail_halves = Halves(tail);
+    if (tail_bytes + 4 > n || tail_halves + 8 > 2 * n) return std::string();
+    const std::string cut = Fit(head, std::min(n - tail_bytes, (2 * n - tail_halves) / 2));
+    return cut.empty() ? std::string() : cut + tail;
+}
+
+// What a text pane shows of `words` that end in `tail` (kept whole; "" or not its end: none), for the width fit
+// (coop_pause_tab_module.cpp FitPut): `brief`, when `use_brief`, takes the tail's place (a shorter tag that says the
+// same: a setting's " *" for " (restart)", as 0.11.12 showed it); `n` the letter budget (0: whole). Never "" for words
+// that are not: a tail too long for `n` gives way to the plain cut.
+inline std::string FitShown(const std::string& words, const std::string& tail, const std::string& brief, bool use_brief,
+                            std::size_t n) {
+    const bool tailed = !tail.empty() && words.size() >= tail.size() &&
+                        words.compare(words.size() - tail.size(), tail.size(), tail) == 0;
+    if (!tailed) return n != 0 ? Fit(words, n) : words;
+    const std::string head = words.substr(0, words.size() - tail.size());
+    const std::string& end = use_brief && !brief.empty() ? brief : tail;
+    if (n == 0) return head + end;
+    const std::string kept = FitTail(head, end, n);
+    return kept.empty() ? Fit(head + end, n) : kept;
+}
+
+// The letter budget (for Fit) that makes `shown`, drawn `drawn` wide by the game, fit its box `box` wide
+// (menu-polish-01113: a count of letters alone cannot know a proportional font: "Co-op came with the game" is 24
+// letters and ran past its button). The drawn width scaled down to the box, always at least a letter shorter than now,
+// never below 4 (one letter and "..."); 0 when it fits already, or there is nothing to cut.
+inline std::size_t LettersForWidth(const std::string& shown, float drawn, float box) {
+    if (!(box > 0.0f) || !(drawn > box)) return 0;
+    const std::size_t now = (Halves(shown) + 1) / 2;
+    if (now <= 4) return 0;
+    std::size_t n = static_cast<std::size_t>(static_cast<float>(now) * box / drawn);
+    if (n >= now) n = now - 1;
+    return n < 4 ? 4 : n;
+}
+
 // The end of the first line of `t` from `at`, for a line of `n` letters: the last space that fits, else the letter
 // before the one that does not (never inside a letter; at least one letter, so a loop always moves on).
 inline std::size_t LineEnd(const std::string& t, std::size_t at, std::size_t n) {
@@ -84,6 +127,45 @@ inline std::size_t LineEnd(const std::string& t, std::size_t at, std::size_t n) 
     std::size_t k = 1;
     Decode(t, at, &k);
     return at + k;
+}
+
+// Row 429: the width of words on a text pane the game keeps none for. The game writes a text pane's drawn width
+// (+0x13c) only for centred text: the - menu lists' names (T_Option_00 of PaOptionBtnLevel_00, left-aligned) never
+// had one, so their fit never ran and a long name ran past its box. The same row's value (T_Text_00) is centred, so the
+// game keeps its drawn width, and it has the same font at the same size (both "Normal", 54, scale 1 in the game's
+// layout; tools/puppet_pack/tests/test_coop_menu.py reads it). Its drawn width over the font's own measure of its words
+// (CoopNativeUi::Width, hundredths of an em from the game's font) is the font's scale on that row; a name's width is its
+// words' measure times that scale. Every value read adds to the sums (more words, a steadier scale).
+struct FontScale {
+    static constexpr std::size_t kMinUnits = 150;   // (1.5 em: a value of a letter or two is too short to scale by)
+    static constexpr double kLeast = 0.05, kMost = 5.0;   // (a pane width per measure unit outside these: not a width)
+    double drawn = 0.0, units = 0.0;
+
+    // The game drew words the font measures `measured` wide `drawn_w` wide: true when it is taken.
+    bool Learn(float drawn_w, std::size_t measured) {
+        if (measured < kMinUnits || !(drawn_w > 0.0f)) return false;
+        const double r = static_cast<double>(drawn_w) / static_cast<double>(measured);
+        if (!(r >= kLeast && r <= kMost)) return false;
+        drawn += drawn_w;
+        units += static_cast<double>(measured);
+        return true;
+    }
+    bool Known() const { return units > 0.0; }
+    // The pane width of words the font measures `measured` wide (0 while nothing is learned).
+    float Of(std::size_t measured) const {
+        return Known() ? static_cast<float>(drawn / units * static_cast<double>(measured)) : 0.0f;
+    }
+};
+
+// Task rows-0131 (pause_tab offsets): the four f32 the game keeps for a text pane's words at +0x134 (TextBox): its left,
+// +0x138 (not named by any reading yet), its width (+0x13c) and its height (+0x140) (docs/game-ui.md). For centred
+// words the left is -width/2: a read where it is not is a read of something else (another game build's layout of the
+// pane), and no width is taken from it.
+inline bool CentredBoxReads(float left, float width) {
+    if (!(width > 0.0f)) return false;
+    const float off = left + width / 2.0f;
+    const float slack = std::max(1.0f, width * 0.01f);
+    return off <= slack && off >= -slack;
 }
 
 }  // namespace CoopTextFit

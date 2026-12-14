@@ -1,0 +1,64 @@
+coop: v4 frame cap (v3 0071): the module's local pace lowers the game's cap, never raises it
+
+Base: Longshot v4.1.0 + patches-v4 0001-0002. Apply with: git apply hookshot/patches-v4/0003-coop-v4-frame-cap.patch
+v4.1.0 port: fps_refresh now returns ViPacing (the hold is unchanged, above it).
+
+diff --git a/host/coop_bridge.c b/host/coop_bridge.c
+index d8d402f74..c377987c8 100644
+--- a/host/coop_bridge.c
++++ b/host/coop_bridge.c
+@@ -108,6 +108,13 @@ static uint64_t bridge_pad_buttons(void) { return __atomic_load_n(&hos_hid_given
+ /* (a key held now, by virtual-key code: Windows' own, or the SDL window's keys on Linux) */
+ static int bridge_key_down(uint32_t vk) { return vk < 256 && (GetAsyncKeyState((int)vk) & 0x8000) != 0; }
+ 
++/* (co-op, rows 436 + 83: the local pace's hold, host/nn_vi.c; lower only, never saved) */
++void hos_vi_coop_cap(int fps);
++static int bridge_frame_cap(int fps) {
++    hos_vi_coop_cap(fps);
++    return 1;
++}
++
+ static void at_exit(void) {
+     if (__atomic_load_n(&state, __ATOMIC_ACQUIRE) == 2 && coop_stop) coop_stop();
+ }
+@@ -185,9 +192,10 @@ static void start(void) {
+     api.pad_buttons = bridge_pad_buttons;
+     api.key_down = bridge_key_down;
+     api.scratch = bridge_scratch;
+-    /* (setting / setting_set: the Insert menu's rows (v3 control bridge) have no v4 home yet, P3; frame_cap: the local
+-       pace's hold in nn_vi.c, P4. NULL: the module checks each and goes without) */
+-    api.setting = NULL, api.setting_set = NULL, api.frame_cap = NULL;
++    /* (setting / setting_set: the Insert menu's rows (v3 control bridge) have no v4 home yet, P3. NULL: the module
++       checks both and goes without) */
++    api.setting = NULL, api.setting_set = NULL;
++    api.frame_cap = bridge_frame_cap;
+     if (!coop_start(&api)) {
+         hos_log("coop: the module stays off");
+         __atomic_store_n(&state, 3, __ATOMIC_RELEASE);
+diff --git a/host/nn_vi.c b/host/nn_vi.c
+index d6cf261b8..4905735d3 100644
+--- a/host/nn_vi.c
++++ b/host/nn_vi.c
+@@ -186,6 +186,11 @@ static int64_t present_period(int cap, int interval, int movie, int menu, int lo
+    no burst) */
+ static int64_t present_slack(int64_t period, int movie) { return movie ? 4 * period : 0; }
+ static int fps_of(int want) { return want < 30 ? 60 : want > FPS_UNCAPPED ? FPS_UNCAPPED : want; }
++/* (co-op, oot-remake-multiplayer rows 436 + 83: the cap the co-op module holds this game to while another game runs on
++   the same PC, 0 none. Set by hos_vi_coop_cap (host/coop_bridge.c, HosCoopApi.frame_cap), read by fps_refresh at each
++   present; it can only LOWER the game's own cap (the row or HOS_FPS_MAX), never raise it, and it is never saved) */
++static volatile int coop_cap;
++void hos_vi_coop_cap(int fps) { coop_cap = fps < 0 ? 0 : fps; }
+ static ViPacing fps_refresh(void) {
+     /* (stable frame_rate_cap= values, starting at -2 for 45 and -1 for 30, 7 Custom (frame_rate_cap_custom=30..240),
+        8..14 display/FG divisor presets (40, 48, 50, 72, 80, 100, 180); unknown values use 60.
+@@ -225,7 +230,9 @@ static ViPacing fps_refresh(void) {
+     const int i = env ? 0 : HOS_SETTING(frame_rate_cap, start);
+     const int custom_raw = i == CUSTOM_CAP ? HOS_SETTING(frame_rate_cap_custom, start_custom) : 0;
+     const int custom = custom_raw < 30 ? 30 : custom_raw > 240 ? 240 : custom_raw;
+-    const int row = env ? env : i == CUSTOM_CAP ? custom : i >= FIRST_CAP && i <= LAST_CAP ? caps[i - FIRST_CAP] : 60;
++    const int today = env ? env : i == CUSTOM_CAP ? custom : i >= FIRST_CAP && i <= LAST_CAP ? caps[i - FIRST_CAP] : 60;
++    const int hold = coop_cap;   /* (co-op: lower only, above; a row of 0 is left as it is) */
++    const int row = hold && today > 0 && fps_of(hold) < today ? fps_of(hold) : today;
+     int v = row, movie = 0;
+     /* (issue #73: while a movie's player is updating, pace at FPS_MOVIE even at the console's cap: its pictures come one
+        per update and the updates follow the frame loop, so a 60 fps loop undersupplies a 59.95-picture-second movie.

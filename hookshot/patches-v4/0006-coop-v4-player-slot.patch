@@ -1,0 +1,187 @@
+coop: v4 player pos + slot (v3 0078 + 0080): coop.playerPos/Dir/Slot replace sites
+
+Base: Longshot v4.1.0 + patches-v4 0001-0005. Apply with: git apply hookshot/patches-v4/0006-coop-v4-player-slot.patch
+
+diff --git a/builder/crates/sites/tests/site_owners.txt b/builder/crates/sites/tests/site_owners.txt
+index 14d8f681a..c6323e27e 100644
+--- a/builder/crates/sites/tests/site_owners.txt
++++ b/builder/crates/sites/tests/site_owners.txt
+@@ -322,3 +322,6 @@ coop.native.contactFallHeight	core
+ coop.native.contactBoots	core
+ coop.native.potRollingPlayer	core
+ coop.native.stepSwitchPlayer	core
++coop.playerPos	core
++coop.playerDir	core
++coop.playerSlot	core
+diff --git a/game/crates/game-core/src/engine.rs b/game/crates/game-core/src/engine.rs
+index 2bddfb017..48836d349 100644
+--- a/game/crates/game-core/src/engine.rs
++++ b/game/crates/game-core/src/engine.rs
+@@ -120,6 +120,9 @@ pub fn callbacks() -> Vec<EngineCallback> {
+         EngineCallback { site: "coop.native.contactBoots", handler: Handler::C(host_sys::sites::coop_native_x8()) },
+         EngineCallback { site: "coop.native.potRollingPlayer", handler: Handler::C(host_sys::sites::coop_native_x8()) },
+         EngineCallback { site: "coop.native.stepSwitchPlayer", handler: Handler::C(host_sys::sites::coop_native_x9()) },
++        EngineCallback { site: "coop.playerPos", handler: Handler::C(host_sys::sites::coop_player_pos()) },
++        EngineCallback { site: "coop.playerDir", handler: Handler::C(host_sys::sites::coop_player_dir()) },
++        EngineCallback { site: "coop.playerSlot", handler: Handler::C(host_sys::sites::coop_player_slot()) },
+         // (the gameplay angle scaled by the mods' field-of-view factors; the mods' cameras' field of view)
+         rust("camera.lens", on_camera_lens),
+         // (heart protection, the Debug tab's, whichever mod set it: the Damage taken mod's handler scales before it)
+diff --git a/game/crates/host-sys/src/ffi.rs b/game/crates/host-sys/src/ffi.rs
+index baa746eed..45d372e71 100644
+--- a/game/crates/host-sys/src/ffi.rs
++++ b/game/crates/host-sys/src/ffi.rs
+@@ -139,6 +139,12 @@ unsafe extern "C" {
+     pub fn hos_coop_site_native_x8(c: *mut Ctx) -> c_int;
+     /// host/coop_bridge.c: the same load into x9 (`coop.native.stepSwitchPlayer`).
+     pub fn hos_coop_site_native_x9(c: *mut Ctx) -> c_int;
++    /// host/coop_bridge.c: `coop.playerPos`, CurrentPos's member hash (0 for another player's Player).
++    pub fn hos_coop_site_player_pos(c: *mut Ctx) -> c_int;
++    /// host/coop_bridge.c: `coop.playerDir`, CurrentDir's member hash (0 for another player's Player).
++    pub fn hos_coop_site_player_dir(c: *mut Ctx) -> c_int;
++    /// host/coop_bridge.c: `coop.playerSlot`, the system list for the saved place (0 for another player's Player).
++    pub fn hos_coop_site_player_slot(c: *mut Ctx) -> c_int;
+ 
+     // ---- waits, virtual cores and the scheduling trace (host/hos_thread.c, host/hos_chain.c: hos.h) ----
+     /// 1 when this system has a wait on a word (WaitOnAddress); 0: [`hos_wait_on`] returns at once.
+diff --git a/game/crates/host-sys/src/sites.rs b/game/crates/host-sys/src/sites.rs
+index 3d5b2d276..3a010e759 100644
+--- a/game/crates/host-sys/src/sites.rs
++++ b/game/crates/host-sys/src/sites.rs
+@@ -45,6 +45,12 @@ site_fns! {
+     coop_native_x8 => hos_coop_site_native_x8;
+     /// `coop.native.stepSwitchPlayer` (x9): the same (host/coop_bridge.c).
+     coop_native_x9 => hos_coop_site_native_x9;
++    /// `coop.playerPos`: only our Link writes PlayerStatus.CurrentPos (host/coop_bridge.c).
++    coop_player_pos => hos_coop_site_player_pos;
++    /// `coop.playerDir`: only our Link writes PlayerStatus.CurrentDir (host/coop_bridge.c).
++    coop_player_dir => hos_coop_site_player_dir;
++    /// `coop.playerSlot`: only our Link writes the saved place (host/coop_bridge.c).
++    coop_player_slot => hos_coop_site_player_slot;
+     /// `present.eventPoll` and `present.eventPollLoop`: the game's present poll answered at once with the render thread,
+     /// else the call made (host/nvn_native.c).
+     present_event_poll => hos_site_present_event_poll;
+diff --git a/game/sites/sites.toml b/game/sites/sites.toml
+index 49391b42c..40a5e6c2b 100644
+--- a/game/sites/sites.toml
++++ b/game/sites/sites.toml
+@@ -4123,3 +4123,47 @@ signature_offset = 0x208
+ offset = 0x20c
+ at = "replace"
+ builds.e0f3ccfa = { fn = "f_82b09af0" }
++
++# Co-op: only our own Link writes the game-wide one-player slots in the Player component's frame step f_806280c0
++# (main+0x6080c0; oot-remake-multiplayer patches 0078 + 0080, rows 509 + 521): PlayerStatus.CurrentPos and CurrentDir
++# (the struct setter writes nothing for member hash 0) and the saved place block (x8 = 0: its own cbz skips it). Another
++# player's (x21: named Coop..., or listed by the module: a native copy, a local co-op seat's Link) gets the 0; our Link,
++# puppets and every other actor get the game's own instruction (host/coop_bridge.c makes it).
++[[site]]
++name = "coop.playerPos"
++engine = "hos_coop_site_player_pos"
++doc = "The Player's frame step is about to make PlayerStatus.CurrentPos's member hash (w3); another player's Player writes nothing"
++shape = "data"
++thread = "worker"
++args = ["x21:ptr:actor"]
++signature = "aa1403e0 72b7e063"   # (movk w3, #0xbf03, lsl #16)
++signature_offset = 0x15c
++offset = 0x160
++at = "replace"
++builds.e0f3ccfa = { fn = "f_806280c0" }
++
++[[site]]
++name = "coop.playerDir"
++engine = "hos_coop_site_player_dir"
++doc = "The Player's frame step is about to make PlayerStatus.CurrentDir's member hash (w3); another player's Player writes nothing"
++shape = "data"
++thread = "worker"
++args = ["x21:ptr:actor"]
++signature = "aa1403e0 72b5bea3"   # (movk w3, #0xadf5, lsl #16)
++signature_offset = 0x1b8
++offset = 0x1bc
++at = "replace"
++builds.e0f3ccfa = { fn = "f_806280c0" }
++
++[[site]]
++name = "coop.playerSlot"
++engine = "hos_coop_site_player_slot"
++doc = "The Player's frame step is about to load the game's system list (x8) for the saved place; another player's Player skips the block"
++shape = "data"
++thread = "worker"
++args = ["x21:ptr:actor"]
++signature = "f940fb08 b40004a8"   # (ldr x8, [x24, #0x1f0]; cbz x8)
++signature_offset = 0x204
++offset = 0x204
++at = "replace"
++builds.e0f3ccfa = { fn = "f_806280c0" }
+diff --git a/host/coop_bridge.c b/host/coop_bridge.c
+index 97c7597bd..3bbd14bc0 100644
+--- a/host/coop_bridge.c
++++ b/host/coop_bridge.c
+@@ -273,3 +273,53 @@ int hos_coop_site_native_x9(Ctx *c) {
+     c->x[9] = native_load(c);
+     return 0;
+ }
++
++/* (patches 0078 + 0080) coop.playerPos / playerDir / playerSlot (`replace` in f_806280c0, the Player's frame step): for
++   another player's Player (x21) the member hash (w3) or the system list (x8) is 0, so the game writes nothing there;
++   for every other actor the game's own instruction, made here. Another player's: named Coop... ([actor+0x260]), or its
++   component table ([actor+0x270]) listed by the module (host/coop_native_guard.c: a native copy, a local seat's Link). */
++int hos_coop_seat_link(uint64_t table);
++static int other_player(const Ctx *c, int *named) {
++    const uint64_t a = c->x[21];
++    *named = 0;
++    if (a < 0x100000) return 0;
++    uint64_t n, t;
++    memcpy(&n, A64_PTR(a + 0x260), sizeof n);
++    memcpy(&t, A64_PTR(a + 0x270), sizeof t);
++    const unsigned char *s = n >= 0x100000 ? (const unsigned char *)A64_PTR(n) : NULL;
++    *named = s && s[0] == 'C' && s[1] == 'o' && s[2] == 'o' && s[3] == 'p';
++    return *named || (t >= 0x100000 && (hos_coop_native_copy(t) || hos_coop_seat_link(t)));
++}
++static void other_said(const Ctx *c, int named, const char *what, volatile long *said) {
++    if (__atomic_fetch_add(said, 1, __ATOMIC_RELAXED) < 4)
++        hos_log("coop: player slot: actor %#llx (%s) is another player's: %s stays our Link's", (unsigned long long)c->x[21],
++                named ? "ours by name" : "listed", what);
++}
++static void hash_high(Ctx *c, uint32_t high, const char *what, volatile long *said) {
++    int named;
++    if (other_player(c, &named)) {
++        other_said(c, named, what, said);
++        c->x[3] = 0;
++    } else
++        c->x[3] = (uint64_t)(((uint32_t)c->x[3] & 0xffffu) | high);   /* (the movk: a w register, the top half 0) */
++}
++int hos_coop_site_player_pos(Ctx *c) {
++    static volatile long said;
++    hash_high(c, 0xbf030000u, "PlayerStatus.CurrentPos", &said);
++    return 0;
++}
++int hos_coop_site_player_dir(Ctx *c) {
++    static volatile long said;
++    hash_high(c, 0xadf50000u, "PlayerStatus.CurrentDir", &said);
++    return 0;
++}
++int hos_coop_site_player_slot(Ctx *c) {
++    static volatile long said;
++    int named;
++    if (other_player(c, &named)) {
++        other_said(c, named, "the saved place", &said);
++        c->x[8] = 0;
++    } else
++        memcpy(&c->x[8], A64_PTR(c->x[24] + 0x1f0), sizeof c->x[8]);   /* (ldr x8, [x24, #0x1f0]) */
++    return 0;
++}
+diff --git a/host/game_host.h b/host/game_host.h
+index c7b8eae20..d3ea5aae1 100644
+--- a/host/game_host.h
++++ b/host/game_host.h
+@@ -202,6 +202,9 @@ int hos_coop_site_puppet_hair(Ctx *c);        /* (coop.puppetHair, coop.puppetHa
+ int hos_coop_site_puppet_hair_part(Ctx *c);
+ int hos_coop_site_native_x8(Ctx *c);   /* (coop.native.*: the Player component load, 0 for a co-op native copy) */
+ int hos_coop_site_native_x9(Ctx *c);
++int hos_coop_site_player_pos(Ctx *c);    /* (coop.playerPos/Dir/Slot: only our Link writes the one-player slots) */
++int hos_coop_site_player_dir(Ctx *c);
++int hos_coop_site_player_slot(Ctx *c);
+ /* host/hos_zstd.c: `zstd.frames`' whole-buffer decode. */
+ int hos_zstd_frames(Ctx *c);
+ 

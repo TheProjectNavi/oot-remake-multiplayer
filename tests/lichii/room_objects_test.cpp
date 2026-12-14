@@ -212,12 +212,12 @@ TEST_CASE("room objects: a switch plug that also raises an event asker is held o
     }
     CHECK(guarded == 7);
     CHECK(SwitchPlugs().size() == 16);
-    CHECK(GuardFlags(SwitchPlug{"S", "N", {0.0f, 0.0f, 0.0f}, "OnState", ""}).empty());
-    const auto two = GuardFlags(SwitchPlug{"S", "N", {0.0f, 0.0f, 0.0f}, "OnState", "A+B"});
+    CHECK(GuardFlags(SwitchPlug{"S", "N", {0.0f, 0.0f, 0.0f}, "OnState", "", ""}).empty());
+    const auto two = GuardFlags(SwitchPlug{"S", "N", {0.0f, 0.0f, 0.0f}, "OnState", "A+B", ""});
     REQUIRE(two.size() == 2);
     CHECK(two[0] == GuardFlag{"A", false});
     CHECK(two[1] == GuardFlag{"B", false});
-    const auto marked = GuardFlags(SwitchPlug{"S", "N", {0.0f, 0.0f, 0.0f}, "OnState", "A+load:B"});
+    const auto marked = GuardFlags(SwitchPlug{"S", "N", {0.0f, 0.0f, 0.0f}, "OnState", "A+load:B", ""});
     REQUIRE(marked.size() == 2);
     CHECK(marked[0] == GuardFlag{"A", false});
     CHECK(marked[1] == GuardFlag{"B", true});

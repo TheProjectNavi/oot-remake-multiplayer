@@ -9,13 +9,20 @@
 # On every start it looks for a newer co-op release and, as auto_update in coop-options.ini
 # says, updates the kit (emulator included) and starts the new kit's play.ps1 with -NoUpdate.
 # Every later play.ps1 must accept -NoUpdate.
+#   -RestartOf <id>  (start.ps1) the game's menu restarted the game (rows 472 + 473, patch 0072): that old game has
+#                    closed; local co-op's players question is not asked (one game restarts). Passed on after an update.
 param(
     [string]$Mode = '',
     [string]$Server = '',
     [string]$Name = '',
     [string]$Port = '',
     [switch]$NoUpdate,
-    [switch]$Hookshot
+    [switch]$Hookshot,
+    [int]$RestartOf = 0,
+    # (Start Squadala.bat -Repair: the Longshot 4 install's program written again and its game folder checked)
+    [switch]$Repair,
+    # (Tools\Choose Game File.bat: Start Squadala.bat -ChooseGame, longshot-install.ps1 Select-SquadalaAnotherGame)
+    [switch]$ChooseGame
 )
 $ErrorActionPreference = 'Stop'
 # The marker the co-op module looks for: a game started without it (its own start file by hand) says in the chat to use
@@ -58,14 +65,14 @@ if ($Hookshot) {
 }
 if (-not $Hookshot -and -not (Test-Path $exe)) { Write-Host "Not found: $exe"; exit 1 }
 # A Hookshot-only kit (make_kit_hookshot.ps1) has one launcher and no Build-Hookshot-Coop.bat or Host/Join .bat files.
-$hsOnly = Test-Path -LiteralPath (Join-Path $kit 'Start Squadala.bat')
+$hsOnly = Test-Path -LiteralPath (Join-Path (Get-KitTop $kit) 'Start Squadala.bat')
 $hsRetry = if ($hsOnly) { 'Start "Start Squadala.bat" again' } else { 'Run Build-Hookshot-Coop.bat' }
 if ($hsOnly) { $script:KitPackRemake = 'Start "Start Squadala.bat" again: it makes the pack again.' }
 
 # Yes or no, yes when no key comes in $Seconds (an unattended start still updates).
 function Clear-KeysTypedAhead {
     Start-Sleep -Milliseconds 300
-    try { while ([Console]::KeyAvailable) { [void][Console]::ReadKey($true) } } catch { }
+    [void](Clear-KitKeysAhead)   # (kit-paths.ps1: a local co-op digit is kept, row 302)
 }
 function Read-YesNo([string]$Question, [int]$Seconds) {
     $redirected = $true
@@ -75,7 +82,7 @@ function Read-YesNo([string]$Question, [int]$Seconds) {
         $line = [Console]::In.ReadLine()
         return -not ($line -and $line.Trim() -match '^(?i)(n|no)$')
     }
-    Write-Host -NoNewline "$Question [Y/n] (yes in $Seconds s) "
+    Write-Host -NoNewline "$Question [Y/n] (press Y or N; no key in $Seconds s: yes) "
     $end = (Get-Date).AddSeconds($Seconds)
     while ((Get-Date) -lt $end) {
         if ([Console]::KeyAvailable) {
@@ -84,6 +91,7 @@ function Read-YesNo([string]$Question, [int]$Seconds) {
             # an empty answer: player report 87, 'No game files given' at every start)
             if ($key.Key -eq 'N') { Write-Host 'n'; Clear-KeysTypedAhead; return $false }
             if ($key.Key -eq 'Y' -or $key.Key -eq 'Enter') { Write-Host 'y'; Clear-KeysTypedAhead; return $true }
+            [void](Save-KitLocalDigit $key)   # (not this question's key: a local co-op digit is kept, row 302)
         }
         Start-Sleep -Milliseconds 100
     }
@@ -99,7 +107,7 @@ function Wait-AnyKey([int]$Seconds) {
     Write-Host -NoNewline "Press a key to go on (goes on in $Seconds s) "
     $end = (Get-Date).AddSeconds($Seconds)
     while ((Get-Date) -lt $end) {
-        if ([Console]::KeyAvailable) { [Console]::ReadKey($true) | Out-Null; break }
+        if ([Console]::KeyAvailable) { [void](Save-KitLocalDigit ([Console]::ReadKey($true))); break }
         Start-Sleep -Milliseconds 100
     }
     Write-Host ''
@@ -165,6 +173,7 @@ if (-not $NoUpdate -and (Test-Path $updater)) {
                     if ($pair[1]) { $next += $pair }
                 }
                 if ($Hookshot) { $next += '-Hookshot' }
+                if ($RestartOf -gt 0) { $next += @('-RestartOf', "$RestartOf") }
                 [void](Suspend-KitStartLog)   # (the new play.ps1 goes on in the start log)
                 & $ps @next -NoUpdate
                 exit $LASTEXITCODE
@@ -175,6 +184,22 @@ if (-not $NoUpdate -and (Test-Path $updater)) {
             }
         }
     }
+}
+
+# 0.14.0 (design-longshot4-install I1, I4): a kit carrying Squadala's Longshot 4 program goes onto the player's own
+# Longshot (longshot-install.ps1: own version folder + profile, built on their cache), after the update check above, so
+# a 0.14 kit updates as every kit does, and a 0.13 kit updated to 0.14 by its own start (its updater runs this new
+# play.ps1 -NoUpdate) goes onto Longshot 4 too, never into the 0.13 game build below.
+if ($Hookshot) {
+    foreach ($f in 'longshot-find.ps1', 'longshot-install.ps1') { if (Test-Path -LiteralPath (Join-Path $PSScriptRoot $f)) { . (Join-Path $PSScriptRoot $f) } }
+    $v4 = if (Get-Command Get-SquadalaProgramSource -ErrorAction SilentlyContinue) { Get-SquadalaProgramSource $kit } else { $null }
+    if ($v4) {
+        $code = 1
+        # (local co-op asked as the 0.13 start does below: never in the autotest's kit mode, never at a restart from the game's menu)
+        try { $code = Invoke-SquadalaV4Start $kit $v4 -Repair:$Repair -AskLocal:(-not $env:OOT_COOP_TEST_KIT -and $RestartOf -le 0) -Restart:($RestartOf -gt 0) -ChooseGame:$ChooseGame } catch { Write-Host "Squadala could not be set up: $($_.Exception.Message)" -ForegroundColor Yellow }
+        exit $code
+    }
+    if ($ChooseGame) { Write-Host 'Choose Game File is for Squadala on Longshot 4: this kit builds the 0.13 game, which asks for a new game file at its next build (Build-Hookshot-Coop.bat -Game <your .nup>).' -ForegroundColor Yellow }
 }
 
 # Hookshot: the game as this kit wants it, with no step of the player's. Build-Hookshot-Coop runs by
@@ -197,6 +222,12 @@ if ($Hookshot) {
     # needs your tunic tile there (row 265). The original game (coop-options.ini original_game) touches no size table.
     $originalGame = @(Get-Content (Join-Path $kit 'coop-options.ini') -ErrorAction SilentlyContinue |
         Where-Object { $_ -match '^\s*original_game\s*=\s*(on|1|yes|true)\s*$' }).Count -gt 0
+    # The game's mods list in step with that switch before any build check reads it (row 266: a list an older kit
+    # wrote, the switch set or taken out by hand; kit-paths.ps1 Sync-KitOriginalMods, the module's CoopOriginal::Sync).
+    if ($exe) {
+        $l = Sync-KitOriginalMods (Join-Path (Split-Path -Parent $exe) 'mods') $originalGame
+        if ($l) { Write-Host $l }
+    }
     function Invoke-KitStartMerge {
         if (-not $exe -or $originalGame) { return }
         foreach ($l in @(Invoke-KitSizeTableMerge $kit (Split-Path -Parent $exe))) { Write-Host $l }
@@ -233,24 +264,33 @@ if ($Hookshot) {
         Write-Host (Get-KitHookshotNeedText $need) -ForegroundColor Yellow
         exit 1
     }
+    # (kit-harden) Files of two builds, or a test kit whose patches are not its game's: never started, never built here.
+    if ($need -eq 'held') {
+        Write-Host (Get-KitHookshotNeedText $need $hsGame $hsOnly $kit) -ForegroundColor Yellow
+        Wait-AnyKey 60
+        exit 1
+    }
+    # ('mixed' goes on below: the start names the file, asks, and builds the game again with -Rebuild on yes. The game is
+    # never started in any other case: a no, or a build that failed, ends the start here.)
     $built = $true
     if ($need) {
-        Write-Host (Get-KitHookshotNeedText $need $hsGame $hsOnly)
+        Write-Host (Get-KitHookshotNeedText $need $hsGame $hsOnly $kit)
         # The long builds ask first (yes by itself after a minute, so an unattended start still builds).
         $question = Get-KitHookshotNeedQuestion $need
         if ($question -and -not (Read-YesNo "$question (then the game starts; closing this window cancels)" 60)) {
-            if (Restore-KitCharacterSelectStart) { $built = $false }
+            if ($need -ne 'mixed' -and (Restore-KitCharacterSelectStart)) { $built = $false }
             else {
-                Write-Host $(if ($hsOnly) { 'Not now. Start "Start Squadala.bat" again when you want to set it up.' } else { 'Not now. Build-Hookshot-Coop.bat sets it up (SETUP.md, "Play on Hookshot"); then start this again.' })
+                Write-Host $(if ($need -eq 'mixed') { 'Not now. The game is not started with files of two builds; start again and answer yes to build it again.' } elseif ($hsOnly) { 'Not now. Start "Start Squadala.bat" again when you want to set it up.' } else { 'Not now. Build-Hookshot-Coop.bat sets it up (SETUP.md, "Play on Hookshot"); then start this again.' })
                 exit 1
             }
         } else {
             $ps = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
-            & $ps -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'hookshot-build.ps1')
+            $buildArgs = if ($need -eq 'mixed') { @('-Rebuild') } else { @() }
+            & $ps -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'hookshot-build.ps1') @buildArgs
             $builtNow = $LASTEXITCODE -eq 0
             if ($LASTEXITCODE -ne 0) {
                 Write-Host "The co-op game could not be brought up to date (above: why). $hsRetry to try again."
-                if (Restore-KitCharacterSelectStart) { $built = $false }
+                if ($need -ne 'mixed' -and (Restore-KitCharacterSelectStart)) { $built = $false }
                 else { Wait-AnyKey 60; exit 1 }
             }
             $hsGame = Get-KitHookshotGame $kit
@@ -319,6 +359,10 @@ public static class KitNoActivate {
 # (LICHII_COOP_COLOR, which the pack step below puts on your own Link) among them. A file of the kit is passed
 # by its full path.
 function Set-KitOptionVariables {
+    # (a restart from the game's menu inherits the first start's option variables: taken away first, kit-paths.ps1)
+    Clear-KitOptionVariables
+    $nativeOnce = Update-KitNativeOnce (Join-Path $kit 'coop-options.ini')   # (kit-paths.ps1: 0.13.2, once)
+    if ($nativeOnce) { Write-Host $nativeOnce }
     $options = Read-KitOptions (Join-Path $kit 'coop-options.ini')
     foreach ($key in $options.Keys) {
         $value = $options[$key]
@@ -334,6 +378,7 @@ function Set-KitOptionVariables {
         }
         Write-Host "Option: $key=$value$tunicNote"
     }
+    Save-KitOptionKeys @($options.Keys)
 }
 if ($Mode -eq 'title') {
     if (-not $Hookshot) { Write-Host 'play.ps1 title is for the Longshot game (Play-OoT-Coop.bat).'; exit 1 }
@@ -466,6 +511,10 @@ $rejoin = $false
 if ($inviteJoin) {
     # The invite code holds the join password: nothing to type.
     $Password = $inviteJoin.Password
+}
+elseif ($relayJoin -and $relayJoin.Password) {
+    # The host's relay line with its join password after it (as the game's host copies it): nothing to type.
+    $Password = $relayJoin.Password
 }
 elseif ($Mode -eq 'host') {
     $hostAccess = Read-KitServerAccess $optionsFile
@@ -618,10 +667,14 @@ if ($Hookshot) {
     # Original game (Co-op settings, coop-options.ini original_game = on; hookshot/src/coop_original.h): the game as it
     # came. The module stays off and Longshot loads no mod (the game's mods list says so), so nothing of the pack, the
     # size tables or Discord is touched here either.
+    # (C2-3: an SDL or renhdrum the player swapped is one warning line, never a stop: kit-paths.ps1 Get-KitGameBuildCheck)
+    $extrasText = Get-KitGameExtrasText @(Get-KitGameBuildExtras (Get-KitHookshotGame $kit))
+    if ($extrasText) { Write-Host $extrasText -ForegroundColor Yellow }
     $optionsFile = Join-Path $kit 'coop-options.ini'
     if ((Test-Path $optionsFile) -and @(Get-Content $optionsFile -ErrorAction SilentlyContinue |
             Where-Object { $_ -match '^\s*original_game\s*=\s*(on|1|yes|true)\s*$' }).Count -gt 0) {
         foreach ($l in @(Get-KitSteamInputHint)) { Write-Host $l -ForegroundColor Yellow }   # (player report 202: a Steam Controller outside Steam)
+        if ($RestartOf -le 0) { try { . (Join-Path $PSScriptRoot 'start-checks.ps1'); Show-KitMemoryProblem 1 } catch { } }
         Start-Process -FilePath $exe -WorkingDirectory (Split-Path -Parent $exe) | Out-Null
         Write-Host 'Original game is on (Co-op settings): the game started as it came, with no co-op and no mods.'
         Write-Host '  To have them back: the F1 menu''s "Original game" tab, then start the game again.'
@@ -638,9 +691,43 @@ if ($Hookshot) {
     foreach ($l in @(Invoke-KitDiscordStatus $kit $emu)) { Write-Host $l }   # ('Playing Squadala!' on Discord)
     $started = Get-Date
     foreach ($l in @(Get-KitSteamInputHint)) { Write-Host $l -ForegroundColor Yellow }   # (player report 202: a Steam Controller outside Steam)
+    # Local co-op (scripts\local-coop.ps1): 2 to 4 players on this PC, one game each, game 1 hosts, the others join it.
+    # Asked only for the kit's own start (title mode), never in the autotest's kit mode.
+    $localPlayers = 1
+    # (not at a restart from the game's menu: one game restarts, design-restart-472)
+    if ($Mode -eq 'title' -and -not $env:OOT_COOP_TEST_KIT -and $RestartOf -le 0) {
+        . (Join-Path $PSScriptRoot 'local-coop.ps1')
+        $localPlayers = Read-KitLocalPlayers $kit
+    }
+    if ($RestartOf -le 0) {   # (too little free memory for the games about to start: one line; split screen is one game)
+        try {
+            . (Join-Path $PSScriptRoot 'start-checks.ps1')
+            Show-KitMemoryProblem $(if ($localPlayers -gt 1 -and (Get-KitLocalSplitWanted $kit)) { 1 } else { $localPlayers })
+        } catch { }
+    }
+    if ($localPlayers -gt 1) {
+        $games = @(Start-KitLocalCoop $kit $exe $localPlayers)
+        if (-not $games) { exit 1 }
+        foreach ($g in $games) { try { & (Join-Path $PSScriptRoot 'problem-send.ps1') -Watch $g.Id } catch { } }
+        if ($games.Count -eq 1) {   # (split screen: one game for every player, local-coop.ps1 Start-KitLocalSplit)
+            Write-Host "Game started. Its log ($(Get-KitGameLogName) in the game's logs folder) says 'local co-op: split screen: ...'."
+        } else {
+            Write-Host "Games started. Each one's log: $(Get-KitGameLogName) in its logs folder (game 2 to $localPlayers`: $(Join-Path (Split-Path -Parent $exe) 'local-players')); collect-logs.cmd takes them all."
+        }
+        # (row 508: a game closed right after its start: the red lines above stay on the screen; a good start closes at once)
+        if (@($script:KitLocalClosed).Count) {
+            Write-Host "Local co-op: $(@($script:KitLocalClosed).Count) game(s) closed. Read the red lines above; collect-logs.cmd makes the zip to send." -ForegroundColor Red
+            Wait-AnyKey 60
+        }
+        exit 0
+    }
+    if ($Mode -in 'host', 'join', 'change') {   # (a session from this start: Longshot v4's Skip title screen waits, 0028)
+        . (Join-Path $PSScriptRoot 'local-coop.ps1')
+        Set-KitSessionLists
+    }
     $game = Start-Process -FilePath $exe -WorkingDirectory (Split-Path -Parent $exe) -PassThru
     if ($game) { try { & (Join-Path $PSScriptRoot 'problem-send.ps1') -Watch $game.Id } catch { } }   # (sending on: after it closes)
-    Write-Host "Game started. Its log (longshot_log.txt in the game's logs folder) says 'coop: module loaded', then 'coop: connected'."
+    Write-Host "Game started. Its log ($(Get-KitGameLogName) in the game's logs folder) says 'coop: module loaded', then 'coop: connected'."
     exit 0
 }
 # AMD cards: shader libraries off unless the player chose (kit-paths.ps1, issue 118).
@@ -657,7 +744,7 @@ if ($speed) { Write-Host $speed }
 # that cannot be made is said, and the game starts anyway (the others show as markers).
 $packJson = Join-Path (Get-KitLoadDir $user) '0400486024DEC000\coop-puppet\coop_puppet.json'
 if (Test-KitPuppetPackStale $packJson (Join-Path $kit 'tools\puppet_pack')) {
-    Write-Host 'The puppet pack (how you see the other players) is missing or old: making it now (about a minute) ...'
+    Write-Host 'The puppet pack (how you see the other players) is missing or old: making it now (1 to 4 minutes; with the Character Select mod about 20 minutes the first time: the voices of its characters are made from your game, then kept) ... The lines below count up: it is working.'
     $ps = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
     & $ps -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'puppet-pack.ps1')
     if ($LASTEXITCODE -ne 0) {

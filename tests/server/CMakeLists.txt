@@ -3,6 +3,8 @@ find_package(Threads REQUIRED)
 add_executable(coop_server_tests
   ../main.cpp
   session_test.cpp
+  boss_parts_test.cpp
+  heroes_villains_test.cpp
   options_test.cpp
   loopback_test.cpp
   relay_test.cpp
@@ -47,3 +49,7 @@ add_test(NAME server_refuses_test_delay_without_test_env COMMAND coop_server --p
 set_tests_properties(server_refuses_test_delay_without_test_env PROPERTIES PASS_REGULAR_EXPRESSION "for tests only" ENVIRONMENT "OOT_COOP_TEST=")
 add_test(NAME server_starts_with_test_delay COMMAND coop_server --port 0 --bind 127.0.0.1 --password test-pass --test-delay-ms 250 --test-jitter-ms 60 --run-for-ms 200)
 set_tests_properties(server_starts_with_test_delay PROPERTIES PASS_REGULAR_EXPRESSION "TEST DELAY on: 250 ms" ENVIRONMENT "OOT_COOP_TEST=1")
+add_test(NAME server_refuses_test_loss_without_test_env COMMAND coop_server --port 0 --password test-pass --test-loss-pct 5 --test-rate-kbps 256 --run-for-ms 200)
+set_tests_properties(server_refuses_test_loss_without_test_env PROPERTIES PASS_REGULAR_EXPRESSION "for tests only" ENVIRONMENT "OOT_COOP_TEST=")
+add_test(NAME server_starts_with_test_loss COMMAND coop_server --port 0 --bind 127.0.0.1 --password test-pass --test-loss-pct 5 --test-rate-kbps 256 --run-for-ms 200)
+set_tests_properties(server_starts_with_test_loss PROPERTIES PASS_REGULAR_EXPRESSION "loss 5% of unreliable each way, rate 256 kbit/s" ENVIRONMENT "OOT_COOP_TEST=1")

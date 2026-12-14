@@ -166,6 +166,18 @@ class Overlay {
   Settings settings_;
 };
 
+// A world point on the picture by `camera`, with build()'s own math for a marker (x across, y down from the top
+// left, in viewport pixels; depth the clip w), and none of its settings (no near, far or fade: what is shown is the
+// caller's choice). Nothing when the camera or the point is not finite, the viewport is not above 0, or the point is
+// behind the camera (clip w 0 or below). A point off the screen is still placed (outside 0..width, 0..height).
+// The mods' labels (hookshot coop_mod_labels.h) are placed by it.
+struct Placed {
+  float x = 0.0f;
+  float y = 0.0f;
+  float depth = 0.0f;
+};
+std::optional<Placed> place(const Camera& camera, const Vec3& point);
+
 // Matrix helpers for tests and tools; the game hands over its own matrices.
 Mat4 identity();
 Mat4 multiply(const Mat4& a, const Mat4& b);  // a * b

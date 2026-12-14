@@ -1,0 +1,204 @@
+coop: a crash record holds the guest memory its registers and stack slots point at
+
+Base: Longshot v4.1.0 (73526462e) + patches-v4 0001-0054. Apply with: git apply hookshot/patches-v4/0056-coop-v4-crash-guest-memory.patch
+
+A record named an address but not what was there (row 1098: which screen layout was missing). The builder, which already
+reads the game's stacks, now also reads 48 bytes at each register and each of the first 128 guest stack slots that holds a
+guest address (each address once, at most 64), and the record lists them as "guest_memory: <name> <address> ...": text
+where printable (ASCII and UTF-16, so the kit's masking sees it; a text holding this PC's user or name, a ':' or an '@' is
+"redacted"), else hex. Nothing is read where the builder may not read the game (the record then lists none). A builder
+change only: no game rebuild.
+
+diff --git a/builder/crates/build-core/src/crash_block.rs b/builder/crates/build-core/src/crash_block.rs
+index f66ee3032..cab861e65 100644
+--- a/builder/crates/build-core/src/crash_block.rs
++++ b/builder/crates/build-core/src/crash_block.rs
+@@ -235,6 +235,18 @@ impl Seen {
+         })
+     }
+ 
++    /// Up to `n` bytes at `at`: the longest that what was read holds.
++    #[must_use]
++    pub fn upto(&self, at: u64, n: usize) -> Option<&[u8]> {
++        self.memory
++            .iter()
++            .filter_map(|(start, b)| {
++                let off = usize::try_from(at.checked_sub(*start)?).ok()?;
++                b.get(off..off.saturating_add(n).min(b.len())).filter(|s| !s.is_empty())
++            })
++            .max_by_key(|s| s.len())
++    }
++
+     /// A little-endian word at `at`.
+     #[must_use]
+     pub fn word(&self, at: u64) -> Option<u64> {
+@@ -259,6 +271,41 @@ impl Seen {
+     }
+ }
+ 
++/// Bytes of guest memory a record holds at a pointer.
++pub const POINTER_BYTES: usize = 48;
++/// The guest stack's 8-byte slots looked at for pointers, from x31 up.
++pub const POINTER_SLOTS: u64 = 128;
++/// The most pointers a record follows.
++pub const POINTERS: usize = 64;
++
++/// The registers, then the guest stack slots, that point into the guest window: each its name and the guest address it
++/// holds, every address once. `memory` is what was read of the game (the stack's slots come from it).
++#[must_use]
++pub fn guest_pointers(h: &Head, memory: &[(u64, Vec<u8>)]) -> Vec<(String, u64)> {
++    let mut out: Vec<(String, u64)> = Vec::new();
++    if h.flags & F_GUEST == 0 {
++        return out;
++    }
++    let word = |at: u64| {
++        memory.iter().find_map(|(start, b)| {
++            let off = usize::try_from(at.checked_sub(*start)?).ok()?;
++            Some(u64::from_le_bytes(b.get(off..off.checked_add(8)?)?.try_into().ok()?))
++        })
++    };
++    let registers = h.guest.iter().enumerate().map(|(k, &v)| (format!("x{k}"), v));
++    let sp = h.guest_base.wrapping_add(h.guest[31]);
++    let slots = (0..POINTER_SLOTS).filter_map(|k| Some((format!("sp+0x{:x}", k * 8), word(sp.wrapping_add(k * 8))?)));
++    for (name, v) in registers.chain(slots) {
++        if out.len() >= POINTERS {
++            break;
++        }
++        if (0x1000..h.guest_size).contains(&v) && !out.iter().any(|(_, have)| *have == v) {
++            out.push((name, v));
++        }
++    }
++    out
++}
++
+ /// How a run's block ended: read once the game has ended.
+ #[derive(Clone, Debug, Default)]
+ pub struct End {
+@@ -450,6 +497,18 @@ fn look(pid: u32, block: Vec<u8>, h: &Head) -> Seen {
+     } else {
+         Source::None
+     };
++    if source == Source::Process {
++        for (_, g) in guest_pointers(h, &memory) {
++            let at = h.guest_base.wrapping_add(g);
++            let n = within(&maps, at, POINTER_BYTES);
++            if n == 0 {
++                continue;
++            }
++            if let Ok(b) = read_process(pid, at, n) {
++                memory.push((at, b));
++            }
++        }
++    }
+     Seen { block, maps, memory, frames: None, source, when: now(), dump: None }
+ }
+ 
+@@ -715,6 +774,13 @@ mod win {
+             }
+         }
+         let source = if frames.is_some() || !memory.is_empty() { Source::Process } else { Source::None };
++        for (_, g) in guest_pointers(&h, &memory) {
++            let at = h.guest_base.wrapping_add(g);
++            let b = read(game, at, POINTER_BYTES);
++            if !b.is_empty() {
++                memory.push((at, b));
++            }
++        }
+         Seen { block, maps, memory, frames, source, when: now(), dump: None }
+     }
+ }
+diff --git a/builder/crates/crash/src/record.rs b/builder/crates/crash/src/record.rs
+index 550a65377..3f437bcdc 100644
+--- a/builder/crates/crash/src/record.rs
++++ b/builder/crates/crash/src/record.rs
+@@ -8,7 +8,7 @@
+ 
+ use crate::names;
+ use crate::redact::Who;
+-use build_core::crash_block::{F_FILTER, F_GUEST, Head, Map, Seen};
++use build_core::crash_block::{F_FILTER, F_GUEST, Head, Map, POINTER_BYTES, Seen, guest_pointers};
+ 
+ /// The most host frames a record lists.
+ const FRAMES: usize = 32;
+@@ -151,6 +151,39 @@ fn module_line(maps: &[Map], pc: u64, who: &Who, host: &str) -> String {
+     }
+ }
+ 
++/// A text found in guest memory, or `redacted` when [`label`] would not hold it (a `/` alone is a game resource's path).
++fn guest_text(text: &[u8], who: &Who, host: &str) -> String {
++    let t = String::from_utf8_lossy(text);
++    if label(&t.replace('/', "|"), who, host, t.len()) == "redacted" { "redacted".into() } else { t.into_owned() }
++}
++
++/// Guest memory as text where printable: 3 or more printable ASCII bytes as "text", 2 or more such UTF-16 units as
++/// u"text", every other byte as two hex digits (so no name or address hides in the hex from the report's masking).
++fn guest_bytes(b: &[u8], who: &Who, host: &str) -> String {
++    let printable = |c: u8| (32..127).contains(&c) && c != b'"';
++    let mut out = String::new();
++    let mut i = 0;
++    while i < b.len() {
++        let narrow = b[i..].iter().take_while(|&&c| printable(c)).count();
++        let wide = b[i..].chunks_exact(2).take_while(|p| printable(p[0]) && p[1] == 0).count();
++        if narrow >= 3 {
++            out.push_str(&format!(" \"{}\"", guest_text(&b[i..i + narrow], who, host)));
++            i += narrow;
++        } else if wide >= 2 {
++            let text: Vec<u8> = b[i..i + 2 * wide].iter().step_by(2).copied().collect();
++            out.push_str(&format!(" u\"{}\"", guest_text(&text, who, host)));
++            i += 2 * wide;
++        } else {
++            if out.is_empty() || out.ends_with('"') {
++                out.push(' ');
++            }
++            out.push_str(&format!("{:02x}", b[i]));
++            i += 1;
++        }
++    }
++    out
++}
++
+ /// The crash record of what the builder saw (`seen`) of run `run`.
+ #[must_use]
+ pub fn crash(seen: &Seen, run: &RunFacts, who: &Who, host: &str) -> String {
+@@ -228,6 +261,11 @@ pub fn crash(seen: &Seen, run: &RunFacts, who: &Who, host: &str) -> String {
+             }
+             fp = next;
+         }
++        for (name, g) in guest_pointers(&h, &seen.memory) {
++            if let Some(b) = seen.upto(h.guest_base.wrapping_add(g), POINTER_BYTES) {
++                o.put("guest_memory", format!("{name} 0x{g:x}{}", guest_bytes(b, who, host)));
++            }
++        }
+     }
+     o.put(
+         "dump",
+@@ -379,6 +417,7 @@ mod tests {
+         put(&mut b, 80, 0x10_0000); // guest base
+         put(&mut b, 88, 0x1_0000); // guest size
+         put(&mut b, 96, 0x1000); // x0
++        put(&mut b, 96 + 8, 0x2000); // x1
+         put(&mut b, 96 + 29 * 8, 0x100); // x29
+         put(&mut b, 96 + 30 * 8, 0x8000_5678); // x30
+         b[352..384].copy_from_slice(b"0123456789abcdef0123456789abcdef");
+@@ -394,7 +433,12 @@ mod tests {
+             maps: build_core::crash_block::parse_maps(
+                 "3000-5000 r-xp 00000000 08:01 1 /home/private-user/longshot-game\n",
+             ),
+-            memory: vec![(0x7000, stack), (0x10_0100, guest)],
++            memory: vec![
++                (0x7000, stack),
++                (0x10_0100, guest),
++                (0x10_1000, b"CoopTalk_00.buil\0\x01L\0i\0n\0k\0".to_vec()), // (at x0)
++                (0x10_2000, b"/home/private-user/x\0".to_vec()),             // (at x1)
++            ],
+             frames: None,
+             source: Source::Copy,
+             when: 1_000_100,
+@@ -427,6 +471,7 @@ mod tests {
+             "host_backtrace: longshot-game+0x10\nhost_backtrace: longshot-game+0x20",
+             "guest_register: x0=0x1000",
+             "guest_backtrace: 0x80005678\nguest_backtrace: 0x80001234",
++            "guest_memory: x0 0x1000 \"CoopTalk_00.buil\" 0001 u\"Link\"\nguest_memory: x1 0x2000 \"redacted\" 00\n",
+             "dump: off\nrecord_complete: yes\n",
+         ] {
+             assert!(text.contains(line), "{line:?} not in\n{text}");

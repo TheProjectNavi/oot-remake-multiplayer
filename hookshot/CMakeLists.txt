@@ -44,16 +44,20 @@ if(COOP_HOOK_STRICT AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
     -Wno-error=range-loop-construct -Wno-error=maybe-uninitialized)
 endif()
 
-add_library(hookshot_coop MODULE src/coop_hookshot.cpp src/coop_draw.cpp src/coop_map_page.cpp src/coop_dbno_draw.cpp src/coop_png.cpp src/coop_window_brand.cpp src/coop_chatbox.cpp src/coop_players_open.cpp src/coop_native_ui.cpp src/coop_cheats_panel.cpp
+add_library(hookshot_coop MODULE src/coop_hookshot.cpp src/coop_draw.cpp src/coop_map_page.cpp src/coop_dbno_draw.cpp src/coop_png.cpp src/coop_window_brand.cpp src/coop_discord_rpc.cpp src/coop_discord_rpc_os.cpp src/coop_local_pace_os.cpp src/coop_chatbox.cpp src/coop_players_open.cpp src/coop_native_ui.cpp src/coop_party_hud.cpp src/coop_enemy_hp.cpp src/coop_chat_log.cpp src/coop_cheats_panel.cpp
   src/coop_host_menu.cpp src/coop_title.cpp src/coop_title_menu.cpp src/coop_input.cpp src/coop_pause.cpp
-  src/coop_pause_menu.cpp src/coop_original.cpp src/coop_pause_files.cpp src/coop_i18n.cpp src/coop_null_page.cpp
-  src/coop_mod_json.cpp src/coop_mod_library.cpp src/coop_mods.cpp src/coop_mod_plugins.cpp src/coop_mod_guard.cpp
-  src/coop_mod_screens.cpp src/coop_playtest.cpp src/coop_playtest_core.cpp
-  src/coop_mods_runtime.cpp src/coop_rando.cpp src/coop_mods_tab.cpp src/coop_mods_tab_module.cpp
-  src/coop_lobby_tab.cpp src/coop_lobby_tab_module.cpp
-  src/coop_pause_tab.cpp src/coop_pause_tab_module.cpp src/coop_title_native.cpp src/coop_problem_ask.cpp src/coop_native_tags.cpp
-  src/coop_auto_rejoin.cpp src/coop_lan.cpp src/coop_lan_net.cpp src/coop_room_list.cpp src/coop_browse.cpp src/coop_longshot_settings.cpp
-  src/coop_look.cpp src/coop_look_live.cpp src/coop_look_tunic.cpp src/coop_look_paint.cpp src/coop_look_parts.cpp src/coop_look_menu.cpp src/coop_snail_custom.cpp src/coop_look_view.cpp
+  src/coop_pause_menu.cpp src/coop_original.cpp src/coop_pause_files.cpp src/coop_file_write.cpp src/coop_i18n.cpp src/coop_null_page.cpp
+  src/coop_mod_json.cpp src/coop_mod_library.cpp src/coop_mods.cpp src/coop_mod_plugins.cpp src/coop_mod_labels.cpp src/coop_mod_guard.cpp
+  src/coop_mod_screens.cpp src/coop_screen_watch.cpp src/coop_playtest.cpp src/coop_playtest_core.cpp src/coop_talk_text.cpp src/coop_form_swap_screen.cpp
+  src/coop_mods_runtime.cpp src/coop_forms_switch.cpp src/coop_rando.cpp src/coop_rando_schema.cpp src/coop_rando_tool.cpp src/coop_seed_gate.cpp src/coop_mods_tab.cpp src/coop_mods_tab_module.cpp
+  src/coop_lobby_tab.cpp src/coop_lobby_tab_module.cpp src/coop_local_start.cpp src/coop_local_start_os.cpp
+  src/coop_pause_tab.cpp src/coop_pause_tab_module.cpp src/coop_title_native.cpp src/coop_problem_ask.cpp src/coop_native_tags.cpp src/coop_map_icons.cpp
+  src/coop_pause_world.cpp src/coop_pause_world_module.cpp src/coop_copy_ctx.cpp src/coop_copy_feel.cpp src/coop_ui_heap.cpp src/coop_event_run.cpp src/coop_event_run_module.cpp
+  src/coop_auto_rejoin.cpp src/coop_lan.cpp src/coop_lan_net.cpp src/coop_room_list.cpp src/coop_room_list_text.cpp src/coop_browse.cpp src/coop_longshot_settings.cpp
+  src/coop_look.cpp src/coop_look_live.cpp src/coop_look_tunic.cpp src/coop_look_paint.cpp src/coop_look_parts.cpp src/coop_look_menu.cpp src/coop_snail_custom.cpp src/coop_menu_state.cpp src/coop_map_drawn.cpp src/coop_look_view.cpp
+  src/coop_ui_ipc_codec.cpp src/coop_ui_ipc_os.cpp src/coop_ui_restart_os.cpp src/coop_mods_edits.cpp src/coop_profile_mods.cpp src/coop_host_sym.cpp
+  src/coop_scene_flow.cpp
+  src/coop_start_merge.cpp src/coop_start_merge_os.cpp src/coop_start_merge_module.cpp src/coop_rogue_module.cpp
   ${_coop_sources})
 # compat/ first: its core/ and common/ headers stand in for the emulator's.
 target_include_directories(hookshot_coop PRIVATE compat src "${_coop_hook}" ../server)
@@ -63,6 +67,12 @@ target_compile_definitions(hookshot_coop PRIVATE LICHII_COOP COOP_HOOKSHOT)
 option(COOP_DEBUG_PANELS "Build the F7 co-op panel and the F8 item cheats panel into hookshot_coop" OFF)
 if(COOP_DEBUG_PANELS)
   target_compile_definitions(hookshot_coop PRIVATE COOP_DEBUG_PANELS)
+endif()
+# COOP_ENEMY_FORMS_BUILT: row 342's enemy forms (lichii/hook/coop_enemy_forms.h kBuilt). OFF: out of 0.13.0, nothing of
+# them runs. The redo's test builds: -DCOOP_ENEMY_FORMS_BUILT=ON (the emulator's core.cmake has the same option).
+option(COOP_ENEMY_FORMS_BUILT "Build row 342's enemy forms in (owner 2026-12-03: ON for 0.13.2)" ON)
+if(COOP_ENEMY_FORMS_BUILT)
+  target_compile_definitions(hookshot_coop PRIVATE COOP_ENEMY_FORMS_BUILT=1)
 endif()
 # coop_server_lib: the co-op server, run inside the game when the player hosts from the menu.
 target_link_libraries(hookshot_coop PRIVATE coop coop_net coop_host coop_presence coop_overlay coop_server_lib
@@ -74,7 +84,9 @@ target_sources(hookshot_coop PRIVATE src/coop_voice_hookshot.cpp)
 target_link_libraries(hookshot_coop PRIVATE coop_voice)
 if(WIN32)
   # GetAdaptersAddresses: the Host dialog's Same network and VPN rows name each network card.
-  target_link_libraries(hookshot_coop PRIVATE iphlpapi)
+  target_link_libraries(hookshot_coop PRIVATE iphlpapi ws2_32)
+  # The Squadala window's pipe (coop_ui_ipc_os.cpp): its DACL from this user's SID.
+  target_link_libraries(hookshot_coop PRIVATE advapi32)
 else()
   # Linux: the clipboard through the desktop's tools (wl-copy, xclip, xsel); Windows has its own.
   target_sources(hookshot_coop PRIVATE src/coop_clipboard_posix.cpp)
@@ -97,15 +109,6 @@ if(MSVC)
   target_compile_options(hookshot_coop PRIVATE /wd4456 /wd4457 /wd4458 /wd4459 /bigobj)
 endif()
 
-# The co-op commit for the log, from git describe on every build (cmake/coop_version.cmake;
-# a configure-time string went stale: 0.11.3's module said v0.11.2-18-gab129f5b).
-set(_coop_version_dir "${CMAKE_CURRENT_BINARY_DIR}/coop_version")
-add_custom_target(coop_version_hookshot ALL
-  COMMAND "${CMAKE_COMMAND}" "-DCOOP_GIT_DIR=${CMAKE_CURRENT_SOURCE_DIR}/.." "-DCOOP_VERSION_PREFIX=hookshot"
-          "-DCOOP_VERSION_OUT=${_coop_version_dir}/coop_version.h"
-          -P "${CMAKE_CURRENT_SOURCE_DIR}/../cmake/coop_version.cmake"
-  BYPRODUCTS "${_coop_version_dir}/coop_version.h"
-  COMMENT "co-op version (git describe)"
-  VERBATIM)
-add_dependencies(hookshot_coop coop_version_hookshot)
-target_include_directories(hookshot_coop PRIVATE "${_coop_version_dir}")
+# The co-op version for the log and HELLO (coop/version.hpp version_text(): library coop_version, git describe on
+# every build; a configure-time string went stale: 0.11.3's module said v0.11.2-18-gab129f5b).
+target_link_libraries(hookshot_coop PRIVATE coop_version)

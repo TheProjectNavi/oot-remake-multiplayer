@@ -1,0 +1,101 @@
+coop: v4 nav lock seats: the local co-op seats are held while co-op drives a menu run (hos_coop_seats_held)
+
+Base: Longshot v4.1.0 (73526462e) + patches-v4 0001-0049 (0050-0052 claimed on other branches). Apply with: git apply hookshot/patches-v4/0053-coop-v4-nav-lock-seats.patch
+
+build-nav-lock-seats-skip-title-0143 (design-nav-lock-seats-skip-title-0143; v3 patch 0091): while the co-op module drives a
+whole-game menu run for the player (the title's load after a join, the way back to the title), no local controller steers it.
+- host/coop_screens.c: one more optional export of 0017's lookup, hos_coop_seats_held, asked through
+  hos_coop_seats_held_now (enter()/leave(), as hos_coop_menu_mouse_held_now; 0 without the module, with co-op off or an
+  older module). The module answers 1 only for those two runs and never past its 30 s cap.
+- host/nn_hid.c npad_states, 0029's seat block (Npad No.2-4): menu = the Insert menu or that run; the seats' buttons and
+  sticks give the game nothing, then wait for their release (local_after_menu), as after the Insert menu.
+No skip-title part: v4's skip title is Longshot's own direct load (no screens, no presses). A game rebuild.
+diff --git a/host/coop_screens.c b/host/coop_screens.c
+index 4129e10c8..39629c15a 100644
+--- a/host/coop_screens.c
++++ b/host/coop_screens.c
+@@ -8,6 +8,8 @@
+    - The pause menu's tab (v3 0030): every menu screen's update (game-core's menu.update, before the screen's own) calls
+      hos_coop_game_screen_now; the mouse's tab strip asks hos_coop_game_pause_page_now (the module's page: 4 shown, -1
+      usable, -2 none) and hos_coop_menu_mouse_held_now (the module presses the game's menu buttons for the player now).
++   - The seats (v3 0091, patches-v4 0053): npad_states' local co-op seats (Npad No.2-4) ask hos_coop_seats_held_now; 1
++     while the module drives a whole-game menu run (the title's load after a join, the way back to the title).
+    - The map state (v3 0018): hos_coop_menu_state and hos_coop_hud_refresh, exported from the game by name as v3's
+      host/oot_menu.c did (the module finds them in the exe: coop_map_page.cpp FindExport); game-core's menu tracker
+      (game/crates/game-core/src/menus.rs) keeps what they answer.
+@@ -31,6 +33,7 @@ static hos_coop_title_fn coop_title;
+ static void (*coop_game_screen)(void *ctx, uint64_t screen);
+ static int (*coop_pause_page)(void);
+ static int (*coop_mouse_held)(void);
++static int (*coop_seats_held)(void);
+ static int looked;   /* (atomic) 1 once the exports are looked up */
+ static int said;     /* (atomic) 1 once the lookup was logged */
+ 
+@@ -46,11 +49,13 @@ static int enter(void) {
+                          __ATOMIC_RELAXED);
+         __atomic_store_n(&coop_pause_page, (int (*)(void))hos_coop_bridge_sym("hos_coop_game_pause_page"), __ATOMIC_RELAXED);
+         __atomic_store_n(&coop_mouse_held, (int (*)(void))hos_coop_bridge_sym("hos_coop_menu_mouse_held"), __ATOMIC_RELAXED);
++        __atomic_store_n(&coop_seats_held, (int (*)(void))hos_coop_bridge_sym("hos_coop_seats_held"), __ATOMIC_RELAXED);
+         __atomic_store_n(&looked, 1, __ATOMIC_RELEASE);
+         if (!__atomic_exchange_n(&said, 1, __ATOMIC_ACQ_REL))
+-            hos_log("coop: screens: title %s, pad %s, menu screens %s, pause tab %s, menu mouse hold %s (patches-v4 0017)",
++            hos_log("coop: screens: title %s, pad %s, menu screens %s, pause tab %s, menu mouse hold %s, seats hold %s "
++                    "(patches-v4 0017, 0053)",
+                 coop_title ? "on" : "none", coop_pad ? "on" : "none", coop_game_screen ? "on" : "none",
+-                coop_pause_page ? "on" : "none", coop_mouse_held ? "on" : "none");
++                coop_pause_page ? "on" : "none", coop_mouse_held ? "on" : "none", coop_seats_held ? "on" : "none");
+     }
+     return 1;
+ }
+@@ -116,6 +121,16 @@ int hos_coop_menu_mouse_held_now(void) {
+     leave();
+     return held;
+ }
++/* npad_states (patches-v4 0053): the module drives a whole-game menu run for the player now (the title's load after a
++   join, the way back to the title): the local co-op seats' pads give the game nothing, as in the Insert menu (1 = held;
++   never past the module's cap; without the export or with co-op off: never) */
++int hos_coop_seats_held_now(void) {
++    if (!enter()) return 0;
++    int (*f)(void) = __atomic_load_n(&coop_seats_held, __ATOMIC_RELAXED);
++    const int held = f ? f() : 0;
++    leave();
++    return held;
++}
+ 
+ /* ---- the map state (v3 0018): for the module, found by name in the game (dllexport; Linux: the builder's
+    --export-dynamic-symbol for these two names). game/crates/longshot-game input.rs fills them from game-core's menus.rs
+diff --git a/host/nn_hid.c b/host/nn_hid.c
+index dd211b8ed..75ae4ad7b 100644
+--- a/host/nn_hid.c
++++ b/host/nn_hid.c
+@@ -101,6 +101,7 @@ void hos_keyboard_note_dropped(void) {
+ int hos_keyboard_counts(int vk) { return keyboard_counts(vk); }
+ /* (the Insert menu takes the keyboard while it is open; co-op's chat box too while it types, patches-v4 0041) */
+ int hos_coop_keys_taken(void);   /* (oot-remake-multiplayer, coop_bridge.c) */
++int hos_coop_seats_held_now(void);   /* (oot-remake-multiplayer, coop_screens.c, patches-v4 0053: co-op's menu run) */
+ static int key(int vk) {
+     return !hos_input_held() && keyboard_counts(vk) && (GetAsyncKeyState(vk) & 0x8000) != 0 && !hos_coop_keys_taken();
+ }
+@@ -1672,9 +1673,10 @@ static void npad_states(Ctx *c) {
+     int32_t stick[4] = {0};
+     int connected = id == NPAD_NO1;
+     /* (oot-remake-multiplayer's patch 0016, local co-op) Npad No.2 to No.4: the pad a player on this PC took
+-       (pad_sdl.c), its own buttons and sticks; nothing while the Insert menu has the pads, after it closed until that
+-       pad is let go, or while the game is behind other windows (as No.1's pads). No keyboard, mouse, script or Ocarina
+-       note keys: those stay player 1's */
++       (pad_sdl.c), its own buttons and sticks; nothing while the Insert menu or co-op's menu run has the pads
++       (patches-v4 0053: the title's load after a join, the way back to the title; the module's 30 s cap ends it), after
++       that until that pad is let go, or while the game is behind other windows (as No.1's pads). No keyboard, mouse,
++       script or Ocarina note keys: those stay player 1's */
+     int local = 0;
+     if (id >= 1 && id <= 3) {
+         uint64_t raw = 0;
+@@ -1683,7 +1685,7 @@ static void npad_states(Ctx *c) {
+         static int bg_looked;
+         static int local_after_menu[4];
+         if (!bg_looked) bg_looked = 1, bg_env = getenv("HOS_INPUT_BACKGROUND");
+-        const int menu = hos_input_held();   /* (the Insert menu has the pads: v3's rx_option(1, 0)) */
++        const int menu = hos_input_held() || hos_coop_seats_held_now();   /* (the Insert menu or co-op's run) */
+         if (menu) local_after_menu[id] = 1;
+         else if (local_after_menu[id] && !raw) local_after_menu[id] = 0;
+         if (local && (menu || local_after_menu[id] ||

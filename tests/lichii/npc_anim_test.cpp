@@ -131,3 +131,21 @@ TEST_CASE("npc anim resync: a set that took is followed by another only after a 
     r.Keep(std::unordered_set<std::uint64_t>{2});
     CHECK(r.Size() == 1);
 }
+
+TEST_CASE("npc-anim: a copy is never set to its owner's slot timer past the start with no loop known (row 413)") {
+    // rc9 game-out-A: the owner's 'Walk' at timer 1247.3 and 'Run' at 2221.5 (+0x10c never wraps for a loop).
+    // Before: those frames were set on the copy (past its animation's end: one frozen pose, set again each second).
+    CHECK_FALSE(FrameToSet(1247.3f, 0.0f).has_value());
+    CHECK_FALSE(FrameToSet(2221.5f, 0.0f).has_value());
+    CHECK_FALSE(FrameToSet(kStartWindow + 0.5f, 0.0f).has_value());
+    // Near its start (a one-shot such as 'Lifted', row 386): the owner's frame, as before.
+    CHECK(*FrameToSet(0.0f, 0.0f) == 0.0f);
+    CHECK(*FrameToSet(8.4f, 0.0f) == doctest::Approx(8.4f));
+    // A loop learned from the samples: inside it.
+    CHECK(*FrameToSet(1247.0f, 20.0f) == doctest::Approx(7.0f));
+    CHECK_FALSE(FrameToSet(std::numeric_limits<float>::quiet_NaN(), 0.0f).has_value());
+    CHECK_FALSE(FrameToSet(-1.0f, 20.0f).has_value());
+    // The copy's own timer is unbounded too: compared inside the loop (before: 295 frames off, set every second).
+    CHECK(CopyGap(305.0f, 5.0f, 20.0f) == doctest::Approx(0.0f));
+    CHECK(CopyGap(10.0f, 12.0f, 0.0f) == doctest::Approx(2.0f));
+}

@@ -12,9 +12,11 @@
 #include "coop_dbno_game.h"
 #include "coop/protocol/scene_place.hpp"
 #include "coop_hallway.h"
+#include "coop_hv_side_game.h"
 
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <chrono>
 #include <mutex>
 #include <utility>
@@ -25,14 +27,21 @@
 #include "coop/host/session.hpp"
 #include "coop/net/client.hpp"
 #include "coop_actor_events.h"
+#include "coop_boss.h"
 #include "coop_dbno_body.h"
+#include "coop_emote_body.h"
 #include "coop_objects.h"
 #include "coop_puppet.h"
 #include "coop_fairy.h"
+#include "coop_event_shield.h"
+#include "coop_lift_player_game.h"
+#include "coop_pause_world_mode.h"
 #include "coop_pvp_game.h"
 #include "coop_rooms.h"
+#include "coop_save.h"
 #include "coop_teleport.h"
 #include "coop_teleport_game.h"
+#include "coop_pad_claims.h"  // design-form-buttons-0143 R3-R5a
 
 namespace CoopDbno {
 namespace {
@@ -87,8 +96,10 @@ struct Glue {
     std::atomic<std::uint8_t> own_number{0};
     std::atomic<std::uint8_t> own_state{0};
     Reviver reviver;
+    ReviveRing ring;  // design-interactions-smooth P4: the reviver's ring, counted here and pulled to DBNO_STATE
     ThreatTeller threat_teller;
     bool was_button = false;  // A last frame (the spectator's switch)
+    std::uint64_t game_overs = 0;  // row 350: CoopSave::GameOverSaves as the last frame saw it
     bool move_refused = false;  // the respawn's move could not even be asked
 
     // The game's threads.
@@ -101,7 +112,10 @@ struct Glue {
     std::atomic<std::int32_t> life_write{-1};  // raise to this (-1: none); the objects walk writes it
     Lowering take_to;                          // lower to this; the Life step takes it
     std::atomic<PadMode> pad_mode{PadMode::game};
-    std::atomic<bool> button{false};  // A as the player holds it (before we take it)
+    std::atomic<bool> button{false};  // A as the player holds it (before we take it): spectating's next player
+    std::atomic<bool> revive_button{false};  // pad::revive (B, row 317) as the player holds it: the Reviver
+    std::atomic<bool> ocarina_down{false};   // U13: downed or spectating with our free Ocarina out (Frame)
+    std::atomic<std::uint32_t> ocarina_reads{0};  // U13: pad reads since then (DownedOcarinaPad's B pulse)
     std::atomic<bool> enemies_near{false};  // the objects walk
     std::atomic<bool> bottled_fairy{false};  // the hook's frame (row 162)
 
@@ -125,6 +139,19 @@ std::string NameOf(const coop::net::Client& client, std::uint8_t number) {
         return p->nickname;
     }
     return "P" + std::to_string(number);
+}
+
+// Whether the game can show teammate `t` from our Link at `self` (Teammate::here):
+// in the game, our scene and, in a dungeon, a room CoopTeleport::CheckMove says
+// ok (rooms load one at a time). The spectating camera follows only such a one,
+// and rows 318 + 334 call only such a one nearby: one rule for both.
+bool ShownHere(const std::optional<std::string>& scene, const Vec3& self, const Teammate& t) {
+    static const CoopRooms::Table rooms = CoopFairy::RoomTable();
+    return t.in_game && t.scene && scene && coop::protocol::same_place(*t.scene, *scene) && t.position &&
+           std::isfinite((*t.position)[0]) && std::isfinite((*t.position)[1]) && std::isfinite((*t.position)[2]) &&
+           CoopTeleport::CheckMove(rooms, *scene, CoopTeleport::Vec{self[0], self[1], self[2]},
+                                   CoopTeleport::Vec{(*t.position)[0], (*t.position)[1], (*t.position)[2]}) ==
+               CoopTeleport::MoveCheck::ok;
 }
 
 // Whether the game's Life step asks the module (Hookshot patch 0007): only
@@ -315,6 +342,15 @@ void Frame(const std::optional<std::string>& scene, const std::optional<coop::ho
     if (connected) {
         remotes = CoopPuppet::Collect(session, server_now_us);
     }
+    std::uint32_t downed_bits = 0;  // issue 86: CoopPuppet::SetDownedPlayers
+    // Issue 423: each player's Heroes vs Villains side, read before our lock (the side book has its own). A Villain is
+    // in the team as one who never counts as up (CoopDbno::Standing), and is no fallen player to revive.
+    std::array<bool, proto::kMaxPlayers + 1> villain_of{};
+    for (const auto& r : remotes) {
+        if (r.number <= proto::kMaxPlayers) {
+            villain_of[r.number] = CoopHvSideGame::SideOf(r.number) == proto::HvSide::villain;
+        }
+    }
     {
         std::lock_guard lock(g.mutex);
         for (const auto& r : remotes) {
@@ -324,6 +360,7 @@ void Frame(const std::optional<std::string>& scene, const std::optional<coop::ho
             Teammate t;
             t.number = r.number;
             t.state = g.roster.StateOf(r.number);
+            if (t.state != State::up && r.number < 32) downed_bits |= 1u << r.number;
             t.in_game = r.scene.has_value() && !r.scene->empty() && (r.status & proto::status::loading) == 0;
             t.loading = (r.status & proto::status::loading) != 0;
             t.status = r.status;
@@ -333,15 +370,24 @@ void Frame(const std::optional<std::string>& scene, const std::optional<coop::ho
                 th && now_us < th->at_us + kThreatStaleUs) {
                 t.threat = th->enemy_near ? Threat::enemy : Threat::clear;
             }
+            t.here = reading.has_value() && ShownHere(scene, reading->position, t);
+            t.villain = r.number <= proto::kMaxPlayers && villain_of[r.number];
+            const bool villain = t.villain;
             team.push_back(std::move(t));
-            if (g.roster.Downed(r.number)) {
+            if (!villain && g.roster.Downed(r.number)) {
                 fallen.push_back(Fallen{r.number, r.scene, r.position});
             }
         }
     }
+    CoopPuppet::SetDownedPlayers(downed_bits);
 
     for (const auto& h : holds) {
         g.machine.Hold(h.from, h.holding, now_us);
+    }
+    // Row 317: carried by another player (coop_lift_player_game.h), no revive: every hold is let go.
+    const bool carried = CoopLiftPlayerGame::Carried();
+    if (carried) {
+        g.machine.DropHolds();
     }
     if (g.tell_again.exchange(false)) {
         g.machine.TellAgain();
@@ -354,6 +400,7 @@ void Frame(const std::optional<std::string>& scene, const std::optional<coop::ho
     // Link neither gets up (mode looks off) nor counts as alone.
     in.connected = connected && heard;
     in.guard_live = GuardLive();
+    in.villain = CoopHvSideGame::MySide() == proto::HvSide::villain;
     in.lethal = g.guard.TakeLethal();
     in.life = reading ? CoopObjects::OurLinkLife() : std::nullopt;
     if (const auto hearts = CoopObjects::OurLife()) {
@@ -365,6 +412,7 @@ void Frame(const std::optional<std::string>& scene, const std::optional<coop::ho
     // Spectating: A (as the player pressed it) watches the next player.
     const bool button = g.button.load();
     in.next = g.machine.Now() == State::spectating && button && !g.was_button;
+    in.give_up = g.machine.Now() == State::downed && button;  // row 330: hold A to give up
     g.was_button = button;
     // The respawn's move (asked by an earlier frame): how it went.
     if (const auto moved = CoopTeleport::TakeRespawnMove()) {
@@ -374,6 +422,11 @@ void Frame(const std::optional<std::string>& scene, const std::optional<coop::ho
     }
     in.enemy_near_us = g.enemies_near.load(std::memory_order_relaxed);
     in.bottled_fairy = reading && g.bottled_fairy.load(std::memory_order_relaxed);
+    // Row 350: the game's own Game Over is the sign of a real death (a gap in the life is not).
+    const std::uint64_t game_overs = CoopSave::GameOverSaves();
+    in.game_over = game_overs != std::exchange(g.game_overs, game_overs);
+    // design-dbno-boss-revive-grow-0142: our boss fight runs (present thread, as CoopBoss::Frame before us).
+    in.boss_fight = CoopBoss::Fighting();
     const Output out = g.machine.Frame(in);
     g.own_number.store(self, std::memory_order_relaxed);
     g.own_state.store(static_cast<std::uint8_t>(g.machine.Now()), std::memory_order_relaxed);
@@ -409,12 +462,65 @@ void Frame(const std::optional<std::string>& scene, const std::optional<coop::ho
 
     // Our downed Link's body (coop_dbno_body.h): crawl, shield and unseen while
     // down; an event of ours drives our Link meanwhile. G1 (coop/host/event_owner.hpp):
-    // only an event our Link is in, not another player's replayed here nor our free Ocarina.
+    // an event our Link is in, not another player's replayed here. U13 (report 530): our free Ocarina too
+    // (event_holds_downed_link): a Crawl asked under its event left it open for the whole down.
     Body::Crawl::Wanted body;
     // Lying while downed and while spectating (down-spectate): the body stays down until the respawn.
     body.lying = out.state == State::downed || out.state == State::spectating;
-    body.event = reading && coop::host::our_link_in_event(reading->event_running.value_or(false),
-                                                           reading->event_whose);
+    body.spectating = out.state == State::spectating;  // crawl-cam-child: no low Crawl view then (it watches another)
+    body.event = reading && coop::host::event_holds_downed_link(reading->event_running.value_or(false),
+                                                                 reading->event_whose);
+    {
+        // U13: downed with the free Ocarina's free play out, the game gets B (OnPad, DownedOcarinaPad) until its event ends.
+        // Should the game keep it out past kHoldFrames, the down crawls as before (the old way: at least it moves).
+        constexpr std::uint32_t kHoldFrames = 300;
+        static std::uint32_t frames = 0;
+        // Round 2 (review-discord-u13): only the free play by its own request; a staged song event classed "ocarina"
+        // by our Link's animation (Malon's lesson, a song's reaction) never gets B.
+        const bool out_now = body.lying && reading &&
+                             coop::host::free_ocarina_out(reading->event_running.value_or(false), reading->event_whose,
+                                                          reading->free_play);
+        frames = out_now ? frames + (frames <= kHoldFrames ? 1 : 0) : 0;
+        if (frames == kHoldFrames + 1) {
+            LOG_INFO(Core, "coop: dbno: U13: the free Ocarina stayed out {} frames of B: the down crawls under it",
+                        kHoldFrames);
+        }
+        const bool ocarina = out_now && frames <= kHoldFrames;
+        if (out_now && !ocarina) {
+            body.event = false;
+        }
+        if (g.ocarina_down.exchange(ocarina, std::memory_order_acq_rel) != ocarina) {
+            if (ocarina) {
+                g.ocarina_reads.store(0, std::memory_order_relaxed);
+                LOG_INFO(Core, "coop: dbno: U13: our Link is down with the free Ocarina out: the game gets B (its own "
+                               "put-away) until the Ocarina's event ends; the down's crawl waits for it");
+            } else {
+                LOG_INFO(Core, "coop: dbno: U13: the free Ocarina's down is over after {} pad reads ({})",
+                         g.ocarina_reads.load(std::memory_order_relaxed),
+                         !body.lying ? "our Link is up"
+                         : out_now   ? "B did not close it: the down crawls under it"
+                                     : "its event ended: the down goes on");
+            }
+        }
+    }
+    // Row 317: carried by another player, the carry drives our Link as an event does: no crawl, no CrawlAnchor, no
+    // lying pose; landed (not carried), the crawl and its anchor come back.
+    body.event = body.event || carried;
+    // design-pause-run-v2 phase 1 (coop_event_shield.h): held by an event of ours while the event run lets the world
+    // run on (the host's option in force, the gate live): shielded, + 0.5 s after the event lets go. The event word
+    // goes to the module's kept latch too.
+    {
+        static CoopEventShield::Tail tail;
+        const bool running = reading && reading->event_running.value_or(false);
+        CoopEventShield::NoteEventRunning(running);
+        const bool held = reading && coop::host::our_link_in_event(running, reading->event_whose);
+        const std::uint64_t now_ms = now_us / 1000;
+        body.shielded = tail.Frame(CoopEventShield::LinkShielded(CoopPauseWorldMode::InForce(),
+                                                                  CoopEventShield::GateLive().load(std::memory_order_relaxed),
+                                                                  held),
+                                   now_ms);
+        CoopEventShield::ShieldOn().store(body.shielded, std::memory_order_relaxed);
+    }
     body.emitter = g.emitter.load(std::memory_order_acquire);
     body.bsa = g.bsa.load(std::memory_order_acquire);
     body.adult = g.adult.load(std::memory_order_acquire);
@@ -436,19 +542,35 @@ void Frame(const std::optional<std::string>& scene, const std::optional<coop::ho
         }
     }
     CoopHallway::SetCannotMove(cannot_move);
+    // Issue 337: the game's own CrawlAnchor in front of our downed child (coop_dbno_body.h), set BEFORE the want:
+    // the calc thread never sees our child lying with no anchor yet, so its Crawl waits for this one to be live.
+    Body::SetAnchor(reading && reading->rotation
+                        ? Body::AnchorFor(body.lying, body.event, body.adult, reading->position,
+                                          CoopPuppet::QuatToMatrix(*reading->rotation))
+                        : std::nullopt);
     Body::TheCrawl().Want(body);
+    // Our Link's emote gesture (coop_emote_body.h): not while an event or lying drives him, or no reading of him.
+    CoopEmote::TheBody().SetOur({reading ? body.actor : 0, body.lying || body.event});
+    for (auto& note : CoopEmote::TheBody().TakeNotes()) {
+        LOG_INFO(Core, "coop: emote: {}", note);
+    }
     for (auto& note : Body::TheCrawl().TakeNotes()) {
         LOG_INFO(Core, "coop: dbno: {}", note);
     }
 
-    // Beside a downed teammate: hold A.
+    // Beside a downed teammate: hold the revive button (pad::revive, B; row 317: A stays the game's Lift).
     // G1 (coop/host/event_owner.hpp): no revive while the game's event holds our Link (ours, or the
     // free Ocarina); another player's event replayed here leaves our Link free, so it may revive.
     const bool event = reading && coop::host::event_blocks_revive(reading->event_running.value_or(false),
                                                                   reading->event_whose);
-    const bool able = connected && rules.on && out.state == State::up && reading.has_value() && !event;
+    // Row 317: not while our Link carries a player (the director left a copy to the game's lifter).
+    // Issue 423: a Villain revives nobody (docs/heroes-villains.md "Down but not out with Villains").
+    const bool able = connected && rules.on && out.state == State::up && reading.has_value() && !event &&
+                      CoopPuppet::GameHolds() == 0 && !in.villain;
     const Reviver::Out rev =
-        g.reviver.Frame(now_us, able, g.button.load(), in.position, scene, fallen);
+        g.reviver.Frame(now_us, able, g.revive_button.load(), in.position, scene, fallen);
+    // design-form-buttons-0143 R3 / R4: the revive hold counts: the forms button is not armed and a form stands still.
+    CoopPadClaims::SetReviveHeld(rev.holding);
     g.pad_mode.store(out.state == State::downed       ? PadMode::downed
                      : out.state == State::spectating ? PadMode::spectating
                      : g.reviver.TakesButton()        ? PadMode::reviver
@@ -476,12 +598,8 @@ void Frame(const std::optional<std::string>& scene, const std::optional<coop::ho
     // a time: coop_teleport.h CheckMove; the camera moves, Link does not, so his room stays the one loaded).
     std::optional<Vec3> offset;
     if (out.state == State::spectating && reading && scene) {
-        static const CoopRooms::Table rooms = CoopFairy::RoomTable();
         for (const Teammate& t : team) {
-            if (t.number == out.watching && t.scene && coop::protocol::same_place(*t.scene, *scene) && t.position &&
-                CoopTeleport::CheckMove(rooms, *scene, CoopTeleport::Vec{in.position[0], in.position[1], in.position[2]},
-                                        CoopTeleport::Vec{(*t.position)[0], (*t.position)[1], (*t.position)[2]}) ==
-                    CoopTeleport::MoveCheck::ok) {
+            if (t.number == out.watching && t.here) {
                 offset = Vec3{(*t.position)[0] - in.position[0], (*t.position)[1] - in.position[1],
                               (*t.position)[2] - in.position[2]};
             }
@@ -514,19 +632,34 @@ void Frame(const std::optional<std::string>& scene, const std::optional<coop::ho
                 move_beside = std::make_pair(out.move_beside, NameOf(client, out.move_beside));
             }
             if (out.state == State::downed) {
-                view = View{View::Kind::downed, NameOf(client, out.reviver), out.left_us, out.progress, false};
+                // Row 404: the share as told the reviver (ten times a second), the same value and pace as its line.
+                view = View{View::Kind::downed, NameOf(client, out.reviver), out.left_us,
+                            g.machine.ToldProgress().value_or(out.progress), false};
+                view->can_give_up = out.can_give_up;
+                view->give_up = out.give_up;
             } else if (out.state == State::spectating) {
                 view = View{View::Kind::spectating, NameOf(client, out.watching), 0, 0.0f, false};
                 view->elsewhere = out.watching != 0 && !watched_here;
             } else if (rev.target != 0) {
                 View v{View::Kind::reviving, NameOf(client, rev.target), 0, 0.0f, rev.holding};
-                std::lock_guard lock(g.mutex);
-                if (const auto e = g.roster.Downed(rev.target)) {
-                    v.left_us = Roster::LeftUs(*e, now_us);
-                    if (e->status.reviver == self) {
-                        v.progress = static_cast<float>(e->status.progress) / 255.0f;
+                float told = 0.0f;
+                std::uint64_t told_at_us = 0;
+                std::uint64_t hold_us = rules.ReviveUs();
+                {
+                    std::lock_guard lock(g.mutex);
+                    const auto e = g.roster.Downed(rev.target);
+                    // design-dbno-boss-revive-grow-0142: the downed game's hold (longer in a boss fight) is our pace.
+                    hold_us = Roster::HoldUs(e, rules);
+                    if (e) {
+                        v.left_us = Roster::LeftUs(*e, now_us);
+                        told_at_us = e->at_us;
+                        if (e->status.reviver == self) {
+                            told = static_cast<float>(e->status.progress) / 255.0f;
+                        }
                     }
                 }
+                // P4: the ring fills from our press, pulled to the downed game's value (coop_dbno.h ReviveRing).
+                v.progress = g.ring.Frame(now_us, rev.target, rev.holding, hold_us, told, told_at_us);
                 view = std::move(v);
             }
         });
@@ -546,6 +679,9 @@ void Frame(const std::optional<std::string>& scene, const std::optional<coop::ho
         if (!CoopTeleport::ToEntrance()) {
             g.move_refused = true;
         }
+    }
+    if (!view || view->kind != View::Kind::reviving) {
+        g.ring.Reset();  // not beside a downed teammate this frame: the next hold starts a fresh ring
     }
     std::lock_guard lock(g.mutex);
     for (auto& l : lines) {
@@ -576,6 +712,11 @@ State StateOfPlayer(std::uint8_t number) {
     }
     std::lock_guard lock(g.mutex);
     return g.roster.StateOf(number);
+}
+
+State OurState() {
+    const std::uint8_t self = TheGlue().own_number.load(std::memory_order_relaxed);
+    return self != 0 ? StateOfPlayer(self) : State::up;
 }
 
 void NoteEnemiesNear(bool any) {
@@ -618,7 +759,7 @@ std::int32_t LifeStep(std::uint64_t component, std::int32_t life, std::int32_t s
     }
     sum = g.guard.Step(life, sum);
     sum = Lowered(life, sum, g.take_to.Take());
-    // A raise (revive, respawn) as a negative sum: the game's heal. Kept until
+    // A raise (revive, respawn) as a negative sum, which the hook writes as life (HealInStep). Kept until
     // the frame sees the life reached (Raising::Frame), as the step may not
     // apply it this frame.
     return Body::Raised(life, sum, Body::TheRaising().Peek());
@@ -629,6 +770,10 @@ void SetOurComponents(std::uint64_t bsa, std::uint64_t emitter, bool adult, std:
     TheGlue().adult.store(adult, std::memory_order_release);
     TheGlue().bsa.store(bsa, std::memory_order_release);
     TheGlue().emitter.store(emitter, std::memory_order_release);
+}
+
+std::uint64_t OurBsaNow() {
+    return TheGlue().bsa.load(std::memory_order_acquire);
 }
 
 std::optional<std::int32_t> TakeLifeWrite() {
@@ -642,11 +787,29 @@ std::optional<std::int32_t> TakeLifeWrite() {
 Pad OnPad(const Pad& in) {
     Glue& g = TheGlue();
     g.button.store((in.buttons & pad::a) != 0, std::memory_order_relaxed);
-    switch (g.pad_mode.load(std::memory_order_relaxed)) {
-    case PadMode::downed:
-        return DownedPad(in);
+    // design-form-buttons-0143 R5a: with the forms' swap strip open, B is its cancel: no revive, ReviverPad not applied.
+    const bool strip_open = CoopPadClaims::StripOpen();
+    // (a B begun with the strip open is the strip's until let go: the cancel's press never starts the ring)
+    static CoopPadClaims::ReviveGate gate;  // (pad thread only)
+    g.revive_button.store(gate.Step((in.buttons & pad::revive) != 0, strip_open), std::memory_order_relaxed);
+    const PadMode mode = g.pad_mode.load(std::memory_order_relaxed);
+    if ((mode == PadMode::downed || mode == PadMode::spectating) && g.ocarina_down.load(std::memory_order_acquire)) {
+        // U13: the game's B puts the free Ocarina away (its event ends); then the down's own pad.
+        return DownedOcarinaPad(in, g.ocarina_reads.fetch_add(1, std::memory_order_relaxed));
+    }
+    switch (mode) {
+    case PadMode::downed: {
+        // Rows 44 + 337 (patch 0055): the whole left stick (before DownedPad) steers the game's crawl (TurnAxis).
+        constexpr float kFullStick = 32767.0f;  // (HID_JOYSTICK_MAX, coop_testinput.h kStickMax)
+        Body::TheCrawl().NoteStick(
+            static_cast<float>(in.stick[0]) / kFullStick, static_cast<float>(in.stick[1]) / kFullStick,
+            static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                                           std::chrono::steady_clock::now().time_since_epoch())
+                                           .count()));
+        return DownedPad(in, Body::TheCrawl().GameCrawl());
+    }
     case PadMode::reviver:
-        return ReviverPad(in);
+        return ReviverPadFor(in, strip_open);
     case PadMode::spectating:
         return SpectatorPad(in);
     case PadMode::game:

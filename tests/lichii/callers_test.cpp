@@ -5,6 +5,8 @@
 #include <doctest/doctest.h>
 
 #include <cstdint>
+#include <map>
+#include <stdexcept>
 #include <optional>
 #include <string>
 #include <vector>
@@ -108,4 +110,115 @@ TEST_CASE("callers: a frame stops at the call limit and when a call cannot be ma
           5);
     CHECK(log.front() == "first start");
     CoopCallers::ResetForTest();
+}
+
+namespace {
+// A guest of single bytes (only what a test puts there), counting writes per address.
+class ByteGuest : public CoopPuppet::Guest {
+public:
+    std::map<std::uint64_t, std::uint8_t> bytes;
+    std::map<std::uint64_t, int> writes;
+    bool Read(std::uint64_t at, void* out, std::size_t size) override {
+        for (std::size_t i = 0; i < size; ++i) {
+            const auto it = bytes.find(at + i);
+            if (it == bytes.end()) return false;
+            static_cast<std::uint8_t*>(out)[i] = it->second;
+        }
+        return true;
+    }
+    bool Write(std::uint64_t at, const void* in, std::size_t size) override {
+        for (std::size_t i = 0; i < size; ++i) {
+            if (bytes.find(at + i) == bytes.end()) return false;
+            bytes[at + i] = static_cast<const std::uint8_t*>(in)[i];
+            ++writes[at + i];
+        }
+        return true;
+    }
+};
+constexpr std::uint64_t kLive = 0x1016;    // a Bool's live byte (looks G3: the game's boots equip reads it)
+constexpr std::uint64_t kSaved = 0x1017;   // its saved copy, which the save takes
+}  // namespace
+
+// Looks G3 (A #105, review-looks-0130): the byte reads 1 around the game call alone and gets back what was read.
+TEST_CASE("callers: a call's hold_one byte reads 1 only while the game call runs, then what it was") {
+    ByteGuest guest;
+    guest.bytes[kLive] = 0;
+    guest.bytes[kSaved] = 0;
+    CoopPuppet::Call boots = CallTo(0x2df7b20);
+    boots.hold_one = kLive;
+    // The game's boots equip: its get reads the live byte; 0 would be a set of our save (counted).
+    int game_sets = 0;
+    const auto game = [&](const CoopPuppet::Call&) {
+        if (guest.bytes[kLive] == 0) ++game_sets;
+        return std::optional<std::uint64_t>(1);
+    };
+    SUBCASE("made: 1 during the call, 0 after, no game set, the saved copy never written") {
+        CHECK(CoopCallers::Invoke(guest, boots, game) == 1u);
+        CHECK(game_sets == 0);
+        CHECK(guest.bytes[kLive] == 0);
+        CHECK(guest.writes[kLive] == 2);
+        CHECK(guest.writes.count(kSaved) == 0);
+    }
+    SUBCASE("the game call fails: put back too") {
+        CHECK_FALSE(CoopCallers::Invoke(guest, boots, [&](const CoopPuppet::Call&) {
+            CHECK(guest.bytes[kLive] == 1);
+            return std::optional<std::uint64_t>();
+        }));
+        CHECK(guest.bytes[kLive] == 0);
+    }
+    SUBCASE("the game call throws: put back on the way out") {
+        CHECK_THROWS(CoopCallers::Invoke(guest, boots, [&](const CoopPuppet::Call&) -> std::optional<std::uint64_t> {
+            throw std::runtime_error("call");
+        }));
+        CHECK(guest.bytes[kLive] == 0);
+    }
+    SUBCASE("the game writes during the call (its own set applied): the read value comes back, the saved copy is the game's") {
+        CHECK(CoopCallers::Invoke(guest, boots, [&](const CoopPuppet::Call&) {
+                  guest.bytes[kSaved] = 1;   // (the applier, not us)
+                  return std::optional<std::uint64_t>(1);
+              }) == 1u);
+        CHECK(guest.bytes[kLive] == 0);
+        CHECK(guest.bytes[kSaved] == 1);
+        CHECK(guest.writes.count(kSaved) == 0);   // never by the guard
+    }
+    SUBCASE("already 1: nothing written") {
+        guest.bytes[kLive] = 1;
+        CHECK(CoopCallers::Invoke(guest, boots, game) == 1u);
+        CHECK(game_sets == 0);
+        CHECK(guest.writes.count(kLive) == 0);
+    }
+    SUBCASE("the byte cannot be read: the call is not made") {
+        boots.hold_one = 0x9999;
+        bool made = false;
+        CHECK_FALSE(CoopCallers::Invoke(guest, boots, [&](const CoopPuppet::Call&) {
+            made = true;
+            return std::optional<std::uint64_t>(1);
+        }));
+        CHECK_FALSE(made);
+        CHECK(guest.writes.empty());
+    }
+    SUBCASE("a call without hold_one: nothing read or written") {
+        CHECK(CoopCallers::Invoke(guest, CallTo(0x100), game) == 1u);
+        CHECK(guest.writes.empty());
+    }
+    SUBCASE("dropped at the frame's call limit, or after a failed call: never set") {
+        std::vector<std::string> log;
+        int asked = 0;
+        CoopCallers::ResetForTest([&](CoopPuppet::Guest&, bool, std::uint64_t,
+                                      std::uint64_t) -> std::optional<CoopPuppet::Call> {
+            return ++asked % 2 == 1 ? CallTo(0x100) : boots;   // a plain call, then the boots call
+        });
+        const auto invoke = [&](const CoopPuppet::Call& c) { return CoopCallers::Invoke(guest, c, game); };
+        CHECK(CoopCallers::RunFrame(guest, 0, 1, invoke) == 1);   // the boots call is past the limit
+        CHECK(guest.writes.empty());
+        CHECK(guest.bytes[kLive] == 0);
+        asked = 0;
+        CHECK(CoopCallers::RunFrame(guest, 0, 8, [&](const CoopPuppet::Call& c) {
+                  return c.hold_one != 0 ? CoopCallers::Invoke(guest, c, game)
+                                         : std::optional<std::uint64_t>();   // the plain call fails: frame ends
+              }) == 0);
+        CHECK(guest.writes.empty());
+        CoopCallers::ResetForTest();
+    }
+    // (Module stop: nothing is held outside one Invoke, so nothing is left to put back.)
 }

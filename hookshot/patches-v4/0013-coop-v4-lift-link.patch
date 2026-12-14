@@ -1,0 +1,59 @@
+coop: v4 lift Link (v3 0065): player_update finds Link by his Life/Player component, slot 100's offset only last
+
+Base: Longshot v4.1.0 + patches-v4 0001-0012. Apply with: git apply hookshot/patches-v4/0013-coop-v4-lift-link.patch
+
+diff --git a/game/crates/game-core/src/debug.rs b/game/crates/game-core/src/debug.rs
+index d476c2b65..0fb239704 100644
+--- a/game/crates/game-core/src/debug.rs
++++ b/game/crates/game-core/src/debug.rs
+@@ -422,6 +422,37 @@ fn set_hold(f: impl FnOnce(&mut FlightHold)) {
+     });
+ }
+ 
++/// Whether the actor of Link's update is Link, found by his components (co-op, oot-remake-multiplayer patch 0065): the
++/// record [`crate::session::is_player`] knows (resource "Player") is his Life component (components +0x2b8, slot 87) or
++/// else the one in his Player slot (+0x358, slot 107). The movement (slot 100) 0x1d50 above the record holds only while
++/// Link's components lie Life, then the next ones, in one allocation: a pack that gives Link a LiftableRef (co-op's, for
++/// lifting players) puts its Liftable (0x280 bytes) after the Life component, and every per-player tool then stopped for
++/// him. That offset is now the last way only. Co-op copies (their own resource) never pass.
++fn is_link(actor: u64, components: u64) -> bool {
++    static SAID: AtomicBool = AtomicBool::new(false);
++    if components == 0 {
++        return false;
++    }
++    for slot in [0x2b8u64, 0x358] {
++        let block = mem::read::<u64>(components, slot).unwrap_or(0);
++        if block == 0 || !crate::session::is_player(block) {
++            continue;
++        }
++        let movement = layout::COMPONENTS_MOVEMENT.read(components).unwrap_or(0);
++        if movement != block + layout::MOVEMENT_IN_PLAYER && !SAID.swap(true, Ordering::Relaxed) {
++            log::info(&format!(
++                "cheats: Link {actor:#x} found by his component slot {slot:#x} ({block:#x}); slot 100 is {movement:#x} (+{:#x}, as shipped +0x1d50: a component of the pack's lies between)",
++                movement.wrapping_sub(block)
++            ));
++        }
++        return true;
++    }
++    let movement = layout::COMPONENTS_MOVEMENT.read(components).unwrap_or(0);
++    movement >= layout::HEAP_BASE + layout::MOVEMENT_IN_PLAYER
++        && layout::MOVEMENT_ACTOR.read(movement) == Some(actor)
++        && crate::session::is_player(movement - layout::MOVEMENT_IN_PLAYER)
++}
++
+ /// Link's update (player.update, `hos_game_lift_player`): `actor` is the one the movement update runs for. Only Link's
+ /// (GameActor's vtable, his movement pointing back at him, his player record) goes on: the services are told he was
+ /// seen, the opening skip lets go when no event plays, the high-fps fix and the actor spawner have their turn, then
+@@ -433,11 +464,7 @@ pub fn player_update(g: &mut GuestCtx<'_>, actor: u64) {
+         return;
+     }
+     let components = layout::ACTOR_COMPONENTS.read(actor).unwrap_or(0);
+-    let movement = if components != 0 { layout::COMPONENTS_MOVEMENT.read(components).unwrap_or(0) } else { 0 };
+-    if movement < layout::HEAP_BASE + layout::MOVEMENT_IN_PLAYER
+-        || layout::MOVEMENT_ACTOR.read(movement) != Some(actor)
+-        || !crate::session::is_player(movement - layout::MOVEMENT_IN_PLAYER)
+-    {
++    if !is_link(actor, components) {
+         return;
+     }
+     crate::player::seen(actor);

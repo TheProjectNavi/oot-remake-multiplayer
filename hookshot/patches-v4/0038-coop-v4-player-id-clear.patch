@@ -1,0 +1,132 @@
+coop: v4 player id clear (row 531): coop.playerIdClear replace site, a copy's teardown no longer empties M+0x468/0x480
+
+Base: Longshot v4.1.0 + patches-v4 0001-0034. Apply with: git apply hookshot/patches-v4/0038-coop-v4-player-id-clear.patch
+
+diff --git a/builder/crates/sites/tests/site_owners.txt b/builder/crates/sites/tests/site_owners.txt
+index 64dd74528..54287234d 100644
+--- a/builder/crates/sites/tests/site_owners.txt
++++ b/builder/crates/sites/tests/site_owners.txt
+@@ -327,6 +327,7 @@ coop.playerDir	core
+ coop.playerSlot	core
+ coop.playerLifeSlot	core
+ coop.playerIdSlot	core
++coop.playerIdClear	core
+ coop.padOffButtons	core
+ coop.padButtons	core
+ coop.padOffSticks	core
+diff --git a/game/crates/game-core/src/engine.rs b/game/crates/game-core/src/engine.rs
+index 52b4e34e8..bdad09784 100644
+--- a/game/crates/game-core/src/engine.rs
++++ b/game/crates/game-core/src/engine.rs
+@@ -125,6 +125,7 @@ pub fn callbacks() -> Vec<EngineCallback> {
+         EngineCallback { site: "coop.playerSlot", handler: Handler::C(host_sys::sites::coop_player_slot()) },
+         EngineCallback { site: "coop.playerLifeSlot", handler: Handler::C(host_sys::sites::coop_player_life_slot()) },
+         EngineCallback { site: "coop.playerIdSlot", handler: Handler::C(host_sys::sites::coop_player_id_slot()) },
++        EngineCallback { site: "coop.playerIdClear", handler: Handler::C(host_sys::sites::coop_player_id_clear()) },
+         EngineCallback { site: "coop.padOffButtons", handler: Handler::C(host_sys::sites::coop_pad_off_buttons()) },
+         EngineCallback { site: "coop.padButtons", handler: Handler::C(host_sys::sites::coop_pad_buttons()) },
+         EngineCallback { site: "coop.padOffSticks", handler: Handler::C(host_sys::sites::coop_pad_off_sticks()) },
+diff --git a/game/crates/host-sys/src/ffi.rs b/game/crates/host-sys/src/ffi.rs
+index 595653dd0..5eaaac545 100644
+--- a/game/crates/host-sys/src/ffi.rs
++++ b/game/crates/host-sys/src/ffi.rs
+@@ -155,6 +155,9 @@ unsafe extern "C" {
+     /// host/coop_bridge.c: `coop.playerIdSlot`, the Player setup's player id load (the slot's own value for another
+     /// player's Player).
+     pub fn hos_coop_site_player_id_slot(c: *mut Ctx) -> c_int;
++    /// host/coop_bridge.c: `coop.playerIdClear`, the Player teardown's player id clear (skipped for another player's
++    /// Player).
++    pub fn hos_coop_site_player_id_clear(c: *mut Ctx) -> c_int;
+     /// host/coop_bridge.c: `coop.padOffButtons`, the Player's pad read handed to the co-op module (pad site 22); 0.
+     pub fn hos_coop_site_pad_off_buttons(c: *mut Ctx) -> c_int;
+     /// host/coop_bridge.c: `coop.padButtons`, the Player's pad read handed to the co-op module (pad site 20); 0.
+diff --git a/game/crates/host-sys/src/sites.rs b/game/crates/host-sys/src/sites.rs
+index 88f7260e8..734163502 100644
+--- a/game/crates/host-sys/src/sites.rs
++++ b/game/crates/host-sys/src/sites.rs
+@@ -55,6 +55,8 @@ site_fns! {
+     coop_player_life_slot => hos_coop_site_player_life_slot;
+     /// `coop.playerIdSlot`: only our Link's setup writes the game's player id slot (host/coop_bridge.c).
+     coop_player_id_slot => hos_coop_site_player_id_slot;
++    /// `coop.playerIdClear`: only our Link's teardown empties the game's player id slots (host/coop_bridge.c).
++    coop_player_id_clear => hos_coop_site_player_id_clear;
+     /// `coop.padOffButtons`: the Player's pad read, to the co-op module (host/coop_bridge.c).
+     coop_pad_off_buttons => hos_coop_site_pad_off_buttons;
+     /// `coop.padButtons`: the Player's pad read, to the co-op module (host/coop_bridge.c).
+diff --git a/game/sites/sites.toml b/game/sites/sites.toml
+index 7c8e4c31d..322fdbe1e 100644
+--- a/game/sites/sites.toml
++++ b/game/sites/sites.toml
+@@ -5398,3 +5398,21 @@ args = ["x0:ptr:skeleton"]
+ signature_offset = 0x20
+ signature = "79409408 a941d015 910073e9 52a1800a"   # (ldrh w8, [x0, #0x4a]; ldp x21, x20, [x0, #0x18]; add x9, sp, #0x1c; mov w10, #0x0c000000)
+ builds.e0f3ccfa = { fn = "f_81500d00" }
++
++# Co-op (row 531): the teardown virtual f_80b4efc0 (main+0xb2efc0, vtable ref 0x4b242a0) of an actor with a player part
++# calls 0xb2ed00 at +0x240, which writes ~0 to the GameData manager M = [main+0x4e78e28]: M+0x468 (0xb2ed40) and M+0x480
++# (main+0xb2ed28). A co-op copy's teardown emptied our Link's slots; for another player's Player (x19, named Coop... or
++# listed by the module) the call is skipped, our Link and every other actor run the game's own call (host/coop_bridge.c).
++# thread: as coop.playerIdSlot, "worker" (the handler reads guest memory and the module's lists, then runs the callee).
++[[site]]
++name = "coop.playerIdClear"
++engine = "hos_coop_site_player_id_clear"
++doc = "A player part's teardown is about to empty the game's player id and life receiver slots; skipped for another player's Player"
++shape = "data"
++thread = "worker"
++args = ["x19:ptr:actor"]
++signature = "17ffffa8 94000000/fc000000 f9413a68 b5000008/ff00001f"   # (b -0x160; bl *; ldr x8, [x19, #0x270]; cbnz x8, *)
++signature_offset = 0x23c
++offset = 0x240
++at = "replace"
++builds.e0f3ccfa = { fn = "f_80b4efc0" }
+diff --git a/host/coop_bridge.c b/host/coop_bridge.c
+index 4a94d173b..1b082da86 100644
+--- a/host/coop_bridge.c
++++ b/host/coop_bridge.c
+@@ -10,6 +10,8 @@
+    waits for them. Without the module (no file, refused, or co-op off in its settings) every site answers at once. */
+ #include "hos_coop_ini.h"   /* (patch-v4 0028: which coop.ini, the profile's first) */
+ #include "hos.h"
++#include "game_call.h"   /* (patch-v4 0038: the teardown's player id clear, run for our Link) */
++#include "game_host.h"   /* (patch-v4 0038: hos_site_callee_get, the replaced bl's callee) */
+ #include "hos_coop_api.h"
+ #include "hos_coop_home.h"
+ #include "control.h"          /* (co-op patch 0019: the settings, as the control bridge lists them) */
+@@ -691,6 +693,25 @@ int hos_coop_site_player_id_slot(Ctx *c) {
+     return 0;
+ }
+ 
++/* (patch-v4 0038, row 531) coop.playerIdClear (`replace` of the `bl 0xb2ed00` at f_80b4efc0+0x240, the teardown virtual
++   of an actor with a player part, x19 = the actor): 0xb2ed00 writes ~0 to M+0x468 (0xb2ed40) and M+0x480 (main+0xb2ed28),
++   M = [main+0x4e78e28], so a co-op copy's teardown emptied our Link's player id and life receiver (log #531: "P1 gone"
++   then M+0x468/0x480 = ~0 with our Link kept). For another player's Player (other_player) the call is skipped and the
++   slots stay our Link's; our Link and every other actor run the game's own call. */
++int hos_coop_site_player_id_clear(Ctx *c) {
++    static volatile long said, lost;
++    const uint64_t a = c->x[19];
++    int named;
++    if (other_player(a, &named)) {
++        other_said(a, named, "the player id clear", &said);
++        return 0;
++    }
++    if (!game_run(c, hos_site_callee_get()) && __atomic_fetch_add(&lost, 1, __ATOMIC_RELAXED) < 4)
++        hos_log("coop: player id clear: the game's call %#llx could not run (actor %#llx)",
++                (unsigned long long)hos_site_callee_get(), (unsigned long long)a);
++    return 0;
++}
++
+ /* coop.pad* (v3 patch 0017, rows 368/369): the Player's real pad read f_80594ab0 (main+0x574ab0), after four of its
+    instructions; the registers go to the module as v3's Lifter.after did (host/coop_world.c hos_coop_wrap, phase 2 = a
+    site, ids 20-23 as the module's CoopPlayerInput): it keeps the game's read for our Link and puts another player's
+diff --git a/host/game_host.h b/host/game_host.h
+index 8650af569..a70f20ec7 100644
+--- a/host/game_host.h
++++ b/host/game_host.h
+@@ -219,6 +219,7 @@ int hos_coop_site_player_dir(Ctx *c);
+ int hos_coop_site_player_slot(Ctx *c);
+ int hos_coop_site_player_life_slot(Ctx *c);   /* (coop.playerLifeSlot/IdSlot: only our Link's setup writes M+0x468/0x480) */
+ int hos_coop_site_player_id_slot(Ctx *c);
++int hos_coop_site_player_id_clear(Ctx *c);   /* (coop.playerIdClear: a copy's teardown leaves M+0x468/0x480 ours) */
+ int hos_coop_site_pad_buttons(Ctx *c);       /* (coop.pad*: the Player's pad read to the module, ids 20-23; 0) */
+ int hos_coop_site_pad_sticks(Ctx *c);
+ int hos_coop_site_pad_off_buttons(Ctx *c);

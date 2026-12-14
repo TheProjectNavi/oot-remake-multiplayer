@@ -43,11 +43,12 @@ inline void Scene(std::string_view scene) {
 
 // This frame's kind from the raw facts (the frame without a session reads no full reading).
 inline coop::host::EventWhose Classify(bool running, bool link_bound, const std::optional<std::string_view>& anim,
-                                       coop::host::EventOwnerTracker::By* by = nullptr) {
+                                       coop::host::EventOwnerTracker::By* by = nullptr, bool* free_play = nullptr) {
     Box& b = The();
     std::lock_guard lock(b.mutex);
     const auto whose = b.tracker.Frame(running, link_bound, anim);
     if (by) *by = b.tracker.Decided();
+    if (free_play) *free_play = b.tracker.FreePlayByRequest();
     return whose;
 }
 
@@ -57,6 +58,7 @@ inline coop::host::EventWhose Apply(coop::host::PlayerReading& reading) {
     std::lock_guard lock(b.mutex);
     reading.event_whose = b.tracker.Frame(
         reading.event_running.value_or(false), reading.link_bound, coop::host::name_of(reading.animation));
+    reading.free_play = b.tracker.FreePlayByRequest();
     return reading.event_whose;
 }
 

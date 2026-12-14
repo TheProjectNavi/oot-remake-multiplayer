@@ -1,0 +1,205 @@
+coop: v4 typing keys (v3 0001's chat box key path, design-longshot4-ui row 0022): the window offers keys and typed text to the module first
+
+Base: Longshot v4.1.0 + patches-v4 0001-0040. Apply with: git apply hookshot/patches-v4/0041-coop-v4-typing-keys.patch
+
+Owner 12-09 (owner8): "chat doesnt work. I press T and nothing happens." On v4 nothing called the module's hos_coop_key,
+hos_coop_char or hos_coop_keys_taken: 0002 declared their types and the design (row 0022) said they join 0001's key path,
+but no patch did it, so the chat box never saw a key. host/coop_bridge.c looks the three optional exports up at the
+module's start and calls them inside enter()/leave() (a stopping module is never called). host/display.c (Windows)
+WM_KEYDOWN / WM_CHAR and host/posix/display_sdl.c (Linux: scancode_vk, SDL's text as code points, SDL text input on while
+the box types) offer each key and character to the module first, before the keyboard row's policy, never while the
+Insert menu or one of its text fields has the keyboard; a taken key lets the mouse capture go once the box has the keys.
+host/nn_hid.c key(): the game reads no keys while hos_coop_keys_taken says the box types. host/game_host.c hos_input_taken
+(fix-menu-nits-chat-0141, menu nits L4): the player's input is not the game's while it types either, so a folder mod's
+action key (api/src/services/input.rs reads its key with hos_key_held, so only "taken" holds it back), hos_key_down's
+readers (debug.rs's keys, Shift+F8) and the free camera read no typed letter.
+
+diff --git a/host/coop_bridge.c b/host/coop_bridge.c
+index bdf68d6c8..8eee04a09 100644
+--- a/host/coop_bridge.c
++++ b/host/coop_bridge.c
+@@ -57,6 +57,11 @@ static hos_coop_stop_fn coop_stop;
+ typedef int (*coop_view_fn)(double eye[3], double target[3]);   /* (hos_coop_view.h, patches-v4 0018) */
+ static coop_view_fn coop_view;                                   /* (atomic) set once the module started */
+ static hos_coop_turn_fn coop_turn;   /* (optional, patch-v4 0024: the player camera's angles, hos_coop_camera_turn) */
++/* (oot-remake-multiplayer, patches-v4 0041: v3 0001's typing path, design-longshot4-ui row 0022) the module's chat box keys:
++   optional exports, stored before state 2 and read only between an enter() that returned 1 and its leave() */
++static hos_coop_key_fn coop_key;
++static hos_coop_char_fn coop_char;
++static hos_coop_keys_taken_fn coop_keys_taken;
+ static char game_dir[COOP_PATH_MAX];      /* (UTF-8) the module's home, <version>/squadala (api.game_dir: coop.ini, the kit's files) */
+ static char module_path[COOP_PATH_MAX];   /* (UTF-8, for the log) */
+ static char coop_ini[COOP_PATH_MAX];      /* (UTF-8, patch-v4 0028) the coop.ini this game reads: hos_coop_ini.h's pick */
+@@ -451,10 +456,41 @@ static void start(void) {
+         hos_log("coop: module exports view=%d set_quit=%d", __atomic_load_n(&coop_view, __ATOMIC_ACQUIRE) != NULL,
+                 set_quit != NULL);
+     }
++    {   /* (patches-v4 0041) the chat box's keys: display.c (Windows) and posix/display_sdl.c offer each key press and typed
++           character to the module first; nn_hid.c key() reads no keys while it has the keyboard */
++        coop_key = (hos_coop_key_fn)coop_sym(coop_module, "hos_coop_key");
++        coop_char = (hos_coop_char_fn)coop_sym(coop_module, "hos_coop_char");
++        coop_keys_taken = (hos_coop_keys_taken_fn)coop_sym(coop_module, "hos_coop_keys_taken");
++        hos_log("coop: module exports key=%d char=%d keys_taken=%d", coop_key != NULL, coop_char != NULL,
++                coop_keys_taken != NULL);
++    }
+     hos_log("coop: module started (%s)", module_path);
+     __atomic_store_n(&state, 2, __ATOMIC_RELEASE);
+ }
+ 
++/* (patches-v4 0041) the window's thread: a key press (virtual-key code; repeat 1 for an auto-repeat) or a typed character
++   (Windows: a byte of the ANSI window's code page; Linux: a Unicode code point) for the module first; 1 = taken, the host
++   does nothing more with it. 0 while the module is not started (or stopping) or has no such export. */
++int hos_coop_key(unsigned vk, int repeat) {
++    if (!enter()) return 0;
++    const int r = coop_key ? coop_key(vk, repeat) : 0;
++    leave();
++    return r != 0;
++}
++int hos_coop_char(unsigned ch) {
++    if (!enter()) return 0;
++    const int r = coop_char ? coop_char(ch) : 0;
++    leave();
++    return r != 0;
++}
++/* (patches-v4 0041) any thread, often (nn_hid.c key): the module's chat box has the keyboard, the game reads no keys */
++int hos_coop_keys_taken(void) {
++    if (!enter()) return 0;
++    const int r = coop_keys_taken ? coop_keys_taken() : 0;
++    leave();
++    return r != 0;
++}
++
+ /* camera.view (game/crates/game-core/src/debug.rs free_view, patches-v4 0018; v3 patch 0019's hos_oot_free_view): camera
+    zero's gameplay view each time the game builds it, before a mod's camera and the free camera. The module may frame it
+    (hos_coop_view.h: the Multiplayer tab's Customize page around your own Link, a downed player spectating, a form's
+diff --git a/host/display.c b/host/display.c
+index 385abf184..0fce20e7c 100644
+--- a/host/display.c
++++ b/host/display.c
+@@ -962,6 +962,17 @@ static LRESULT CALLBACK wndproc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
+         return 0;
+     }
+     case WM_KEYDOWN: {
++        {   /* (oot-remake-multiplayer, patches-v4 0041) co-op's chat box first (coop_bridge.c), as v3's patch 0001 did:
++               before the keyboard row's policy (typing is the keyboard's whatever the row says), never while the Insert
++               menu or one of its text fields has the keyboard */
++            extern int hos_coop_key(unsigned key, int repeat);
++            extern int hos_coop_keys_taken(void);
++            if (!menu_open && !hos_text_focus() && hos_coop_key((unsigned)wp, (lp & (1 << 30)) != 0)) {
++                /* (the box opened: the cursor back, as while a menu is up) */
++                if (__atomic_load_n(&mouse_captured, __ATOMIC_RELAXED) && hos_coop_keys_taken()) mouse_capture(w, 0);
++                return 0;
++            }
++        }
+         extern void hos_vk_note_key_press(unsigned key);
+         extern int hos_keyboard_counts(int key);
+         extern void hos_keyboard_note_dropped(void);
+@@ -1002,6 +1013,8 @@ static LRESULT CALLBACK wndproc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
+                          takes; a double-byte character's two (a lead byte, then its trail) are left out together */
+         static int trail;
+         const BYTE c = (BYTE)wp;
++        extern int hos_coop_char(unsigned ch);   /* (patches-v4 0041: co-op's chat box first; it joins a lead byte to its trail) */
++        if (!trail && !menu_open && !hos_text_focus() && hos_coop_char((unsigned)wp)) return 0;
+         if (trail) trail = 0;
+         else if (IsDBCSLeadByte(c)) trail = 1;
+         else if (c >= 0x20 && c != 0x7F) hos_text_put(c);   /* (Backspace, Enter, Esc and Ctrl+letters: WM_KEYDOWN above) */
+diff --git a/host/game_host.c b/host/game_host.c
+index 3836c4bc8..392b81582 100644
+--- a/host/game_host.c
++++ b/host/game_host.c
+@@ -75,9 +75,12 @@ int hos_window_focused(void) {
+ /* Whether the player's input is not the game's now: the Insert menu is open (its option 1), or another window is in front
+    (as the Debug tools' free camera tested before it read a key). On Linux a key the control bridge holds counts as the
+    game's window in front: a scripted run's window has no focus (headless, or unfocused), and its key (a mod's action
+-   key, F8's inspector) must reach hos_key_down as a player's does */
++   key, F8's inspector) must reach hos_key_down as a player's does. Co-op's typing too (oot-remake-multiplayer, patches-v4
++   0041: its chat box, a menu's text field typed into, hos_coop_keys_taken): a typed letter is no folder mod's action
++   (api/src/services/input.rs), no debug key and no free camera's */
++int hos_coop_keys_taken(void);   /* (oot-remake-multiplayer, coop_bridge.c) */
+ int hos_input_taken(void) {
+-    if (hos_input_held()) return 1;
++    if (hos_input_held() || hos_coop_keys_taken()) return 1;
+     HWND front = GetForegroundWindow();
+     DWORD owner = 0;
+ #ifndef _WIN32
+diff --git a/host/nn_hid.c b/host/nn_hid.c
+index f27edf1a4..dd211b8ed 100644
+--- a/host/nn_hid.c
++++ b/host/nn_hid.c
+@@ -99,8 +99,11 @@ void hos_keyboard_note_dropped(void) {
+ }
+ /* The menu shares gameplay's keyboard policy, even while the connected controller is idle. */
+ int hos_keyboard_counts(int vk) { return keyboard_counts(vk); }
+-/* (the Insert menu takes the keyboard while it is open) */
+-static int key(int vk) { return !hos_input_held() && keyboard_counts(vk) && (GetAsyncKeyState(vk) & 0x8000) != 0; }
++/* (the Insert menu takes the keyboard while it is open; co-op's chat box too while it types, patches-v4 0041) */
++int hos_coop_keys_taken(void);   /* (oot-remake-multiplayer, coop_bridge.c) */
++static int key(int vk) {
++    return !hos_input_held() && keyboard_counts(vk) && (GetAsyncKeyState(vk) & 0x8000) != 0 && !hos_coop_keys_taken();
++}
+ 
+ int hos_mouse_take(int32_t *dx, int32_t *dy);   /* display.c */
+ 
+diff --git a/host/posix/display_sdl.c b/host/posix/display_sdl.c
+index 4c51b7c17..12f355639 100644
+--- a/host/posix/display_sdl.c
++++ b/host/posix/display_sdl.c
+@@ -271,6 +271,21 @@ static void cursor_apply(void) {
+     if (shape != cursor_shape_set) cursor_shape_set = shape, hos_sdl_cursor_shape(shape);
+ }
+ 
++/* (oot-remake-multiplayer, patches-v4 0041) co-op's chat box (host/coop_bridge.c), as host/display.c on Windows: a key press
++   by virtual-key code (scancode_vk below), typed text as code points */
++int hos_coop_key(unsigned vk, int repeat);
++int hos_coop_char(unsigned ch);
++int hos_coop_keys_taken(void);
++static void coop_text(const char *s) {   /* (UTF-8 to code points; a cut sequence as U+FFFD) */
++    for (const unsigned char *t = (const unsigned char *)s; *t;) {
++        unsigned cp = *t++;
++        int more = cp >= 0xF0 ? 3 : cp >= 0xE0 ? 2 : cp >= 0xC0 ? 1 : 0;
++        cp &= more == 3 ? 0x07 : more == 2 ? 0x0F : more == 1 ? 0x1F : 0x7F;
++        for (; more > 0 && (*t & 0xC0) == 0x80; more--) cp = cp << 6 | (*t++ & 0x3F);
++        hos_coop_char(more ? 0xFFFD : cp);
++    }
++}
++
+ /* ---- keys: SDL's scancodes (USB HID usages) as Windows' virtual keys ---- */
+ static int scancode_vk(int sc) {   /* 0: none */
+     if (sc >= 4 && sc <= 29) return 'A' + sc - 4;
+@@ -1288,6 +1303,13 @@ void hos_display_loop(void) {
+                     ptr_in = 1;
+                     break;
+                 case HOS_SDL_EV_KEY_DOWN: {
++                    {   /* (oot-remake-multiplayer, patches-v4 0041) co-op's chat box first (coop_bridge.c), as on Windows */
++                        const int cvk = scancode_vk(e.scancode);
++                        if (cvk && !menu_open && !hos_text_focus() && hos_coop_key((unsigned)cvk, e.repeat)) {
++                            if (__atomic_load_n(&mouse_captured, __ATOMIC_RELAXED) && hos_coop_keys_taken()) mouse_capture(0);
++                            break;
++                        }
++                    }
+                     const int scancode = e.scancode, mod = e.mod;
+                     {
+                         /* (the shared keyboard policy: a press it drops is noted once, and Esc's capture release
+@@ -1367,6 +1389,10 @@ void hos_display_loop(void) {
+                     break;
+                 }
+                 case HOS_SDL_EV_TEXT:
++                    if (!menu_open && !hos_text_focus()) {   /* (patches-v4 0041: co-op's chat box, as code points) */
++                        coop_text(e.text);
++                        break;
++                    }
+                     hos_text_put_utf8(e.text, 0);
+                     hos_text_compose(NULL, -1);   /* (what was composed is typed: no composition left) */
+                     break;
+@@ -1377,7 +1403,10 @@ void hos_display_loop(void) {
+                 pointer_update(0, 0);
+             } while (hos_sdl_poll_event(&e));
+         }
+-        if (hos_text_focus() != text_on) hos_sdl_text_input(window, text_on = hos_text_focus());
++        {   /* (patches-v4 0041) typed text also while co-op's chat box has the keys */
++            const int text_wanted = hos_text_focus() || hos_coop_keys_taken();
++            if (text_wanted != text_on) hos_sdl_text_input(window, text_on = text_wanted);
++        }
+         if (__atomic_exchange_n(&paste_asked, 0, __ATOMIC_ACQ_REL)) paste_clipboard();
+         if (__atomic_exchange_n(&text_area_asked, 0, __ATOMIC_ACQ_REL)) {
+             float r[4];

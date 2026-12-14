@@ -1,0 +1,139 @@
+coop: v4 the game's settings and coop.ini for the module (design-longshot4-install appendix A3 (4) + (5)): host_sym rows game_setting_line (the run's settings, never settings.toml) and hos_coop_ini_path (the profile's <profile>/squadala/coop.ini first, else <version>/squadala/coop.ini)
+
+- host/hos_coop_ini.h (new; hookshot/src/hos_coop_ini.h is the same file): hos_coop_ini_pick, the rule alone.
+- host/coop_bridge.c: hos_coop_boot picks the file once the module is found (LONGSHOT_PROFILE, which the builder sets for
+  every game, wide on Windows) and logs "coop: settings <path>"; 0022's host_sym table gains game_setting_line
+  (game/game.h, the --set run layer over the file, which only the game reads or writes) and hos_coop_ini_path.
+
+Base: Longshot v4.1.0 + patches-v4 0001-0027 (0022's host_sym table, 0027's module home). Apply with: git apply hookshot/patches-v4/0028-coop-v4-settings-home.patch
+
+diff --git a/host/coop_bridge.c b/host/coop_bridge.c
+index 39a332207..2058a3254 100644
+--- a/host/coop_bridge.c
++++ b/host/coop_bridge.c
+@@ -8,6 +8,7 @@
+    hos_coop_start, on the game's calc thread, as the v3 bridge did at its first frame hook. coop.aiHold is the AI hold;
+    nvnQueuePresentTexture (host/nvn_native.c) the present. The module owns its sockets and network thread; the game never
+    waits for them. Without the module (no file, refused, or co-op off in its settings) every site answers at once. */
++#include "hos_coop_ini.h"   /* (patch-v4 0028: which coop.ini, the profile's first) */
+ #include "hos.h"
+ #include "hos_coop_api.h"
+ #include "hos_coop_home.h"
+@@ -56,6 +57,7 @@ static coop_view_fn coop_view;                                   /* (atomic) set
+ static hos_coop_turn_fn coop_turn;   /* (optional, patch-v4 0024: the player camera's angles, hos_coop_camera_turn) */
+ static char game_dir[COOP_PATH_MAX];      /* (UTF-8) the module's home, <version>/squadala (api.game_dir: coop.ini, the kit's files) */
+ static char module_path[COOP_PATH_MAX];   /* (UTF-8, for the log) */
++static char coop_ini[COOP_PATH_MAX];      /* (UTF-8, patch-v4 0028) the coop.ini this game reads: hos_coop_ini.h's pick */
+ 
+ static int in_guest(uint64_t a, size_t n) { return n == 0 || (a + n > a && hos_mem_region(a, n)); }
+ 
+@@ -177,10 +179,43 @@ static int bridge_setting_set(const char *key, int value, HosCoopSetting *out) {
+ /* (patch-v4 0024) host/coop_texture.c's two module functions (hos_coop_texture.h has their types only) */
+ int hos_coop_textures(uint64_t size_min, uint64_t size_max, HosCoopTexture *out, int max, uint64_t *generation);
+ int hos_coop_texture_override(uint64_t address, uint64_t serial, const void *bytes, uint64_t n);
++/* (patch-v4 0028, design-longshot4-install A3 (4) + (5)) The coop.ini hos_coop_boot chose ("" before it, or with no
++   module); the module reads and writes that file only. */
++static const char *hos_coop_ini_path(void) { return coop_ini; }
++static int coop_ini_exists(const char *path) {
++#ifdef _WIN32
++    wchar_t w[MAX_PATH];
++    if (!MultiByteToWideChar(CP_UTF8, 0, path, -1, w, MAX_PATH)) return 0;
++    const DWORD a = GetFileAttributesW(w);
++    return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
++#else
++    return access(path, F_OK) == 0;
++#endif
++}
++static void coop_ini_choose(void) {
++    char profile[COOP_PATH_MAX];
++    profile[0] = 0;
++#ifdef _WIN32
++    const wchar_t *wp = _wgetenv(L"LONGSHOT_PROFILE");   /* (wide: a profile folder outside the ANSI code page) */
++    if (wp && *wp && !WideCharToMultiByte(CP_UTF8, 0, wp, -1, profile, sizeof profile, NULL, NULL)) profile[0] = 0;
++    const char sep = '\\';
++#else
++    const char *p = getenv("LONGSHOT_PROFILE");
++    if (p && strlen(p) < sizeof profile) memcpy(profile, p, strlen(p) + 1);
++    const char sep = '/';
++#endif
++    if (hos_coop_ini_pick(profile, game_dir, sep, coop_ini_exists, coop_ini, sizeof coop_ini))
++        hos_log("coop: settings %s", coop_ini);
++}
++
+ static const struct { const char *name; void *fn; } host_syms[] = {
+     {"hos_coop_fs_save_root", (void *)hos_coop_fs_save_root},
+     {"hos_coop_fs_save_remount", (void *)hos_coop_fs_save_remount},
+     {"hos_coop_fs_save_slot_opened", (void *)hos_coop_fs_save_slot_opened},
++    /* (patch-v4 0028) the game's settings as the run has them (game/game.h; the --set run layer over settings.toml, which
++       only the game reads or writes: profiles.md), and the coop.ini chosen above */
++    {"game_setting_line", (void *)game_setting_line},
++    {"hos_coop_ini_path", (void *)hos_coop_ini_path},
+     {"hos_coop_textures", (void *)hos_coop_textures},                 /* (patch-v4 0024: host/coop_texture.c) */
+     {"hos_coop_texture_override", (void *)hos_coop_texture_override},
+ };
+@@ -353,6 +388,7 @@ void hos_coop_boot(void) {
+     }
+     coop_turn = (hos_coop_turn_fn)coop_sym(m, "hos_coop_turn");   /* (optional: none, the game's camera always) */
+     hos_log("coop: module found (%s): it starts at the first frame hook", path);
++    coop_ini_choose();
+     return;
+ off:
+     __atomic_store_n(&state, 3, __ATOMIC_RELEASE);
+diff --git a/host/hos_coop_ini.h b/host/hos_coop_ini.h
+new file mode 100644
+index 000000000..b445a87dc
+--- /dev/null
++++ b/host/hos_coop_ini.h
+@@ -0,0 +1,52 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later
++   The co-op settings file a game reads (coop.ini) on Longshot 4 (oot-remake-multiplayer, design-longshot4-install
++   appendix A3 (5)). patches-v4 0028 adds this file (Longshot's host/hos_coop_ini.h is the same file as
++   hookshot/src/hos_coop_ini.h) and host/coop_bridge.c hos_coop_boot calls it.
++
++   The builder sets LONGSHOT_PROFILE for every game it plays (docs/dev/reference/profiles.md "The profile folder"). Local
++   co-op plays two profiles from one game folder (and so one module home), so a profile may carry its own
++   <profile>/squadala/coop.ini (the kit writes profileB's): that one first when it is there, else the module home's
++   <version>/squadala/coop.ini (hos_coop_home.h). No other fallback. The module reads and writes the chosen file only
++   (HosCoopApi.host_sym "hos_coop_ini_path").
++
++   Plain C, no allocation: paths in UTF-8; sep is the separator written ('\\' on Windows, '/' elsewhere). */
++#ifndef HOS_COOP_INI_H
++#define HOS_COOP_INI_H
++
++#include <stddef.h>
++#include <string.h>
++
++#define HOS_COOP_INI_NAME "coop.ini"
++#define HOS_COOP_INI_PROFILE_DIR "squadala"
++
++/* profile: LONGSHOT_PROFILE (NULL or "" when not set); home: the module home (hos_coop_home's answer); exists(path): 1
++   when path is a file. Writes the chosen coop.ini's path (NUL-terminated) into out, cap bytes; returns its length, or 0
++   when there is no home or out is too small (out then holds ""). */
++static inline size_t hos_coop_ini_pick(const char *profile, const char *home, char sep, int (*exists)(const char *path),
++                                       char *out, size_t cap) {
++    if (cap) out[0] = 0;
++    if (!home || !*home) return 0;   /* (no module home: no co-op, whatever the profile has) */
++    if (profile && *profile && exists) {
++        size_t n = strlen(profile);
++        while (n > 1 && (profile[n - 1] == '/' || profile[n - 1] == '\\')) --n;   /* (a trailing separator dropped) */
++        const size_t len = n + 1 + sizeof HOS_COOP_INI_PROFILE_DIR - 1 + 1 + sizeof HOS_COOP_INI_NAME - 1;
++        if (len + 1 <= cap) {
++            memcpy(out, profile, n);
++            out[n] = sep;
++            memcpy(out + n + 1, HOS_COOP_INI_PROFILE_DIR, sizeof HOS_COOP_INI_PROFILE_DIR - 1);
++            out[n + sizeof HOS_COOP_INI_PROFILE_DIR] = sep;
++            memcpy(out + n + 1 + sizeof HOS_COOP_INI_PROFILE_DIR, HOS_COOP_INI_NAME, sizeof HOS_COOP_INI_NAME);
++            if (exists(out)) return len;
++        }
++        if (cap) out[0] = 0;
++    }
++    const size_t h = strlen(home);
++    const size_t len = h + 1 + sizeof HOS_COOP_INI_NAME - 1;
++    if (len + 1 > cap) return 0;
++    memcpy(out, home, h);
++    out[h] = sep;
++    memcpy(out + h + 1, HOS_COOP_INI_NAME, sizeof HOS_COOP_INI_NAME);
++    return len;
++}
++
++#endif

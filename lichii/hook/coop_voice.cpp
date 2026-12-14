@@ -71,6 +71,14 @@ Settings SettingsFrom(const std::function<std::string(const char*)>& env,
             errors.push_back("LICHII_COOP_VOICE_RANGE '" + range + "' is not 5 to 100 (metres)");
         }
     }
+    if (const std::string pad = env("LICHII_COOP_VOICE_PAD"); !pad.empty()) {
+        if (const auto bit = PadButtonOf(pad)) {
+            s.pad = *bit;
+        } else {
+            errors.push_back("LICHII_COOP_VOICE_PAD '" + pad + "' is not none or one pad button (A, B, X, Y, L, R, ZL, ZR, "
+                             "PLUS, MINUS, L3, R3, DUP, DDOWN, DLEFT, DRIGHT)");
+        }
+    }
     s.mic = MicName(env("LICHII_COOP_VOICE_MIC"));
     if (const std::string test = Lower(env("LICHII_COOP_VOICE_TEST")); !test.empty()) {
         if (test == "tone") {
@@ -114,6 +122,67 @@ std::string MicMissingNote(const std::string& chosen, const std::vector<std::str
            "in Settings).";
 }
 
+MicStatus MicStatusFrom(const MicFacts& f) {
+    if (!f.backend) return MicStatus::no_voice;
+    if (f.chosen_missing) return MicStatus::not_connected;
+    if (f.default_mic && f.game_mic == 0) return MicStatus::game_off;
+    if (f.start_failed) return MicStatus::not_started;
+    if (f.silent && !f.heard) return MicStatus::silent;
+    if (f.heard) return MicStatus::ok;
+    return MicStatus::unknown;
+}
+
+std::string MicStatusWords(MicStatus s) {
+    switch (s) {
+    case MicStatus::no_voice: return "(no microphone here)";
+    case MicStatus::not_connected: return "(not connected)";
+    case MicStatus::game_off: return "(Off in Longshot)";
+    case MicStatus::not_started: return "(did not start)";
+    case MicStatus::silent: return "(only silence)";
+    default: return {};
+    }
+}
+
+std::string MicStatusNote(MicStatus s) {
+    switch (s) {
+    case MicStatus::no_voice:
+        return "Voice chat: this game hands co-op no microphone (an older Longshot): the others hear nothing.";
+    case MicStatus::not_connected:
+        return "Voice chat: the chosen microphone is not connected: the others hear nothing until it is back.";
+    case MicStatus::game_off:
+        return "Voice chat: the others hear nothing: Longshot's Insert menu has the Microphone Off or its gain at 0 "
+               "(Audio: Microphone). Turn it on there, or choose a microphone here.";
+    case MicStatus::not_started:
+        return "Voice chat: the microphone did not start: the others hear nothing.";
+    case MicStatus::silent:
+        return "Voice chat: your microphone gives only silence: check Windows' microphone privacy setting (desktop "
+               "apps), that the device is not muted, Longshot's Insert menu (Audio: Microphone and its gain), or "
+               "choose a microphone here.";
+    default: return {};
+    }
+}
+
+void SilenceWatch::open(std::uint64_t now_us) {
+    quiet_from_us = now_us == 0 ? 1 : now_us;
+    heard = false;   // (each opening asks again: a microphone muted since shows; `silent` stays until a level comes)
+}
+
+void SilenceWatch::close() { quiet_from_us = 0; }
+
+void SilenceWatch::feed(const std::int16_t* pcm, int n, std::uint64_t now_us) {
+    if (quiet_from_us == 0 || heard) return;   // (once heard in an opening: a noise-cancelling headset's own zeros
+                                               // between words are not "only silence")
+    for (int i = 0; i < n; ++i) {
+        if (pcm[i] > kQuiet || pcm[i] < -kQuiet) {
+            heard = true, silent = false;
+            return;
+        }
+    }
+    if (now_us >= quiet_from_us && now_us - quiet_from_us >= kSilentAfterUs) {
+        silent = true, heard = false;
+    }
+}
+
 const char* ModeName(coop::voice::Mode mode) {
     switch (mode) {
     case coop::voice::Mode::push_to_talk:
@@ -141,15 +210,81 @@ std::string KeyName(std::uint32_t vk) {
     return "the push-to-talk key";
 }
 
+namespace {
+// Switch NpadButton bits (nn::hid; lichii/hook/coop_testinput.h Button has the same), by the name the ini takes.
+struct PadName {
+    const char* name;
+    std::uint64_t bit;
+};
+constexpr PadName kPadNames[] = {
+    {"A", 1ull << 0},      {"B", 1ull << 1},      {"X", 1ull << 2},      {"Y", 1ull << 3},
+    {"L3", 1ull << 4},     {"R3", 1ull << 5},     {"L", 1ull << 6},      {"R", 1ull << 7},
+    {"ZL", 1ull << 8},     {"ZR", 1ull << 9},     {"PLUS", 1ull << 10},  {"MINUS", 1ull << 11},
+    {"DLEFT", 1ull << 12}, {"DUP", 1ull << 13},   {"DRIGHT", 1ull << 14}, {"DDOWN", 1ull << 15},
+    {"LCLICK", 1ull << 4}, {"RCLICK", 1ull << 5}, {"LSTICK", 1ull << 4}, {"RSTICK", 1ull << 5},   // (the same two)
+};
+}  // namespace
+
+std::optional<std::uint64_t> PadButtonOf(std::string_view name) {
+    std::string n;
+    for (const char c : name) {
+        if (c != ' ' && c != '\t') {
+            n.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(c))));
+        }
+    }
+    if (n.empty() || n == "NONE" || n == "OFF" || n == "0") {
+        return std::uint64_t{0};
+    }
+    for (const auto& p : kPadNames) {
+        if (n == p.name) {
+            return p.bit;
+        }
+    }
+    return std::nullopt;
+}
+
+std::string PadButtonName(std::uint64_t bit) {
+    for (const auto& p : kPadNames) {   // (the first of a bit's names: L3 before LCLICK)
+        if (bit != 0 && p.bit == bit) {
+            return p.name;
+        }
+    }
+    return {};
+}
+
+bool PushToTalkHeld(const Settings& s, bool key_held, std::optional<std::uint64_t> pad_now) {
+    if (s.mode != coop::voice::Mode::push_to_talk) {
+        return false;
+    }
+    return key_held || (s.pad != 0 && pad_now.has_value() && (*pad_now & s.pad) == s.pad);
+}
+
 std::string TurnedOnTip(const Settings& s) {
     switch (s.mode) {
     case coop::voice::Mode::open_mic:
-        return "Voice chat on: open mic (change to push-to-talk in Settings)";
+        return "Voice chat on: open mic (on speakers use headphones, or push to talk in Settings)";
     case coop::voice::Mode::push_to_talk:
-        return "Voice chat on: hold " + KeyName(s.key) + " to talk (change to open mic in Settings)";
+        return "Voice chat on: hold " + KeyName(s.key) + (s.pad != 0 ? " or " + PadButtonName(s.pad) : std::string()) +
+               " to talk (change to open mic in Settings)";
     default:
         return {};
     }
+}
+
+Settings ForLocalSeat(Settings s, int player) {
+    if (player >= 2) {
+        s.mode = coop::voice::Mode::off;
+    }
+    return s;
+}
+
+std::string OffAtStartLine(int local_seat) {
+    if (local_seat >= 2) {
+        return "coop: voice: off: local seat, game 1 has voice (player " + std::to_string(local_seat) +
+               " of this PC's local co-op: the settings rows do not turn it on in this game)";
+    }
+    return "coop: voice: off (LICHII_COOP_VOICE=off or no line, the default: no microphone, nothing heard) until it is "
+           "turned on in the co-op settings";
 }
 
 Icon IconFor(bool voice_on, bool muted, bool active, bool self) {
@@ -270,6 +405,8 @@ std::string HeardLine(std::uint8_t player, bool heard, std::optional<float> dist
 #include "coop/protocol/messages.hpp"
 #include "coop/voice/spatial.hpp"
 #include "coop_camera.h"
+#include "coop_enemy_forms.h"  // design-form-buttons-0143 R5b: the forms button and switch
+#include "coop_pad_claims.h"
 
 namespace CoopVoice {
 
@@ -284,13 +421,26 @@ Settings g_settings;
 bool g_settings_read = false;
 bool g_camera_known = false;
 bool g_mic_on = false;
+std::atomic<bool> g_mic_open{false};   // g_mic_on for any thread (MicOpen: our own HUD line's "mic on")
 std::atomic<bool> g_host_muted{false};   // the host muted our voice (SetHostMuted)
 bool g_tip_given = false;   // the turned-on tip: once a run
+bool g_pad_said = false;    // LICHII_COOP_VOICE_PAD with no pad word from the game: said once
+bool g_pad_forms_said = false;  // LICHII_COOP_VOICE_PAD is the forms button (design-form-buttons-0143 R5b): said once
+int g_local_seat = 0;       // SetLocalSeat: 2 to 9, this PC's local co-op player whose voice is off for the run
 std::string g_notice;       // for the chat (TakeNotice)
 std::string g_mic_notice;   // the chosen microphone not connected at the start (TakeNotice, after g_notice)
 bool g_mic_checked = false; // (whether it is there: looked once, when voice is first on with one chosen)
 std::atomic<std::uint64_t> g_mic_said{0};
 std::atomic<bool> g_mic_opened{false};
+std::atomic<int> g_render_channels{0};   // the final mix's speakers (Render), for the device line
+bool g_talk_logged = false;              // the gate as last logged (talk on / off), under g_mutex
+int g_talk_lines = 0;                    // talk on / off lines this run (at most kTalkLines: open mic talks all run)
+constexpr int kTalkLines = 200;
+SilenceWatch g_watch;            // (row 229) the open microphone's level, under g_mutex
+bool g_start_failed = false;     // mic_start said no (since the last start that worked)
+bool g_chosen_missing = false;   // the chosen microphone not listed when last looked
+std::atomic<int> g_game_mic{-1}; // SetGameMic
+std::uint32_t g_status_said = 0; // the statuses already noted in the chat (a bit each)
 
 std::uint64_t SteadyUs() {
     return static_cast<std::uint64_t>(
@@ -385,12 +535,12 @@ void SetBackend(Backend backend) {
                           "microphone is used");
     }
     if (g_settings.mode == coop::voice::Mode::off) {
-        LOG_INFO(Core, "coop: voice: off (the default: no microphone, nothing heard) until it is turned on "
-                       "in the co-op settings");
+        LOG_INFO(Core, "{}", OffAtStartLine(g_local_seat));   // (a seat: SetLocalSeat ran first, coop_voice_hookshot.cpp)
     } else {
-        LOG_INFO(Core, "coop: voice: on ({}, key {:#x}, range {} m, volume {}%)", ModeName(g_settings.mode),
-                 g_settings.key, g_settings.range_m, static_cast<int>(g_settings.volume * 100.0f));
-        TipOnce();
+        LOG_INFO(Core, "coop: voice: on ({}, key {:#x}{}, range {} m, volume {}%)", ModeName(g_settings.mode),
+                 g_settings.key, g_settings.pad != 0 ? ", pad " + PadButtonName(g_settings.pad) : std::string(),
+                 g_settings.range_m, static_cast<int>(g_settings.volume * 100.0f));
+        // (the tip waits for a session: Frame, the first time we can send; on by default, a solo game never says it)
     }
 }
 
@@ -406,7 +556,7 @@ namespace {
 
 // Under g_mutex, after ReadSettingsOnce.
 void SetLocked(const Settings& settings) {
-    Settings next = settings;
+    Settings next = ForLocalSeat(settings, g_local_seat);   // (a local seat's settings rows write the kit's file only)
     next.test = g_settings.test;  // the test switch is the start's, never the menu's
     if (next == g_settings) {
         return;
@@ -417,6 +567,8 @@ void SetLocked(const Settings& settings) {
     if (mic_changed && g_backend.mic_choose) {
         g_backend.mic_choose(g_settings.mic);
         g_mic_checked = true;   // (chosen in the menu, which shows whether it is there)
+        g_chosen_missing = false;   // (the row says "(not connected)" itself)
+        g_start_failed = false, g_watch.silent = false;   // (another microphone: asked again at its opening)
         LOG_INFO(Core, "coop: voice: microphone now {}",
                  g_settings.mic.empty() ? std::string("the game's (the Insert menu's)") : g_settings.mic);
     }
@@ -453,6 +605,24 @@ void SetMode(coop::voice::Mode mode) {
     SetLocked(next);
 }
 
+void SetLocalSeat(int player) {
+    std::lock_guard lock(g_mutex);
+    ReadSettingsOnce();
+    if (player < 2 || g_local_seat >= 2) {
+        return;
+    }
+    g_local_seat = player;
+    const Settings next = ForLocalSeat(g_settings, player);
+    if (next != g_settings) {
+        g_settings = next;
+        if (auto* e = g_engine.load()) {
+            e->configure(EngineSettings(g_settings, g_camera_known));
+        }
+    }
+    LOG_INFO(Core, "coop: voice: off in this game: player {} of this PC's local co-op (game 1 has the microphone and "
+                   "plays the voices, so nobody is heard twice)", player);
+}
+
 void SetMicrophone(const std::string& name) {
     std::lock_guard lock(g_mutex);
     ReadSettingsOnce();
@@ -466,6 +636,53 @@ void SetHostMuted(bool muted) { g_host_muted.store(muted); }
 std::string TakeNotice() {
     std::lock_guard lock(g_mutex);
     return std::exchange(!g_notice.empty() ? g_notice : g_mic_notice, {});
+}
+
+namespace {
+
+MicStatus StatusLocked() {   // under g_mutex
+    MicFacts f;
+    f.backend = g_engine.load() != nullptr;
+    f.chosen_missing = g_chosen_missing && !g_settings.mic.empty();
+    f.game_mic = g_game_mic.load();
+    f.default_mic = g_settings.mic.empty();
+    f.start_failed = g_start_failed;
+    f.silent = g_watch.silent;
+    f.heard = g_watch.heard;
+    return MicStatusFrom(f);
+}
+
+// Each status that reaches nobody, once a run in the chat and the log, while voice is on (the game thread).
+void NoteStatus() {
+    std::lock_guard lock(g_mutex);
+    if (g_settings.mode == coop::voice::Mode::off || g_settings.test == Test::tone) {
+        return;
+    }
+    const MicStatus s = StatusLocked();
+    const std::uint32_t bit = 1u << static_cast<unsigned>(s);
+    std::string note = MicStatusNote(s);
+    if (note.empty() || (g_status_said & bit) != 0 || !g_mic_notice.empty()) {
+        return;
+    }
+    g_status_said |= bit;
+    LOG_WARNING(Core, "coop: voice: microphone {}: the others hear nothing", MicStatusWords(s));
+    g_mic_notice = std::move(note);
+}
+
+} // namespace
+
+void SetGameMic(int state) {
+    const int was = g_game_mic.exchange(state);
+    if (was != state) {
+        LOG_INFO(Core, "coop: voice: Longshot's Insert-menu microphone {}",
+                 state < 0 ? "not known" : state == 0 ? "Off (or its gain 0)" : "on");
+    }
+}
+
+MicStatus Status() {
+    std::lock_guard lock(g_mutex);
+    ReadSettingsOnce();
+    return StatusLocked();
 }
 
 std::optional<std::vector<std::string>> Microphones() {
@@ -555,16 +772,49 @@ void Frame(const std::optional<std::array<float, 3>>& our_feet,
         }
         const bool can_send = session != nullptr && our_feet.has_value() && g_backend.mic_start &&
                               g_backend.mic_read;
-        const bool key = g_settings.mode == coop::voice::Mode::push_to_talk && g_backend.key_down &&
-                         g_backend.key_down(g_settings.key);
+        if (can_send) {
+            TipOnce();   // in a session, voice on: the chat says once that the microphone is on and how to change it
+        }
+        const bool ptt = g_settings.mode == coop::voice::Mode::push_to_talk;
+        const bool key_held = ptt && g_backend.key_down && g_backend.key_down(g_settings.key);
+        // (design-voice-linux P3: LICHII_COOP_VOICE_PAD, read only in push to talk with a session to send on)
+        std::optional<std::uint64_t> pad_now;
+        // design-form-buttons-0143 R5b (coop_pad_claims.h VoicePadBit): the pad button is never the forms button
+        // while the forms are on: push to talk is the key only then (one line).
+        Settings ptt_set = g_settings;
+        ptt_set.pad = CoopPadClaims::VoicePadBit(
+            g_settings.pad, CoopEnemyForms::OpenerBit(CoopEnemyForms::OpenerNow()),
+            CoopEnemyForms::SwitchOn(std::getenv("LICHII_COOP_ENEMY_FORMS"), CoopEnemyForms::TabSwitch()));
+        if (ptt && g_settings.pad != 0 && ptt_set.pad == 0 && !g_pad_forms_said) {
+            g_pad_forms_said = true;
+            LOG_WARNING(Core, "coop: voice: LICHII_COOP_VOICE_PAD {} is the forms button: push to talk on the key only",
+                        PadButtonName(g_settings.pad));
+        }
+        if (ptt && can_send && ptt_set.pad != 0) {
+            pad_now = g_backend.pad_buttons ? g_backend.pad_buttons() : std::nullopt;
+            if (!pad_now && !g_pad_said) {
+                g_pad_said = true;
+                LOG_WARNING(Core, "coop: voice: LICHII_COOP_VOICE_PAD {} needs a game that hands the module its pad "
+                                  "buttons; push to talk is the key only", PadButtonName(g_settings.pad));
+            }
+        }
+        const bool key = PushToTalkHeld(ptt_set, key_held, pad_now);
         const bool want = MicWanted(g_settings, can_send, key, e->talking(), g_host_muted.load());
         if (want && !g_mic_on) {
             g_mic_on = g_backend.mic_start();
+            g_mic_open.store(g_mic_on);
+            g_start_failed = !g_mic_on;
+            if (g_mic_on) {
+                g_watch.open(Now());
+            }
             if (!g_mic_on && g_mic_said.exchange(1) == 0) {
                 LOG_WARNING(Core, "coop: voice: the microphone did not start; the others hear nothing");
             } else if (g_mic_on && g_settings.test != Test::tone && g_mic_opened.exchange(true) == false) {
                 LOG_INFO(Core, "coop: voice: microphone opened ({}); closed again when not talking",
                          g_settings.mode == coop::voice::Mode::open_mic ? "open mic" : "push to talk held");
+                // (design-voice-linux probe: which microphone, into which mix; the same line on every platform)
+                LOG_INFO(Core, "coop: voice: device in={} out=game-mix({}ch) rate=48000",
+                         g_settings.mic.empty() ? std::string("Default") : g_settings.mic, g_render_channels.load());
             }
         } else if (!want && g_mic_on) {
             // Close the spurt if we were talking, then let the microphone go.
@@ -573,13 +823,19 @@ void Frame(const std::optional<std::array<float, 3>>& our_feet,
                 g_backend.mic_stop();
             }
             g_mic_on = false;
+            g_mic_open.store(false);
+            g_watch.close();
         }
         if (g_mic_on) {
             std::array<std::int16_t, 4800> buffer{};
+            g_watch.feed(nullptr, 0, Now());   // (no samples at all for its time: silence too)
             for (int round = 0; round < 4; ++round) {  // at most 400 ms a frame
                 const int n = g_backend.mic_read(buffer.data(), static_cast<int>(buffer.size()));
                 if (n <= 0) {
                     break;
+                }
+                if (g_settings.test != Test::tone) {
+                    g_watch.feed(buffer.data(), n, Now());
                 }
                 e->capture(std::span<const std::int16_t>(buffer.data(), static_cast<std::size_t>(n)), key,
                            out);
@@ -588,14 +844,23 @@ void Frame(const std::optional<std::array<float, 3>>& our_feet,
                 }
             }
         }
+        // (design-voice-linux probe) each change of our talking gate, the first kTalkLines of a run
+        if (const bool talking = e->talking(); talking != g_talk_logged && g_talk_lines < kTalkLines) {
+            g_talk_logged = talking;
+            LOG_INFO(Core, "coop: voice: talk {}{}", talking ? "on" : "off",
+                     ++g_talk_lines == kTalkLines ? " (no more talk lines this run)" : "");
+        }
     }
     if (check_mic) {   // (outside the lock: the system's list may take a moment)
         if (std::string note = MicMissingNote(now_set.mic, g_backend.mic_list()); !note.empty()) {
             LOG_WARNING(Core, "coop: voice: microphone {} is not connected; silence until it is back", now_set.mic);
             std::lock_guard lock(g_mutex);
             g_mic_notice = std::move(note);
+            g_chosen_missing = true;
+            g_status_said |= 1u << static_cast<unsigned>(MicStatus::not_connected);   // (that note said it)
         }
     }
+    NoteStatus();
     if (!out.empty() && session != nullptr) {
         session->with_client([&](coop::net::Client& c) {
             for (const auto& v : out) {
@@ -613,6 +878,7 @@ void Render(float* const* out, int channels, int frames) {
     if (e == nullptr) {
         return;
     }
+    g_render_channels.store(channels, std::memory_order_relaxed);
     e->render(out, channels, frames, Now());
 }
 
@@ -625,6 +891,8 @@ bool Talking() {
     auto* e = g_engine.load();
     return e != nullptr && e->talking();
 }
+
+bool MicOpen() { return g_mic_open.load(); }
 
 } // namespace CoopVoice
 

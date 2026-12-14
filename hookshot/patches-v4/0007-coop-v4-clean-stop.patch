@@ -1,0 +1,43 @@
+coop: v4 clean stop: hos_coop_close from the close tail (ExitProcess runs no atexit)
+
+Base: Longshot v4.1.0 + patches-v4 0001-0006. Apply with: git apply hookshot/patches-v4/0007-coop-v4-clean-stop.patch
+
+diff --git a/host/coop_bridge.c b/host/coop_bridge.c
+index 3bbd14bc0..ae24b35f6 100644
+--- a/host/coop_bridge.c
++++ b/host/coop_bridge.c
+@@ -115,10 +115,19 @@ static int bridge_frame_cap(int fps) {
+     return 1;
+ }
+ 
+-static void at_exit(void) {
+-    if (__atomic_load_n(&state, __ATOMIC_ACQUIRE) == 2 && coop_stop) coop_stop();
++/* The module's stop, once (2 -> 3 first, so no frame calls in after it): v4's close tail (host/hos_close.c
++   hos_close_finish, every close: the window's, the control bridge's quit, hos_quit) calls it before the mods' network
++   link closes, since the close ends in ExitProcess, which runs no atexit of the game's (so the server heard no leave and
++   timed the player out after 10 s). atexit stays for any other way out (exit()). */
++void hos_coop_close(void) {
++    int expected = 2;
++    if (!__atomic_compare_exchange_n(&state, &expected, 3, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
++    hos_log("coop: stop: the module leaves the session (game close)");
++    if (coop_stop) coop_stop();
+ }
+ 
++static void at_exit(void) { hos_coop_close(); }
++
+ /* At start: the module's file and exports (no game call yet). */
+ void hos_coop_boot(void) {
+     const char *e = getenv("HOS_COOP");
+diff --git a/host/hos_close.c b/host/hos_close.c
+index 7fc5814d0..f6c91c221 100644
+--- a/host/hos_close.c
++++ b/host/hos_close.c
+@@ -36,6 +36,8 @@ void hos_close_finish(void) {
+     const int64_t t0 = hos_now_ns();
+     void hos_input_movie_close(void);   /* (input_movie.c: an input recording's last run, and a playback's count) */
+     hos_input_movie_close();
++    void hos_coop_close(void);   /* (co-op, host/coop_bridge.c: the module's stop, once: a clean leave, not a time-out) */
++    hos_coop_close();
+     void hos_pad_speaker_shutdown(void);   /* (longshot) host/pad_speaker.c: the DualSense's sound goes back to its jack */
+     hos_pad_speaker_shutdown();
+     void hos_fs_wait_writes(void);   /* (nn_fs.c: a file the game is writing, up to 3 s) */

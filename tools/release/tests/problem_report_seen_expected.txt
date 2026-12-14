@@ -1,0 +1,7 @@
+1x [hos host] coop: save: could not write slot_01
+1x [hos host] coop: boss: could not hand Gohma over
+seen 4x [hos host] coop: seen: p2 shown
+seen 2x [hos host] coop: seen: p2 hidden (our cutscene)
+seen 2x [hos host] coop: seen: p2 held (their cutscene)
+seen 1x [hos host] coop: seen: web Obj_Web burned
+seen 1x [hos host] coop: seen: ocarina in hand of p2

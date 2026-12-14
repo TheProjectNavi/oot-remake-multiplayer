@@ -206,13 +206,52 @@ TEST_CASE("one-way keeper: a map the game takes back right after each write is l
   CHECK(k.stats().left == 1);
   CHECK(k.take_left() == std::vector{kDekuMap});
   CHECK(k.take_left().empty());
-  // The game gives it again (a new get): kept again, with a fresh count.
+  // Rows 363 / 360 (map-blink-363): the game gives it again and takes it back, over and over (a save whose flags
+  // disagree): left for the rest of this save load, never fought again (it was kept again with a fresh count, a put-back
+  // and HUD refresh loop: the map blinking with its paper sound).
+  (void)k.take_hud_refresh();  // (the put-backs' own, before it was left)
+  for (int n = 0; n < 20; ++n) {
+    s.values[kDekuMap] = 1;
+    play(k, s);
+    s.values[kDekuMap] = 0;
+    play(k, s, 3);
+    CHECK(s.values[kDekuMap] == 0);
+  }
+  CHECK(k.stats().restores == OneWayKeeper::kMaxQuickUndos);
+  CHECK_FALSE(k.take_hud_refresh());
+  CHECK(k.take_left().empty());
+  // A save load: kept again.
+  for (int i = 0; i < OneWayKeeper::kTitleFrames; ++i) k.frame(s, false, std::nullopt);
+  play(k, s);
   s.values[kDekuMap] = 1;
   play(k, s);
   s.values[kDekuMap] = 0;
   play(k, s);
   CHECK(s.values[kDekuMap] == 1);
   CHECK(k.stats().restores == OneWayKeeper::kMaxQuickUndos + 1);
+}
+
+TEST_CASE("one-way keeper: left once is left in every room of that save load (rows 363 / 360)") {
+  Store s = dungeon();
+  OneWayKeeper k = given_map(s);
+  for (int n = 0; n < OneWayKeeper::kMaxQuickUndos; ++n) {
+    s.values[kDekuMap] = 0;
+    play(k, s);
+    play(k, s, 2);
+  }
+  s.values[kDekuMap] = 0;
+  play(k, s);
+  CHECK(k.stats().left == 1);
+  const auto restores = k.stats().restores;
+  for (int room = 0; room < 5; ++room) {
+    for (int i = 0; i < 5; ++i) k.frame(s, false, kDeku);  // a room load
+    s.values[kDekuMap] = 1;  // the game gives it from its copy, then takes it back
+    play(k, s);
+    s.values[kDekuMap] = 0;
+    play(k, s, 3);
+  }
+  CHECK(k.stats().restores == restores);
+  CHECK(s.values[kDekuMap] == 0);
 }
 
 TEST_CASE("one-way keeper: a drop at each room load (issue 146) is put back in each room, never left (row 140)") {

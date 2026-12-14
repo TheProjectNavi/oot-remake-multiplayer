@@ -1,0 +1,10 @@
+[hos host] coop: seen: p2 shown
+[hos host] coop: seen: p2 hidden (our cutscene)
+[hos host] coop: seen: p2 held (their cutscene)
+[hos host] coop: seen: p2 shown
+[hos host] coop: seen: p2 hidden (our cutscene)
+[hos host] coop: seen: p3 shown
+[hos host] coop: seen: p2 held (their cutscene)
+[hos host] coop: seen: p2 shown
+[hos host] coop: seen: web Obj_Web burned
+[hos host] coop: seen: ocarina in hand of p2

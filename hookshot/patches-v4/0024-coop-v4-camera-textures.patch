@@ -1,0 +1,1046 @@
+coop: v4 camera turn + wake and texture overrides (v3 0040 0043 0020; design-longshot4-p4 G4)
+
+Base: Longshot v4.1.0 + patches-v4 0001-0023. Apply with: git apply hookshot/patches-v4/0024-coop-v4-camera-textures.patch
+
+Camera (design 2.4): host/coop_bridge.c hos_coop_camera_turn(cam) asks the module's optional
+export hos_coop_turn (host/hos_coop_turn.h, as v3) with the camera's yaw (+0x1a4), pitch (+0x18c)
+and state (+0x204), counted in for the close wait (enter/leave), and writes back by v3's rules
+(host/hos_coop_turn_rules.h: states 3 and 4 only, yaw wrapped into -180..180, pitch in the
+camera's limits +0x178). game-core camera::mouse update calls it first, above the Mouse camera
+row and a recording; on 1 the mouse leaves the camera (away) and starts again from its angles.
+Not while the Debug tab's free camera flies. hos_coop_camera_wake (v3 0043) is called from
+debug.rs free_view for the gameplay view: while the module asks for the camera (state -1) and
+the update has been quiet 50 ms, bit 2 of the node's byte +31 is cleared.
+
+Textures (design 2.5): host/coop_texture.c and hos_coop_texture.h as v3 0020. The module finds
+hos_coop_textures / hos_coop_texture_override through HosCoopApi.host_sym (two rows). nvn_native.c
+tells made/gone inside the NV() bodies of nvnTextureInitialize, nvnTextureFinalize and
+nvnTextureInitializeFromNativeImage, so the internal detached-activation calls are covered.
+gpu/vk/vk_texture.cpp: v3's guest_bytes overlay and upload route changes, plus the v4 BC1/BC5
+kinds readers (storage_hash, range_kinds) read an overridden storage through guest_bytes. The
+renderer is its own library: it finds the overlay as hos_coop_texture_overridden/_overlay
+(Windows exports) or hos_posix_coop_texture_overridden/_overlay (Linux, coop_bridge.c; v4's
+Linux link exports only hos_posix_*).
+
+ game/crates/game-core/src/camera/mouse.rs       |  16 ++
+ game/crates/game-core/src/camera/mouse/tests.rs |  41 +++++
+ game/crates/game-core/src/debug.rs              |   6 +
+ game/crates/host-sys/src/ffi.rs                 |   4 +
+ game/crates/host-sys/src/mouse.rs               |  25 +++
+ gpu/vk/vk_texture.cpp                           |  71 ++++++++-
+ host/coop_bridge.c                              | 106 +++++++++++++
+ host/coop_texture.c                             | 322 ++++++++++++++++++++++++
+ host/game_host.h                                |   4 +
+ host/hos_coop_texture.h                         |  51 ++++++
+ host/hos_coop_turn.h                            |  23 +++
+ host/hos_coop_turn_rules.h                      |  41 +++++
+ host/nvn_native.c                               |  17 ++
+ 13 files changed, 722 insertions(+), 7 deletions(-)
+
+diff --git a/game/crates/game-core/src/camera/mouse.rs b/game/crates/game-core/src/camera/mouse.rs
+index 922a021c3..280c620e7 100644
+--- a/game/crates/game-core/src/camera/mouse.rs
++++ b/game/crates/game-core/src/camera/mouse.rs
+@@ -97,6 +97,10 @@ pub(crate) trait Host {
+     fn centering_disabled(&mut self) -> bool;
+     /// `HOS_MOUSE_DEBUG`: the log says the lock-on nodes, the aims' starts and the follow camera after each aim.
+     fn debug(&mut self) -> bool;
++    /// (co-op, oot-remake-multiplayer, patch-v4 0024) The co-op module's turn of the camera at `cam` (host/coop_bridge.c
++    /// `hos_coop_camera_turn`): `true` when it wrote the camera's angles this update. Never while the Debug tab's free
++    /// camera flies.
++    fn coop_turn(&mut self, cam: u64) -> bool;
+ }
+ 
+ /// The host as the game has it.
+@@ -178,6 +182,9 @@ impl Host for Live {
+     fn debug(&mut self) -> bool {
+         host_sys::mouse::camera::debug()
+     }
++    fn coop_turn(&mut self, cam: u64) -> bool {
++        !crate::debug::free_camera() && host_sys::mouse::camera::coop_turn(cam)
++    }
+ }
+ 
+ /// Whether the Controls row Disable camera centering is on: the camera-centering system mod sets it from its setting
+@@ -242,6 +249,15 @@ impl MouseLook {
+         if cam == 0 {
+             return;
+         }
++        // (co-op, oot-remake-multiplayer, patch-v4 0024: v3's patch 0040) the co-op module may turn the camera first
++        // (its Customize page turns the camera around the player's Link), whatever the Mouse camera row or a recording
++        // says: its angles go in before the camera's update reads them, so the game's own collision still places the eye.
++        // While it does, the mouse does not turn the camera, and its angles start from the camera's again.
++        if looks_like_camera(cam) && h.coop_turn(cam) {
++            self.target_ok = false;
++            h.away();
++            return;
++        }
+         // (no recording written or played: the mouse camera's row first, and nothing of the guest's read while it is
+         // off. With one, every update goes through it, the native camera on or not)
+         let recorded = h.movie_active();
+diff --git a/game/crates/game-core/src/camera/mouse/tests.rs b/game/crates/game-core/src/camera/mouse/tests.rs
+index 7b55d614e..925f84514 100644
+--- a/game/crates/game-core/src/camera/mouse/tests.rs
++++ b/game/crates/game-core/src/camera/mouse/tests.rs
+@@ -49,6 +49,9 @@ struct Fake {
+     /// The menu's Mouse aim sensitivity, in percent; Disable camera centering.
+     aim_percent: i32,
+     centering_disabled: bool,
++    /// (co-op, patch-v4 0024) The co-op module's angles (yaw, pitch), written as host/coop_bridge.c does in states 3
++    /// and 4; `None`: no module turns the camera.
++    coop: Option<(f32, f32)>,
+ }
+ 
+ impl Fake {
+@@ -81,6 +84,7 @@ impl Fake {
+             waited: false,
+             aim_percent: 100,
+             centering_disabled: false,
++            coop: None,
+         }
+     }
+ 
+@@ -209,6 +213,16 @@ impl Host for Fake {
+     fn debug(&mut self) -> bool {
+         false
+     }
++    fn coop_turn(&mut self, cam: u64) -> bool {
++        let Some((y, p)) = self.coop else { return false };
++        let st = u32::from_le_bytes(fake::read(cam + 0x204, 4).try_into().unwrap_or([0; 4]));
++        if st != 3 && st != 4 {
++            return false;
++        }
++        putf(cam + 0x1a4, y);
++        putf(cam + 0x18c, p);
++        true
++    }
+ }
+ 
+ fn getf(a: u64) -> f32 {
+@@ -269,6 +283,33 @@ impl T {
+     }
+ }
+ 
++#[test]
++fn the_coop_module_turns_first_and_the_mouse_starts_again_from_it() {
++    // (co-op, patch-v4 0024: v3 0040) the module's angles win over the mouse's, even with the Mouse camera off, and the
++    // mouse then starts from them, not from its old target
++    let mut t = T::new();
++    t.seed_at(10.0, 30.0);
++    t.frame(10, 0);
++    assert!(near(yaw(), 29.0), "the mouse turns it");
++    t.h.coop = Some((-60.0, 20.0));
++    t.frame(50, 0);
++    assert!(near(yaw(), -60.0) && near(pitch(), 20.0), "the module's angles, the mouse's motion not added");
++    assert_eq!(t.h.controller(), -1, "the camera is not the mouse's while the module turns it (away)");
++    t.h.native = false;
++    t.frame(0, 0);
++    assert!(near(yaw(), -60.0), "the module turns it with the Mouse camera off too");
++    t.h.native = true;
++    t.h.coop = None;
++    t.h.move_x = 0; // (the motion of the frames the module turned stayed untaken: the stick's)
++    t.frame(10, 0);
++    assert!(near(yaw(), -61.0) && near(pitch(), 20.0), "the mouse starts again from the module's angles");
++    t.h.coop = Some((5.0, 5.0));
++    state(CAM, 1);
++    putf(CAM + 0x1a4, 0.0);
++    t.look.update(&mut t.h, CAM);
++    assert!(near(yaw(), 0.0), "another state: the module writes nothing");
++}
++
+ #[test]
+ fn turns_the_player_camera_and_holds_it() {
+     let mut t = T::new();
+diff --git a/game/crates/game-core/src/debug.rs b/game/crates/game-core/src/debug.rs
+index 81e1568b0..397b7229e 100644
+--- a/game/crates/game-core/src/debug.rs
++++ b/game/crates/game-core/src/debug.rs
+@@ -1096,6 +1096,12 @@ pub fn free_view(view: u64) {
+     if !is_gameplay_view(view) || gameplay_view() != Some(view) {
+         return;
+     }
++    // (co-op, oot-remake-multiplayer, patch-v4 0024: v3's patch 0043) while the co-op module turns the player camera
++    // (its Customize page) and the camera's update has gone quiet for 50 ms, the bridge wakes the update; not while the
++    // free camera flies. Independent of any other call here (each keeps its own)
++    if !free_camera() {
++        host_sys::mouse::camera::coop_wake();
++    }
+     let mut fc = lock(&FREE);
+     let out = view + layout::VIEW_MATRIX;
+     if coop_view(view) || mod_view(view) {
+diff --git a/game/crates/host-sys/src/ffi.rs b/game/crates/host-sys/src/ffi.rs
+index 925539796..dcce4ecf2 100644
+--- a/game/crates/host-sys/src/ffi.rs
++++ b/game/crates/host-sys/src/ffi.rs
+@@ -106,6 +106,10 @@ unsafe extern "C" {
+     pub fn hos_mouse_cam_debug() -> c_int;
+     /// host/nn_hid.c: the menu's Mouse sensitivity (1 the default).
+     pub fn hos_mouse_sensitivity() -> c_double;
++    /// host/coop_bridge.c (co-op, oot-remake-multiplayer, patch-v4 0024): the co-op module's turn of the player camera at `cam`, before its update reads its angles; 1 when it wrote them (the mouse then leaves the camera this update).
++    pub fn hos_coop_camera_turn(cam: u64) -> c_int;
++    /// host/coop_bridge.c (co-op, patch-v4 0024): the gameplay view's call; wakes the player camera's update while the co-op module turns it and the update has not run for 50 ms.
++    pub fn hos_coop_camera_wake();
+     /// host/rx_backend.c: the temporal upscalers' camera jitter for the projection at guest address `projection`, in
+     /// clip space: 1 with it in `out` (two floats), 0 when none is added this frame.
+     pub fn hos_dlss_jitter_clip(projection: u64, out: *mut f32) -> c_int;
+diff --git a/game/crates/host-sys/src/mouse.rs b/game/crates/host-sys/src/mouse.rs
+index 9e6e75ea3..98730f5d9 100644
+--- a/game/crates/host-sys/src/mouse.rs
++++ b/game/crates/host-sys/src/mouse.rs
+@@ -68,6 +68,31 @@ pub mod camera {
+         }
+     }
+ 
++    /// (co-op, oot-remake-multiplayer, patch-v4 0024) The co-op module's turn of the player camera at `cam`, before its
++    /// update reads its angles (host/coop_bridge.c): `true` when it wrote them.
++    #[must_use]
++    pub fn coop_turn(cam: u64) -> bool {
++        #[cfg(not(feature = "fake"))]
++        // SAFETY: a value call; the bridge reads and writes the camera only inside the guest window.
++        unsafe {
++            crate::ffi::hos_coop_camera_turn(cam) != 0
++        }
++        #[cfg(feature = "fake")]
++        {
++            let _ = cam;
++            false
++        }
++    }
++
++    /// (co-op, patch-v4 0024) The gameplay view's call: the player camera's update woken while the co-op module turns it.
++    pub fn coop_wake() {
++        #[cfg(not(feature = "fake"))]
++        // SAFETY: a value call.
++        unsafe {
++            crate::ffi::hos_coop_camera_wake();
++        }
++    }
++
+     /// The player camera is the view and ran now, in `state`: `true` when it had not for 150 ms.
+     #[must_use]
+     pub fn ran(state: u32) -> bool {
+diff --git a/gpu/vk/vk_texture.cpp b/gpu/vk/vk_texture.cpp
+index 2ce76299a..83621acbc 100644
+--- a/gpu/vk/vk_texture.cpp
++++ b/gpu/vk/vk_texture.cpp
+@@ -1460,8 +1460,46 @@ LevelGeo level_geo(const Texture& tex, uint32_t level) {   // (level: the image'
+     return g;
+ }
+ 
++/// (oot-remake-multiplayer, patch 0020, patch-v4 0024: host/hos_coop_texture.h) A co-op module's texture overrides, kept
++/// by the game's executable (host/coop_texture.c, found there by name: its exports on Windows, its hos_posix_* names on
++/// Linux, the only ones v4's Linux link exports: host/coop_bridge.c): their bytes are read in place of the guest's
++namespace coop_texture {
++using overridden_fn = int (*)(uint64_t address, uint64_t n);
++using overlay_fn = int (*)(uint64_t address, uint8_t* data, uint64_t n);
++struct Fns {
++    overridden_fn overridden = nullptr;
++    overlay_fn overlay = nullptr;
++};
++const Fns& fns() {
++    static const Fns f = [] {
++        Fns x;
++#ifdef _WIN32
++        HMODULE exe = GetModuleHandleW(nullptr);
++        auto look = [exe](const char* name) { return exe ? (void*)GetProcAddress(exe, name) : nullptr; };
++#else
++        auto look = [](const char* name) { return dlsym(RTLD_DEFAULT, name); };
++#endif
++#ifdef _WIN32
++        x.overridden = (overridden_fn)look("hos_coop_texture_overridden");
++        x.overlay = (overlay_fn)look("hos_coop_texture_overlay");
++#else
++        x.overridden = (overridden_fn)look("hos_posix_coop_texture_overridden");
++        x.overlay = (overlay_fn)look("hos_posix_coop_texture_overlay");
++#endif
++        if (!x.overridden || !x.overlay) x = Fns{};
++        return x;
++    }();
++    return f;
++}
++/// Whether a module overrides any of the guest bytes [gpu, gpu + n) (below 1 TB the GPU address is the guest's)
++bool overridden(uint64_t gpu, uint64_t n) {
++    const Fns& f = fns();
++    return f.overridden && gpu < (1ull << 40) && f.overridden(gpu, n);
++}
++}  // namespace coop_texture
++
+ /// The guest bytes [gpu, gpu + n) in host memory: in place when contiguous, else copied into scratch
+-const uint8_t* guest_bytes(uint64_t gpu, uint64_t n, std::vector<uint8_t>& scratch) {
++const uint8_t* guest_bytes_read(uint64_t gpu, uint64_t n, std::vector<uint8_t>& scratch) {
+     uint64_t avail = 0;
+     const uint8_t* p = host->gpu_ptr(gpu, &avail);
+     // (below 1 TB the GPU address is the guest's: the storage as it was at the submit being replayed, where the game has
+@@ -1486,6 +1524,15 @@ const uint8_t* guest_bytes(uint64_t gpu, uint64_t n, std::vector<uint8_t>& scrat
+     }
+     return scratch.data();
+ }
++/// The bytes a texture's storage [gpu, gpu + n) is drawn from: the guest's, with a co-op module's overrides over them
++/// (patch 0020; then always a copy, in scratch)
++const uint8_t* guest_bytes(uint64_t gpu, uint64_t n, std::vector<uint8_t>& scratch) {
++    const uint8_t* p = guest_bytes_read(gpu, n, scratch);
++    if (!coop_texture::overridden(gpu, n)) return p;
++    if (p != scratch.data()) scratch.assign(p, p + n);
++    coop_texture::fns().overlay(gpu, scratch.data(), n);
++    return scratch.data();
++}
+ 
+ /// The alpha an RGB format widened to RGBA gets: one in the format's own encoding (by component size alone, SNORM8 read
+ /// -0.008, UNORM16 0.23 and the integer formats 255, 15360 or 0x3F800000)
+@@ -3443,7 +3490,9 @@ uint64_t storage_hash(uint64_t gpu, uint64_t n) {
+     const bool guest = gpu < (1ull << 40);
+     const uint64_t gen0 = guest ? memory_generation() : 0;   // (before the bytes: a write while hashing makes it older, never newer)
+     uint64_t avail = 0;
+-    const uint8_t* p = guest && !memory_has_shadow(gpu, n) ? host->gpu_ptr(gpu, &avail) : nullptr;
++    // (patch-v4 0024: a storage a co-op module overrides is hashed through guest_bytes, with the override, as it is uploaded)
++    const uint8_t* p =
++        guest && !memory_has_shadow(gpu, n) && !coop_texture::overridden(gpu, n) ? host->gpu_ptr(gpu, &avail) : nullptr;
+     if (avail < n) p = nullptr;
+     static thread_local std::vector<uint8_t> scratch;
+     astc_reuse::Hasher h;
+@@ -3466,7 +3515,10 @@ uint32_t range_kinds(uint64_t gpu, uint64_t at, uint64_t n, uint32_t bw, uint32_
+     std::atomic<uint32_t> kinds{want};
+     std::atomic<bool> seen{false};
+     uint64_t avail = 0;
+-    const uint8_t* p = gpu < (1ull << 40) && !memory_has_shadow(gpu + at, n) ? host->gpu_ptr(gpu + at, &avail) : nullptr;
++    // (patch-v4 0024: an override's blocks are read through guest_bytes, as the upload reads them)
++    const uint8_t* p = gpu < (1ull << 40) && !memory_has_shadow(gpu + at, n) && !coop_texture::overridden(gpu + at, n)
++                           ? host->gpu_ptr(gpu + at, &avail)
++                           : nullptr;
+     if (p && avail >= n) {
+         // (a block takes ~7 ns: 1 MB, 65536 blocks, ~0.5 ms on one thread; more on helpers, whose start costs about as much)
+         const uint32_t nthreads = n >= (1ull << 20) ? std::clamp(std::thread::hardware_concurrency() / 2, 1u, 8u) : 1u;
+@@ -3924,14 +3976,17 @@ bool upload_inner(Texture& tex, const Ranges* dirty) {
+     up_route = UP_CPU;
+     if (tex.bc) return false;   // (no CPU path into BC3)
+     // (the GPU's unswizzle reads guest memory as it is: not where the capture kept the storage as it was at its submit)
+-    if (!(tex.gpu < (1ull << 40) && memory_has_shadow(tex.gpu, total)) && upload_unswizzle_gpu(tex, total, dirty))
++    // (patch 0020: a texture a co-op module overrides is read through guest_bytes, on the CPU)
++    const bool coop_over = coop_texture::overridden(tex.gpu, total);
++    if (!coop_over && !(tex.gpu < (1ull << 40) && memory_has_shadow(tex.gpu, total)) &&
++        upload_unswizzle_gpu(tex, total, dirty))
+         return up_route = UP_GPU, true;
+     const bool linear = nvn_tex_is_linear(&tex.d);
+     int widen_from = 0;
+     const VkFormat src_vf = tex.d.format ? vk_format(tex.nvn_format).format : tex.format;
+     widened(src_vf, &widen_from);
+     bool large_zero_checked = false;
+-    if (upload_all_zero(tex, total, dirty, widen_from != 0, large_zero_checked)) return true;
++    if (!coop_over && upload_all_zero(tex, total, dirty, widen_from != 0, large_zero_checked)) return true;
+     {   // (RX_VK_DEPTH_ZERO) a depth buffer read before the GPU drew it, its storage all zero: cleared on the GPU, not
+         // unswizzled on the CPU (upload_all_zero takes only storage 32 MB and more; these are 1-9 MB in a virtual pool).
+         // In Kokiri 15 of 25 such reads were of zero storage: the shadow maps the game draws at one size (816 x 816) and
+@@ -3939,7 +3994,7 @@ bool upload_inner(Texture& tex, const Ranges* dirty) {
+         // them; a depth image cleared to 0 is what unswizzling zero storage makes. RX_VK_DEPTH_ZERO=0: off
+         static const bool dz_on = [] { const char* e = getenv("RX_VK_DEPTH_ZERO"); return !(e && env_value_off(e)); }();
+         static std::atomic<int64_t> dz_n{0}, dz_bytes{0}, dz_not{0};
+-        if (dz_on && !large_zero_checked && !dirty && (tex.aspect & VK_IMAGE_ASPECT_DEPTH_BIT) && tex.image && !tex.sparse && tex.type != VK_IMAGE_TYPE_3D) {
++        if (dz_on && !coop_over && !large_zero_checked && !dirty && (tex.aspect & VK_IMAGE_ASPECT_DEPTH_BIT) && tex.image && !tex.sparse && tex.type != VK_IMAGE_TYPE_3D) {
+             static thread_local std::vector<uint8_t> zs;
+             bool zero = true;
+             for (uint64_t at = 0; at < total && zero; at += 16ull << 20) {
+@@ -4054,7 +4109,7 @@ bool upload_inner(Texture& tex, const Ranges* dirty) {
+                                                   ? std::clamp(std::thread::hardware_concurrency() / 2, 1u, 8u) : 1u;
+                     uint64_t avail = 0;
+                     const uint8_t* direct = host->gpu_ptr(tex.gpu + from, &avail);
+-                    const bool gather_parts = nthreads > 1 && !(direct && avail >= need) && from < total;
++                    const bool gather_parts = nthreads > 1 && !(direct && avail >= need) && from < total && !coop_over;
+                     const uint8_t* src = nullptr;
+                     if (gather_parts) {
+                     } else if (from < total && total - from >= need) {
+@@ -4062,6 +4117,8 @@ bool upload_inner(Texture& tex, const Ranges* dirty) {
+                     } else {
+                         scratch.assign(need, 0);
+                         if (from < total) host->gpu_read(tex.gpu + from, scratch.data(), total - from);
++                        if (from < total && coop_texture::overridden(tex.gpu + from, total - from))   // (patch 0020)
++                            coop_texture::fns().overlay(tex.gpu + from, scratch.data(), total - from);
+                         src = scratch.data();
+                     }
+                     const auto u0 = std::chrono::steady_clock::now();
+diff --git a/host/coop_bridge.c b/host/coop_bridge.c
+index 680f5ca6c..3fcd6cba7 100644
+--- a/host/coop_bridge.c
++++ b/host/coop_bridge.c
+@@ -12,6 +12,9 @@
+ #include "control.h"          /* (co-op patch 0019: the settings, as the control bridge lists them) */
+ #include "../game/game.h"     /* (co-op patch 0019: game_control_setting_row, a cut key's whole row) */
+ #include "hos_coop_fs.h"   /* (patch-v4 0022: the host save rows of host_sym) */
++#include "hos_coop_turn.h"        /* (patch-v4 0024: the module may turn the player camera) */
++#include "hos_coop_turn_rules.h"
++#include "hos_coop_texture.h"     /* (patch-v4 0024: the host texture rows of host_sym) */
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -49,6 +52,7 @@ static hos_coop_hold_fn coop_hold;
+ static hos_coop_stop_fn coop_stop;
+ typedef int (*coop_view_fn)(double eye[3], double target[3]);   /* (hos_coop_view.h, patches-v4 0018) */
+ static coop_view_fn coop_view;                                   /* (atomic) set once the module started */
++static hos_coop_turn_fn coop_turn;   /* (optional, patch-v4 0024: the player camera's angles, hos_coop_camera_turn) */
+ static char game_dir[COOP_PATH_MAX];      /* (UTF-8) */
+ static char module_path[COOP_PATH_MAX];   /* (UTF-8, for the log) */
+ 
+@@ -169,11 +173,30 @@ static int bridge_setting_set(const char *key, int value, HosCoopSetting *out) {
+    (hos_coop_fs_save_root, ...), which v4's Linux link does not export, are rows here instead, the same on Windows and
+    Linux. HosCoopApi.host_sym answers from this table; NULL for a name it does not have (the module then goes without, as
+    with an older game). Each P4 group adds its rows at the end. A lookup only: no call into the module, so no enter(). */
++/* (patch-v4 0024) host/coop_texture.c's two module functions (hos_coop_texture.h has their types only) */
++int hos_coop_textures(uint64_t size_min, uint64_t size_max, HosCoopTexture *out, int max, uint64_t *generation);
++int hos_coop_texture_override(uint64_t address, uint64_t serial, const void *bytes, uint64_t n);
+ static const struct { const char *name; void *fn; } host_syms[] = {
+     {"hos_coop_fs_save_root", (void *)hos_coop_fs_save_root},
+     {"hos_coop_fs_save_remount", (void *)hos_coop_fs_save_remount},
+     {"hos_coop_fs_save_slot_opened", (void *)hos_coop_fs_save_slot_opened},
++    {"hos_coop_textures", (void *)hos_coop_textures},                 /* (patch-v4 0024: host/coop_texture.c) */
++    {"hos_coop_texture_override", (void *)hos_coop_texture_override},
+ };
++/* (patch-v4 0024, design-longshot4-p4 2.5) The renderer (longshot_vk, a library of its own) reads a texture's storage
++   through host/coop_texture.c's overlay, found by name in the executable (gpu/vk/vk_texture.cpp coop_texture::fns). On
++   Windows those are the exe's exports (coop_texture.c dllexport, as in v3); v4's Linux link exports only hos_posix_*
++   (builder/crates/build-compile lib.rs, as vk_texture.cpp's hos_posix_guest_memfd), so there the renderer asks for
++   these two names. host_sym cannot serve it: that table is the module's. */
++#ifndef _WIN32
++int hos_coop_texture_overridden(uint64_t address, uint64_t n);
++int hos_coop_texture_overlay(uint64_t address, uint8_t *data, uint64_t n);
++int hos_posix_coop_texture_overridden(uint64_t address, uint64_t n) { return hos_coop_texture_overridden(address, n); }
++int hos_posix_coop_texture_overlay(uint64_t address, uint8_t *data, uint64_t n) {
++    return hos_coop_texture_overlay(address, data, n);
++}
++#endif
++
+ static void *bridge_host_sym(const char *name) {
+     if (!name) return NULL;
+     for (size_t i = 0; i < sizeof host_syms / sizeof host_syms[0]; i++)
+@@ -284,6 +307,7 @@ void hos_coop_boot(void) {
+         hos_log("coop: %s lacks an export: co-op off", path);
+         goto off;
+     }
++    coop_turn = (hos_coop_turn_fn)coop_sym(m, "hos_coop_turn");   /* (optional: none, the game's camera always) */
+     hos_log("coop: module found (%s): it starts at the first frame hook", path);
+     return;
+ off:
+@@ -365,6 +389,88 @@ int hos_coop_site_frame(Ctx *c) {
+     frame(c, HOS_COOP_SITE_FRAME);
+     return 0;
+ }
++/* ---- (patch-v4 0024, design-longshot4-p4 2.4; v3 0040 + 0043) the module may turn the player camera ----
++   v4's mouse camera is game-core's camera::mouse, at the site camera.update (f_80644c80, the player camera's update, x0
++   the camera, the game's thread): its update calls hos_coop_camera_turn first, whatever the Mouse camera row says, and
++   when it answers 1 the mouse does not turn the camera this update and starts again from the camera's angles. The
++   angles go in before the camera's update reads them, so the game's own collision still places the eye. */
++#define CAM_LIMITS_AT 0x178   /* (two floats: the pitch's lowest and highest) */
++#define CAM_PITCH_AT 0x18c
++#define CAM_YAW_AT 0x1a4
++#define CAM_STATE_AT 0x204
++static int camera_angles(uint64_t cam, float *lo, float *hi, float *pitch, float *yaw) {
++    return bridge_read(cam + CAM_LIMITS_AT, lo, 4) && bridge_read(cam + CAM_LIMITS_AT + 4, hi, 4) &&
++           bridge_read(cam + CAM_PITCH_AT, pitch, 4) && bridge_read(cam + CAM_YAW_AT, yaw, 4) &&
++           hos_coop_turn_camera_ok(*lo, *hi, *pitch, *yaw);
++}
++
++/* (v3 0043) the last camera the update ran for, its class word and when: hos_coop_camera_wake's */
++static uint64_t wake_node, wake_class;
++static int64_t wake_ns;   /* (all three atomic) */
++
++/* camera.update (game-core camera::mouse update, first): the module's angles for the camera at `cam` (hos_coop_turn.h):
++   written by the rules of hos_coop_turn_rules.h (states 3 and 4 only, the yaw wrapped, the pitch in the camera's limits),
++   1 when they were */
++int hos_coop_camera_turn(uint64_t cam) {
++    float lo, hi, pitch, yaw;
++    int32_t st;
++    if (!cam || !camera_angles(cam, &lo, &hi, &pitch, &yaw) || !bridge_read(cam + CAM_STATE_AT, &st, 4)) return 0;
++    uint64_t class_ = 0;
++    bridge_read(cam, &class_, 8);
++    __atomic_store_n(&wake_class, class_, __ATOMIC_RELAXED);
++    __atomic_store_n(&wake_node, cam, __ATOMIC_RELAXED);
++    __atomic_store_n(&wake_ns, hos_now_ns(), __ATOMIC_RELEASE);
++    if (!coop_turn || !enter()) return 0;
++    const int r = coop_turn(&yaw, &pitch, st);
++    leave();
++    if (r != 1 || !hos_coop_turn_apply(st, &yaw, &pitch, lo, hi)) return 0;
++    bridge_write(cam + CAM_YAW_AT, &yaw, 4);
++    bridge_write(cam + CAM_PITCH_AT, &pitch, 4);
++    return 1;
++}
++
++/* (v3 0043) Wake the camera's update for the module. f_80644c80 is the camera node's update (its vtable +344), run by
++   f_80738670 (vtable +64), which the game's node walker f_800e98c0 calls each pass unless bit 2 of the node's byte +31
++   is set. Left idle (no right stick), the camera's update stops for seconds at a time, and the pause menu's Customize
++   page, which turns this camera, got no call. So while the module asks for the camera (hos_coop_turn with no angles,
++   state -1) and the update has not run for 50 ms, the gameplay view (camera.view, game-core debug free_view, the game's
++   thread) clears that bit on the last camera the update ran for, and the walker runs it at its next pass. Each new pair
++   of the node's flag words (+0x18, +0x1c) is logged, at most 16 times. */
++#define NODE_FLAGS_AT 0x18
++#define NODE_SKIP_BYTE_AT 0x1f
++#define NODE_SKIP_UPDATE 0x04
++#define WAKE_AFTER_NS 50000000LL
++void hos_coop_camera_wake(void) {
++    if (!coop_turn) return;
++    const uint64_t cam = __atomic_load_n(&wake_node, __ATOMIC_RELAXED);
++    if (!cam || hos_now_ns() - __atomic_load_n(&wake_ns, __ATOMIC_ACQUIRE) < WAKE_AFTER_NS) return;
++    uint64_t class_ = 0;
++    float lo, hi, pitch, yaw;
++    if (!bridge_read(cam, &class_, 8) || class_ != __atomic_load_n(&wake_class, __ATOMIC_RELAXED) ||
++        !camera_angles(cam, &lo, &hi, &pitch, &yaw)) {
++        __atomic_compare_exchange_n(&wake_node, &(uint64_t){cam}, 0, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED);   /* (gone) */
++        return;
++    }
++    if (!enter()) return;
++    const int want = coop_turn(NULL, NULL, -1);
++    leave();
++    if (want != 1) return;
++    static uint32_t said[16][2];
++    static int nsaid;
++    uint32_t flags[2] = {0, 0};
++    if (!bridge_read(cam + NODE_FLAGS_AT, flags, 8)) return;
++    int seen = 0;
++    for (int i = 0; i < nsaid; i++) seen |= said[i][0] == flags[0] && said[i][1] == flags[1];
++    if (!seen && nsaid < 16) {
++        said[nsaid][0] = flags[0], said[nsaid][1] = flags[1], nsaid++;
++        hos_log("coop camera: the update is quiet while the module turns the camera: node %#llx flags %08x %08x, %s",
++                (unsigned long long)cam, flags[0], flags[1],
++                flags[1] >> 24 & NODE_SKIP_UPDATE ? "its update skipped: woken" : "its update not skipped by the node");
++    }
++    volatile char *skip = (volatile char *)GP(cam + NODE_SKIP_BYTE_AT);
++    if (*skip & NODE_SKIP_UPDATE) __atomic_fetch_and(skip, (char)~NODE_SKIP_UPDATE, __ATOMIC_SEQ_CST);
++}
++
+ /* After the calc-bits call and the ldrh after it: w0 the component's (x21) bits, the module's answer put back in x0. */
+ int hos_coop_site_hold(Ctx *c) {
+     if (!enter()) return 0;
+diff --git a/host/coop_texture.c b/host/coop_texture.c
+new file mode 100644
+index 000000000..eded2392
+--- /dev/null
++++ b/host/coop_texture.c
+@@ -0,0 +1,322 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later
++   (oot-remake-multiplayer, our patch 0020) Texture overrides for the co-op module: hos_coop_texture.h.
++   nvn_native.c tells this file each texture the game makes and finalizes (hos_coop_texture_made / _gone); the module
++   asks for them (hos_coop_textures) and sets overrides on their storage (hos_coop_texture_override), each for one
++   texture by its serial; the renderers read a texture's storage through hos_coop_texture_overlay, which lays the
++   overrides over the guest's bytes; a painting (hos_coop_texture_paint) is laid by this file itself on each texture
++   made with its texels. Guest memory is never written here: setting or taking an override marks its pages
++   written (the soft write watch), so the renderers upload the texture again, from the overlay.
++   The same file is in Longshot's host/ through our patch and in our repository (hookshot/src, where the unit tests
++   build it with stand-ins for the two functions below): keep them equal (tests/hookshot/module_test.cpp checks it). */
++#include "hos_coop_texture.h"
++#include <stddef.h>
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++#ifdef _WIN32
++#define WIN32_LEAN_AND_MEAN
++#include <windows.h>
++typedef SRWLOCK coop_lock;
++#define COOP_LOCK_INIT SRWLOCK_INIT
++#define coop_write_lock(l) AcquireSRWLockExclusive(l)
++#define coop_write_unlock(l) ReleaseSRWLockExclusive(l)
++#define coop_read_lock(l) AcquireSRWLockShared(l)
++#define coop_read_unlock(l) ReleaseSRWLockShared(l)
++#define coop_count_set(p, v) InterlockedExchange((p), (v))
++#define coop_count_get(p) InterlockedCompareExchange((p), 0, 0)
++#define COOP_TEXTURE_EXPORT __declspec(dllexport)
++#else
++#include <pthread.h>
++typedef pthread_rwlock_t coop_lock;
++#define COOP_LOCK_INIT PTHREAD_RWLOCK_INITIALIZER
++#define coop_write_lock(l) pthread_rwlock_wrlock(l)
++#define coop_write_unlock(l) pthread_rwlock_unlock(l)
++#define coop_read_lock(l) pthread_rwlock_rdlock(l)
++#define coop_read_unlock(l) pthread_rwlock_unlock(l)
++#define coop_count_set(p, v) __atomic_store_n((p), (v), __ATOMIC_SEQ_CST)
++#define coop_count_get(p) __atomic_load_n((p), __ATOMIC_SEQ_CST)
++#define COOP_TEXTURE_EXPORT __attribute__((visibility("default")))
++#endif
++
++void hos_mark_written(const void *p, size_t n);   /* (hos_mem.c: the GPU mirror picks the pages up) */
++uint8_t *hos_guest_base(void);                    /* (hos_main.c) */
++
++/* A guest address in this process (the unit tests have no guest memory: a null base, so through integers). */
++static const void *guest_at(uint64_t address) {
++    return (const void *)((uintptr_t)hos_guest_base() + (uintptr_t)address);
++}
++
++typedef struct {
++    const void *tex;   /* the game's nvn_tex (its key) */
++    HosCoopTexture t;
++} Made;
++typedef struct {
++    uint64_t address, n, serial;   /* serial: the texture it lies on */
++    uint8_t *bytes;
++    uint64_t paint;   /* 0: the module's own; else the Paint (its id) it was laid from */
++} Override;
++/* fix-donor-tunic-flash-0142: a painting (hos_coop_texture_paint): a texture whose storage starts with `from` is drawn
++   with `to` from the moment the game makes it, or first uploads it, without waiting for the module's next look. */
++typedef struct {
++    uint64_t id, n;
++    uint8_t *from, *to;
++} Paint;
++
++static coop_lock lock = COOP_LOCK_INIT;
++static Made *made;
++static size_t made_n, made_cap;
++static Override *over;
++static size_t over_n, over_cap;
++static Paint *paints;
++static size_t paint_n, paint_cap;
++static uint64_t generation, serials, paint_ids;   /* (lock held) */
++static volatile long overrides;        /* over_n + paint_n, read without the lock (the renderers' fast path) */
++
++static void count_set(void) {   /* (lock held) */
++    coop_count_set(&overrides, (long)(over_n + paint_n));
++}
++
++static void drop_at(size_t i) {   /* (lock held) */
++    const Override o = over[i];
++    free(o.bytes);
++    over[i] = over[--over_n];
++    count_set();
++    hos_mark_written(guest_at(o.address), (size_t)o.n);   /* (the game's own texels uploaded again) */
++}
++
++/* (lock held) every override of that texture (serial), or of any texture (0), that overlaps [a, a + n) */
++static void drop_overlapping(uint64_t a, uint64_t n, uint64_t serial) {
++    for (size_t i = over_n; i-- > 0;)
++        if ((!serial || over[i].serial == serial) && over[i].address < a + n && a < over[i].address + over[i].n)
++            drop_at(i);
++}
++
++static void drop_serial(uint64_t serial) {   /* (lock held) */
++    for (size_t i = over_n; i-- > 0;)
++        if (over[i].serial == serial) drop_at(i);
++}
++
++/* (lock held) a new override of `n` bytes (copied) at `address` for that serial, over any other there: 1 when set */
++static int add_override(uint64_t address, uint64_t n, uint64_t serial, const void *bytes, uint64_t paint) {
++    uint8_t *copy = (uint8_t *)malloc((size_t)n);
++    if (copy && over_n == over_cap) {
++        const size_t cap = over_cap ? over_cap * 2 : 64;
++        Override *o = (Override *)realloc(over, cap * sizeof *o);
++        if (o) over = o, over_cap = cap;
++    }
++    if (!copy || over_n == over_cap) {
++        free(copy);
++        return 0;
++    }
++    memcpy(copy, bytes, (size_t)n);
++    drop_overlapping(address, n, 0);
++    over[over_n].address = address, over[over_n].n = n, over[over_n].serial = serial, over[over_n].bytes = copy;
++    over[over_n].paint = paint;
++    over_n++;
++    count_set();
++    hos_mark_written(guest_at(address), (size_t)n);   /* (uploaded again, from the overlay) */
++    return 1;
++}
++
++/* (lock held) whether the guest's bytes at `p` are the painting's `from` (its first bytes first: most differ there) */
++static int holds_from(const Paint *q, const uint8_t *p) {
++    const size_t head = q->n < 64 ? (size_t)q->n : 64;
++    return memcmp(p, q->from, head) == 0 && memcmp(p + head, q->from + head, (size_t)q->n - head) == 0;
++}
++
++/* (lock held) the made texture i, drawn as a painting when its storage holds one's `from` and nothing overrides it yet
++   (a texture the game made again over the same texels, a puppet's copy made anew, texels that came in late) */
++static void paint_made(size_t i) {
++    const HosCoopTexture *t = &made[i].t;
++    for (size_t k = 0; k < over_n; k++)
++        if (over[k].serial == t->serial) return;
++    for (size_t k = 0; k < paint_n; k++) {
++        if (paints[k].n > t->size || !holds_from(&paints[k], (const uint8_t *)guest_at(t->address))) continue;
++        add_override(t->address, paints[k].n, t->serial, paints[k].to, paints[k].id);
++        return;
++    }
++}
++
++void hos_coop_texture_made(const void *tex, uint64_t address, uint64_t size, uint32_t width, uint32_t height,
++                           uint32_t levels, uint32_t format) {
++    if (!tex || !address || !size) return;
++    coop_write_lock(&lock);
++    size_t i = 0;
++    while (i < made_n && made[i].tex != tex) i++;
++    if (i == made_n) {
++        if (made_n == made_cap) {
++            const size_t cap = made_cap ? made_cap * 2 : 1024;
++            Made *m = (Made *)realloc(made, cap * sizeof *m);
++            if (!m) {
++                coop_write_unlock(&lock);
++                return;
++            }
++            made = m, made_cap = cap;
++        }
++        made_n++;
++    } else {
++        drop_serial(made[i].t.serial);   /* (made again without a finalize: another texture now) */
++    }
++    made[i].tex = tex;
++    made[i].t.address = address, made[i].t.size = size, made[i].t.serial = ++serials;
++    made[i].t.width = width, made[i].t.height = height, made[i].t.levels = levels, made[i].t.format = format;
++    generation++;
++    if (paint_n) paint_made(i);   /* (before the renderer's first upload of it) */
++    coop_write_unlock(&lock);
++}
++
++void hos_coop_texture_gone(const void *tex) {
++    coop_write_lock(&lock);
++    for (size_t i = 0; i < made_n; i++) {
++        if (made[i].tex != tex) continue;
++        drop_serial(made[i].t.serial);
++        made[i] = made[--made_n];
++        generation++;
++        break;
++    }
++    coop_write_unlock(&lock);
++}
++
++COOP_TEXTURE_EXPORT int hos_coop_textures(uint64_t size_min, uint64_t size_max, HosCoopTexture *out, int max,
++                                          uint64_t *gen) {
++    int count = 0;
++    coop_read_lock(&lock);
++    for (size_t i = 0; i < made_n; i++) {
++        if (made[i].t.size < size_min || made[i].t.size > size_max) continue;
++        if (out && count < max) out[count] = made[i].t;
++        count++;
++    }
++    if (gen) *gen = generation;
++    coop_read_unlock(&lock);
++    return count;
++}
++
++COOP_TEXTURE_EXPORT int hos_coop_texture_override(uint64_t address, uint64_t serial, const void *bytes, uint64_t n) {
++    if (!n || !serial) return 0;
++    int ok = 0;
++    coop_write_lock(&lock);
++    if (!bytes) {
++        drop_overlapping(address, n, serial);
++        ok = 1;
++    } else {
++        size_t i = 0;   /* only inside the storage of the texture of that serial, while the game has it */
++        while (i < made_n && made[i].t.serial != serial) i++;
++        const int inside = i < made_n && made[i].t.address <= address && address + n <= made[i].t.address + made[i].t.size;
++        ok = inside && add_override(address, n, serial, bytes, 0);
++    }
++    coop_write_unlock(&lock);
++    return ok;
++}
++
++/* (lock held) the painting of that id; NULL when it was taken away */
++static const Paint *paint_of(uint64_t id) {
++    for (size_t k = 0; k < paint_n; k++)
++        if (paints[k].id == id) return &paints[k];
++    return NULL;
++}
++
++COOP_TEXTURE_EXPORT int hos_coop_texture_paint(const void *from, const void *to, uint64_t n) {
++    if (!from || !n) return 0;
++    int ok = 1;
++    coop_write_lock(&lock);
++    size_t k = 0;
++    while (k < paint_n && !(paints[k].n == n && memcmp(paints[k].from, from, (size_t)n) == 0)) k++;
++    if (!to) {
++        if (k < paint_n) {   /* its overrides go with it: the game's own texels are drawn again */
++            const uint64_t id = paints[k].id;
++            for (size_t i = over_n; i-- > 0;)
++                if (over[i].paint == id) drop_at(i);
++            free(paints[k].from), free(paints[k].to);
++            paints[k] = paints[--paint_n];
++            count_set();
++        }
++    } else if (k < paint_n) {
++        if (memcmp(paints[k].to, to, (size_t)n) != 0) {   /* painted anew: what it lies on is drawn so at once */
++            memcpy(paints[k].to, to, (size_t)n);
++            for (size_t i = 0; i < over_n; i++) {
++                if (over[i].paint != paints[k].id) continue;
++                memcpy(over[i].bytes, to, (size_t)over[i].n);
++                hos_mark_written(guest_at(over[i].address), (size_t)over[i].n);
++            }
++        }
++    } else {
++        uint8_t *f = (uint8_t *)malloc((size_t)n), *t = (uint8_t *)malloc((size_t)n);
++        if (f && t && paint_n == paint_cap) {
++            const size_t cap = paint_cap ? paint_cap * 2 : 16;
++            Paint *p = (Paint *)realloc(paints, cap * sizeof *p);
++            if (p) paints = p, paint_cap = cap;
++        }
++        if (!f || !t || paint_n == paint_cap) {
++            free(f), free(t);
++            ok = 0;
++        } else {
++            memcpy(f, from, (size_t)n), memcpy(t, to, (size_t)n);
++            paints[paint_n].id = ++paint_ids, paints[paint_n].n = n, paints[paint_n].from = f, paints[paint_n].to = t;
++            paint_n++;
++            count_set();
++            for (size_t i = 0; i < made_n; i++)   /* the textures the game has now */
++                if (made[i].t.size >= n) paint_made(i);
++        }
++    }
++    coop_write_unlock(&lock);
++    return ok;
++}
++
++/* (lock held) whether [address, address + n) starts a texture the game has that a painting may draw (paint_made) */
++static int paint_due(uint64_t address) {
++    for (size_t i = 0; i < made_n; i++) {
++        const HosCoopTexture *t = &made[i].t;
++        if (t->address != address) continue;
++        for (size_t k = 0; k < over_n; k++)
++            if (over[k].serial == t->serial) return 0;
++        for (size_t k = 0; k < paint_n; k++)
++            if (paints[k].n <= t->size && holds_from(&paints[k], (const uint8_t *)guest_at(address))) return 1;
++    }
++    return 0;
++}
++
++/* (lock held) whether any override overlaps [address, address + n) */
++static int any_over(uint64_t address, uint64_t n) {
++    for (size_t i = 0; i < over_n; i++)
++        if (over[i].address < address + n && address < over[i].address + over[i].n) return 1;
++    return 0;
++}
++
++/* For the renderers (the Vulkan one finds it in the exe by name): whether any override overlaps [address, address+n).
++   A texture whose texels came after the game made it is painted here, at its upload (fix-donor-tunic-flash-0142). */
++COOP_TEXTURE_EXPORT int hos_coop_texture_overridden(uint64_t address, uint64_t n) {
++    if (!coop_count_get(&overrides)) return 0;
++    coop_read_lock(&lock);
++    int hit = any_over(address, n);
++    const int due = !hit && paint_n && paint_due(address);
++    coop_read_unlock(&lock);
++    if (!due) return hit;
++    coop_write_lock(&lock);
++    for (size_t i = 0; i < made_n; i++)
++        if (made[i].t.address == address) paint_made(i);
++    hit = any_over(address, n);
++    coop_write_unlock(&lock);
++    return hit;
++}
++
++/* The overrides over `data`, which holds guest memory [address, address + n): how many lay on it. A painting's lies
++   only where the guest's bytes are still the texels it paints (the game may have put others there since). */
++COOP_TEXTURE_EXPORT int hos_coop_texture_overlay(uint64_t address, uint8_t *data, uint64_t n) {
++    if (!coop_count_get(&overrides) || !data) return 0;
++    int laid = 0;
++    coop_read_lock(&lock);
++    for (size_t i = 0; i < over_n; i++) {
++        const Override *o = &over[i];
++        const uint64_t lo = o->address > address ? o->address : address;
++        const uint64_t hi = o->address + o->n < address + n ? o->address + o->n : address + n;
++        if (lo >= hi) continue;
++        if (o->paint) {
++            const Paint *q = paint_of(o->paint);
++            if (!q || memcmp(data + (lo - address), q->from + (lo - o->address), (size_t)(hi - lo)) != 0) continue;
++        }
++        memcpy(data + (lo - address), o->bytes + (lo - o->address), (size_t)(hi - lo));
++        laid++;
++    }
++    coop_read_unlock(&lock);
++    return laid;
++}
+diff --git a/host/game_host.h b/host/game_host.h
+index 0740538d8..5b3e54b2a 100644
+--- a/host/game_host.h
++++ b/host/game_host.h
+@@ -177,6 +177,10 @@ double hos_mouse_cam_aim_scale(void);
+ int hos_mouse_cam_debug(void);
+ /* host/nn_hid.c: the menu's Mouse sensitivity (1 the default). */
+ double hos_mouse_sensitivity(void);
++/* host/coop_bridge.c (co-op, oot-remake-multiplayer, patch-v4 0024): the co-op module's turn of the player camera at `cam`, before its update reads its angles; 1 when it wrote them (the mouse then leaves the camera this update). */
++int hos_coop_camera_turn(uint64_t cam);
++/* host/coop_bridge.c (co-op, patch-v4 0024): the gameplay view's call; wakes the player camera's update while the co-op module turns it and the update has not run for 50 ms. */
++void hos_coop_camera_wake(void);
+ /* host/rx_backend.c: the temporal upscalers' camera jitter for the projection at guest address `projection`, in
+    clip space: 1 with it in `out` (two floats), 0 when none is added this frame. */
+ int hos_dlss_jitter_clip(uint64_t projection, float out[2]);
+diff --git a/host/hos_coop_texture.h b/host/hos_coop_texture.h
+new file mode 100644
+index 000000000..4942a40a
+--- /dev/null
++++ b/host/hos_coop_texture.h
+@@ -0,0 +1,51 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later
++   Texture overrides (oot-remake-multiplayer, docs/hookshot.md "Texture overrides"; our patch 0020): a module may have
++   Longshot's renderer draw a texture with other texels, while the game's memory keeps the game's own. Nothing of the
++   game is written: the renderer takes the module's bytes where it would read the texture's storage, and uploads the
++   texture again when an override is set or taken away. The Link customizer paints Link's gear and tunic with it.
++
++   Exports of the game's executable, found by name (GetProcAddress of the exe, dlsym on Linux), any thread; for a
++   module:
++   - hos_coop_textures: the textures the game has made (nvnTextureInitialize, until nvnTextureFinalize) whose storage
++     size is in [size_min, size_max]: their storage's guest address, size, width, height, levels and NVN format, and a
++     serial, new each time a texture is made (one made again at the same address has another). Fills
++     at most `max` (out may be NULL with max 0), returns how many there are; *generation (when not NULL) = a number that
++     changes whenever a texture is made or finalized, so a caller asks again only then.
++   - hos_coop_texture_override: from now on the renderer reads `n` bytes from `bytes` (copied: the caller may free
++     them) in place of guest memory [address, address + n), for the texture of that serial (from hos_coop_textures);
++     bytes NULL takes away that texture's overrides that overlap the range. 1 when done; 0 when the game no longer has
++     a texture of that serial or the range is not inside its storage (nothing set): a texture made again over the same
++     storage has another serial, so a module's late call never lands on it. When the game finalizes that texture (or
++     makes it again), its overrides go with it (the memory may hold something else next). One texture's override:
++     another texture over the same storage (an alias) shows it too while it lasts, and loses it with that texture.
++   - hos_coop_texture_paint (fix-donor-tunic-flash-0142): from now on every texture whose storage starts with the n
++     bytes `from` is drawn with the n bytes `to` (both copied), as an override of its own, set by Longshot itself the
++     moment the game makes the texture, or at its upload when its texels came later, and when the call is made for
++     those the game has: nothing of the game's is drawn for a frame in between (a texture the game makes again, a
++     puppet's copy made anew). Laid only while the storage still holds `from`. Painting the same `from` again
++     repaints what it lies on; `to` NULL takes the painting and its overrides away. An override the module sets
++     over one replaces it. 1 when done; 0 out of memory.
++   For the renderers (host/coop_texture.c): hos_coop_texture_overridden(address, n), whether any override overlaps that
++   range, and hos_coop_texture_overlay(address, data, n), the overrides laid over `data` (guest memory of that range).
++   Generic: any module, any texture, with no further Longshot build. The Vulkan renderer takes them.
++   The same file is in Longshot's host/ through our patch and in our repository (hookshot/src): keep them equal
++   (tests/hookshot/module_test.cpp checks it). Plain C. */
++#ifndef HOS_COOP_TEXTURE_H
++#define HOS_COOP_TEXTURE_H
++#include <stdint.h>
++
++#define HOS_COOP_TEXTURE_VERSION 2   /* 2: hos_coop_texture_paint */
++
++typedef struct HosCoopTexture {
++    uint64_t address;   /* the storage's guest address (where its texels start) */
++    uint64_t size;      /* the storage's size in bytes, every level and layer */
++    uint64_t serial;    /* new each time a texture is made */
++    uint32_t width, height, levels, format;   /* format: the NVN format number */
++} HosCoopTexture;
++
++typedef int (*hos_coop_textures_fn)(uint64_t size_min, uint64_t size_max, HosCoopTexture *out, int max,
++                                    uint64_t *generation);
++typedef int (*hos_coop_texture_override_fn)(uint64_t address, uint64_t serial, const void *bytes, uint64_t n);
++typedef int (*hos_coop_texture_paint_fn)(const void *from, const void *to, uint64_t n);
++
++#endif
+diff --git a/host/hos_coop_turn.h b/host/hos_coop_turn.h
+new file mode 100644
+index 000000000..4eb2f741e
+--- /dev/null
++++ b/host/hos_coop_turn.h
+@@ -0,0 +1,23 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later
++   The co-op module may turn the player camera (oot-remake-multiplayer, docs/hookshot.md "The camera's angles"; our patch
++   0040): the Multiplayer tab's Customize page turns the game's own camera around the player's Link, so the game's own
++   collision places the eye (a wall or a low ceiling in the way brings the eye nearer, as in play).
++
++   One optional export, hos_coop_turn, asked by hos_mouse_camera (host/mouse_native.c) on the game's thread at the start
++   of each update of the player camera (f_80644c80), before the camera reads its input, whatever the Mouse camera row is.
++   It gets the camera's yaw and pitch (degrees: yaw falls as the view turns right, pitch rises as it tilts down) and its
++   state (+0x204: 3 while it follows Link by itself, 4 while the player turns it, others: another camera owns the view).
++   1 = the camera takes the module's yaw and pitch this frame (only in states 3 and 4; the yaw is wrapped into -180..180
++   and the pitch kept in the camera's own limits), 0 = the camera as it is. A module without it: the game's camera always.
++   Asked with yaw and pitch NULL and state -1 (the view hook, each frame the camera's update has not run for 50 ms; our
++   patch 0043): 1 = the module wants to turn the camera, so the host wakes its update (mouse_native.c
++   hos_coop_camera_wake), 0 = leave it. Nothing may change on that call.
++   Generic: any module may turn the camera, with no further Hookshot build.
++   The same file is in Hookshot's host/ through our patch and in our repository (hookshot/src): keep them equal
++   (tests/hookshot/module_test.cpp checks it). Plain C. */
++#ifndef HOS_COOP_TURN_H
++#define HOS_COOP_TURN_H
++
++typedef int (*hos_coop_turn_fn)(float *yaw, float *pitch, int state);   /* 1: yaw and pitch replaced */
++
++#endif
+diff --git a/host/hos_coop_turn_rules.h b/host/hos_coop_turn_rules.h
+new file mode 100644
+index 000000000..258e0a7f8
+--- /dev/null
++++ b/host/hos_coop_turn_rules.h
+@@ -0,0 +1,41 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later
++   The rules the host keeps for a module's turn of the player camera (oot-remake-multiplayer, patch-v4 0024; v3's patches
++   0040 and 0043, host/mouse_native.c coop_turns and hos_coop_camera_wake): host/coop_bridge.c's hos_coop_camera_turn
++   and hos_coop_camera_wake use them on Longshot v4, where the mouse camera moved to the game side (game-core's
++   camera::mouse). Plain C, no game memory: our repository's unit test (tests/hookshot/camera_turn_rules_test.cpp)
++   compiles the same file (hookshot/src): keep them equal (tests/hookshot/module_test.cpp checks it). */
++#ifndef HOS_COOP_TURN_RULES_H
++#define HOS_COOP_TURN_RULES_H
++#include <math.h>
++
++/* The camera's states in which its angles are the player's (+0x204): 3 it follows Link by itself, 4 the player turns it */
++#define HOS_COOP_TURN_FOLLOWS 3
++#define HOS_COOP_TURN_PLAYER 4
++
++/* A yaw in degrees wrapped into -180..180 (v3's: fmodf, then one step) */
++static inline float hos_coop_turn_wrap(float yaw) {
++    yaw = fmodf(yaw, 360.0f);
++    if (yaw > 180.0f) yaw -= 360.0f;
++    if (yaw < -180.0f) yaw += 360.0f;
++    return yaw;
++}
++
++/* The module's angles as the camera takes them: 1 with *yaw wrapped and *pitch kept within lo..hi (a NaN limit keeps
++   none); 0 (nothing to write) in any state but 3 and 4, or when either angle is not a number */
++static inline int hos_coop_turn_apply(int state, float *yaw, float *pitch, float lo, float hi) {
++    if ((state != HOS_COOP_TURN_FOLLOWS && state != HOS_COOP_TURN_PLAYER) || !isfinite(*yaw) || !isfinite(*pitch))
++        return 0;
++    *yaw = hos_coop_turn_wrap(*yaw);
++    if (*pitch < lo) *pitch = lo;
++    if (*pitch > hi) *pitch = hi;
++    return 1;
++}
++
++/* A camera's angles as the game keeps them (game-core camera::mouse looks_like_camera): its limits in order within
++   +-90, its angles finite, its yaw within +-360. 1 when they are */
++static inline int hos_coop_turn_camera_ok(float lo, float hi, float pitch, float yaw) {
++    return isfinite(lo) && isfinite(hi) && lo < hi && lo >= -90.0f && hi <= 90.0f && isfinite(pitch) &&
++           isfinite(yaw) && fabsf(yaw) <= 360.0f;
++}
++
++#endif
+diff --git a/host/nvn_native.c b/host/nvn_native.c
+index 22aa67750..cf28a67ca 100644
+--- a/host/nvn_native.c
++++ b/host/nvn_native.c
+@@ -810,11 +810,24 @@ int nvn_tex_live_at(uint64_t gpu, nvn_tex *out) {
+     return found;
+ }
+ 
++/* (oot-remake-multiplayer, patch 0020 on v3, patch-v4 0024: host/coop_texture.c) the textures a co-op module may override:
++   told inside the NV() bodies, so the internal calls (the detached activation's n_nvnTextureInitialize and
++   n_nvnTextureFinalize) are covered too; a texture made without storage in the guest window is not listed, and its gone
++   finds nothing */
++void hos_coop_texture_made(const void *tex, uint64_t address, uint64_t size, uint32_t width, uint32_t height,
++                           uint32_t levels, uint32_t format);
++void hos_coop_texture_gone(const void *tex);
++static void coop_texture_made(const nvn_tex *o) {
++    if (o->gpu && o->gpu < VBASE)
++        hos_coop_texture_made(o, o->gpu, o->L.size, o->d.width, o->d.height, o->d.levels, (uint32_t)o->d.format);
++}
++
+ void hos_watch_guest_writes(const uint8_t *data, uint64_t size);   /* (below) */
+ NV(nvnTextureInitialize) {
+     nvn_tex_builder *b = TB(P(1));
+     nvn_tex *o = TX(P(0));
+     if (o->magic == NVN_MAGIC('T', 'E', 'X', 0) && o->serial) {   /* initialised again without Finalize */
++        hos_coop_texture_gone(o);   /* (patch-v4 0024) */
+         live_del(o);
+         rx_nvn_texture_released(o);
+     }
+@@ -835,6 +848,7 @@ NV(nvnTextureInitialize) {
+     if (u_ == &detached_descriptor_only) { RET(1); return; }
+     live_put(o);
+     rx_nvn_texture_created(o);
++    coop_texture_made(o);   /* (patch-v4 0024) */
+     {   /* RX_NVN_WATCH_TEX=<w>x<h> (debugging): who writes the storage of textures that size (a page watch, with call
+            stacks: hos_watch_guest_writes), for writes the dirty tracking misses */
+         static int on = -1;
+@@ -850,6 +864,7 @@ NV(nvnTextureInitialize) {
+ }
+ NV(nvnTextureFinalize) {
+     nvn_tex *o = TX(P(0));
++    hos_coop_texture_gone(o);   /* (patch-v4 0024: its overrides go with it) */
+     live_del(o);
+     rx_nvn_texture_released(o);
+     o->magic = 0;
+@@ -3326,6 +3341,7 @@ NV(nvnTextureInitializeFromNativeImage) {
+     const nvn_native_image *img = (const nvn_native_image *)P(1);
+     nvn_tex *o = TX(P(0));
+     if (o->magic == NVN_MAGIC('T', 'E', 'X', 0) && o->serial) {
++        hos_coop_texture_gone(o);   /* (patch-v4 0024) */
+         live_del(o);
+         rx_nvn_texture_released(o);
+     }
+@@ -3342,6 +3358,7 @@ NV(nvnTextureInitializeFromNativeImage) {
+     o->serial = new_serial();
+     live_put(o);
+     rx_nvn_texture_created(o);
++    coop_texture_made(o);   /* (patch-v4 0024: an Initialize too, as nvnTextureInitialize) */
+     RET(img->magic == NVN_MAGIC('N', 'I', 'M', 'G'));
+ }
+ /* nvnSyncInitializeFromNativeSyncHandle(NVNsync*, NVNdevice*, nn::gs::NativeSyncHandle): signaled */

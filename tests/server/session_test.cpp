@@ -95,10 +95,18 @@ struct Harness {
   // `sent`). A config with its own password is driven by hand.
   // The owner hold after a start (SessionConfig::owner_hold_us) is off unless
   // a test asks for it: the object tests see the first lister own at once.
-  explicit Harness(SessionConfig config = {}, bool owner_hold = false)
+  // The seed gate (SessionConfig::seed_gate) is off unless a test asks for it: the tests that are not about mods join
+  // players who send no MOD_LIST.
+  explicit Harness(SessionConfig config = {}, bool owner_hold = false, bool seed_gate = false)
       : auto_answer(config.join_password.empty()),
         password(auto_answer ? std::string(kTestPassword) : config.join_password),
-        session(with_join_password(owner_hold ? std::move(config) : hold_off(std::move(config)), password)) {}
+        session(with_join_password(
+            gate(owner_hold ? std::move(config) : hold_off(std::move(config)), seed_gate), password)) {}
+
+  static SessionConfig gate(SessionConfig config, bool on) {
+    config.seed_gate = on;
+    return config;
+  }
 
   static SessionConfig hold_off(SessionConfig config) {
     config.owner_hold_us = 0;
@@ -108,6 +116,15 @@ struct Harness {
   static SessionConfig with_join_password(SessionConfig config, const std::string& password) {
     config.join_password = password;
     return config;
+  }
+
+  // Lets the clock run, ticking every 250 ms as the rules do.
+  void run(std::uint64_t us) {
+    for (std::uint64_t t = 0; t < us; t += 250'000) {
+      now += 250'000;
+      session.tick(now);
+      collect();
+    }
   }
 
   void collect() {
@@ -603,6 +620,47 @@ TEST_CASE("relayed messages carry the sender's real number, on the channel they 
   CHECK(h.session.stats().relayed == 3);
 }
 
+TEST_CASE("row 341: the typing status bit is relayed as it came, with the others kept") {
+  Harness h;
+  h.join(1, "Link");
+  h.join(2, "Zelda");
+  h.clear();
+  h.receive(2, PlayerStatus{0, static_cast<std::uint8_t>(status::typing | status::paused)}, kChannelSession);
+  auto msgs = h.to(1);
+  REQUIRE(msgs.size() == 1);
+  CHECK(std::get<PlayerStatus>(msgs[0].message) ==
+        PlayerStatus{2, static_cast<std::uint8_t>(status::typing | status::paused)});
+  h.clear();
+  h.receive(2, PlayerStatus{0, status::typing}, kChannelSession);  // typing alone: not paused, nothing else
+  msgs = h.to(1);
+  REQUIRE(msgs.size() == 1);
+  CHECK(std::get<PlayerStatus>(msgs[0].message) == PlayerStatus{2, status::typing});
+}
+
+TEST_CASE("an emote goes to the other players with the sender's number, and a late joiner gets none") {
+  Harness h;
+  h.join(1, "Link");
+  h.join(2, "Zelda");
+  h.join(3, "Saria");
+  h.clear();
+
+  h.receive(2, Emote{0, 5}, kChannelSession);
+  CHECK(h.to(2).empty());  // never echoed to the sender
+  for (ConnectionId id : {1u, 3u}) {
+    auto msgs = h.to(id);
+    REQUIRE(msgs.size() == 1);
+    CHECK(msgs[0].channel == kChannelSession);
+    CHECK(std::get<Emote>(msgs[0].message) == Emote{2, 5});
+  }
+
+  // It is not kept: the fourth player's join brings no EMOTE.
+  h.clear();
+  h.join(4, "Sam");
+  for (const auto& sent : h.sent) {
+    CHECK(std::get_if<Emote>(&sent.message) == nullptr);
+  }
+}
+
 TEST_CASE("TEST_PAYLOAD is relayed unchanged on channel 0 or 3") {
   Harness h;
   h.join(1, "a");
@@ -738,8 +796,9 @@ TEST_CASE("a player flooding reliable messages is held to the rate, after a burs
   h.join(2, "Zelda");
   h.clear();
   // 60 a second with bursts of 120: 200 at once lets 120 through; the other 80 wait (reliable: never dropped
-  // under reliable_queue_max, row 164 follow-up).
-  for (int i = 0; i < 200; ++i) h.receive(1, Chat{0, "spam"}, kChannelSession);
+  // under reliable_queue_max, row 164 follow-up). TEST_PAYLOAD on the session channel: a reliable message with no
+  // rule of its own (CHAT has its own chat rate since protocol 26, kChatLines).
+  for (int i = 0; i < 200; ++i) h.receive(1, TestPayload{static_cast<std::uint32_t>(i), {}}, kChannelSession);
   CHECK(h.to(2).size() == 120);
   CHECK(h.session.stats().rate_limited == 0);
   CHECK(h.session.stats().rate_deferred == 80);
@@ -747,10 +806,10 @@ TEST_CASE("a player flooding reliable messages is held to the rate, after a burs
   h.clear();
   h.now += 500'000;
   h.session.tick(h.now);
-  for (int i = 0; i < 100; ++i) h.receive(1, Chat{0, "spam"}, kChannelSession);
-  std::size_t chats = 0;  // (the tick's own PING to player 2 is no chat)
-  for (const Sent& sent : h.to(2)) chats += std::holds_alternative<Chat>(sent.message) ? 1 : 0;
-  CHECK(chats == 30);
+  for (int i = 0; i < 100; ++i) h.receive(1, TestPayload{static_cast<std::uint32_t>(i), {}}, kChannelSession);
+  std::size_t relayed = 0;  // (the tick's own PING to player 2 is not one)
+  for (const Sent& sent : h.to(2)) relayed += std::holds_alternative<TestPayload>(sent.message) ? 1 : 0;
+  CHECK(relayed == 30);
   // PINGs share the budget, so a flood of them gets no flood of PONGs.
   h.clear();
   h.receive(1, Ping{1}, kChannelSession);
@@ -769,8 +828,9 @@ TEST_CASE("row 164 follow-up: reliable messages over the rate wait in order and 
   h.join(1, "Link");
   h.join(2, "Zelda");
   h.clear();
-  // A burst of 120 goes at once, 50 wait, the rest past the queue are dropped and counted.
-  for (int i = 0; i < 200; ++i) h.receive(1, Chat{0, std::to_string(i)}, kChannelSession);
+  // A burst of 120 goes at once, 50 wait, the rest past the queue are dropped and counted (TEST_PAYLOAD: a reliable
+  // message with no rule of its own; CHAT has the chat rate).
+  for (int i = 0; i < 200; ++i) h.receive(1, TestPayload{static_cast<std::uint32_t>(i), {}}, kChannelSession);
   CHECK(h.to(2).size() == 120);
   CHECK(h.session.stats().rate_deferred == 50);
   CHECK(h.session.stats().rate_limited == 30);
@@ -781,12 +841,12 @@ TEST_CASE("row 164 follow-up: reliable messages over the rate wait in order and 
     h.session.tick(h.now);
   }
   h.collect();
-  std::vector<std::string> texts;
+  std::vector<std::uint32_t> order;
   for (const auto& sent : h.to(2)) {
-    if (const auto* chat = std::get_if<Chat>(&sent.message)) texts.push_back(chat->text);
+    if (const auto* p = std::get_if<TestPayload>(&sent.message)) order.push_back(p->sequence);
   }
-  REQUIRE(texts.size() == 50);
-  for (int i = 0; i < 50; ++i) CHECK(texts[static_cast<std::size_t>(i)] == std::to_string(120 + i));
+  REQUIRE(order.size() == 50);
+  for (int i = 0; i < 50; ++i) CHECK(order[static_cast<std::size_t>(i)] == static_cast<std::uint32_t>(120 + i));
 }
 
 TEST_CASE("row 164 follow-up: the reliable messages that wait are bounded in bytes too (reliable_queue_bytes_max)") {
@@ -820,8 +880,8 @@ TEST_CASE("a player flooding samples is held to the unreliable rate") {
   h.clear();
   PlayerSample sample;
   sample.time = {1, 1};
-  for (int i = 0; i < 1000; ++i) h.receive(1, sample, kChannelPlayerSamples);
-  CHECK(h.to(2).size() == 480);
+  for (int i = 0; i < 2000; ++i) h.receive(1, sample, kChannelPlayerSamples);
+  CHECK(h.to(2).size() == 1200);  // row 405: a burst of twice unreliable_per_second (600)
   // A player at the protocol's own rate, 60 samples a second, is never cut.
   h.clear();
   h.now += 10'000'000;
@@ -1290,6 +1350,53 @@ TEST_CASE("report 138 (4): the host's own changes are never fenced, a guest's th
   CHECK(h.session.stats().reset_fenced == 2);
 }
 
+TEST_CASE("a guest's fenced change is answered with the group's value, to that guest only") {
+  Harness h;
+  h.join(1, "Link");
+  h.join(2, "Zelda");
+  h.join(3, "Saria");
+  h.receive(1, FlagState{0, {flag(5, 16), flag(6, 1), flag(9, 1)}}, kChannelProgress);
+  h.receive(1, FlagReset{0, {flag(5, 12), flag(6, 0), flag(9, 0)}}, kChannelProgress);
+  // A host answer after the reset changed flag 9 again: the answer is the table's value, not the reset's.
+  h.receive(1, FlagState{0, {flag(9, 2)}}, kChannelProgress);
+  h.clear();
+  h.receive(2, FlagSet{0, {flag(5, 16), flag(6, 1), flag(9, 1), flag(7, 1),
+                           FlagEntry{8, 0, FlagKind::count_delta, 1}}},
+            kChannelProgress);
+  // The host gets the rest; the count delta passes.
+  auto relayed = messages_of<FlagSet>(h, 1);
+  REQUIRE(relayed.size() == 1);
+  CHECK(relayed[0].flags == std::vector<FlagEntry>{flag(7, 1), FlagEntry{8, 0, FlagKind::count_delta, 1}});
+  // The sender gets the group's value for each refused entry, as the host's FLAG_STATE.
+  auto answer = only_message_to<FlagState>(h, 2);
+  REQUIRE(answer.has_value());
+  CHECK(*answer == FlagState{1, {flag(5, 12), flag(6, 0), flag(9, 2)}});
+  CHECK(h.session.stats().reset_fenced == 3);
+  CHECK(h.session.stats().reset_fence_answered == 3);
+  // No one else hears of the refused entries.
+  CHECK(messages_of<FlagState>(h, 3).empty());
+  // A FLAG_SET whose entries are all refused is still answered, and nothing goes to the host.
+  h.clear();
+  h.receive(2, FlagSet{0, {flag(6, 1)}}, kChannelProgress);
+  CHECK(messages_of<FlagSet>(h, 1).empty());
+  answer = only_message_to<FlagState>(h, 2);
+  REQUIRE(answer.has_value());
+  CHECK(*answer == FlagState{1, {flag(6, 0)}});
+  // The host's own game is never fenced nor answered.
+  h.clear();
+  h.receive(1, FlagSet{0, {flag(6, 1)}}, kChannelProgress);
+  CHECK(messages_of<FlagState>(h, 1).empty());
+  CHECK(h.session.stats().reset_fence_answered == 4);
+  // After the fence a change its game held, sent again, goes through.
+  h.clear();
+  h.now += SessionConfig{}.reset_fence_us;
+  h.receive(2, FlagSet{0, {flag(6, 1)}}, kChannelProgress);
+  CHECK(messages_of<FlagState>(h, 2).empty());
+  relayed = messages_of<FlagSet>(h, 1);
+  REQUIRE(relayed.size() == 1);
+  CHECK(relayed[0].flags == std::vector<FlagEntry>{flag(6, 1)});
+}
+
 TEST_CASE("a joiner gets the table before any flag state sent after it joined") {
   Harness h;
   h.join(1, "Link");
@@ -1560,6 +1667,175 @@ TEST_CASE("a killed build restarted on the same PC takes its old place after 1 s
   h.collect();
   CHECK(h.sent.empty());
   CHECK(h.session.player_count() == 3);
+}
+
+// fix-rejoin-stale-save-0143: a game that drops and comes back by itself plays on (its join is a stay,
+// coop_auto_rejoin.h AfterJoined), so it asks for no save. A host's save load while it was away is made up to it:
+// the table as the host's FLAG_RESET (after the snapshot), the load's BOSS_ALIVE, and a SAVE_ASK in its name.
+namespace {
+// Host Link (connection 1, another PC); Zelda (2, kHomePc) goes quiet and comes back on connection 9.
+void zelda_drops(Harness& h) {
+  h.join(1, "Link", kOtherPc);
+  h.join(2, "Zelda", kHomePc);
+  h.receive(1, FlagState{0, {flag(5, 1), flag(6, 1)}}, kChannelProgress);
+  h.now += 1'500'000;   // Zelda quiet past rejoin_stale_us; the host talks
+  h.receive(1, Ping{h.now}, kChannelSession);
+}
+}  // namespace
+
+TEST_CASE("rejoin after a host's save load: the rejoiner gets that load, the host is asked for its save") {
+  Harness h;
+  zelda_drops(h);
+  h.receive(1, FlagReset{0, {flag(5, 0)}}, kChannelProgress);   // the host loads an older save: flag 5 back to 0
+  h.receive(1, BossAlive{0, 0x03e0, 0x0020}, kChannelProgress);
+  h.clear();
+  auto msgs = rejoin_on(h, 9, "Zelda", kHomePc, token_of(h, 2));
+  REQUIRE(!msgs.empty());
+  REQUIRE(std::get_if<Welcome>(&msgs[0].message) != nullptr);
+  CHECK(h.session.player_number(9) == std::optional<std::uint8_t>{2});
+  // The snapshot first, then the load as the host's FLAG_RESET (the whole table, 0s included), then BOSS_ALIVE.
+  const auto resets = messages_of<FlagReset>(h, 9);
+  REQUIRE(resets.size() == 1);
+  CHECK(resets[0].player_number == 1);
+  CHECK(resets[0].flags.size() == 2);
+  CHECK(std::find(resets[0].flags.begin(), resets[0].flags.end(), flag(5, 0)) != resets[0].flags.end());
+  CHECK(messages_of<BossAlive>(h, 9) == std::vector<BossAlive>{BossAlive{1, 0x03e0, 0x0020}});
+  std::size_t snapshot_at = 0, reset_at = 0;
+  for (std::size_t i = 0; i < msgs.size(); ++i) {
+    if (std::holds_alternative<FlagSnapshot>(msgs[i].message)) snapshot_at = i;
+    if (std::holds_alternative<FlagReset>(msgs[i].message)) {
+      reset_at = i;
+      CHECK(msgs[i].channel == kChannelProgress);
+    }
+  }
+  CHECK(snapshot_at < reset_at);
+  // The host's save, asked in the rejoiner's name (as Resync from host asks).
+  CHECK(messages_of<SaveAsk>(h, 1) == std::vector<SaveAsk>{SaveAsk{2}});
+  CHECK(h.session.stats().rejoin_load_resyncs == 1);
+  // Nobody else is sent the load again.
+  CHECK(messages_of<FlagReset>(h, 1).empty());
+}
+
+TEST_CASE("rejoin after a host load and a boss beaten since: BOSS_ALIVE has it beaten, its death after the reset") {
+  // fix-rejoin-stale-save-0143 round 2: the rejoiner's game keeps the boss the group beat after the load.
+  Harness h;
+  zelda_drops(h);
+  h.receive(1, FlagReset{0, {flag(5, 0)}}, kChannelProgress);   // the host loads a save: Gohma (0) and 1 alive
+  h.receive(1, BossAlive{0, 0x0003, 0x0003}, kChannelProgress);
+  h.receive(1, BossScene{0, "InsideTheDekuTree", 0, BossSceneKind::outro_start, {}}, kChannelSession);  // beaten again
+  h.clear();
+  auto msgs = rejoin_on(h, 9, "Zelda", kHomePc, token_of(h, 2));
+  CHECK(messages_of<BossAlive>(h, 9) == std::vector<BossAlive>{BossAlive{1, 0x0003, 0x0002}});
+  std::size_t reset_at = msgs.size(), death_at = msgs.size();
+  for (std::size_t i = 0; i < msgs.size(); ++i) {
+    if (std::holds_alternative<FlagReset>(msgs[i].message) && reset_at == msgs.size()) reset_at = i;
+    if (const auto* d = std::get_if<BossScene>(&msgs[i].message); d && d->boss == 0 && d->kind == BossSceneKind::outro_end) {
+      death_at = i;
+    }
+  }
+  REQUIRE(reset_at < msgs.size());
+  REQUIRE(death_at < msgs.size());
+  CHECK(reset_at < death_at);   // told after the load it missed: its game keeps it (Record::MarkReset)
+  // The players in during the load are sent nothing again.
+  CHECK(messages_of<BossAlive>(h, 1).empty());
+}
+
+TEST_CASE("rejoin after a kept host load (row 360, no FLAG_RESET): the host's save is asked for it, nothing reset") {
+  Harness h;
+  zelda_drops(h);
+  SavePart part;
+  part.to_player = 0;   // every guest: the host's save for its load
+  part.transfer_id = 7;
+  part.reason = SaveReason::host_load;
+  part.total_size = 3;
+  part.crc32 = 0x1234;
+  part.data = {1, 2, 3};
+  h.receive(1, part, kChannelSession);
+  h.clear();
+  rejoin_on(h, 9, "Zelda", kHomePc, token_of(h, 2));
+  CHECK(messages_of<FlagReset>(h, 9).empty());
+  CHECK(messages_of<BossAlive>(h, 9).empty());
+  CHECK(messages_of<SaveAsk>(h, 1) == std::vector<SaveAsk>{SaveAsk{2}});
+  CHECK(h.session.stats().rejoin_load_resyncs == 1);
+}
+
+TEST_CASE("rejoin after the host sent its save to one asker only: nothing made up") {
+  Harness h;
+  zelda_drops(h);
+  SavePart part;
+  part.to_player = 2;
+  part.transfer_id = 7;
+  part.reason = SaveReason::join;   // an asker's save, not a load
+  part.total_size = 3;
+  part.crc32 = 0x1234;
+  part.data = {1, 2, 3};
+  h.receive(1, part, kChannelSession);
+  h.clear();
+  rejoin_on(h, 9, "Zelda", kHomePc, token_of(h, 2));
+  CHECK(messages_of<SaveAsk>(h, 1).empty());
+  CHECK(h.session.stats().rejoin_load_resyncs == 0);
+}
+
+TEST_CASE("rejoin with no host load while away: a stay as before, nothing made up") {
+  Harness h;
+  h.join(1, "Link", kOtherPc);
+  h.join(2, "Zelda", kHomePc);
+  h.receive(1, FlagReset{0, {flag(5, 0)}}, kChannelProgress);   // a load long before the drop
+  h.now += 5'000'000;
+  h.receive(2, Ping{h.now}, kChannelSession);
+  h.now += 1'500'000;
+  h.receive(1, Ping{h.now}, kChannelSession);
+  h.clear();
+  auto msgs = rejoin_on(h, 9, "Zelda", kHomePc, token_of(h, 2));
+  REQUIRE(!msgs.empty());
+  CHECK(messages_of<FlagSnapshot>(h, 9).size() == 1);
+  CHECK(messages_of<FlagReset>(h, 9).empty());
+  CHECK(messages_of<BossAlive>(h, 9).empty());
+  CHECK(messages_of<SaveAsk>(h, 1).empty());
+  CHECK(h.session.stats().rejoin_load_resyncs == 0);
+}
+
+TEST_CASE("rejoin after a timeout and a host load: the token is kept, the load made up once") {
+  Harness h;
+  zelda_drops(h);
+  // Zelda's connection times out; the host goes on and loads a save.
+  h.session.disconnected(2, h.now + 10'000'000);
+  h.now += 10'000'000;
+  h.receive(1, FlagReset{0, {flag(6, 0)}}, kChannelProgress);
+  h.clear();
+  const RejoinTokenBytes token = token_of(h, 2);
+  rejoin_on(h, 9, "Zelda", kHomePc, token);
+  CHECK(messages_of<FlagReset>(h, 9).size() == 1);
+  CHECK(messages_of<BossAlive>(h, 9).empty());   // (this load's BOSS_ALIVE not in yet: it goes to Zelda as to all)
+  CHECK(messages_of<SaveAsk>(h, 1) == std::vector<SaveAsk>{SaveAsk{2}});
+  // A new connection showing the same old token again gets nothing more: that token was spent.
+  h.session.disconnected(9, h.now);
+  h.clear();
+  rejoin_on(h, 10, "Zelda", kHomePc, token);
+  CHECK(messages_of<FlagReset>(h, 10).empty());
+  CHECK(messages_of<SaveAsk>(h, 1).empty());
+}
+
+TEST_CASE("rejoin after a host load in race mode: each game its own save, nothing made up") {
+  Harness h;
+  zelda_drops(h);
+  h.receive(1, ModSettings{0, {{"coop", "race", "on"}}}, kChannelSession);
+  h.receive(1, FlagReset{0, {flag(5, 0)}}, kChannelProgress);
+  h.clear();
+  rejoin_on(h, 9, "Zelda", kHomePc, token_of(h, 2));
+  CHECK(messages_of<FlagReset>(h, 9).empty());
+  CHECK(messages_of<SaveAsk>(h, 1).empty());
+  CHECK(h.session.stats().rejoin_load_resyncs == 0);
+}
+
+TEST_CASE("a new join (no token) after a host load is not given the load: it takes the host's save itself") {
+  Harness h;
+  zelda_drops(h);
+  h.receive(1, FlagReset{0, {flag(5, 0)}}, kChannelProgress);
+  h.clear();
+  h.join(3, "Saria", kOtherPc);
+  CHECK(messages_of<FlagReset>(h, 3).empty());
+  CHECK(messages_of<SaveAsk>(h, 1).empty());
 }
 
 TEST_CASE("a rejoining host hands over as on any leave, alone it hosts again with the table") {
@@ -1933,6 +2209,24 @@ TEST_CASE("a held object nobody lists any more at the end of the hold is forgott
   CHECK(h.session.object_owner(placed(7)) == owned(1, 0));
 }
 
+TEST_CASE("fix-enemy-no-owner: an announce sent in the owner hold is kept, its sender owns it after the hold") {
+  HoldHarness h;
+  h.receive(1, present_in("Graveyard", {placed(9)}), kChannelOwnership);
+  h.receive(2, present_in("Graveyard", {placed(9)}), kChannelOwnership);
+  h.receive(2, ObjectSpawn{0, placed(9), "Enemy_Skulltula_Gold", 0, state_at(3, 1)}, kChannelOwnership);
+  CHECK(h.session.stats().spawn_held == 1);
+  CHECK(h.session.stats().object_refused == 0);
+  CHECK(messages_to<ObjectSpawn>(h, 1).empty());
+  h.tick(2'000'000);
+  CHECK(h.session.object_owner(placed(9)) == owned(2, 0));  // the announcer, not the lowest number
+  const auto spawns = messages_to<ObjectSpawn>(h, 1);
+  REQUIRE(spawns.size() == 1);
+  CHECK(spawns[0].id == placed(9));
+  CHECK(spawns[0].player_number == 2);
+  CHECK(spawns[0].actor == "Enemy_Skulltula_Gold");
+  CHECK(messages_to<ObjectSpawn>(h, 2).empty());
+}
+
 TEST_CASE("owner_hold_us 0: the first game to list owns at once, as before the hold") {
   SessionConfig config;
   config.owner_hold_us = 0;
@@ -2122,6 +2416,35 @@ TEST_CASE("a made object belongs to its maker, it goes on every screen when the 
   const auto removes = messages_to<ObjectRemove>(h, 2);
   REQUIRE(removes.size() == 1);
   CHECK(removes[0] == ObjectRemove{1, bomb, 0, RemoveReason::gone, {3, 0, 0}});
+  CHECK(h.session.object_count() == 0);
+}
+
+TEST_CASE("design-farore-puppet: a Farore's Wind point is relayed as set, replayed as settled, gone with its maker") {
+  ObjectHarness h;
+  h.receive(1, present_in("Graveyard", {}), kChannelOwnership);
+  h.receive(2, present_in("Graveyard", {}), kChannelOwnership);
+  h.clear();
+  const ObjectId point{ObjectKind::made, 1, 31};
+  h.receive(1, ObjectSpawn{0, point, "FaroreWindWarpPoint", object_spawn::projectile, state_at(5, 0)},
+            kChannelOwnership);
+  // The first relay is as sent: just set (the watcher's copy plays the set flash).
+  REQUIRE(messages_to<ObjectSpawn>(h, 2).size() == 1);
+  CHECK(messages_to<ObjectSpawn>(h, 2)[0].flags == object_spawn::projectile);
+  // A player entering later gets it settled (no flash); the stored flags are unchanged.
+  h.clear();
+  h.receive(3, present_in("Graveyard", {}), kChannelOwnership);
+  REQUIRE(messages_to<ObjectSpawn>(h, 3).size() == 1);
+  CHECK(messages_to<ObjectSpawn>(h, 3)[0].flags == (object_spawn::projectile | object_spawn::settled));
+  CHECK(messages_to<ObjectSpawn>(h, 3)[0].player_number == 1);
+  // Its maker leaves the scene: gone on every screen there, nobody else takes it.
+  h.clear();
+  h.receive(1, present_in("Kakariko", {}), kChannelOwnership);
+  for (const ConnectionId to : {ConnectionId{2}, ConnectionId{3}}) {
+    const auto removes = messages_to<ObjectRemove>(h, to);
+    REQUIRE(removes.size() == 1);
+    CHECK(removes[0].id == point);
+    CHECK(removes[0].reason == RemoveReason::gone);
+  }
   CHECK(h.session.object_count() == 0);
 }
 
@@ -2629,15 +2952,6 @@ struct OwnerHarness : Harness {
 
   void stand(ConnectionId id, float x) {
     receive(id, standing("Field", x), kChannelPlayerSamples);
-  }
-
-  // Lets the clock run, ticking every 250 ms as the rules do.
-  void run(std::uint64_t us) {
-    for (std::uint64_t t = 0; t < us; t += 250'000) {
-      now += 250'000;
-      session.tick(now);
-      collect();
-    }
   }
 
   std::size_t asks() const { return messages_to<HandoverAsk>(*this, 1).size(); }
@@ -3291,7 +3605,7 @@ TEST_CASE("boss turns: a downed player is skipped and gets the boss again once u
   h.stand(3, 8);
   h.receive(1, ObjectGroup{0, {{placed(7), placed(7), object_group::boss}}}, kChannelOwnership);
   h.receive(1, ObjectSample{0, placed(7), 0, attack_state(11, false)}, kChannelObjectSamples);
-  h.receive(2, DbnoStatus{0, DbnoState::downed, 400, 0, 0}, kChannelSession);  // player 2 is down
+  h.receive(2, DbnoStatus{0, DbnoState::downed, 400, 0, 0, 50}, kChannelSession);  // player 2 is down
   h.clear();
   h.run(20 * kSecond);
   attack_ends(h, 1, 0, 11);
@@ -3345,7 +3659,7 @@ TEST_CASE("boss turns: a boss leaves an owner who died at once, a paused one aft
     h.stand(2, 6);
     h.receive(1, ObjectGroup{0, {{placed(7), placed(7), object_group::boss}}}, kChannelOwnership);
     h.receive(1, ObjectSample{0, placed(7), 0, state_at(0, 11)}, kChannelObjectSamples);
-    h.receive(2, DbnoStatus{0, DbnoState::downed, 400, 0, 0}, kChannelSession);
+    h.receive(2, DbnoStatus{0, DbnoState::downed, 400, 0, 0, 50}, kChannelSession);
     h.clear();
     h.receive(1, PlayerStatus{0, status::dead}, kChannelSession);
     h.run(5 * kSecond);
@@ -3389,37 +3703,205 @@ TEST_CASE("review-geno-0119-3: a stun right after a boss turn still hands the bo
   h.run(kSecond);
   h.receive(2, Damage{0, placed(7), 2, 0, 0, {}, {}}, kChannelOwnership);  // a stun back 1 s after a stunner's
   h.run(250'000);
-  CHECK(messages_to<HandoverAsk>(h, 1).empty());  // the hitter cooldown holds (no bounce)
+  // fix-528 phase 2: a stun is held only stun_handover_cooldown_us (1 s) after a change of owner now (the 8 s hitter
+  // cooldown is for life hits); the client side keeps it from bouncing (no own stun while the owner's boss is in one).
+  CHECK(messages_to<HandoverAsk>(h, 1) == std::vector<HandoverAsk>{{placed(7), 2, 2}});
+  CHECK(h.session.stats().boss_to_hitter == 2);
+}
+
+// fix-528 phase 2 (G1, design-fix-528): a stun by the player who does not own the boss is not held by the life-hit
+// holds (boss_hitter_cooldown_us 8 s, boss_owner_hit_hold_us 6 s): only by stun_handover_cooldown_us (1 s) since
+// her last change of owner. A life hit keeps both holds. A turn's ask still pending is re-aimed at the stunner.
+TEST_CASE("fix-528: a boss stun 3 s after a stun hand-over hands her to the stunner, 0.5 s after: not yet") {
+  OwnerHarness h;
+  h.receive(1, ObjectGroup{0, {{placed(7), placed(7), object_group::boss}}}, kChannelOwnership);
+  h.stand(1, 4);
+  h.stand(2, 6);
+  h.clear();
+  h.receive(2, Damage{0, placed(7), 0, 0, 0, {}, {}}, kChannelOwnership);
+  REQUIRE(messages_to<HandoverAsk>(h, 1) == std::vector<HandoverAsk>{{placed(7), 0, 2}});
+  h.receive(1, HandoverState{0, placed(7), 0, state_at(0, 12)}, kChannelOwnership);
+  REQUIRE(h.session.object_owner(placed(7)) == owned(2, 1));
+  h.clear();
+  h.run(500'000);
+  h.receive(1, Damage{0, placed(7), 1, 0, 0, {}, {}}, kChannelOwnership);  // 0.5 s after the change
+  CHECK(messages_to<HandoverAsk>(h, 2).empty());
+  h.run(2'500'000);
+  h.receive(1, Damage{0, placed(7), 1, 0, 0, {}, {}}, kChannelOwnership);  // 3 s after
+  CHECK(messages_to<HandoverAsk>(h, 2) == std::vector<HandoverAsk>{{placed(7), 1, 1}});
+  CHECK(h.session.stats().boss_to_hitter == 2);
+}
+
+TEST_CASE("fix-528: a boss stun 2 s after the owner's own hit hands her over, a life hit does not") {
+  {
+    OwnerHarness h;  // the defaults: a life hit never hands a boss over
+    h.receive(1, ObjectGroup{0, {{placed(7), placed(7), object_group::boss}}}, kChannelOwnership);
+    h.receive(1, ObjectSample{0, placed(7), 0, state_at(0, 12)}, kChannelObjectSamples);
+    h.stand(1, 4);
+    h.stand(2, 6);
+    h.run(2 * kSecond);
+    h.receive(1, ObjectSample{0, placed(7), 0, state_at(0, 11)}, kChannelObjectSamples);  // the owner's own hit
+    h.clear();
+    h.run(2 * kSecond);
+    h.receive(2, Damage{0, placed(7), 0, 1, 1, {}, {}}, kChannelOwnership);  // a life hit: stays
+    CHECK(h.asks() == 0);
+    h.receive(2, Damage{0, placed(7), 0, 0, 0, {}, {}}, kChannelOwnership);  // the eye stun
+    CHECK(messages_to<HandoverAsk>(h, 1) == std::vector<HandoverAsk>{{placed(7), 0, 2}});
+  }
+  {
+    OwnerHarness h(hit_handover_config());  // a build that hands a boss over on a life hit: both holds as before
+    h.receive(1, ObjectGroup{0, {{placed(7), placed(7), object_group::boss}}}, kChannelOwnership);
+    h.receive(1, ObjectSample{0, placed(7), 0, state_at(0, 12)}, kChannelObjectSamples);
+    h.stand(1, 4);
+    h.stand(2, 6);
+    h.run(2 * kSecond);
+    h.receive(1, ObjectSample{0, placed(7), 0, state_at(0, 11)}, kChannelObjectSamples);
+    h.clear();
+    h.run(2 * kSecond);
+    h.receive(2, Damage{0, placed(7), 0, 1, 1, {}, {}}, kChannelOwnership);
+    CHECK(h.asks() == 0);  // the owner hit it 2 s ago (boss_owner_hit_hold_us)
+  }
+}
+
+TEST_CASE("fix-528: a stun while a boss turn is asked: the answer hands her to the stunner, one change") {
+  TurnHarness h;
+  h.join(3, "Saria");
+  h.receive(3, turns_present("Field", {placed(7)}), kChannelOwnership);
+  h.stand(1, 4);
+  h.stand(2, 6);
+  h.stand(3, 8);
+  h.receive(1, ObjectGroup{0, {{placed(7), placed(7), object_group::boss}}}, kChannelOwnership);
+  h.receive(1, ObjectSample{0, placed(7), 0, attack_state(11, false)}, kChannelObjectSamples);
+  h.clear();
+  h.run(20 * kSecond);
+  attack_ends(h, 1, 0, 11);
+  h.run(250'000);
+  const auto turn = messages_to<HandoverAsk>(h, 1);
+  REQUIRE(turn.size() == 1);  // the turn, to the next player
+  const std::uint8_t stunner = turn[0].to_player == 2 ? 3 : 2;
+  h.receive(stunner, Damage{0, placed(7), 0, 0, 0, {}, {}}, kChannelOwnership);
+  CHECK(messages_to<HandoverAsk>(h, 1).size() == 1);  // no second ask: the pending one is re-aimed
+  h.receive(1, HandoverState{0, placed(7), 0, attack_state(11, false)}, kChannelOwnership);
+  CHECK(h.session.object_owner(placed(7)) == owned(stunner, 1));
   CHECK(h.session.stats().boss_to_hitter == 1);
 }
 
-TEST_CASE("enemy turns: a plain enemy in a fight takes turns among the players near it") {
+TEST_CASE("fix-528: a stun while another stun's ask is pending, or in her finish, changes nothing, and the fight line") {
+  std::vector<std::string> lines;
+  SessionConfig config;
+  config.log = [&lines](const std::string& line) { lines.push_back(line); };
+  OwnerHarness h(config);
+  h.join(3, "Saria");
+  h.receive(3, present_in("Field", {placed(7)}), kChannelOwnership);
+  h.receive(1, ObjectGroup{0, {{placed(7), placed(7), object_group::boss}}}, kChannelOwnership);
+  h.receive(1, ObjectSample{0, placed(7), 0, state_at(0, 12)}, kChannelObjectSamples);
+  h.stand(1, 4);
+  h.stand(2, 6);
+  h.stand(3, 8);
+  h.clear();
+  h.receive(2, Damage{0, placed(7), 0, 0, 0, {}, {}}, kChannelOwnership);
+  h.receive(3, Damage{0, placed(7), 0, 0, 0, {}, {}}, kChannelOwnership);  // a non-turn ask pending: kept
+  CHECK(messages_to<HandoverAsk>(h, 1) == std::vector<HandoverAsk>{{placed(7), 0, 2}});
+  h.receive(1, HandoverState{0, placed(7), 0, state_at(0, 12)}, kChannelOwnership);
+  CHECK(h.session.object_owner(placed(7)) == owned(2, 1));
+  h.clear();
+  h.run(2 * kSecond);
+  h.receive(2, ObjectSample{0, placed(7), 1, state_at(0, 0)}, kChannelObjectSamples);  // her finish
+  h.receive(3, Damage{0, placed(7), 1, 0, 0, {}, {}}, kChannelOwnership);
+  CHECK(messages_to<HandoverAsk>(h, 2).empty());
+  h.run(kSecond);
+  const auto fight = std::find_if(lines.begin(), lines.end(),
+                                  [](const std::string& l) { return l.rfind("boss fight: ", 0) == 0; });
+  REQUIRE(fight != lines.end());
+  CHECK(fight->find("owner changes 1 (turn 0, stun 1, finder 0, unready 0, other 0)") != std::string::npos);
+  CHECK(fight->find("stuns asked 3 given 1, refused: cooldown 0, owner hit 0, ask pending 1, stunner unfit 0, "
+                    "finish 1 (its end)") != std::string::npos);
+}
+
+// ai-turns: a plain enemy takes turns only of a kind its owner's game lists (object_presence::takes_turns), at most
+// once per 15 s. Its fight lasts 12 s after a hit, so the cases hit it at 0 s and at 10 s (the turn is due at 16 s).
+void enemy_fight(OwnerHarness& h, std::int32_t life_after) {
+  h.receive(1, ObjectSample{0, placed(7), 0, attack_state(life_after + 1, false)}, kChannelObjectSamples);  // a hit
+  h.clear();
+  h.run(10 * kSecond);
+  h.receive(1, ObjectSample{0, placed(7), 0, attack_state(life_after, false)}, kChannelObjectSamples);  // a hit again
+}
+
+SessionConfig enemy_turn_config() {
   SessionConfig config = turn_config();
-  config.enemy_turns = true;  // (off by default: review-geno-0119-4, its own case)
-  config.boss_turn_us = SessionConfig{}.boss_turn_us;  // 4 s: a plain enemy's fight lasts 12 s after a hit
-  {  // both players at it: player 2's turn at its attack's end
+  config.boss_turn_us = SessionConfig{}.boss_turn_us;  // 4 s
+  return config;
+}
+
+TEST_CASE("ai-turns: a plain enemy in a fight takes a turn among the players near it, not before 15 s") {
+  const SessionConfig config = enemy_turn_config();
+  REQUIRE(config.enemy_turns);  // on by default: the kinds are the hook's list (takes_turns)
+  {  // both players at it: player 2's turn at its attack's end after 15 s
     TurnHarness h(config);
     h.stand(1, 3);
     h.stand(2, 5);
-    h.receive(1, ObjectSample{0, placed(7), 0, attack_state(11, false)}, kChannelObjectSamples);  // a fight
-    h.clear();
-    h.run(7 * kSecond);
-    attack_ends(h, 1, 0, 11);
+    enemy_fight(h, 10);
+    h.run(6 * kSecond);
+    attack_ends(h, 1, 0, 10);
     h.run(250'000);
     CHECK(messages_to<HandoverAsk>(h, 1) == std::vector<HandoverAsk>{{placed(7), 0, 2}});
     CHECK(h.session.stats().enemy_turns == 1);
     CHECK(h.session.stats().boss_turns == 0);
   }
-  {  // player 2 is 20 m off: not fighting it, no turn (a boss would take 40 m)
+  {  // an attack's end at 7 s (the report 138 shuttle): one move per 15 s, so none
     TurnHarness h(config);
     h.stand(1, 3);
-    h.stand(2, 20);
+    h.stand(2, 5);
     h.receive(1, ObjectSample{0, placed(7), 0, attack_state(11, false)}, kChannelObjectSamples);
     h.clear();
     h.run(7 * kSecond);
     attack_ends(h, 1, 0, 11);
     h.run(250'000);
+    CHECK(h.asks() == 0);
     CHECK(h.session.stats().enemy_turns == 0);
+  }
+  {  // player 2 is 20 m off: not fighting it, no turn (a boss would take 40 m)
+    TurnHarness h(config);
+    h.stand(1, 3);
+    h.stand(2, 20);
+    enemy_fight(h, 10);
+    h.run(6 * kSecond);
+    attack_ends(h, 1, 0, 10);
+    h.run(250'000);
+    CHECK(h.session.stats().enemy_turns == 0);
+  }
+  {  // its owner is 20 m off (not one of two near): no turn
+    TurnHarness h(config);
+    h.stand(1, 20);
+    h.stand(2, 5);
+    enemy_fight(h, 10);
+    h.run(6 * kSecond);
+    attack_ends(h, 1, 0, 10);
+    h.run(250'000);
+    CHECK(h.session.stats().enemy_turns == 0);
+  }
+  {  // player 2 is dead: no turn (one fit player near)
+    TurnHarness h(config);
+    h.stand(1, 3);
+    h.stand(2, 5);
+    h.receive(2, PlayerStatus{0, status::dead}, kChannelSession);
+    enemy_fight(h, 10);
+    h.run(6 * kSecond);
+    attack_ends(h, 1, 0, 10);
+    h.run(250'000);
+    CHECK(h.session.stats().enemy_turns == 0);
+  }
+  {  // a kind its owner's game does not list (no takes_turns): it keeps the player it fights
+    TurnHarness h(config);
+    h.receive(1, present_in("Field", {placed(7)}), kChannelOwnership);
+    h.stand(1, 3);
+    h.stand(2, 5);
+    enemy_fight(h, 10);
+    h.run(6 * kSecond);
+    attack_ends(h, 1, 0, 10);
+    h.run(250'000);
+    CHECK(h.asks() == 0);
+    CHECK(h.session.object_owner(placed(7)) == owned(1, 0));
   }
   {  // the switch
     SessionConfig off = config;
@@ -3427,47 +3909,98 @@ TEST_CASE("enemy turns: a plain enemy in a fight takes turns among the players n
     TurnHarness h(off);
     h.stand(1, 3);
     h.stand(2, 5);
-    h.receive(1, ObjectSample{0, placed(7), 0, attack_state(11, false)}, kChannelObjectSamples);
-    h.clear();
-    h.run(7 * kSecond);
-    attack_ends(h, 1, 0, 11);
+    enemy_fight(h, 10);
+    h.run(6 * kSecond);
+    attack_ends(h, 1, 0, 10);
     h.run(250'000);
     CHECK(h.asks() == 0);
   }
 }
 
-TEST_CASE("review-geno-0119-4: by default a plain enemy keeps the player it fights, a boss still takes turns") {
-  // A plain enemy's AI chases only its owner's Link: a turn at each attack's end walked it to the other player and
-  // back (report 138's shuttle). enemy_turns is off by default; the same fight on a boss passes the turn.
-  SessionConfig config = turn_config();
-  config.boss_turn_us = SessionConfig{}.boss_turn_us;
-  REQUIRE_FALSE(config.enemy_turns);
-  {  // a plain enemy, both players at it, both on a build that takes turns: no turn
+TEST_CASE("ai-turns: a turn goes to the near player with fewer fighting enemies, never to an equal one") {
+  const SessionConfig config = enemy_turn_config();
+  {  // player 1 owns two fighting enemies, player 2 none: the turn of the first goes to player 2
     TurnHarness h(config);
+    h.receive(1, turns_present("Field", {placed(7), placed(8)}), kChannelOwnership);
+    h.receive(2, turns_present("Field", {placed(7), placed(8)}), kChannelOwnership);
     h.stand(1, 3);
     h.stand(2, 5);
-    h.receive(1, ObjectSample{0, placed(7), 0, attack_state(11, false)}, kChannelObjectSamples);
-    h.clear();
-    h.run(7 * kSecond);
-    attack_ends(h, 1, 0, 11);
-    h.run(250'000);
-    CHECK(h.asks() == 0);
-    CHECK(h.session.stats().enemy_turns == 0);
-    CHECK(h.session.object_owner(placed(7)) == owned(1, 0));
-  }
-  {  // the same as a boss: player 2's turn
-    TurnHarness h(config);
-    h.stand(1, 3);
-    h.stand(2, 5);
-    h.receive(1, ObjectGroup{0, {{placed(7), placed(7), object_group::boss}}}, kChannelOwnership);
-    h.receive(1, ObjectSample{0, placed(7), 0, attack_state(11, false)}, kChannelObjectSamples);
-    h.clear();
-    h.run(7 * kSecond);
-    attack_ends(h, 1, 0, 11);
+    h.receive(1, ObjectSample{0, placed(8), 0, attack_state(11, false)}, kChannelObjectSamples);
+    enemy_fight(h, 10);
+    h.receive(1, ObjectSample{0, placed(8), 0, attack_state(10, false)}, kChannelObjectSamples);
+    h.run(6 * kSecond);
+    attack_ends(h, 1, 0, 10);
     h.run(250'000);
     CHECK(messages_to<HandoverAsk>(h, 1) == std::vector<HandoverAsk>{{placed(7), 0, 2}});
-    CHECK(h.session.stats().boss_turns == 1);
   }
+  {  // one fighting enemy each: nobody has fewer, so no turn (a spread pack stays spread)
+    TurnHarness h(config);
+    h.receive(2, turns_present("Field", {placed(8)}), kChannelOwnership);  // player 2 reports it first: its owner
+    h.receive(1, turns_present("Field", {placed(7), placed(8)}), kChannelOwnership);
+    h.stand(1, 3);
+    h.stand(2, 5);
+    h.receive(2, ObjectSample{0, placed(8), 0, attack_state(11, false)}, kChannelObjectSamples);
+    enemy_fight(h, 10);
+    h.receive(2, ObjectSample{0, placed(8), 0, attack_state(10, false)}, kChannelObjectSamples);
+    h.run(6 * kSecond);
+    REQUIRE(h.session.object_owner(placed(8)) == owned(2, 0));
+    attack_ends(h, 1, 0, 10);
+    h.run(250'000);
+    CHECK(h.session.stats().enemy_turns == 0);
+  }
+}
+
+TEST_CASE("ai-turns: three players near one enemy: one move per 15 s at most, round, never back and forth") {
+  TurnHarness h(enemy_turn_config());
+  h.join(3, "Saria");
+  h.receive(3, turns_present("Field", {placed(7)}), kChannelOwnership);
+  h.stand(1, 3);
+  h.stand(2, 5);
+  h.stand(3, 7);
+  h.receive(1, ObjectSample{0, placed(7), 0, attack_state(11, false)}, kChannelObjectSamples);
+  h.clear();
+  ConnectionId owner = 1;
+  std::uint16_t epoch = 0;
+  std::int32_t life = 11;
+  std::vector<ConnectionId> owners{1};
+  // 90 s of a fight: a hit every 10 s, an attack's end every 5 s, a move answered at once.
+  for (int step = 1; step <= 18; ++step) {
+    h.run(5 * kSecond);
+    if (step % 2 == 0) {
+      h.receive(owner, ObjectSample{0, placed(7), epoch, attack_state(--life, false)}, kChannelObjectSamples);
+    }
+    attack_ends(h, owner, epoch, life);
+    h.run(250'000);
+    const auto asks = messages_to<HandoverAsk>(h, owner);
+    if (!asks.empty()) {
+      h.receive(owner, HandoverState{0, placed(7), epoch, attack_state(life, false)}, kChannelOwnership);
+      owner = asks.front().to_player;
+      ++epoch;
+      owners.push_back(owner);
+      h.receive(owner, ObjectSample{0, placed(7), epoch, attack_state(life, false)}, kChannelObjectSamples);
+    }
+    h.clear();
+  }
+  CHECK(h.session.stats().enemy_turns == owners.size() - 1);
+  CHECK(h.session.stats().enemy_turns <= 6);  // 90 s / 15 s
+  CHECK(h.session.stats().enemy_turns >= 3);  // and it does turn
+  for (std::size_t i = 2; i < owners.size(); ++i) CHECK(owners[i] != owners[i - 2]);  // 1 2 3 1 ..., no A-B-A
+}
+
+TEST_CASE("review-geno-0119-4: a boss takes a turn after 4 s, a plain enemy needs 15 s") {
+  // A plain enemy's AI chases only its owner's Link: a turn at each attack's end walked it to the other player and
+  // back (report 138's shuttle). A boss passes the turn after boss_turn_us.
+  TurnHarness h(enemy_turn_config());
+  h.stand(1, 3);
+  h.stand(2, 5);
+  h.receive(1, ObjectGroup{0, {{placed(7), placed(7), object_group::boss}}}, kChannelOwnership);
+  h.receive(1, ObjectSample{0, placed(7), 0, attack_state(11, false)}, kChannelObjectSamples);
+  h.clear();
+  h.run(7 * kSecond);
+  attack_ends(h, 1, 0, 11);
+  h.run(250'000);
+  CHECK(messages_to<HandoverAsk>(h, 1) == std::vector<HandoverAsk>{{placed(7), 0, 2}});
+  CHECK(h.session.stats().boss_turns == 1);
 }
 
 TEST_CASE("every enemy in a fight leaves an owner who died at once, out of a fight after 10 s") {
@@ -3696,6 +4229,47 @@ TEST_CASE("issue 150: a DAMAGE of 0 (a stun in the hitter's game) asks for the b
         std::vector<HandoverState>{{1, placed(7), 1, state_at(0, 12)}});
 }
 
+// ai-stuns: a nut, boomerang or hookshot stun on a plain enemy's copy (a DAMAGE of 0) hands the enemy to the
+// stunner, whose game has the stunned enemy; every other game follows the new owner, a third one too.
+TEST_CASE("ai-stuns: a stun on a plain enemy's copy hands it to the stunner, and a third game follows") {
+  OwnerHarness h;
+  h.join(3, "Saria");
+  h.receive(3, present_in("Field", {placed(7)}), kChannelOwnership);
+  h.stand(1, 4);  // all three near it: a hit with life would not move it
+  h.stand(2, 6);
+  h.stand(3, 8);
+  h.clear();
+  h.receive(2, Damage{0, placed(7), 0, 0, 0, {}, {}}, kChannelOwnership);
+  CHECK(messages_to<HandoverAsk>(h, 1) == std::vector<HandoverAsk>{{placed(7), 0, 2}});
+  CHECK(h.session.stats().stun_to_stunner == 1);
+  h.receive(1, HandoverState{0, placed(7), 0, state_at(0, 12)}, kChannelOwnership);
+  CHECK(h.session.object_owner(placed(7)) == owned(2, 1));
+  CHECK(messages_to<ObjectOwner>(h, 3) == std::vector<ObjectOwner>{{placed(7), 2, 1, 0}});
+  // The stunner's samples (its stunned enemy) reach the third game.
+  h.clear();
+  h.receive(2, ObjectSample{0, placed(7), 1, state_at(1, 12)}, kChannelObjectSamples);
+  CHECK(messages_to<ObjectSample>(h, 3).size() == 1);
+  // Player 3's stun within 1 s of the change waits (stun_handover_cooldown_us).
+  h.run(kSecond / 2);
+  h.clear();
+  h.receive(3, Damage{0, placed(7), 1, 0, 0, {}, {}}, kChannelOwnership);
+  CHECK(messages_to<HandoverAsk>(h, 2).empty());
+  // After it, player 1's stun takes it back, though player 1 gave it up lately, player 2 stands by it and the 5 s
+  // cooldown of the other rules still runs (geno-polish-ai: a stun right after a change was lost).
+  h.run(kSecond);
+  h.clear();
+  h.receive(1, Damage{0, placed(7), 1, 0, 0, {}, {}}, kChannelOwnership);
+  CHECK(messages_to<HandoverAsk>(h, 2) == std::vector<HandoverAsk>{{placed(7), 1, 1}});
+  CHECK(h.session.stats().stun_to_stunner == 2);
+
+  OwnerHarness far;  // a stunner over 30 m from it: no move
+  far.stand(1, 4);
+  far.stand(2, 60);
+  far.clear();
+  far.receive(2, Damage{0, placed(7), 0, 0, 0, {}, {}}, kChannelOwnership);
+  CHECK(far.asks() == 0);
+}
+
 // Hand-over life (fable-g2-bosses, rows 104/118, issue 150): the life the new
 // owner gets has every hit in it, none twice.
 TEST_CASE("boss hand-over: a hit passed on after the ask is taken off the answer's life (H2)") {
@@ -3717,6 +4291,76 @@ TEST_CASE("boss hand-over: a hit passed on after the ask is taken off the answer
     REQUIRE(h.session.object_owner(placed(7)) == owned(2, 1));
     CHECK(messages_to<HandoverState>(h, 2) == std::vector<HandoverState>{{1, placed(7), 1, state_at(0, 17)}});
   }
+}
+
+// fix-boss-refill-hits: the owner's boss refilled (its next phase) inside the hit window of the hits that ended the
+// phase before. The window's base was the life before the refill, so a hand-over in it capped the new owner's life
+// there (0 here: the boss kept by its old owner as if in its finish, and its life read 0): the refill lost.
+TEST_CASE("boss hand-over: a refill inside the hit window is not capped back to the life before it") {
+  std::vector<std::string> lines;
+  SessionConfig config = quiet_config();
+  config.log = [&lines](const std::string& line) { lines.push_back(line); };
+  OwnerHarness h(config);
+  h.receive(1, ObjectGroup{0, {{placed(7), placed(7), object_group::boss}}}, kChannelOwnership);
+  h.receive(1, ObjectSample{0, placed(7), 0, state_at(0, 3)}, kChannelObjectSamples);
+  h.stand(1, 4);
+  h.stand(2, 6);
+  h.clear();
+  h.receive(2, Damage{0, placed(7), 0, 3, 1, {}, {}}, kChannelOwnership);  // the phase's last hit, by the guest
+  CHECK(messages_to<HandoverAsk>(h, 1).empty());                            // (a life hit stays with its owner)
+  h.now += 10;
+  h.receive(1, ObjectSample{0, placed(7), 0, state_at(0, 0)}, kChannelObjectSamples);   // taken
+  h.now += 10;
+  h.receive(1, ObjectSample{0, placed(7), 0, state_at(0, 20)}, kChannelObjectSamples);  // the refill
+  CHECK(std::count(lines.begin(), lines.end(), "boss: life raise an object old=0 new=20 by=1") == 1);
+  h.receive(2, Damage{0, placed(7), 0, 2, 2, {}, {}}, kChannelOwnership);  // the guest's first hit after it
+  h.receive(2, Damage{0, placed(7), 0, 0, 0, {}, {}}, kChannelOwnership);  // a stun: the ask goes out
+  REQUIRE(messages_to<HandoverAsk>(h, 1) == std::vector<HandoverAsk>{{placed(7), 0, 2}});
+  h.now += 10;
+  h.receive(1, HandoverState{0, placed(7), 0, state_at(0, 18)}, kChannelOwnership);  // its hit in
+  REQUIRE(h.session.object_owner(placed(7)) == owned(2, 1));
+  CHECK(messages_to<HandoverState>(h, 2) == std::vector<HandoverState>{{1, placed(7), 1, state_at(0, 18)}});
+
+  // An older game answers with the life as read (the hit not in it yet): still taken off, once.
+  OwnerHarness old(quiet_config());
+  old.receive(1, ObjectGroup{0, {{placed(7), placed(7), object_group::boss}}}, kChannelOwnership);
+  old.receive(1, ObjectSample{0, placed(7), 0, state_at(0, 3)}, kChannelObjectSamples);
+  old.stand(1, 4);
+  old.stand(2, 6);
+  old.clear();
+  old.receive(2, Damage{0, placed(7), 0, 3, 1, {}, {}}, kChannelOwnership);
+  old.now += 10;
+  old.receive(1, ObjectSample{0, placed(7), 0, state_at(0, 0)}, kChannelObjectSamples);
+  old.now += 10;
+  old.receive(1, ObjectSample{0, placed(7), 0, state_at(0, 20)}, kChannelObjectSamples);
+  old.receive(2, Damage{0, placed(7), 0, 2, 2, {}, {}}, kChannelOwnership);
+  old.receive(2, Damage{0, placed(7), 0, 0, 0, {}, {}}, kChannelOwnership);
+  REQUIRE(messages_to<HandoverAsk>(old, 1) == std::vector<HandoverAsk>{{placed(7), 0, 2}});
+  old.now += 10;
+  old.receive(1, HandoverState{0, placed(7), 0, state_at(0, 20)}, kChannelOwnership);
+  REQUIRE(old.session.object_owner(placed(7)) == owned(2, 1));
+  CHECK(messages_to<HandoverState>(old, 2) == std::vector<HandoverState>{{1, placed(7), 1, state_at(0, 18)}});
+}
+
+// fix-boss-refill-hits: a game that joins after the refill gets the refilled life (the owner's last sample).
+TEST_CASE("boss life: a refill reaches every copy at once, and a late joiner gets the refilled life") {
+  OwnerHarness h;
+  h.receive(1, ObjectGroup{0, {{placed(7), placed(7), object_group::boss}}}, kChannelOwnership);
+  h.receive(1, ObjectSample{0, placed(7), 0, state_at(0, 2)}, kChannelObjectSamples);
+  h.clear();
+  h.receive(1, ObjectSample{0, placed(7), 0, state_at(0, 20)}, kChannelObjectSamples);  // the refill
+  REQUIRE(messages_to<ObjectSample>(h, 2).size() == 1);
+  CHECK(messages_to<ObjectSample>(h, 2)[0].state.life == state_at(0, 20).life);
+  // A game that joins after it is told its owner, then takes the owner's next sample: the refilled life (no life of
+  // the phase before is kept for it anywhere).
+  h.join(3, "Saria");
+  h.receive(3, present_in("Field", {placed(7)}), kChannelOwnership);
+  CHECK(messages_to<ObjectOwner>(h, 3).size() == 1);
+  h.clear();
+  h.receive(1, ObjectSample{0, placed(7), 0, state_at(0, 20)}, kChannelObjectSamples);
+  const auto news = messages_to<ObjectSample>(h, 3);
+  REQUIRE(news.size() == 1);
+  CHECK(news[0].state.life == state_at(0, 20).life);
 }
 
 TEST_CASE("boss hand-over: a hit already in the answer's life is not taken off again") {
@@ -4151,6 +4795,120 @@ TEST_CASE("a kill by the old owner that crossed the hand-over still counts, for 
   }
 }
 
+TEST_CASE("fix-lost-kill-split-0143: a kill from an owner before two changes of owner dies for all, in the window") {
+  SessionConfig config = quiet_config();
+  // The test's changes go by the near rule, ~11 s apart (its hold after a change): the window is widened to hold
+  // both. In a game they come faster (a stun, a boss hit, the next owner leaving: the case below).
+  config.late_remove_us = 15'000'000;
+  OwnerHarness h(config);
+  h.join(3, "Saria");
+  h.receive(3, present_in("Field", {placed(7)}), kChannelOwnership);
+  h.stand(1, 50);
+  h.stand(2, 5);
+  h.stand(3, 90);
+  h.run(3'250'000);
+  h.receive(1, HandoverState{0, placed(7), 0, state_at(0, 12)}, kChannelOwnership);
+  REQUIRE(h.session.object_owner(placed(7)) == owned(2, 1));
+  // 2 walks off, 3 comes near: the second change.
+  h.clear();
+  h.stand(2, 90);
+  h.stand(3, 5);
+  std::uint64_t waited = 0;
+  while (messages_to<HandoverAsk>(h, 2).empty() && waited < 12'000'000) {
+    h.run(250'000);
+    waited += 250'000;
+  }
+  REQUIRE(messages_to<HandoverAsk>(h, 2).size() == 1);
+  h.receive(2, HandoverState{0, placed(7), 1, state_at(0, 12)}, kChannelOwnership);
+  REQUIRE(h.session.object_owner(placed(7)) == owned(3, 2));
+  h.clear();
+  SUBCASE("in the window: dead for everyone") {
+    h.receive(1, ObjectRemove{0, placed(7), 0, RemoveReason::dead, {1, 2, 3}}, kChannelOwnership);
+    CHECK(messages_to<ObjectRemove>(h, 3) ==
+          std::vector<ObjectRemove>{{1, placed(7), 2, RemoveReason::dead, {1, 2, 3}}});
+    CHECK(messages_to<ObjectRemove>(h, 2).size() == 1);
+    CHECK(h.session.object_owner(placed(7)) == owned(0, 2));
+    CHECK(h.session.stats().late_removes == 1);
+    // Removed already: a second one is refused.
+    h.receive(2, ObjectRemove{0, placed(7), 1, RemoveReason::dead, {}}, kChannelOwnership);
+    CHECK(h.session.stats().late_removes == 1);
+    CHECK(h.session.stats().object_refused == 1);
+  }
+  SUBCASE("outside it, or not a kill: refused and counted") {
+    h.receive(1, ObjectRemove{0, placed(7), 0, RemoveReason::gone, {}}, kChannelOwnership);
+    h.run(15'250'000);
+    h.receive(1, ObjectRemove{0, placed(7), 0, RemoveReason::dead, {}}, kChannelOwnership);
+    CHECK(messages_to<ObjectRemove>(h, 3).empty());
+    CHECK(h.session.object_owner(placed(7)) == owned(3, 2));
+    CHECK(h.session.stats().object_refused == 2);
+    CHECK(h.session.stats().late_removes == 0);
+  }
+}
+
+TEST_CASE("fix-lost-kill-split-0143: a kill from the old owner after its next owner left (no owner set) dies for all") {
+  OwnerHarness h;
+  h.stand(1, 50);
+  h.stand(2, 5);
+  h.run(3'250'000);
+  h.receive(1, HandoverState{0, placed(7), 0, state_at(0, 12)}, kChannelOwnership);
+  REQUIRE(h.session.object_owner(placed(7)) == owned(2, 1));
+  h.session.disconnected(2, h.now);
+  h.clear();
+  h.receive(1, ObjectRemove{0, placed(7), 0, RemoveReason::dead, {}}, kChannelOwnership);
+  CHECK(h.session.stats().late_removes == 1);
+  CHECK(h.session.stats().object_refused == 0);
+}
+
+TEST_CASE("fix-lost-kill-split-0143: a hitter's kill claim after its resends dies for all, only after its own hit") {
+  OwnerHarness h;
+  h.stand(1, 5);
+  h.stand(2, 6);
+  h.clear();
+  SUBCASE("no hit of its own: refused") {
+    h.receive(2, ObjectRemove{0, placed(7), 0, RemoveReason::dead, {}}, kChannelOwnership);
+    CHECK(messages_to<ObjectRemove>(h, 1).empty());
+    CHECK(h.session.stats().object_refused == 1);
+    CHECK(h.session.stats().kill_claims == 0);
+  }
+  SUBCASE("its hit, then the claim: the owner's enemy dies too") {
+    h.receive(2, Damage{0, placed(7), 0, 4, 1, {}, {}}, kChannelOwnership);
+    h.run(3'000'000);
+    h.clear();
+    h.receive(2, ObjectRemove{0, placed(7), 0, RemoveReason::dead, {4, 5, 6}}, kChannelOwnership);
+    CHECK(messages_to<ObjectRemove>(h, 1) ==
+          std::vector<ObjectRemove>{{2, placed(7), 0, RemoveReason::dead, {4, 5, 6}}});
+    CHECK(h.session.object_owner(placed(7)) == owned(0, 0));
+    CHECK(h.session.stats().kill_claims == 1);
+  }
+  SUBCASE("its hit too long before: refused, and a stale non-death remove too") {
+    h.receive(2, Damage{0, placed(7), 0, 4, 1, {}, {}}, kChannelOwnership);
+    h.run(5'250'000);
+    h.clear();
+    h.receive(2, ObjectRemove{0, placed(7), 0, RemoveReason::dead, {}}, kChannelOwnership);
+    h.receive(2, ObjectRemove{0, placed(7), 0, RemoveReason::gone, {}}, kChannelOwnership);
+    CHECK(messages_to<ObjectRemove>(h, 1).empty());
+    CHECK(h.session.stats().object_refused == 2);
+    CHECK(h.session.stats().kill_claims == 0);
+  }
+}
+
+TEST_CASE("fix-lost-kill-split-0143: no kill claim on an enemy a Villain holds (Heroes vs Villains)") {
+  SessionConfig config = quiet_config();
+  OwnerHarness h(config);  // player 1 (the host) owns enemy 7 in the Field
+  h.receive(1, ModSettings{0, {{"coop", "heroes_villains", "on"}}}, kChannelSession);
+  h.receive(2, SidePick{1}, kChannelSession);
+  h.stand(2, 2);
+  h.receive(2, PossessAsk{0, placed(7), "Enemy_Stalchild", {0, 0, 0}, 12}, kChannelSession);
+  REQUIRE(h.session.object_owner(placed(7)) == owned(2, 1));
+  h.run(3 * kSecond);  // past late_remove_us: the host's give-up no longer counts
+  h.receive(1, Damage{0, placed(7), 1, 4, 1, {}, {}}, kChannelOwnership);
+  h.clear();
+  h.receive(1, ObjectRemove{0, placed(7), 1, RemoveReason::dead, {}}, kChannelOwnership);
+  CHECK(messages_to<ObjectRemove>(h, 2).empty());
+  CHECK(h.session.stats().kill_claims == 0);
+  CHECK(h.session.object_owner(placed(7)) == owned(2, 1));
+}
+
 TEST_CASE("an owner that is loading, paused 2 s or dead gives up an enemy in its fight (fight_owner_*)") {
   OwnerHarness h;
   h.receive(1, ObjectSample{0, placed(7), 0, state_at(0, 11)}, kChannelObjectSamples);  // a fight
@@ -4305,9 +5063,10 @@ TEST_CASE("a player entering a scene later gets the spawns still alive in it") {
   h.receive(3, present_in("Field", {}), kChannelOwnership);
   CHECK(messages_to<ObjectSpawn>(h, 3) ==
         std::vector<ObjectSpawn>{
-            {1, placed(7), "Enemy_Skulltula_Gold", 0, state_at(0, 12)},
-            {1, stalchild, "Enemy_Stalchild", 0, state_at(4, 2)},  // where it is now
-            {1, arrow, "NormalArrow", object_spawn::projectile, state_at(3, 1)}});
+            {1, placed(7), "Enemy_Skulltula_Gold", object_spawn::settled, state_at(0, 12)},
+            {1, stalchild, "Enemy_Stalchild", object_spawn::settled, state_at(4, 2)},  // where it is now
+            // design-farore-puppet: every spawn sent again says it is not new (settled).
+            {1, arrow, "NormalArrow", object_spawn::projectile | object_spawn::settled, state_at(3, 1)}});
   CHECK(h.session.stats().spawns_replayed == 3);
   // Once: the next list brings nothing, and its maker never gets its own.
   h.clear();
@@ -4343,7 +5102,7 @@ TEST_CASE("a made enemy goes on with a player who has its copy when its owner le
   h.clear();
   h.receive(3, present_in("Field", {}), kChannelOwnership);
   CHECK(messages_to<ObjectSpawn>(h, 3) ==
-        std::vector<ObjectSpawn>{{2, stalchild, "Enemy_Stalchild", 0, state_at(3, 2)}});
+        std::vector<ObjectSpawn>{{2, stalchild, "Enemy_Stalchild", object_spawn::settled, state_at(3, 2)}});
   CHECK(messages_to<ObjectOwner>(h, 3) == std::vector<ObjectOwner>{{stalchild, 2, 1, 0}});
 }
 
@@ -4442,6 +5201,31 @@ TEST_CASE("a kill is told to a game that loads the enemy later, until a witness 
   CHECK(messages_to<ObjectRemove>(h, 2).empty());
 }
 
+TEST_CASE("fix-enemy-no-owner: a respawn while a slower game still lists the dying copy is owned anew") {
+  ObjectHarness h;
+  h.receive(1, present_in("DekuTree", {placed(7)}), kChannelOwnership);
+  h.receive(2, present_in("DekuTree", {placed(7)}), kChannelOwnership);
+  h.receive(1, ObjectRemove{0, placed(7), 0, RemoveReason::dead, {}}, kChannelOwnership);
+  h.receive(1, present_in("DekuTree", {}), kChannelOwnership);  // A's game dropped it from its walk
+  h.receive(2, present_in("DekuTree", {placed(7)}), kChannelOwnership);  // B's dying copy, still listed
+  CHECK(h.session.object_owner(placed(7)) == owned(0, 0));  // kept, removed, owned by nobody
+  h.clear();
+  // A's room loads again: respawned. The kept removed one is reset, A owns the new one.
+  h.receive(1, present_in("DekuTree", {placed(7)}), kChannelOwnership);
+  CHECK(h.session.object_owner(placed(7)) == owned(1, 0));
+  CHECK(h.session.stats().dead_respawned == 1);
+  CHECK(h.session.stats().dead_reset == 1);
+  // B's copy leaves its list, then B's game loads the new one: told the owner; its hits reach A.
+  h.receive(2, present_in("DekuTree", {}), kChannelOwnership);
+  CHECK(h.session.object_owner(placed(7)) == owned(1, 0));
+  h.clear();
+  h.receive(2, present_in("DekuTree", {placed(7)}), kChannelOwnership);
+  CHECK(messages_to<ObjectOwner>(h, 2).size() == 1);
+  CHECK(messages_to<ObjectRemove>(h, 2).empty());
+  h.receive(2, Damage{0, placed(7), 0, 2, 0, {}, {}}, kChannelOwnership);
+  CHECK(messages_to<Damage>(h, 1).size() == 1);
+}
+
 TEST_CASE("a copy still dying in a witness's game is no respawn, and an empty scene forgets kills") {
   ObjectHarness h;
   h.receive(1, present_in("DekuTree", {placed(7)}), kChannelOwnership);
@@ -4468,21 +5252,30 @@ TEST_CASE("a copy still dying in a witness's game is no respawn, and an empty sc
   CHECK(h.session.object_owner(placed(7)) == owned(3, 0));
 }
 
-TEST_CASE("a witness that leaves the scene and comes back with the enemy listed has respawned it") {
+// Lane run NEXT2-70: A killed an Octorok, went to Zora River alone and came
+// back while B stayed. A's game loaded the scene anew and listed the
+// Octorok: it was taken as a respawn and stood alive again in A's game only.
+TEST_CASE("a witness that leaves the scene and comes back while another stayed is told the kill") {
   ObjectHarness h;
-  h.receive(1, present_in("DekuTree", {placed(7)}), kChannelOwnership);
-  h.receive(2, present_in("DekuTree", {placed(7)}), kChannelOwnership);
-  h.receive(1, ObjectRemove{0, placed(7), 0, RemoveReason::dead, {}}, kChannelOwnership);
-  h.receive(1, present_in("DekuTree", {}), kChannelOwnership);
-  // B leaves while its dying copy was still listed, and comes back: its game
-  // loaded the room anew, so the enemy is alive and shared again (owned by
-  // B), not left with no owner. A stays in the scene.
-  h.receive(2, present_in("Field", {}), kChannelOwnership);
+  h.receive(1, present_in("Valley", {placed(7)}), kChannelOwnership);
+  h.receive(2, present_in("Valley", {placed(7)}), kChannelOwnership);
+  h.receive(1, ObjectRemove{0, placed(7), 0, RemoveReason::dead, {4, 5, 6}}, kChannelOwnership);
+  h.receive(1, present_in("Valley", {}), kChannelOwnership);
+  h.receive(2, present_in("Valley", {}), kChannelOwnership);
+  // A (the owner that killed it) leaves alone; B stays.
+  h.receive(1, present_in("River", {}), kChannelOwnership);
   h.clear();
-  h.receive(2, present_in("DekuTree", {placed(7)}), kChannelOwnership);
-  CHECK(messages_to<ObjectRemove>(h, 2).empty());
-  CHECK(h.session.object_owner(placed(7)) == owned(2, 0));
-  CHECK(h.session.stats().dead_respawned == 1);
+  h.receive(1, present_in("Valley", {placed(7)}), kChannelOwnership);
+  CHECK(messages_to<ObjectRemove>(h, 1) ==
+        std::vector<ObjectRemove>{{1, placed(7), 0, RemoveReason::dead, {4, 5, 6}}});
+  CHECK_FALSE(h.session.object_owner(placed(7)).has_value());
+  CHECK(h.session.stats().dead_respawned == 0);
+  // The same for B when it goes and comes back while A stays.
+  h.receive(2, present_in("River", {}), kChannelOwnership);
+  h.clear();
+  h.receive(2, present_in("Valley", {placed(7)}), kChannelOwnership);
+  CHECK(messages_to<ObjectRemove>(h, 2).size() == 1);
+  CHECK(h.session.stats().dead_respawned == 0);
 }
 
 // ---- Security (net-security) ----
@@ -4541,14 +5334,16 @@ TEST_CASE("security: the protocol's own traffic stays under the byte rate") {
   sample.position = Vec3{1, 2, 3};
   sample.scene = std::string(kMaxSceneChars, 'x');
   sample.animation = Animation{std::string(kMaxAnimationChars, 'a'), 1.0f, 0.0f};
-  // 60 full samples and 10 chats of 200 characters a second for 10 seconds.
+  // 60 full samples and 10 reliable messages of a longest chat line's size a second for 10 seconds (TEST_PAYLOAD:
+  // CHAT itself is held to kChatLines in kChatWindowUs since protocol 26, far under this).
   int sent = 0;
   for (int i = 0; i < 600; ++i) {
     h.now += 16'667;
     h.receive(1, sample, kChannelPlayerSamples);
     ++sent;
     if (i % 6 == 0) {
-      h.receive(1, Chat{0, std::string(kMaxChatChars, 'c')}, kChannelSession);
+      h.receive(1, TestPayload{static_cast<std::uint32_t>(i), std::vector<std::uint8_t>(kMaxChatChars + 3, 'c')},
+                kChannelSession);
       ++sent;
     }
   }
@@ -4571,7 +5366,7 @@ TEST_CASE("security: full poses with held pieces stay under the byte rate") {
     for (std::uint16_t b = 0; b < bones; ++b) {
       PoseBone bone;
       bone.bone = b;
-      bone.rotation = std::array<std::int16_t, 4>{1, 2, 3, 4};
+      bone.rotation = std::uint32_t{4};
       bone.translation = std::array<std::int16_t, 3>{1, 2, 3};
       bone.scale = std::array<std::int16_t, 3>{1, 2, 3};
       p.bones.push_back(bone);
@@ -4960,6 +5755,34 @@ TEST_CASE("join password: a wrong protocol version is refused before any challen
   CHECK(refused->reason == RefuseReason::wrong_protocol_version);
 }
 
+TEST_CASE("a 0.13.x game (protocol 20) is refused at HELLO: it cannot read OBJECT_GROUP own_owner") {
+  // A protocol 20 reader drops every OBJECT_GROUP holding object_group::own_owner (check_group), so a 0.14.0 server
+  // and a 0.13.x game must never share a session.
+  Harness h;
+  h.connect(1);
+  Hello old = hello_from("Link");
+  old.protocol_version = 20;
+  h.receive(1, old, kChannelSession);
+  auto refused = only_message_to<Refused>(h, 1);
+  REQUIRE(refused);
+  CHECK(refused->reason == RefuseReason::wrong_protocol_version);
+  CHECK(h.session.player_count() == 0);
+}
+
+TEST_CASE("a 0.14.0 game (protocol 21) is refused at HELLO: its server drops object component 32 part_orders") {
+  // A protocol 21 server keeps and relays the decoded ObjectState, which has no part_orders, so a root's orders per
+  // part would never reach the other games: a 0.14.1 server and a 0.14.0 game must never share a session.
+  Harness h;
+  h.connect(1);
+  Hello old = hello_from("Link");
+  old.protocol_version = 21;
+  h.receive(1, old, kChannelSession);
+  auto refused = only_message_to<Refused>(h, 1);
+  REQUIRE(refused);
+  CHECK(refused->reason == RefuseReason::wrong_protocol_version);
+  CHECK(h.session.player_count() == 0);
+}
+
 TEST_CASE("join password: the checks after it still run (a name taken is refused)") {
   Harness h(with_password("hunter2"));
   JoinNonce nonce = challenge_for(h, 1, "Link");
@@ -5167,7 +5990,7 @@ TEST_CASE("difficulty: automatic by the number of players until the host chooses
   h.clear();
   h.join(2, "Zelda");
   const Difficulty two{0, true, DifficultyPreset::normal, auto_difficulty(2)};
-  CHECK(two.values == DifficultyValues{140, 120, 125, 200, 120});
+  CHECK(two.values == DifficultyValues{150, 105, 125, 160, 105});
   CHECK(h.difficulty_to(1) == std::vector<Difficulty>{two});  // one more player
   CHECK(h.difficulty_to(2) == std::vector<Difficulty>{two});  // once, not twice
   h.clear();
@@ -5185,7 +6008,38 @@ TEST_CASE("difficulty: automatic by the number of players until the host chooses
   CHECK(h.session.difficulty() == two);
 }
 
-TEST_CASE("difficulty: the host's choice is fixed, whoever joins or leaves") {
+// The owner (2026-11-25): the host picks the difficulty when making the lobby (HosCoopHostOptions::difficulty,
+// coop_server --difficulty): in force from the first player on, and the lobby's again when the session empties.
+TEST_CASE("difficulty: the lobby's choice from the start, and again when the session empties") {
+  SessionConfig config;
+  config.difficulty.auto_scale = false;
+  config.difficulty.preset = DifficultyPreset::hard;
+  Harness h(config);
+  CHECK(h.session.difficulty_choice() == config.difficulty);
+  h.join(1, "Link");
+  const Difficulty hard{0, false, DifficultyPreset::hard, {200, 150, 150, 200, 150}};
+  CHECK(h.difficulty_to(1) == std::vector<Difficulty>{hard});   // (the first player, the host, is told it at join)
+  h.clear();
+  h.join(2, "Zelda");
+  CHECK(h.difficulty_to(2) == std::vector<Difficulty>{hard});   // (fixed: the second player changes nothing)
+  CHECK(h.difficulty_to(1).empty());
+  // The host changes it in the session; the session empties: the lobby's again.
+  h.receive(1, Difficulty{0, false, DifficultyPreset::easy, {}}, kChannelSession);
+  CHECK(h.session.difficulty().preset == DifficultyPreset::easy);
+  h.session.disconnected(2, h.now);
+  h.session.disconnected(1, h.now);
+  h.collect();
+  CHECK(h.session.difficulty_choice() == config.difficulty);
+  // Custom values past a slider's end are kept within it (the module clamps them too).
+  SessionConfig wild;
+  wild.difficulty.auto_scale = false;
+  wild.difficulty.preset = DifficultyPreset::custom;
+  wild.difficulty.custom = {900, 10, 100, 900, 10};
+  Harness w(wild);
+  CHECK(w.session.difficulty().values == DifficultyValues{500, 25, 100, 500, 25});
+}
+
+TEST_CASE("difficulty: without scaling the host's choice is fixed, whoever joins or leaves") {
   Harness h;
   h.join(1, "Link");
   h.join(2, "Zelda");
@@ -5225,8 +6079,10 @@ TEST_CASE("difficulty: the host's choice is fixed, whoever joins or leaves") {
   CHECK(h.session.host() == 2);
   // The new host sets the sliders.
   h.clear();
-  h.receive(2, Difficulty{0, false, DifficultyPreset::custom, {325, 75, 250}}, kChannelSession);
-  const Difficulty custom{2, false, DifficultyPreset::custom, {325, 75, 250, 325, 75}};
+  h.receive(2, Difficulty{0, false, DifficultyPreset::custom, {}, {325, 75, 250, 400, 50}}, kChannelSession);
+  // The bosses' own values are kept as set, to joiners too.
+  const Difficulty custom{2, false, DifficultyPreset::custom, {325, 75, 250, 400, 50}, {325, 75, 250, 400, 50}};
+  const DifficultyValues mine = custom.custom;
   CHECK(h.difficulty_to(2) == std::vector<Difficulty>{custom});
   h.clear();
   h.join(4, "Darunia");
@@ -5235,21 +6091,21 @@ TEST_CASE("difficulty: the host's choice is fixed, whoever joins or leaves") {
   // Back to the automatic scaler: the values follow the players again.
   h.clear();
   h.receive(2, Difficulty{0, true, DifficultyPreset::normal, {}}, kChannelSession);
-  const Difficulty automatic{2, true, DifficultyPreset::normal, auto_difficulty(2)};
+  const Difficulty automatic{2, true, DifficultyPreset::normal, auto_difficulty(2), mine};
   CHECK(h.difficulty_to(2) == std::vector<Difficulty>{automatic});
   CHECK(h.difficulty_to(4) == std::vector<Difficulty>{automatic});
   h.clear();
   h.join(5, "Ruto");
-  const Difficulty grown{2, true, DifficultyPreset::normal, auto_difficulty(3)};
+  const Difficulty grown{2, true, DifficultyPreset::normal, auto_difficulty(3), mine};
   CHECK(h.difficulty_to(2) == std::vector<Difficulty>{grown});
   CHECK(h.difficulty_to(5) == std::vector<Difficulty>{grown});
   // A preset after the sliders, then custom with new sliders.
   h.clear();
-  h.receive(2, Difficulty{0, false, DifficultyPreset::easy, {500, 400, 300}}, kChannelSession);
-  CHECK(h.difficulty_to(5) == std::vector<Difficulty>{Difficulty{2, false, DifficultyPreset::easy, {75, 50, 100, 75, 50}}});
+  h.receive(2, Difficulty{0, false, DifficultyPreset::easy, {}, {500, 400, 300}}, kChannelSession);   // (not custom: not read)
+  CHECK(h.difficulty_to(5) == std::vector<Difficulty>{Difficulty{2, false, DifficultyPreset::easy, {75, 50, 100, 75, 50}, mine}});
   h.clear();
-  h.receive(2, Difficulty{0, false, DifficultyPreset::custom, {100, 100, 300}}, kChannelSession);
-  CHECK(h.difficulty_to(5) == std::vector<Difficulty>{Difficulty{2, false, DifficultyPreset::custom, {100, 100, 300, 100, 100}}});
+  h.receive(2, Difficulty{0, false, DifficultyPreset::custom, {}, {100, 100, 300}}, kChannelSession);
+  CHECK(h.difficulty_to(5) == std::vector<Difficulty>{Difficulty{2, false, DifficultyPreset::custom, {100, 100, 300, 100, 100}, {100, 100, 300, 100, 100}}});
   // Everyone leaves: the next session starts automatic again.
   for (ConnectionId id : {2u, 4u, 5u}) h.session.disconnected(id, h.now);
   h.collect();
@@ -5257,6 +6113,54 @@ TEST_CASE("difficulty: the host's choice is fixed, whoever joins or leaves") {
   h.clear();
   h.join(6, "Nabooru");
   CHECK(h.difficulty_to(6) == std::vector<Difficulty>{Difficulty{}});
+}
+
+TEST_CASE("difficulty: a scaled level grows with a join mid-game and shrinks with a leave, Custom kept") {
+  Harness h;
+  h.join(1, "Link");
+  h.join(2, "Zelda");
+  h.clear();
+  h.receive(1, Difficulty{0, true, DifficultyPreset::hard, {}}, kChannelSession);
+  const DifficultyValues level = preset_difficulty(DifficultyPreset::hard);
+  const Difficulty two{1, true, DifficultyPreset::hard, scaled_difficulty(level, auto_difficulty(2))};
+  CHECK(h.difficulty_to(2) == std::vector<Difficulty>{two});
+  h.clear();
+  h.join(3, "Saria");
+  const Difficulty three{1, true, DifficultyPreset::hard, scaled_difficulty(level, auto_difficulty(3))};
+  CHECK(h.difficulty_to(3) == std::vector<Difficulty>{three});
+  CHECK(h.difficulty_to(1) == std::vector<Difficulty>{three});
+  h.clear();
+  h.session.disconnected(3, h.now);
+  h.collect();
+  CHECK(h.difficulty_to(1) == std::vector<Difficulty>{two});
+  // Scaling off: the level's own values.
+  h.clear();
+  h.receive(1, Difficulty{0, false, DifficultyPreset::hard, {}}, kChannelSession);
+  CHECK(h.difficulty_to(2) == std::vector<Difficulty>{Difficulty{1, false, DifficultyPreset::hard, level}});
+}
+
+TEST_CASE("party wait: off unless chosen, only the host changes it, a newcomer learns it, an empty session goes back") {
+  Harness h;
+  h.join(1, "Link");
+  h.join(2, "Zelda");
+  CHECK(messages_of<PartyWaitMode>(h, 2).empty());   // off: not told (every game starts with it off)
+  h.clear();
+  h.receive(2, PartyWaitMode{0, true}, kChannelSession);  // a guest cannot
+  CHECK_FALSE(h.session.party_wait());
+  CHECK(only_message_to<PartyWaitMode>(h, 2) == PartyWaitMode{0, false});
+  CHECK(h.to(1).empty());
+  CHECK(h.session.stats().party_wait_mode_refused == 1);
+  h.clear();
+  h.receive(1, PartyWaitMode{0, true}, kChannelSession);
+  CHECK(h.session.party_wait());
+  CHECK(only_message_to<PartyWaitMode>(h, 1) == PartyWaitMode{1, true});
+  CHECK(only_message_to<PartyWaitMode>(h, 2) == PartyWaitMode{1, true});
+  h.clear();
+  h.join(3, "Saria");
+  CHECK(messages_of<PartyWaitMode>(h, 3) == std::vector<PartyWaitMode>{PartyWaitMode{1, true}});
+  for (ConnectionId id : {1u, 2u, 3u}) h.session.disconnected(id, h.now);
+  h.collect();
+  CHECK_FALSE(h.session.party_wait());
 }
 
 TEST_CASE("pvp: only the host changes it, for everyone, and an empty session goes back") {
@@ -5352,8 +6256,9 @@ TEST_CASE("dbno: a state is relayed to everyone else") {
   h.join(1, "Link");
   h.join(2, "Zelda");
   h.clear();
-  h.receive(1, DbnoStatus{0, DbnoState::downed, 400, 0, 0}, kChannelSession);
-  CHECK(only_message_to<DbnoStatus>(h, 2) == DbnoStatus{1, DbnoState::downed, 400, 0, 0});
+  h.receive(1, DbnoStatus{0, DbnoState::downed, 400, 0, 0, 63}, kChannelSession);
+  // (protocol 26: the downed game's hold is relayed as it told it)
+  CHECK(only_message_to<DbnoStatus>(h, 2) == DbnoStatus{1, DbnoState::downed, 400, 0, 0, 63});
   CHECK(h.to(1).empty());
 }
 
@@ -5377,7 +6282,7 @@ TEST_CASE("dbno: a downed owner gives its enemy up, even in a fight, and is not 
   OwnerHarness h;
   h.receive(1, ObjectSample{0, placed(7), 0, state_at(0, 11)}, kChannelObjectSamples);  // a fight
   SUBCASE("downed") {
-    h.receive(1, DbnoStatus{0, DbnoState::downed, 400, 0, 0}, kChannelSession);
+    h.receive(1, DbnoStatus{0, DbnoState::downed, 400, 0, 0, 50}, kChannelSession);
     h.run(250'000);
     CHECK(h.asks() == 1);
   }
@@ -5387,14 +6292,14 @@ TEST_CASE("dbno: a downed owner gives its enemy up, even in a fight, and is not 
     CHECK(h.asks() == 1);
   }
   SUBCASE("up again before: it stays") {
-    h.receive(1, DbnoStatus{0, DbnoState::downed, 400, 0, 0}, kChannelSession);
+    h.receive(1, DbnoStatus{0, DbnoState::downed, 400, 0, 0, 50}, kChannelSession);
     h.receive(1, DbnoStatus{0, DbnoState::up, 0, 0, 0}, kChannelSession);
     h.run(250'000);
     CHECK(h.asks() == 0);
   }
   SUBCASE("everyone else is downed too: it stays") {
-    h.receive(2, DbnoStatus{0, DbnoState::downed, 400, 0, 0}, kChannelSession);
-    h.receive(1, DbnoStatus{0, DbnoState::downed, 400, 0, 0}, kChannelSession);
+    h.receive(2, DbnoStatus{0, DbnoState::downed, 400, 0, 0, 50}, kChannelSession);
+    h.receive(1, DbnoStatus{0, DbnoState::downed, 400, 0, 0, 50}, kChannelSession);
     h.run(kSecond);
     CHECK(h.asks() == 0);
   }
@@ -5404,7 +6309,7 @@ TEST_CASE("dbno: a downed player is not given an enemy by the distance rule") {
   OwnerHarness h;
   h.stand(1, 50);
   h.stand(2, 5);
-  h.receive(2, DbnoStatus{0, DbnoState::downed, 400, 0, 0}, kChannelSession);
+  h.receive(2, DbnoStatus{0, DbnoState::downed, 400, 0, 0, 50}, kChannelSession);
   h.run(5 * kSecond);
   CHECK(h.asks() == 0);
 }
@@ -5446,6 +6351,445 @@ TEST_CASE("mods: each player's list is passed on and given to joiners, and share
   h.clear();
   h.join(5, "Nabooru");
   CHECK(messages_to<ModSettings>(h, 5).empty());
+}
+
+// MOD_DATA (protocol 18, issue 250): each player's own values, kept by the server per player, mod and key.
+TEST_CASE("mod data: relayed with the sender's number, kept for joiners, cleared, forgotten when the player leaves") {
+  Harness h;
+  h.join(1, "Link");
+  h.join(2, "Zelda");
+  h.clear();
+  const std::vector<std::uint8_t> malon{'m', 'a', 'l', 'o', 'n'};
+  h.receive(2, ModData{0, "coop", "skin", malon}, kChannelSession);
+  CHECK(only_message_to<ModData>(h, 1) == ModData{2, "coop", "skin", malon});
+  CHECK(messages_to<ModData>(h, 2).empty());  // never back to the sender
+  CHECK(h.session.stats().mod_data_relayed == 1);
+  // The same value again changes nothing: not relayed.
+  h.clear();
+  h.now += kSecond;
+  h.receive(2, ModData{0, "coop", "skin", malon}, kChannelSession);
+  CHECK(messages_to<ModData>(h, 1).empty());
+  // A player cannot speak for another: a claimed number is refused before it is read (check_received).
+  h.now += kSecond;
+  h.receive(1, ModData{2, "hello-mod", "wave", {1}}, kChannelSession);
+  CHECK(h.sent.empty());
+  CHECK(h.session.stats().errors(Error::wrong_sender) == 1);
+  // The server writes the sender's number.
+  h.receive(1, ModData{0, "hello-mod", "wave", {1}}, kChannelSession);
+  CHECK(only_message_to<ModData>(h, 2) == ModData{1, "hello-mod", "wave", {1}});
+
+  // A joiner gets every value the others have.
+  h.clear();
+  h.join(3, "Saria");
+  const auto told = messages_to<ModData>(h, 3);
+  CHECK(told.size() == 2);
+  CHECK(std::find(told.begin(), told.end(), ModData{2, "coop", "skin", malon}) != told.end());
+  CHECK(std::find(told.begin(), told.end(), ModData{1, "hello-mod", "wave", {1}}) != told.end());
+
+  // An empty value clears the key: relayed once, and a joiner no longer gets it.
+  h.clear();
+  h.now += kSecond;
+  h.receive(1, ModData{0, "hello-mod", "wave", {}}, kChannelSession);
+  CHECK(only_message_to<ModData>(h, 2) == ModData{1, "hello-mod", "wave", {}});
+  h.clear();
+  h.now += kSecond;
+  h.receive(1, ModData{0, "hello-mod", "wave", {}}, kChannelSession);  // nothing to clear
+  CHECK(h.sent.empty());
+  // A player who leaves takes its values along.
+  h.session.disconnected(2, h.now);
+  h.collect();
+  h.clear();
+  h.join(4, "Ruto");
+  CHECK(messages_to<ModData>(h, 4).empty());
+}
+
+TEST_CASE("mod data: at most 8 keys per mod, 16 mods per player, a burst of 4 sends then 4 a second") {
+  Harness h;
+  h.join(1, "Link");
+  h.join(2, "Zelda");
+  h.clear();
+  const auto send = [&](const std::string& mod, const std::string& key, std::vector<std::uint8_t> value) {
+    h.now += kSecond;  // past the send budget
+    h.clear();
+    h.receive(1, ModData{0, mod, key, std::move(value)}, kChannelSession);
+    return messages_to<ModData>(h, 2).size() == 1;
+  };
+  for (std::size_t k = 0; k < kMaxModDataKeysPerMod; ++k) CHECK(send("m", "k" + std::to_string(k), {1}));
+  CHECK_FALSE(send("m", "k9", {1}));  // a 9th key
+  CHECK(h.session.stats().mod_data_refused == 1);
+  CHECK(send("m", "k0", {2}));        // a kept key still changes
+  CHECK(send("m", "k0", {}));         // and a clear makes room
+  CHECK(send("m", "k9", {1}));
+  for (std::size_t m = 1; m < kMaxModDataMods; ++m) CHECK(send("mod" + std::to_string(m), "k", {1}));
+  CHECK_FALSE(send("mod99", "k", {1}));  // a 17th mod
+  CHECK(h.session.stats().mod_data_refused == 2);
+
+  // The budget: 4 at once, then one each quarter second. A change over it is never lost (the game marks a sent
+  // value as the server's and does not send it again): 20 sends bunched in one tick by a stall all arrive, in turn.
+  h.now += kSecond;
+  h.clear();
+  const auto key_of = [](int i) { return std::pair<std::string, std::string>{"b" + std::to_string(i / 8), "k" + std::to_string(i % 8)}; };
+  for (int i = 0; i < 20; ++i) {
+    const auto [mod, key] = key_of(i);
+    h.receive(2, ModData{0, mod, key, {static_cast<std::uint8_t>(i + 1)}}, kChannelSession);
+  }
+  CHECK(messages_to<ModData>(h, 1).size() == kModDataSendsPerSecond);
+  CHECK(h.session.stats().mod_data_refused == 2);  // the budget refuses nothing
+  CHECK(h.session.stats().mod_data_held == 16);
+  // A held key that changes again goes once, with its newest value.
+  h.receive(2, ModData{0, "b2", "k3", {77}}, kChannelSession);
+  CHECK(h.session.stats().mod_data_held == 16);
+  for (int step = 0; step < 16; ++step) {
+    h.now += 1'000'000 / kModDataSendsPerSecond;
+    h.session.tick(h.now);
+    h.collect();
+  }
+  const auto told = messages_to<ModData>(h, 1);
+  CHECK(told.size() == 20);
+  for (int i = 0; i < 20; ++i) {
+    const auto [mod, key] = key_of(i);
+    const std::uint8_t value = i == 19 ? 77 : static_cast<std::uint8_t>(i + 1);
+    CHECK(std::count(told.begin(), told.end(), ModData{2, mod, key, {value}}) == 1);
+  }
+  // A joiner gets the newest values too.
+  h.clear();
+  h.join(3, "Saria");
+  const auto joiner = messages_to<ModData>(h, 3);
+  CHECK(std::count(joiner.begin(), joiner.end(), ModData{2, "b2", "k3", {77}}) == 1);
+  // A held clear goes as a clear.
+  h.clear();
+  h.now += kSecond;
+  for (int i = 0; i < 5; ++i) {
+    const auto [mod, key] = key_of(i);
+    h.receive(2, ModData{0, mod, key, {}}, kChannelSession);
+  }
+  h.now += kSecond;
+  h.session.tick(h.now);
+  h.collect();
+  const auto cleared = messages_to<ModData>(h, 1);
+  CHECK(cleared.size() == 5);
+  CHECK(std::count(cleared.begin(), cleared.end(), ModData{2, "b0", "k4", {}}) == 1);
+}
+
+TEST_CASE("mod data: what waits for the budget is bounded whatever a game sends, and the others end with what it keeps") {
+  SessionConfig config;
+  config.reliable_per_second = 100'000;  // the general rate must not be what holds the flood back
+  config.bytes_per_second = 100u << 20;
+  config.silence_timeout_us = 3600 * kSecond;
+  Harness h(config);
+  h.join(1, "Link");
+  h.join(2, "Zelda");
+  h.clear();
+  using Seen = std::map<std::pair<std::string, std::string>, std::vector<std::uint8_t>>;
+  Seen seen, joiner;         // player 2's values in player 1's and player 3's game
+  bool over_limits = false;  // a game held more of player 2 than a player may have
+  const auto take = [&] {
+    for (auto [id, values] : {std::pair<ConnectionId, Seen*>{1, &seen}, std::pair<ConnectionId, Seen*>{3, &joiner}}) {
+      for (const ModData& d : messages_to<ModData>(h, id)) {
+        if (d.value.empty()) values->erase({d.mod_id, d.key});
+        else (*values)[{d.mod_id, d.key}] = d.value;
+        std::map<std::string, std::size_t> keys;
+        for (const auto& entry : *values) ++keys[entry.first.first];
+        over_limits |= keys.size() > kMaxModDataMods || keys[d.mod_id] > kMaxModDataKeysPerMod;
+      }
+    }
+    h.clear();
+  };
+  const auto send = [&](const std::string& mod, const std::string& key, std::vector<std::uint8_t> value) {
+    h.receive(2, ModData{0, mod, key, std::move(value)}, kChannelSession);
+  };
+  const auto steps = [&](int count) {  // a budget slot each
+    for (int i = 0; i < count; ++i) {
+      h.now += 1'000'000 / kModDataSendsPerSecond;
+      h.session.tick(h.now);
+      h.collect();
+      take();
+    }
+  };
+
+  // New keys set and cleared without end: each frees its place in the store at once, so none may wait for ever.
+  for (int i = 0; i < 10'000; ++i) {
+    send("m", "k" + std::to_string(i), {1});
+    send("m", "k" + std::to_string(i), {});
+    h.now += 5'000;
+    h.session.tick(h.now);
+    h.collect();
+    take();
+  }
+  CHECK(h.session.stats().mod_data_refused == 0);
+  CHECK(h.session.stats().mod_data_held_most <= 2);
+  send("m", "last", {9});
+  steps(8);
+  CHECK(seen == Seen{{{"m", "last"}, {9}}});  // and the next value does not wait behind them
+
+  // A key that changes all the time does not keep a later one back; one that is back at what the others have goes not.
+  const auto relayed = h.session.stats().mod_data_relayed;
+  for (int i = 0; i < 4; ++i) send("m", "p" + std::to_string(i), {1});  // the burst
+  send("m", "last", {10});
+  send("m", "last", {9});
+  send("m", "a", {1});
+  send("m", "z", {1});
+  for (std::uint8_t i = 2; i < 6; ++i) {
+    send("m", "a", {i});
+    steps(1);
+  }
+  CHECK(seen.contains({"m", "z"}));
+  steps(4);
+  CHECK(h.session.stats().mod_data_relayed - relayed <= 4 + 1 + 4);
+  CHECK(seen[{"m", "a"}] == std::vector<std::uint8_t>{5});
+  for (const char* key : {"last", "p0", "p1", "p2", "p3", "a", "z"}) send("m", key, {});
+  steps(8);
+  CHECK(seen.empty());
+
+  // The most that can wait: every key the others have is cleared and as many new ones come, all at once.
+  const auto each = [](const std::string& prefix, const auto& f) {
+    for (std::size_t m = 0; m < kMaxModDataMods; ++m) {
+      for (std::size_t k = 0; k < kMaxModDataKeysPerMod; ++k) f("w" + std::to_string(m), prefix + std::to_string(k));
+    }
+  };
+  each("k", [&](const std::string& mod, const std::string& key) { send(mod, key, {1}); });
+  steps(128);
+  CHECK(seen.size() == 128);
+  each("k", [&](const std::string& mod, const std::string& key) { send(mod, key, {}); });
+  Seen kept;
+  each("n", [&](const std::string& mod, const std::string& key) {
+    send(mod, key, {2});
+    kept[{mod, key}] = {2};
+  });
+  CHECK(h.session.stats().mod_data_refused == 0);
+  CHECK(h.session.stats().mod_data_held_most > kMaxModDataHeld / 2);
+  CHECK(h.session.stats().mod_data_held_most <= kMaxModDataHeld);
+  steps(60);
+  h.join(3, "Saria");  // gets what the others have; what still waits goes to it with them
+  take();
+  CHECK(joiner == seen);
+  send("w0", "n0", {});  // still waited: never told, to the joiner neither
+  kept.erase({"w0", "n0"});
+  steps(256);
+  CHECK(seen == kept);
+  CHECK(joiner == kept);
+  CHECK_FALSE(over_limits);
+}
+
+// Race mode (coop/protocol/race.hpp): the world stays in each game. 3 players, one joining mid-game.
+TEST_CASE("race mode: no flag is relayed, kept or given to a joiner, chat still goes, on until the session empties") {
+  Harness h;
+  h.join(1, "Link");
+  h.join(2, "Zelda");
+  h.join(3, "Saria");
+  h.receive(1, FlagState{0, {flag(1, 1)}}, kChannelProgress);  // before race mode: kept by the server
+  h.receive(1, ModSettings{0, {{"coop", "race", "on"}}}, kChannelSession);
+  h.clear();
+
+  h.receive(2, FlagSet{0, {flag(2, 1)}}, kChannelProgress);
+  h.receive(1, FlagState{0, {flag(3, 1)}}, kChannelProgress);
+  h.receive(1, FlagSnapshot{0, 1, {flag(4, 1)}}, kChannelProgress);
+  h.receive(3, Chat{0, "go"}, kChannelSession);
+  for (ConnectionId id : {1u, 2u, 3u}) {
+    CHECK(messages_of<FlagSet>(h, id).empty());
+    CHECK(messages_of<FlagState>(h, id).empty());
+    CHECK(messages_of<FlagSnapshot>(h, id).empty());
+    CHECK(messages_of<FlagOrigin>(h, id).empty());
+  }
+  CHECK(messages_of<Chat>(h, 1).size() == 1);
+  CHECK(messages_of<Chat>(h, 2).size() == 1);
+  CHECK(h.session.stats().race_dropped == 3);
+
+  // A joiner mid-game: the host's settings (race on), and no table, kept before or not.
+  h.clear();
+  h.join(4, "Ruto");
+  CHECK(messages_of<FlagSnapshot>(h, 4).empty());
+  CHECK(messages_of<FlagState>(h, 4).empty());
+  CHECK(messages_of<ModSettings>(h, 4) == std::vector<ModSettings>{ModSettings{1, {{"coop", "race", "on"}}}});
+
+  // The host says off mid-session: nothing comes back until the session ends (no push, no pull).
+  h.receive(1, ModSettings{0, {{"coop", "race", "off"}}}, kChannelSession);
+  h.clear();
+  h.receive(2, FlagSet{0, {flag(5, 1)}}, kChannelProgress);
+  CHECK(messages_of<FlagSet>(h, 1).empty());
+
+  // Everyone leaves: the next session shares again.
+  for (ConnectionId id : {1u, 2u, 3u, 4u}) h.session.disconnected(id, h.now);
+  h.collect();
+  h.join(5, "Nabooru");
+  h.join(6, "Impa");
+  h.clear();
+  h.receive(6, FlagSet{0, {flag(6, 1)}}, kChannelProgress);
+  CHECK(messages_of<FlagSet>(h, 5).size() == 1);
+}
+
+// Seed gate (SessionConfig::seed_gate, docs/seed-gate.md): a joiner gets in only on the host's randomizer seed exactly.
+namespace {
+ModEntry gate_seed(const std::string& id, std::uint8_t hash) {
+  ModEntry e{id, "", {}};
+  e.hash[0] = hash;
+  return e;
+}
+
+// Connects a player whose HELLO names `seeds`; what the server sent it.
+std::vector<Sent> try_join(Harness& h, ConnectionId id, const std::string& name, std::vector<ModEntry> seeds) {
+  h.connect(id);
+  Hello hello = hello_from(name);
+  hello.seeds = std::move(seeds);
+  h.receive(id, hello, kChannelSession);
+  return h.to(id);
+}
+
+std::optional<Refused> refused_of(const std::vector<Sent>& sent) {
+  for (const Sent& s : sent) {
+    if (const auto* r = std::get_if<Refused>(&s.message)) return *r;
+  }
+  return std::nullopt;
+}
+
+bool welcomed(const std::vector<Sent>& sent) {
+  return std::any_of(sent.begin(), sent.end(), [](const Sent& s) { return std::holds_alternative<Welcome>(s.message); });
+}
+}  // namespace
+
+TEST_CASE("seed gate: on the host's seed you join, and without it, with other files or with a seed of your own you are refused") {
+  Harness h({}, false, /*seed_gate=*/true);
+  h.join(1, "Link");  // the first player hosts: never checked
+  const ModEntry seed = gate_seed("randomizer-abc", 5);
+  h.receive(1, ModList{0, {ModEntry{"randomizer-abc", "1", seed.hash}, ModEntry{"skins", "2", {}}}}, kChannelSession);
+  h.receive(1, ModSettings{0, {{"oot-remake-randomizer", "seed", "abc"}, {"oot-remake-randomizer", "preset", "default"},
+                               {"coop", "race", "off"}}},
+            kChannelSession);
+  h.clear();
+
+  CHECK(welcomed(try_join(h, 2, "Zelda", {seed})));
+
+  const auto missing = refused_of(try_join(h, 3, "Saria", {}));
+  REQUIRE(missing);
+  CHECK(missing->reason == RefuseReason::wrong_world);
+  REQUIRE(missing->world);
+  CHECK(missing->world->mismatch == WorldMismatch::missing);
+  CHECK(missing->world->host_name == "Link");
+  CHECK(missing->world->host_seeds == std::vector<ModEntry>{seed});  // (only the seed, without its version)
+  CHECK(missing->world->rando == std::vector<ModSetting>{{"oot-remake-randomizer", "seed", "abc"},
+                                                         {"oot-remake-randomizer", "preset", "default"}});
+
+  const auto other = refused_of(try_join(h, 4, "Darunia", {gate_seed("randomizer-abc", 6)}));
+  REQUIRE(other);
+  CHECK(other->world->mismatch == WorldMismatch::other_files);
+
+  const auto extra = refused_of(try_join(h, 5, "Ruto", {seed, gate_seed("randomizer-xyz", 1)}));
+  REQUIRE(extra);
+  CHECK(extra->world->mismatch == WorldMismatch::extra);
+
+  CHECK(h.session.player_count() == 2);
+  CHECK(h.session.stats().world_refused == 3);
+  // The players in heard of nobody refused.
+  CHECK(messages_of<PlayerJoined>(h, 1).size() == 1);
+}
+
+TEST_CASE("seed gate: a host on the base game takes only games on the base game") {
+  Harness h({}, false, /*seed_gate=*/true);
+  h.join(1, "Link");
+  h.receive(1, ModList{0, {}}, kChannelSession);
+  h.clear();
+  CHECK(welcomed(try_join(h, 2, "Zelda", {})));
+  const auto r = refused_of(try_join(h, 3, "Saria", {gate_seed("randomizer-abc", 5)}));
+  REQUIRE(r);
+  CHECK(r->reason == RefuseReason::wrong_world);
+  CHECK(r->world->mismatch == WorldMismatch::extra);
+  CHECK(r->world->host_seeds.empty());
+  CHECK(r->world->rando.empty());
+}
+
+TEST_CASE("seed gate: a joiner waits for the host's seed check, then is let in, or refused when it does not come") {
+  SessionConfig config;
+  config.world_wait_us = 30'000'000;
+  config.silence_timeout_us = 120'000'000;  // (the test's host sends no PONGs while the clock jumps)
+  Harness h(config, false, /*seed_gate=*/true);
+  h.join(1, "Link");  // its MOD_LIST has not come yet
+  h.clear();
+  const auto sent = try_join(h, 2, "Zelda", {gate_seed("randomizer-abc", 5)});
+  CHECK_FALSE(welcomed(sent));
+  CHECK_FALSE(refused_of(sent));
+  const auto knocks = messages_of<JoinKnock>(h, 2);
+  REQUIRE(knocks.size() == 1);
+  CHECK(knocks[0].flags == join_knock::world);
+  CHECK(knocks[0].wait_s == 30);
+  CHECK(messages_of<JoinKnock>(h, 1).empty());  // the host is not asked
+  CHECK(h.session.player_count() == 1);
+
+  // The host's list, its seed's hash not known yet: still waiting.
+  h.receive(1, ModList{0, {gate_seed("randomizer-abc", 0)}}, kChannelSession);
+  CHECK_FALSE(welcomed(h.to(2)));
+  // Hashed: Zelda has it, so she is let in.
+  h.receive(1, ModList{0, {gate_seed("randomizer-abc", 5)}}, kChannelSession);
+  CHECK(welcomed(h.to(2)));
+  CHECK(h.session.player_count() == 2);
+  CHECK(h.session.stats().world_waited == 1);
+
+  // A host whose check never comes: refused after world_wait_us.
+  Harness late(config, false, /*seed_gate=*/true);
+  late.join(1, "Link");
+  late.receive(1, ModList{0, {gate_seed("randomizer-abc", 0)}}, kChannelSession);
+  late.clear();
+  try_join(late, 2, "Zelda", {});
+  late.now += 29'000'000;
+  late.session.tick(late.now);
+  late.collect();
+  CHECK_FALSE(refused_of(late.to(2)));
+  late.now += 1'000'000;
+  late.session.tick(late.now);
+  late.collect();
+  const auto r = refused_of(late.to(2));
+  REQUIRE(r);
+  CHECK(r->reason == RefuseReason::world_not_ready);
+  CHECK_FALSE(r->world);
+  CHECK(late.session.stats().world_not_ready == 1);
+}
+
+TEST_CASE("seed gate: a waiting joiner is checked against the next host, or hosts itself when nobody is left") {
+  Harness h({}, false, /*seed_gate=*/true);
+  h.join(1, "Link");
+  h.receive(1, ModList{0, {}}, kChannelSession);
+  h.join(2, "Zelda");  // the base game, as the host
+  h.receive(2, ModList{0, {}}, kChannelSession);
+  // The host's list again, now with a seed still being hashed: a joiner waits.
+  h.receive(1, ModList{0, {gate_seed("randomizer-abc", 0)}}, kChannelSession);
+  h.clear();
+  try_join(h, 3, "Saria", {});
+  CHECK_FALSE(welcomed(h.to(3)));
+  // Link leaves: Zelda hosts, and her list is known: Saria is on the same base game.
+  h.session.disconnected(1, h.now);
+  h.collect();
+  CHECK(welcomed(h.to(3)));
+
+  Harness alone({}, false, /*seed_gate=*/true);
+  alone.join(1, "Link");
+  alone.clear();
+  try_join(alone, 2, "Zelda", {gate_seed("randomizer-abc", 5)});
+  alone.session.disconnected(1, alone.now);
+  alone.collect();
+  const auto w = messages_of<Welcome>(alone, 2);
+  REQUIRE(w.size() == 1);
+  CHECK(w[0].players.empty());  // nobody left: she hosts her own seed
+  CHECK(messages_of<Host>(alone, 2) == std::vector<Host>{Host{w[0].player_number}});
+}
+
+TEST_CASE("seed gate: checked before the host is asked to let a joiner in, and off lets everyone in") {
+  SessionConfig config;
+  config.approve_joins = true;
+  Harness h(config, false, /*seed_gate=*/true);
+  h.join(1, "Link");
+  h.receive(1, ModList{0, {gate_seed("randomizer-abc", 5)}}, kChannelSession);
+  h.clear();
+  const auto r = refused_of(try_join(h, 2, "Zelda", {}));
+  REQUIRE(r);
+  CHECK(r->reason == RefuseReason::wrong_world);
+  CHECK(messages_of<JoinKnock>(h, 1).empty());  // the host was never asked
+  try_join(h, 3, "Saria", {gate_seed("randomizer-abc", 5)});
+  CHECK(messages_of<JoinKnock>(h, 1).size() == 1);  // on the seed: now the host is asked
+
+  Harness off;  // (the gate off)
+  off.join(1, "Link");
+  off.receive(1, ModList{0, {gate_seed("randomizer-abc", 5)}}, kChannelSession);
+  off.clear();
+  CHECK(welcomed(try_join(off, 2, "Zelda", {})));
 }
 
 // Issue 151 (fishing-3): a fish goes to the game whose lure is nearest it.
@@ -5570,6 +6914,7 @@ TEST_CASE("issue 151: a hooked fish waits for its owner: a late list, a pause") 
 
 TEST_CASE("a gimmick event start goes to the others in the sender's scene only, never kept (deku-dungeon-2)") {
   ObjectHarness h;
+  h.receive(1, sample_in("KokiriForest"), kChannelPlayerSamples);  // it came from there (the late one below)
   h.receive(1, sample_in("InsideTheDekuTree"), kChannelPlayerSamples);
   h.receive(2, sample_in("InsideTheDekuTree"), kChannelPlayerSamples);
   h.receive(3, sample_in("KokiriForest"), kChannelPlayerSamples);
@@ -5585,19 +6930,66 @@ TEST_CASE("a gimmick event start goes to the others in the sender's scene only, 
   CHECK(got.front().name == e.name);
   CHECK(messages_to<DungeonEvent>(h, 1).empty());
   CHECK(messages_to<DungeonEvent>(h, 3).empty());
-  // From a scene the sender is not in (late): dropped.
+  // From the scene the sender left (late): dropped and counted.
   h.clear();
   e.scene = "KokiriForest";
   h.receive(1, e, kChannelSession);
   CHECK(messages_to<DungeonEvent>(h, 3).empty());
-  // Not kept: a player entering later gets nothing.
+  CHECK(h.session.stats().scene_relay_late == 1);
+  // Not kept: a player entering later (past scene_relay_late_us) gets nothing.
   h.clear();
+  h.now += 1'500'000;
   h.receive(3, sample_in("InsideTheDekuTree"), kChannelPlayerSamples);
   CHECK(messages_to<DungeonEvent>(h, 3).empty());
 }
 
+TEST_CASE("a door play goes to the others in the sender's scene only, never kept (design-door-open-seen-0142)") {
+  ObjectHarness h;
+  h.receive(1, sample_in("KokiriForest"), kChannelPlayerSamples);
+  h.receive(2, sample_in("KokiriForest"), kChannelPlayerSamples);
+  h.receive(3, sample_in("InsideTheDekuTree"), kChannelPlayerSamples);
+  h.clear();
+  DoorPlay d;
+  d.player_number = 0;  // ours: the server writes the sender
+  d.placement = 0x508e2bd85d7a21eaull;
+  d.command = 0x9c2d1f00u;
+  h.receive(1, d, kChannelSession);
+  const auto got = messages_to<DoorPlay>(h, 2);
+  REQUIRE(got.size() == 1);
+  CHECK(got.front().player_number == 1);
+  CHECK(got.front().placement == d.placement);
+  CHECK(got.front().command == d.command);
+  CHECK(messages_to<DoorPlay>(h, 1).empty());
+  CHECK(messages_to<DoorPlay>(h, 3).empty());
+  // Not kept: a player entering later gets nothing.
+  h.clear();
+  h.receive(3, sample_in("KokiriForest"), kChannelPlayerSamples);
+  CHECK(messages_to<DoorPlay>(h, 3).empty());
+}
+
+TEST_CASE("a story cutscene's end goes to the others in the sender's scene only, never kept (story-skip-together)") {
+  ObjectHarness h;
+  h.receive(1, sample_in("KokiriForest"), kChannelPlayerSamples);
+  h.receive(2, sample_in("KokiriForest"), kChannelPlayerSamples);
+  h.receive(3, sample_in("LostWoods"), kChannelPlayerSamples);
+  h.clear();
+  const StoryEnd e{0, flag_hash("KokiriForest_Meet_DekuTree_MeetDekuTree_01"), 0};  // ours: the server writes the sender
+  h.receive(1, e, kChannelSession);
+  const auto got = messages_to<StoryEnd>(h, 2);
+  REQUIRE(got.size() == 1);
+  CHECK(got.front().player_number == 1);
+  CHECK(got.front().name == e.name);
+  CHECK(messages_to<StoryEnd>(h, 1).empty());
+  CHECK(messages_to<StoryEnd>(h, 3).empty());
+  // Not kept: a player entering later gets nothing.
+  h.clear();
+  h.receive(3, sample_in("KokiriForest"), kChannelPlayerSamples);
+  CHECK(messages_to<StoryEnd>(h, 3).empty());
+}
+
 TEST_CASE("a switch state goes to the others in the sender's scene only, never kept (room-objects)") {
   ObjectHarness h;
+  h.receive(1, sample_in("KokiriForest"), kChannelPlayerSamples);  // it came from there (the late one below)
   h.receive(1, sample_in("DodongoCavern"), kChannelPlayerSamples);
   h.receive(2, sample_in("DodongoCavern"), kChannelPlayerSamples);
   h.receive(3, sample_in("KokiriForest"), kChannelPlayerSamples);
@@ -5619,10 +7011,12 @@ TEST_CASE("a switch state goes to the others in the sender's scene only, never k
   s.scene = "KokiriForest";  // late, from a scene the sender left
   h.receive(1, s, kChannelSession);
   CHECK(messages_to<SwitchState>(h, 3).empty());
+  CHECK(h.session.stats().scene_relay_late == 1);
 }
 
 TEST_CASE("a platform clock goes to the others in the sender's scene only, never kept (platforms-b)") {
   ObjectHarness h;
+  h.receive(1, sample_in("KokiriForest"), kChannelPlayerSamples);  // it came from there (the late one below)
   h.receive(1, sample_in("DodongoCavern"), kChannelPlayerSamples);
   h.receive(2, sample_in("DodongoCavern"), kChannelPlayerSamples);
   h.receive(3, sample_in("KokiriForest"), kChannelPlayerSamples);
@@ -5641,7 +7035,7 @@ TEST_CASE("a platform clock goes to the others in the sender's scene only, never
   CHECK(messages_to<PlatformClock>(h, 1).empty());
   CHECK(messages_to<PlatformClock>(h, 3).empty());
   h.clear();
-  p.scene = "KokiriForest";  // a scene the sender is not in (late): dropped
+  p.scene = "KokiriForest";  // the scene the sender left (late): dropped
   h.receive(1, p, kChannelObjectSamples);
   CHECK(messages_to<PlatformClock>(h, 3).empty());
   h.clear();
@@ -5660,6 +7054,224 @@ TEST_CASE("a platform clock goes to the others in the sender's scene only, never
   CHECK(counters.front().ticks == k.ticks);
   CHECK(messages_to<PlatformCounter>(h, 1).size() == 1);  // all three are in DodongoCavern now
   CHECK(messages_to<PlatformCounter>(h, 2).empty());      // not back to the sender
+}
+
+// fix-scene-relay-order-0143: a switch hit or gimmick started in a player's first or last second in a room reaches the
+// others in that room.
+TEST_CASE("fix-scene-relay-order-0143: a switch sent before the sender's first sample of a new scene is relayed there") {
+  ObjectHarness h;
+  h.join(4, "Mido");
+  h.receive(1, sample_in("KokiriForest"), kChannelPlayerSamples);
+  h.receive(2, sample_in("KokiriForest"), kChannelPlayerSamples);
+  h.receive(3, sample_in("InsideTheDekuTree"), kChannelPlayerSamples);
+  h.receive(4, sample_in("InsideTheDekuTree"), kChannelPlayerSamples);
+  h.clear();
+  // Player 1 went through the door: its SWITCH_STATE (reliable) came before its first PLAYER_SAMPLE there.
+  SwitchState s;
+  s.scene = "InsideTheDekuTree";
+  s.name = "Obj_Switch_A_01";
+  s.place = {17.2f, 112.3f, -23.0f};
+  s.plug = 0x1234abcdu;
+  s.on = true;
+  h.receive(1, s, kChannelSession);
+  CHECK(messages_to<SwitchState>(h, 3).size() == 1);
+  CHECK(messages_to<SwitchState>(h, 4).size() == 1);
+  CHECK(messages_to<SwitchState>(h, 2).empty());
+  CHECK(messages_to<SwitchState>(h, 1).empty());
+  // Its sample comes: nothing again. Then a late one from the forest it left is still late.
+  h.clear();
+  h.receive(1, sample_in("InsideTheDekuTree"), kChannelPlayerSamples);
+  CHECK(messages_to<SwitchState>(h, 3).empty());
+  s.scene = "KokiriForest";
+  h.receive(1, s, kChannelSession);
+  CHECK(messages_to<SwitchState>(h, 2).empty());
+  CHECK(h.session.stats().scene_relay_late == 1);
+  // Back through the door: its own samples say so, and the forest is its scene again.
+  h.clear();
+  h.receive(1, sample_in("KokiriForest"), kChannelPlayerSamples);
+  h.receive(1, s, kChannelSession);
+  CHECK(messages_to<SwitchState>(h, 2).size() == 1);
+}
+
+TEST_CASE("fix-scene-relay-order-0143: a switch held up past two scene loads never shuts out the scene its sender is in") {
+  ObjectHarness h;
+  h.receive(1, sample_in("KokiriForest"), kChannelPlayerSamples);
+  h.receive(2, sample_in("KokiriForest"), kChannelPlayerSamples);
+  h.receive(3, sample_in("LostWoods"), kChannelPlayerSamples);
+  h.receive(1, sample_in("InsideTheDekuTree"), kChannelPlayerSamples);
+  h.receive(1, sample_in("LostWoods"), kChannelPlayerSamples);
+  h.clear();
+  // A reliable switch from the forest, two loads back, comes only now (resent after a lost packet).
+  SwitchState s;
+  s.scene = "KokiriForest";
+  s.name = "Obj_Switch_A_01";
+  s.place = {17.2f, 112.3f, -23.0f};
+  s.plug = 0x1234abcdu;
+  s.on = true;
+  h.receive(1, s, kChannelSession);
+  // The woods' switches still reach the woods, now and after the next sample.
+  h.clear();
+  s.scene = "LostWoods";
+  h.receive(1, s, kChannelSession);
+  CHECK(messages_to<SwitchState>(h, 3).size() == 1);
+  h.clear();
+  h.receive(1, sample_in("LostWoods"), kChannelPlayerSamples);
+  h.receive(1, s, kChannelSession);
+  CHECK(messages_to<SwitchState>(h, 3).size() == 1);
+  // Its samples move it on: the woods are the scene it left, so a late one from there is dropped.
+  h.receive(1, sample_in("SacredForestMeadow"), kChannelPlayerSamples);
+  h.clear();
+  const auto late = h.session.stats().scene_relay_late;
+  h.receive(1, s, kChannelSession);
+  CHECK(messages_to<SwitchState>(h, 3).empty());
+  CHECK(h.session.stats().scene_relay_late == late + 1);
+}
+
+TEST_CASE("fix-scene-relay-order-0143: a switch that waited over the rate is relayed to the scene it was sent in") {
+  ObjectHarness h;
+  h.receive(1, sample_in("DodongoCavern"), kChannelPlayerSamples);
+  h.receive(2, sample_in("DodongoCavern"), kChannelPlayerSamples);
+  h.receive(3, sample_in("LostWoods"), kChannelPlayerSamples);
+  h.clear();
+  // Player 1 is over its reliable rate: what it sends now waits (rate_deferred).
+  for (int i = 0; i < 130; ++i) h.receive(1, TestPayload{static_cast<std::uint32_t>(i), {}}, kChannelSession);
+  SwitchState s;
+  s.scene = "DodongoCavern";
+  s.name = "Obj_StepSwitch_A_01";
+  s.place = {17.2f, 112.3f, -23.0f};
+  s.plug = 0x1234abcdu;
+  s.on = true;
+  h.receive(1, s, kChannelSession);
+  CHECK(messages_to<SwitchState>(h, 2).empty());  // waiting
+  // It leaves before its turn comes (samples never wait).
+  h.receive(1, sample_in("LostWoods"), kChannelPlayerSamples);
+  h.clear();
+  for (int i = 0; i < 10; ++i) {
+    h.now += 100'000;
+    h.session.tick(h.now);
+  }
+  h.collect();
+  const auto got = messages_to<SwitchState>(h, 2);
+  REQUIRE(got.size() == 1);
+  CHECK(got.front().player_number == 1);
+  CHECK(messages_to<SwitchState>(h, 3).empty());
+  CHECK(h.session.stats().scene_relay_late == 0);
+}
+
+TEST_CASE("fix-scene-relay-order-0143: a player who came into the scene within a second gets its switches and gimmicks once") {
+  ObjectHarness h;
+  h.join(4, "Mido");
+  h.receive(1, sample_in("DodongoCavern"), kChannelPlayerSamples);
+  h.receive(2, sample_in("DodongoCavern"), kChannelPlayerSamples);
+  h.receive(3, sample_in("DeathMountainTrail"), kChannelPlayerSamples);
+  h.receive(4, sample_in("DeathMountainTrail"), kChannelPlayerSamples);
+  h.clear();
+  SwitchState s;
+  s.scene = "DodongoCavern";
+  s.name = "Obj_StepSwitch_A_01";
+  s.place = {17.2f, 112.3f, -23.0f};
+  s.plug = 0x1234abcdu;
+  s.on = true;
+  h.receive(1, s, kChannelSession);
+  DungeonEvent e;
+  e.scene = "DodongoCavern";
+  e.name = "DodongoCavern_Gimmick_RoomA_Door";
+  h.receive(1, e, kChannelSession);
+  CHECK(messages_to<SwitchState>(h, 2).size() == 1);
+  CHECK(messages_to<SwitchState>(h, 3).empty());  // still loading the cavern
+  // Player 3's game was loading the cavern: its first sample there comes half a second later.
+  h.clear();
+  h.now += 500'000;
+  h.receive(3, sample_in("DodongoCavern"), kChannelPlayerSamples);
+  REQUIRE(messages_to<SwitchState>(h, 3).size() == 1);
+  CHECK(messages_to<SwitchState>(h, 3).front().player_number == 1);
+  CHECK(messages_to<DungeonEvent>(h, 3).size() == 1);
+  CHECK(messages_to<SwitchState>(h, 2).empty());  // it had it
+  CHECK(messages_to<SwitchState>(h, 1).empty());  // never back to the sender
+  CHECK(h.session.stats().scene_relay_replayed == 2);
+  // Once only, even back out and in within the second.
+  h.clear();
+  h.receive(3, sample_in("DeathMountainTrail"), kChannelPlayerSamples);
+  h.receive(3, sample_in("DodongoCavern"), kChannelPlayerSamples);
+  CHECK(messages_to<SwitchState>(h, 3).empty());
+  // Player 4 comes past the second: not kept.
+  h.clear();
+  h.now += 600'000;
+  h.receive(4, sample_in("DodongoCavern"), kChannelPlayerSamples);
+  CHECK(messages_to<SwitchState>(h, 4).empty());
+  CHECK(messages_to<DungeonEvent>(h, 4).empty());
+}
+
+TEST_CASE("fix-scene-relay-order-0143: a host's save load forgets the kept switches") {
+  ObjectHarness h;
+  h.receive(1, sample_in("DodongoCavern"), kChannelPlayerSamples);
+  h.receive(2, sample_in("DodongoCavern"), kChannelPlayerSamples);
+  h.receive(3, sample_in("DeathMountainTrail"), kChannelPlayerSamples);
+  h.clear();
+  SwitchState s;
+  s.scene = "DodongoCavern";
+  s.name = "Obj_StepSwitch_A_01";
+  s.place = {17.2f, 112.3f, -23.0f};
+  s.plug = 0x1234abcdu;
+  s.on = true;
+  h.receive(2, s, kChannelSession);
+  CHECK(messages_to<SwitchState>(h, 1).size() == 1);
+  h.receive(1, FlagReset{0, {flag(5, 0)}}, kChannelProgress);  // the host loaded a save
+  REQUIRE(h.session.stats().host_resets == 1);
+  h.clear();
+  h.now += 300'000;
+  h.receive(3, sample_in("DodongoCavern"), kChannelPlayerSamples);
+  CHECK(messages_to<SwitchState>(h, 3).empty());
+  CHECK(h.session.stats().scene_relay_replayed == 0);
+}
+
+TEST_CASE("fix-scene-relay-order-0143: a player who came in gets the switch, its sender never its own") {
+  ObjectHarness h;
+  h.receive(1, sample_in("DodongoCavern"), kChannelPlayerSamples);
+  SwitchState s;
+  s.scene = "DodongoCavern";
+  s.name = "Obj_StepSwitch_A_01";
+  s.place = {17.2f, 112.3f, -23.0f};
+  s.plug = 0x1234abcdu;
+  s.on = true;
+  h.clear();
+  h.receive(1, s, kChannelSession);
+  h.now += 300'000;
+  h.receive(2, sample_in("DodongoCavern"), kChannelPlayerSamples);
+  CHECK(messages_to<SwitchState>(h, 2).size() == 1);
+  // The sender itself, back in after a trip out: never its own.
+  h.clear();
+  h.receive(1, sample_in("DeathMountainTrail"), kChannelPlayerSamples);
+  h.receive(1, sample_in("DodongoCavern"), kChannelPlayerSamples);
+  CHECK(messages_to<SwitchState>(h, 1).empty());
+}
+
+TEST_CASE("fix-scene-relay-order-0143: a flood of Link sounds and effects never holds back a FLAG_SET") {
+  Harness h;
+  h.join(1, "Link");
+  h.join(2, "Zelda");
+  h.join(3, "Saria");
+  h.clear();
+  const LinkSound sound{0, "SE_Link_Sword_Swing"};
+  for (int i = 0; i < 300; ++i) h.receive(2, sound, channel_of(Message{sound}));
+  // Their own budget: 120 at once (bursts of twice cosmetic_per_second), the rest dropped and counted, none waits.
+  CHECK(messages_to<LinkSound>(h, 1).size() == 120);
+  CHECK(h.session.stats().rate_limited == 180);
+  CHECK(h.session.stats().rate_deferred == 0);
+  h.clear();
+  h.receive(2, FlagSet{0, {flag(5, 1)}}, kChannelProgress);
+  const auto flags = messages_to<FlagSet>(h, 1);
+  REQUIRE(flags.size() == 1);
+  CHECK(flags.front() == FlagSet{2, {flag(5, 1)}});
+  CHECK(h.session.stats().rate_deferred == 0);
+  // The flags' own budget is whole: 119 more reliable messages go at once.
+  h.clear();
+  for (int i = 0; i < 119; ++i) h.receive(2, TestPayload{static_cast<std::uint32_t>(i), {}}, kChannelSession);
+  CHECK(h.session.stats().rate_deferred == 0);
+  // Emotes share the sounds' budget, which is spent: dropped, not waiting.
+  h.receive(2, Emote{0, 5}, channel_of(Message{Emote{0, 5}}));
+  CHECK(h.session.stats().rate_deferred == 0);
+  CHECK(h.session.stats().rate_limited == 181);
 }
 
 namespace {
@@ -5765,6 +7377,66 @@ TEST_CASE("one player hears at most voice_max_speakers voices at once") {
   h.receive(3, sample_at("KokiriForest", {3, 0, 0}), kChannelPlayerSamples);
   h.receive(1, voice_frame(3), kChannelVoice);
   CHECK(heard(4) == std::vector<std::uint8_t>{1});
+}
+
+TEST_CASE("row 405: a player's stream and its objects each have their own budget, over the protocol's own need") {
+  Harness h;
+  h.join(1, "Link");
+  h.join(2, "Zelda");
+  h.clear();
+  PlayerSample sample;
+  sample.time = {1, 1};
+  PlayerPose pose;
+  pose.time = {1, 1};
+  pose.skeleton = 7;
+  // The peak a 2-player game sends (session.hpp unreliable_per_second): per frame at 60 a second a PLAYER_SAMPLE,
+  // and every other frame a pose send of 8 messages (body, 6 held pieces, Navi), plus 25 changing objects at 20 a
+  // second, for 10 seconds. Before row 405 one budget of 240 a second held both channels and cut it.
+  int objects = 0;
+  for (int f = 0; f < 600; ++f) {
+    h.now += 16'667;
+    h.receive(1, sample, kChannelPlayerSamples);
+    if (f % 2 == 0) {
+      for (int m = 0; m < 8; ++m) h.receive(1, pose, kChannelPlayerSamples);
+    }
+    if (f % 3 == 0) {
+      for (std::uint64_t o = 0; o < 25; ++o) {
+        h.receive(1, ObjectSample{0, placed(100 + o), 0, state_at(1, 12)}, kChannelObjectSamples);
+        ++objects;
+      }
+    }
+  }
+  CHECK(objects == 5000);
+  CHECK(h.session.stats().rate_limited == 0);
+  CHECK(rate_limited_text(h.session.stats()).empty());
+  // An object flood uses up channel 4's budget only: the player's samples still all go.
+  h.clear();
+  h.now += 10'000'000;
+  for (std::uint64_t o = 0; o < 5000; ++o) {
+    h.receive(1, ObjectSample{0, placed(100 + o % 25), 0, state_at(1, 12)}, kChannelObjectSamples);
+  }
+  const auto limited = h.session.stats().rate_limited;
+  CHECK(limited == 5000 - 2 * 1200);
+  for (int i = 0; i < 60; ++i) {
+    h.now += 16'667;
+    h.receive(1, sample, kChannelPlayerSamples);
+  }
+  CHECK(h.session.stats().rate_limited == limited);
+  std::size_t samples = 0;
+  for (const Sent& sent : h.to(2)) samples += std::holds_alternative<PlayerSample>(sent.message) ? 1 : 0;
+  CHECK(samples == 60);
+  // What was dropped is said by player and type.
+  CHECK(rate_limited_text(h.session.stats()) == "player 1 OBJECT_SAMPLE " + std::to_string(5000 - 2 * 1200));
+}
+
+TEST_CASE("row 405: rate_limited_text puts the biggest first, at most `most`, a type with no name by number") {
+  Stats s;
+  s.rate_limited_by[{1, static_cast<std::uint16_t>(MessageType::player_pose)}] = 40;
+  s.rate_limited_by[{2, static_cast<std::uint16_t>(MessageType::object_sample)}] = 300;
+  s.rate_limited_by[{1, 9999}] = 5;
+  CHECK(rate_limited_text(s) == "player 2 OBJECT_SAMPLE 300, player 1 PLAYER_POSE 40, player 1 type 9999 5");
+  CHECK(rate_limited_text(s, 1) == "player 2 OBJECT_SAMPLE 300");
+  CHECK(rate_limited_text(Stats{}).empty());
 }
 
 TEST_CASE("voice frames have a budget of their own, apart from the samples'") {
@@ -5922,7 +7594,7 @@ PlayerPose a_pose() {
   p.skeleton = 7;
   PoseBone b;
   b.bone = 3;
-  b.rotation = std::array<std::int16_t, 4>{0, 0, 0, 32767};
+  b.rotation = std::uint32_t{0xDFF7FDFFu};
   p.bones.push_back(b);
   return p;
 }
@@ -6227,6 +7899,36 @@ TEST_CASE("lobby: a muted player stays muted after leaving and coming back, join
   CHECK(all_to<LobbyMutes>(h, 4) == std::vector<LobbyMutes>{muted});
 }
 
+TEST_CASE("a new name goes to everyone, a refused one only back to its sender, and a mute goes along") {
+  Harness h;
+  h.join(1, "Link");
+  h.join(2, "Zelda");
+  h.join(3, "Saria");
+  h.receive(1, LobbyAction{LobbyActionKind::mute_chat, 2}, kChannelSession);
+  h.clear();
+  h.receive(2, PlayerName{0, "Sheik"}, kChannelSession);
+  const std::vector<PlayerName> now{PlayerName{2, "Sheik"}};
+  CHECK(all_to<PlayerName>(h, 1) == now);
+  CHECK(all_to<PlayerName>(h, 2) == now);
+  CHECK(all_to<PlayerName>(h, 3) == now);
+  // Another player's name, and a blank one: the sender alone hears the name it keeps.
+  for (const char* bad : {"link", "   "}) {
+    h.clear();
+    h.receive(2, PlayerName{0, bad}, kChannelSession);
+    CHECK(all_to<PlayerName>(h, 2) == now);
+    CHECK(h.to(1).empty());
+    CHECK(h.to(3).empty());
+  }
+  // The player has no key, so the Lobby knows it by name: still muted under the new one.
+  h.clear();
+  h.receive(2, Chat{0, "hi"}, kChannelSession);
+  CHECK(h.to(1).empty());
+  // A player who joins later gets the new name.
+  const Welcome w = h.join(4, "Impa");
+  CHECK(std::count_if(w.players.begin(), w.players.end(),
+                      [](const PlayerInfo& p) { return p.number == 2 && p.nickname == "Sheik"; }) == 1);
+}
+
 TEST_CASE("lobby: a player muted in voice is not relayed, the others are") {
   ObjectHarness h;
   h.receive(1, sample_at("KokiriForest", {0, 0, 0}), kChannelPlayerSamples);
@@ -6458,7 +8160,8 @@ TEST_CASE("local players: seats' envelopes do not use up their game's own messag
   PlayerSample sample;
   sample.time = {1, 1};
   sample.position = Vec3{1.0f, 0.0f, 0.0f};
-  for (int i = 0; i < 600; ++i) h.receive(1, *local_envelope(1, sample), kChannelPlayerSamples);
+  // (row 405: past a burst of twice unreliable_per_second, 1200)
+  for (int i = 0; i < 1500; ++i) h.receive(1, *local_envelope(1, sample), kChannelPlayerSamples);
   CHECK(h.session.stats().rate_limited > 0);  // the seat is held to its own rate
   h.clear();
   sample.time = {2, 1};
@@ -6658,6 +8361,48 @@ TEST_CASE("lobby: a muted player who restarts the game and comes back renamed wh
   CHECK(all_to<Chat>(h, 1).size() == 1);
 }
 
+TEST_CASE("flag digest: the host's to everyone else, a guest's ask to the host only, one per 10 s (design-flag-heal-0142)") {
+  Harness h;
+  h.join(1, "Link");
+  h.join(2, "Zelda");
+  h.join(3, "Saria");
+  h.clear();
+  FlagDigest d{0, 0x1234u, 10, 0, {}};
+  d.buckets[5] = 77;
+  h.receive(2, d, kChannelProgress);  // a guest's digest: dropped
+  CHECK(h.sent.empty());
+  CHECK(h.session.stats().flag_digests_refused == 1);
+  h.receive(1, FlagDigestAsk{0, 0x1234u, {5}}, kChannelProgress);  // the host's ask: dropped
+  CHECK(h.sent.empty());
+  CHECK(h.session.stats().flag_digests_refused == 2);
+  h.receive(1, d, kChannelProgress);
+  CHECK(h.to(1).empty());
+  for (ConnectionId id : {2u, 3u}) {
+    const auto& got = h.to(id);
+    REQUIRE(got.size() == 1);
+    const auto* m = std::get_if<FlagDigest>(&got[0].message);
+    REQUIRE(m != nullptr);
+    CHECK(m->player_number == 1);
+    CHECK(m->buckets[5] == 77);
+    CHECK(got[0].channel == kChannelProgress);
+  }
+  h.clear();
+  h.receive(1, d, kChannelProgress);  // again at once: over the rate
+  CHECK(h.sent.empty());
+  CHECK(h.session.stats().flag_digests_limited == 1);
+  h.receive(3, FlagDigestAsk{0, 0x1234u, {5, 9}}, kChannelProgress);
+  CHECK(h.to(2).empty());
+  CHECK(h.to(3).empty());
+  const auto& asked = h.to(1);
+  REQUIRE(asked.size() == 1);
+  CHECK(std::get<FlagDigestAsk>(asked[0].message) == FlagDigestAsk{3, 0x1234u, {5, 9}});
+  h.clear();
+  h.now += 10'000'000;  // (the clock only: no tick, so nobody times out)
+  h.receive(1, d, kChannelProgress);  // 10 s later: relayed again
+  CHECK(h.to(2).size() == 1);
+  CHECK(h.session.stats().flag_digests_relayed == 3);
+}
+
 TEST_CASE("boss alive: the host's only, relayed to everyone else after its FLAG_RESET, never kept (row 159)") {
   Harness h;
   h.join(1, "Link");
@@ -6767,6 +8512,85 @@ TEST_CASE("boss scene: relayed to everyone else with the sender's number") {
   CHECK(only_message_to<BossScene>(h, 2) == relayed);
   CHECK(only_message_to<BossScene>(h, 3) == relayed);
   CHECK(h.to(1).empty());
+}
+
+TEST_CASE("bsc-scenes-ledger: one boss end line per fight, a missing line per player that lacks a scene") {
+  std::vector<std::string> lines;
+  SessionConfig config = quiet_config();  // players stay while the clock runs
+  config.log = [&lines](const std::string& line) { lines.push_back(line); };
+  Harness h(config);
+  h.join(1, "Link");
+  h.join(2, "Zelda");
+  h.join(3, "Saria");
+  const auto ends = [&lines] {
+    std::vector<std::string> out;
+    for (const auto& l : lines) {
+      if (l.rfind("boss end: ", 0) == 0) out.push_back(l);
+    }
+    return out;
+  };
+  // Gohma's room (0): all three in it, intro and fight there.
+  for (std::uint8_t p = 1; p <= 3; ++p) {
+    h.receive(p, BossRoom{0, "InsideTheDekuTree", 0, BossState::in_room}, kChannelSession);
+    h.receive(p, BossRoom{0, "InsideTheDekuTree", 0, BossState::intro_end}, kChannelSession);
+  }
+  h.receive(1, BossScene{0, "InsideTheDekuTree", 0, BossSceneKind::intro_start, {}}, kChannelSession);
+  h.run(60 * 250'000);
+  CHECK(ends().empty());  // no death yet: no line
+  // Player 1's game takes the death; 1 and 2 play it to its end; 3's game never says its end.
+  h.receive(1, BossScene{0, "InsideTheDekuTree", 0, BossSceneKind::outro_start, {}}, kChannelSession);
+  h.run(10 * 1'000'000);
+  h.receive(1, BossScene{0, "InsideTheDekuTree", 0, BossSceneKind::outro_end, {}}, kChannelSession);
+  h.receive(2, BossScene{0, "InsideTheDekuTree", 0, BossSceneKind::outro_end, {}}, kChannelSession);
+  for (std::uint8_t p = 1; p <= 3; ++p) {
+    h.receive(p, BossRoom{0, "InsideTheDekuTree", 0, BossState::defeated}, kChannelSession);
+  }
+  h.run(29 * 1'000'000);
+  CHECK(ends().empty());  // 30 s after the first end
+  h.run(2 * 1'000'000);
+  REQUIRE(ends().size() == 2);
+  CHECK(ends()[0] == "boss end: InsideTheDekuTree (boss 0): players 3 intro 3 outro 2 beaten 3");
+  CHECK(ends()[1] == "boss end: InsideTheDekuTree (boss 0): missing outro from player 3");
+  // The fight is closed: a late end or a new room message of that boss adds nothing.
+  h.receive(3, BossScene{0, "InsideTheDekuTree", 0, BossSceneKind::outro_end, {}}, kChannelSession);
+  h.receive(3, BossRoom{0, "InsideTheDekuTree", 0, BossState::in_room}, kChannelSession);
+  h.run(200 * 1'000'000);
+  CHECK(ends().size() == 2);
+}
+
+TEST_CASE("bsc-scenes-ledger: a solo fight logs no boss end line") {
+  std::vector<std::string> lines;
+  SessionConfig config = quiet_config();  // players stay while the clock runs
+  config.log = [&lines](const std::string& line) { lines.push_back(line); };
+  Harness h(config);
+  h.join(1, "Link");
+  h.join(2, "Zelda");  // in the session, never in the fight
+  h.receive(1, BossRoom{0, "DodongoCavern", 1, BossState::intro_end}, kChannelSession);
+  h.receive(1, BossScene{0, "DodongoCavern", 1, BossSceneKind::outro_start, {}}, kChannelSession);
+  h.run(200 * 1'000'000);  // past the longest wait, with no end heard
+  for (const auto& l : lines) CHECK(l.rfind("boss end: ", 0) == std::string::npos);
+}
+
+TEST_CASE("bsc-scenes-ledger: no boss room (Ganon): outro alone judged, a player who left is no one missing") {
+  std::vector<std::string> lines;
+  SessionConfig config = quiet_config();  // players stay while the clock runs
+  config.log = [&lines](const std::string& line) { lines.push_back(line); };
+  Harness h(config);
+  h.join(1, "Link");
+  h.join(2, "Zelda");
+  h.join(3, "Saria");
+  h.receive(1, BossScene{0, "FinalBattleField", 9, BossSceneKind::intro_start, {}}, kChannelSession);
+  h.receive(3, BossScene{0, "FinalBattleField", 9, BossSceneKind::intro_end, {}}, kChannelSession);
+  h.session.disconnected(3, h.now);  // left mid-fight: not judged
+  h.receive(1, BossScene{0, "FinalBattleField", 9, BossSceneKind::outro_start, {}}, kChannelSession);
+  h.receive(2, BossScene{0, "FinalBattleField", 9, BossSceneKind::outro_end, {}}, kChannelSession);
+  h.run(31 * 1'000'000);  // 30 s after player 2's end
+  std::vector<std::string> ends;
+  for (const auto& l : lines) {
+    if (l.rfind("boss end: ", 0) == 0) ends.push_back(l);
+  }
+  REQUIRE(ends.size() == 1);
+  CHECK(ends[0] == "boss end: FinalBattleField (boss 9): players 2 intro 1 outro 2 beaten 0 (no boss room: outro only)");
 }
 
 TEST_CASE("a boss never goes to a game whose boss has not begun its fight (unready), by hit or by being near") {
@@ -6981,6 +8805,119 @@ TEST_CASE("row 189: with no game ready, an owner that stands still gives its bos
   CHECK(h.session.stats().boss_kept_from_unready == 0);
 }
 
+// Row 361 (meeshmouse, 3 players): King Dodongo rolled on in the lava pit for good. His roll downs Links; an owner
+// downed mid-roll handed him over at once, and the new owner's AI chose again from where he was (a roll toward its
+// own Link, across the pit). A rolling boss now stays with an owner whose game still runs the roll, until it ends.
+namespace {
+void row361_rolling_boss(bool three) {
+  SessionConfig config = quiet_config();
+  std::vector<std::string> lines;
+  config.log = [&lines](const std::string& line) { lines.push_back(line); };
+  OwnerHarness h(config);
+  if (three) {
+    h.join(3, "Saria");
+    h.receive(3, boss_presence(object_presence::awake), kChannelOwnership);
+    h.stand(3, 4);
+  }
+  h.receive(1, ObjectGroup{0, {{placed(7), placed(7), object_group::boss}}}, kChannelOwnership);
+  h.receive(1, boss_presence(object_presence::awake), kChannelOwnership);
+  h.receive(2, boss_presence(object_presence::awake), kChannelOwnership);
+  h.stand(1, 3);
+  h.stand(2, 5);
+  h.receive(1, ObjectSample{0, placed(7), 0, boss_state("Rolling_Start")}, kChannelObjectSamples);
+  h.receive(1, ObjectSample{0, placed(7), 0, boss_state("Rolling_Loop")}, kChannelObjectSamples);
+  h.clear();
+  auto said = [&lines] {
+    return std::count_if(lines.begin(), lines.end(), [](const std::string& line) {
+      return line.starts_with("boss roll: ") && line.find("of player 1 rolls on in its owner's game") != std::string::npos &&
+             line.find("(row 361)") != std::string::npos;
+    });
+  };
+  SUBCASE("downed mid-roll: kept to the roll's end, then asked over") {
+    h.receive(1, DbnoStatus{0, DbnoState::downed, 400, 0, 0, 50}, kChannelSession);
+    h.run(3 * kSecond);
+    CHECK(h.asks() == 0);
+    CHECK(h.session.stats().boss_kept_mid_roll > 0);
+    CHECK(h.session.object_owner(placed(7)) == owned(1, 0));
+    h.receive(1, ObjectSample{0, placed(7), 0, boss_state("Rolling_Impact")}, kChannelObjectSamples);
+    h.receive(1, ObjectSample{0, placed(7), 0, boss_state("Rolling_End")}, kChannelObjectSamples);
+    h.run(kSecond);
+    CHECK(h.asks() == 0);
+    CHECK(said() == 1);  // one line a roll, however many ticks it held
+    h.receive(1, ObjectSample{0, placed(7), 0, boss_state("Walk")}, kChannelObjectSamples);  // the roll is over
+    h.run(kSecond);
+    CHECK(h.asks() == 1);
+  }
+  SUBCASE("dead mid-roll: kept the same") {
+    h.receive(1, PlayerStatus{0, status::dead}, kChannelSession);
+    h.run(3 * kSecond);
+    CHECK(h.asks() == 0);
+    CHECK(said() == 1);
+  }
+  SUBCASE("loading mid-roll: its game has no boss now: asked over at once") {
+    h.receive(1, PlayerStatus{0, status::loading}, kChannelSession);
+    h.run(kSecond);
+    CHECK(h.asks() == 1);
+    CHECK(h.session.stats().boss_kept_mid_roll == 0);
+  }
+  SUBCASE("paused mid-roll: its boss stands still: asked over as before") {
+    h.receive(1, PlayerStatus{0, status::paused}, kChannelSession);
+    h.run(10 * kSecond);
+    CHECK(h.asks() == 1);
+    CHECK(h.session.stats().boss_kept_mid_roll == 0);
+  }
+  SUBCASE("held in a cutscene of its own mid-roll: its boss stands in the event: asked over as before, not held") {
+    // (review-a105-1: owner_in_own_cutscene fires only once the boss's samples stood fight_owner_cutscene_us; held
+    // on, he would stand still on every screen up to boss_roll_hold_max_us)
+    h.receive(1, PlayerStatus{0, status::in_cutscene}, kChannelSession);
+    h.run(2 * kSecond);
+    CHECK(h.asks() == 0);  // (a short event keeps it, as for any boss)
+    h.run(2 * kSecond);
+    CHECK(h.asks() == 1);
+    CHECK(h.session.stats().boss_kept_mid_roll == 0);
+    CHECK(said() == 0);
+  }
+  SUBCASE("a roll that never ends is held at most boss_roll_hold_max_us") {
+    h.receive(1, DbnoStatus{0, DbnoState::downed, 400, 0, 0, 50}, kChannelSession);
+    h.run(10 * kSecond);
+    CHECK(h.asks() == 0);
+    h.run(6 * kSecond);
+    CHECK(h.asks() == 1);
+  }
+  SUBCASE("no roll: a downed owner gives its boss up at once, as before") {
+    h.receive(1, ObjectSample{0, placed(7), 0, boss_state("Walk")}, kChannelObjectSamples);
+    h.receive(1, DbnoStatus{0, DbnoState::downed, 400, 0, 0, 50}, kChannelSession);
+    h.run(kSecond);
+    CHECK(h.asks() == 1);
+    CHECK(h.session.stats().boss_kept_mid_roll == 0);
+  }
+}
+}  // namespace
+
+TEST_CASE("row 361: a rolling boss stays with a downed or dead owner until its roll ends (2 players)") {
+  row361_rolling_boss(false);
+}
+
+TEST_CASE("row 361: a rolling boss stays with a downed or dead owner until its roll ends (3 players)") {
+  row361_rolling_boss(true);
+}
+
+TEST_CASE("row 361: boss_roll_hold_max_us 0 hands a rolling boss over from a downed owner at once") {
+  SessionConfig config = quiet_config();
+  config.boss_roll_hold_max_us = 0;
+  OwnerHarness h(config);
+  h.receive(1, ObjectGroup{0, {{placed(7), placed(7), object_group::boss}}}, kChannelOwnership);
+  h.receive(1, boss_presence(object_presence::awake), kChannelOwnership);
+  h.receive(2, boss_presence(object_presence::awake), kChannelOwnership);
+  h.stand(1, 3);
+  h.stand(2, 5);
+  h.receive(1, ObjectSample{0, placed(7), 0, boss_state("Rolling_Loop")}, kChannelObjectSamples);
+  h.receive(1, DbnoStatus{0, DbnoState::downed, 400, 0, 0, 50}, kChannelSession);
+  h.clear();
+  h.run(kSecond);
+  CHECK(h.asks() == 1);
+}
+
 TEST_CASE("boss-copy-b: when a boss's owner leaves, a game that has played its intro takes it before a nearer one that has not") {
   ObjectHarness h;
   h.receive(3, present_in("Field", {placed(7)}), kChannelOwnership);
@@ -7116,7 +9053,7 @@ TEST_CASE("approval: the first player hosts at once, the next one waits, not a p
   CHECK(h.join(1, "Link").player_number == 1);  // nobody to ask: it hosts
   const JoinKnock k = knock(h, 2, "Riley", 2);
   CHECK(k.knock != 0);
-  CHECK(k.wait_s == 60);
+  CHECK(k.wait_s == 600);  // 10 min: a host in a cutscene or the opening still gets to answer
   CHECK(k.flags == 0);
   CHECK(h.session.player_count() == 1);
   CHECK(h.session.stats().joins_held == 1);
@@ -7133,7 +9070,7 @@ TEST_CASE("approval: the first player hosts at once, the next one waits, not a p
   CHECK(h.session.stats().before_welcome == before + 1);
 }
 
-TEST_CASE("approval: the host lets a joiner in once, and next time it is asked again, marked as let in before") {
+TEST_CASE("approval: the host lets a joiner in once, and next time (no token) it is in without asking") {
   Harness h(approving());
   h.join(1, "Link");
   const JoinKnock k = knock(h, 2, "Zelda", 2);
@@ -7149,11 +9086,162 @@ TEST_CASE("approval: the host lets a joiner in once, and next time it is asked a
   CHECK(h.session.stats().joins_allowed == 1);
   h.session.disconnected(2, h.now);
   h.collect();
-  const JoinKnock again = knock(h, 3, "Zelda", 2);
-  CHECK(again.knock != k.knock);
-  CHECK(again.flags == join_knock::known);
+  // Rows 676/685: it drops and comes back without its rejoin token (a new game, or "Zelda (2)"): no second question.
+  h.clear();
+  REQUIRE_FALSE(join_keyed(h, 3, "Zelda (2)", 2));
+  CHECK(all_to<JoinKnock>(h, 1).empty());
+  CHECK(all_to<PlayerJoined>(h, 1) == std::vector<PlayerJoined>{{2, "Zelda (2)"}});
+  CHECK(h.session.stats().joins_let_in_before == 1);
+  CHECK(h.session.stats().joins_held == 1);
   // The same name with another key is not the player the host let in.
   CHECK(knock(h, 4, "Zelda", 7).flags == 0);
+}
+
+TEST_CASE("approval: a let-in key that a player in has too (a copied kit, the same-PC twin) is asked about, marked") {
+  Harness h(approving());
+  h.join(1, "Link");
+  const JoinKnock k = knock(h, 2, "Zelda", 2);
+  h.receive(1, JoinAllow{k.knock, true, false}, kChannelSession);
+  REQUIRE(h.session.player_count() == 2);
+  CHECK(knock(h, 3, "Zelda (2)", 2).flags == 0);
+  CHECK(h.session.stats().joins_let_in_before == 0);
+}
+
+TEST_CASE("approval: a kicked player is asked about again, one the host said to remember is not") {
+  Harness h(approving());
+  h.join(1, "Link");
+  const JoinKnock k = knock(h, 2, "Zelda", 2);
+  h.receive(1, JoinAllow{k.knock, true, false}, kChannelSession);
+  REQUIRE(h.session.player_count() == 2);
+  h.receive(1, LobbyAction{LobbyActionKind::kick, 2}, kChannelSession);
+  h.collect();
+  REQUIRE(h.session.player_count() == 1);
+  CHECK(knock(h, 3, "Zelda", 2).flags == 0);  // not "let in before" either
+
+  Harness r(approving());
+  r.join(1, "Link");
+  const JoinKnock a = knock(r, 2, "Saria", 3);
+  r.receive(1, JoinAllow{a.knock, true, true}, kChannelSession);
+  REQUIRE(r.session.player_count() == 2);
+  r.receive(1, LobbyAction{LobbyActionKind::kick, 2}, kChannelSession);
+  r.collect();
+  REQUIRE(r.session.player_count() == 1);
+  r.clear();
+  REQUIRE_FALSE(join_keyed(r, 3, "Saria", 3));
+  CHECK(all_to<JoinKnock>(r, 1).empty());
+  CHECK(r.session.stats().joins_remembered == 1);
+}
+
+TEST_CASE("approval: a second knock from the same address replaces the first") {
+  Harness h(approving());
+  h.join(1, "Link", 0x0100007F);
+  const JoinKnock first = knock(h, 2, "Riley", 2, 1, 0x0300000A);
+  h.clear();
+  h.connect(3, 0x0300000A);
+  h.player_keys[3] = key_of(3);
+  h.receive(3, hello_from("Riley"), kChannelSession);
+  CHECK(all_to<Refused>(h, 2) == std::vector<Refused>{Refused{RefuseReason::not_let_in}});
+  CHECK(was_dropped(h, 2));
+  const auto to_host = all_to<JoinKnock>(h, 1);
+  REQUIRE(to_host.size() == 2);
+  CHECK(to_host[0] == JoinKnock{first.knock, 0, 0, "Riley"});  // the old question is over
+  CHECK(to_host[1].knock != first.knock);
+  CHECK(to_host[1].wait_s == 600);
+  CHECK(h.session.stats().joins_replaced == 1);
+  // Another address still knocks beside it.
+  knock(h, 4, "Saria", 4, 1, 0x0400000A);
+  CHECK(h.session.stats().joins_replaced == 1);
+  // An answer to the old knock finds nothing; the new one lets Riley in.
+  h.clear();
+  h.receive(1, JoinAllow{first.knock, true, false}, kChannelSession);
+  CHECK(h.session.player_count() == 1);
+  h.receive(1, JoinAllow{to_host[1].knock, true, false}, kChannelSession);
+  CHECK(all_to<Welcome>(h, 3).size() == 1);
+}
+
+TEST_CASE("approval: relayed knocks (all at 127.0.0.1) replace each other only with the same player key") {
+  Harness h(approving());
+  h.join(1, "Link", 0x0100007F);
+  const JoinKnock riley = knock(h, 2, "Riley", 2, 1, 0x7F000001u);
+  // Another relayed stranger: both wait.
+  knock(h, 3, "Saria", 3, 1, 0x7F000001u);
+  CHECK_FALSE(was_dropped(h, 2));
+  CHECK(h.session.stats().joins_replaced == 0);
+  // Riley's game restarted through the relay (same key): its old knock is over.
+  h.clear();
+  h.connect(4, 0x7F000001u);
+  h.player_keys[4] = key_of(2);
+  h.receive(4, hello_from("Riley"), kChannelSession);
+  CHECK(all_to<Refused>(h, 2) == std::vector<Refused>{Refused{RefuseReason::not_let_in}});
+  CHECK(was_dropped(h, 2));
+  const auto to_host = all_to<JoinKnock>(h, 1);
+  REQUIRE(to_host.size() == 2);
+  CHECK(to_host[0] == JoinKnock{riley.knock, 0, 0, "Riley"});
+  CHECK(h.session.stats().joins_replaced == 1);
+  CHECK(h.session.stats().joins_held == 3);
+}
+
+// Rows 676/685: a restarted game (no rejoin token) takes its old place by its player key.
+TEST_CASE("a restarted game takes its old place by its player key: same address, quiet 3 s") {
+  Harness h;
+  REQUIRE_FALSE(join_keyed(h, 1, "Link", 1, 0x0100007F));
+  REQUIRE_FALSE(join_keyed(h, 2, "Zelda", 2, 0x0200000A));
+  h.now += 1'500'000;
+  h.receive(1, Ping{h.now}, kChannelSession);
+  // Zelda quiet 1.5 s: the same key from the same address is still a live twin.
+  h.clear();
+  CHECK(join_keyed(h, 9, "Zelda", 2, 0x0200000A) == Refused{RefuseReason::name_taken});
+  h.now += 1'500'000;
+  h.receive(1, Ping{h.now}, kChannelSession);
+  // 3 s: from another address, or with another key, still refused.
+  h.clear();
+  CHECK(join_keyed(h, 10, "Zelda", 2, 0x0300000A) == Refused{RefuseReason::name_taken});
+  h.clear();
+  CHECK(join_keyed(h, 11, "Zelda", 7, 0x0200000A) == Refused{RefuseReason::name_taken});
+  // Same key, same address: it takes its number.
+  h.clear();
+  REQUIRE_FALSE(join_keyed(h, 12, "Zelda", 2, 0x0200000A));
+  CHECK(h.session.player_number(12) == std::optional<std::uint8_t>{2});
+  CHECK(h.session.player_count() == 2);
+  CHECK(h.session.stats().rejoined == 1);
+  CHECK(h.session.stats().rejoined_by_key == 1);
+  CHECK(h.session.stats().rejoin_no_token == 2);  // the 1.5 s twin and the other key (another address is not quiet)
+}
+
+TEST_CASE("a live player's key and name stay refused, and rejoin_key_stale_us 0 turns the key takeover off") {
+  Harness h;
+  REQUIRE_FALSE(join_keyed(h, 1, "Link", 1, 0x0100007F));
+  REQUIRE_FALSE(join_keyed(h, 2, "Player", 2, 0x0100007F));  // a second game on the same PC, same coop.ini
+  for (int i = 0; i < 4; ++i) {
+    h.now += 1'000'000;
+    h.receive(2, Ping{h.now}, kChannelSession);
+  }
+  h.clear();
+  CHECK(join_keyed(h, 9, "Player", 2, 0x0100007F) == Refused{RefuseReason::name_taken});
+  CHECK(h.session.player_number(2) == std::optional<std::uint8_t>{2});
+
+  SessionConfig off;
+  off.rejoin_key_stale_us = 0;
+  Harness o(off);
+  REQUIRE_FALSE(join_keyed(o, 1, "Link", 1, 0x0100007F));
+  o.now += 5'000'000;
+  o.clear();
+  CHECK(join_keyed(o, 9, "Link", 1, 0x0100007F) == Refused{RefuseReason::name_taken});
+  CHECK(o.session.stats().rejoined == 0);
+}
+
+TEST_CASE("approval: a restarted game that was let in takes its old place by its key without asking") {
+  Harness h(approving());
+  h.join(1, "Link", 0x0100007F);
+  const JoinKnock k = knock(h, 2, "Zelda", 2, 1, 0x0200000A);
+  h.receive(1, JoinAllow{k.knock, true, false}, kChannelSession);
+  REQUIRE(h.session.player_count() == 2);
+  h.now += 3'000'000;
+  h.receive(1, Ping{h.now}, kChannelSession);
+  h.clear();
+  REQUIRE_FALSE(join_keyed(h, 9, "Zelda", 2, 0x0200000A));
+  CHECK(all_to<JoinKnock>(h, 1).empty());
+  CHECK(h.session.player_number(9) == std::optional<std::uint8_t>{2});
 }
 
 TEST_CASE("approval: the host says no: the joiner is told and closed, nobody else hears of it, and may ask again") {
@@ -7209,7 +9297,7 @@ TEST_CASE("approval: no answer within the time turns the joiner away, and the ho
   h.join(1, "Link");
   const JoinKnock k = knock(h, 2, "Riley", 2);
   h.clear();
-  h.now += 59'000'000;
+  h.now += 599'000'000;
   h.session.tick(h.now);
   h.collect();
   CHECK(all_to<Refused>(h, 2).empty());
@@ -7651,6 +9739,26 @@ TEST_CASE("row 149: a boss stuck in one move frees its fight lock, a new move or
   CHECK(h.session.object_in_fight(placed(7), h.now));
 }
 
+TEST_CASE("fix-deadhand-wait-stall-0141: a boss in a wait its AI chose keeps its fight lock, an attack held still stalls") {
+  SessionConfig config = quiet_config();
+  config.boss_near_hold_us = 0;
+  for (const bool attacking : {false, true}) {
+    CAPTURE(attacking);
+    OwnerHarness h(config);
+    h.receive(1, present_in("Field", {placed(7)}), kChannelOwnership);
+    h.receive(2, present_in("Field", {placed(7)}), kChannelOwnership);
+    h.receive(1, ObjectGroup{0, {{placed(7), placed(7), object_group::boss}}}, kChannelOwnership);
+    for (std::uint64_t t = 0; t < 2 * config.boss_stall_us; t += kSecond) {
+      ObjectState s = held_move("Wait_UnderGround", 45);
+      s.state = static_cast<std::uint8_t>(object_state::in_fight | object_state::attack_read |
+                                          (attacking ? object_state::attacking : 0));
+      h.receive(1, ObjectSample{0, placed(7), 0, s}, kChannelObjectSamples);
+      h.run(kSecond);
+    }
+    CHECK(h.session.stats().boss_stalled == (attacking ? 1u : 0u));
+  }
+}
+
 TEST_CASE("row 189: a boss waiting for its fight never stalls: asleep, or owned by a game that has not begun it") {
   SessionConfig config = quiet_config();
   config.boss_near_hold_us = 0;
@@ -7683,6 +9791,139 @@ TEST_CASE("row 189: a boss waiting for its fight never stalls: asleep, or owned 
     h.run(kSecond);
   }
   CHECK(h.session.stats().boss_stalled == 1);
+}
+
+TEST_CASE("row 303: a boss in its pre-battle wait goes to the player whose copy claims it, in a fight or not") {
+  SessionConfig config = quiet_config();
+  OwnerHarness h(config);
+  h.receive(1, present_in("Field", {placed(7)}), kChannelOwnership);
+  h.receive(2, present_in("Field", {placed(7)}), kChannelOwnership);
+  h.receive(1, ObjectGroup{0, {{placed(7), placed(7), object_group::boss}}}, kChannelOwnership);
+  h.stand(1, 8);
+  h.stand(2, 13);
+  const auto owner_samples = [&](std::uint64_t us, const std::string& animation, std::int32_t life) {
+    for (std::uint64_t t = 0; t < us; t += 250'000) {
+      h.receive(1, ObjectSample{0, placed(7), 0, held_move(animation, life)}, kChannelObjectSamples);
+      h.run(250'000);
+    }
+  };
+  // Gohma on the ceiling in player 1's game (in a fight: its samples say so), nobody claims her: she stays.
+  h.clear();
+  owner_samples(2 * kSecond, "Pre_Battle_Ceiling_Wait", 21);
+  CHECK(h.asks() == 0);
+  // Player 2 stands under her and its copy claims her (targeting): asked over once the claim is held, well before
+  // the stall rule's boss_stall_us.
+  h.receive(2, boss_presence(object_presence::awake | object_presence::targeting), kChannelOwnership);
+  owner_samples(config.handover_chased_us + kSecond, "Pre_Battle_Ceiling_Wait", 21);
+  CHECK(messages_to<HandoverAsk>(h, 1) == std::vector<HandoverAsk>{{placed(7), 0, 2}});
+  CHECK(h.session.stats().boss_to_finder == 1);
+  CHECK(h.session.stats().boss_stalled == 0);
+}
+
+TEST_CASE("row 303: no finder hand-over out of the pre-battle wait, nor to a game whose intro has not played") {
+  SessionConfig config = quiet_config();
+  struct Case {
+    const char* animation;
+    std::int32_t life;
+    bool finder_unready;
+  };
+  // Her fight moves (a claim in a fight is no hand-over), her pre-battle wait at life 0 (her finish), and a finder
+  // still in its own intro (boss-copy-b: its copy's ceiling wait is the intro's).
+  for (const Case c : {Case{"CeilingMove", 21, false}, Case{"Walk", 21, false}, Case{"Pre_Battle_Ceiling_Wait", 0, false},
+                       Case{"Pre_Battle_Ceiling_Wait", 21, true}}) {
+    CAPTURE(std::string(c.animation));
+    CAPTURE(c.life);
+    CAPTURE(c.finder_unready);
+    OwnerHarness h(config);
+    h.receive(1, present_in("Field", {placed(7)}), kChannelOwnership);
+    h.receive(2, present_in("Field", {placed(7)}), kChannelOwnership);
+    h.receive(1, ObjectGroup{0, {{placed(7), placed(7), object_group::boss}}}, kChannelOwnership);
+    h.stand(1, 8);
+    h.stand(2, 13);
+    const std::uint8_t unready = c.finder_unready ? object_presence::unready : std::uint8_t{0};
+    h.receive(2, boss_presence(static_cast<std::uint8_t>(object_presence::awake | object_presence::targeting | unready)),
+              kChannelOwnership);
+    h.clear();
+    for (std::uint64_t t = 0; t < config.handover_chased_us + 2 * kSecond; t += 250'000) {
+      h.receive(1, ObjectSample{0, placed(7), 0, held_move(c.animation, c.life)}, kChannelObjectSamples);
+      h.run(250'000);
+    }
+    CHECK(h.session.stats().boss_to_finder == 0);
+    CHECK(messages_to<HandoverAsk>(h, 1).empty());
+  }
+}
+
+TEST_CASE("issue 150: a boss in its owner's intro, and just after it, is not asked away by a chase or a nearer player") {
+  SessionConfig config = quiet_config();
+  // lane-2 NEXT2-47: player 1's Link found Gohma and its game plays her intro (C01..C03, out of a fight: her
+  // ceiling wait had stalled); player 2 stands nearer and its copy claims her. Before: 'a copy chased its own
+  // player' took her mid-intro, and the new owner's AI sent her back to her ceiling wait in every game.
+  OwnerHarness h(config);
+  h.receive(1, ObjectGroup{0, {{placed(7), placed(7), object_group::boss}}}, kChannelOwnership);
+  h.stand(1, 40);
+  h.stand(2, 3);
+  h.clear();
+  ObjectState intro = state_at(0, 12);  // no fight state, no hit: her intro is no fight move
+  intro.animation = Animation{"C01-Enemy_DungeonBoss_Gohma-A-0", 1.0f, 1.0f};
+  h.receive(1, ObjectSample{0, placed(7), 0, intro}, kChannelObjectSamples);
+  h.receive(2, boss_presence(object_presence::awake | object_presence::targeting), kChannelOwnership);
+  for (std::uint64_t t = 0; t < 10 * kSecond; t += 250'000) {
+    h.receive(1, ObjectSample{0, placed(7), 0, intro}, kChannelObjectSamples);
+    h.run(250'000);
+  }
+  CHECK(h.asks() == 0);
+  CHECK(h.session.stats().handover_chased == 0);
+  CHECK(h.session.stats().boss_kept_in_event > 0);
+  // Her intro ended (her fight's first move, no fight state yet). Lane-2 NEXT2-54: the chase rule took her at once,
+  // to a game whose copy had run its own AI through the event (still in her ceiling wait): its AI chose again from
+  // there, both games played her find event again and her first attack came after the 40 s watch. She stays with
+  // the owner whose game began her fight for boss_after_event_hold_us; then the chase rule applies again.
+  intro.animation = Animation{"Walk_Start", 1.0f, 1.0f};
+  for (std::uint64_t t = 0; t + 250'000 < config.boss_after_event_hold_us; t += 250'000) {
+    h.receive(1, ObjectSample{0, placed(7), 0, intro}, kChannelObjectSamples);
+    h.run(250'000);
+  }
+  CHECK(h.asks() == 0);
+  CHECK(h.session.stats().boss_kept_after_event > 0);
+  h.receive(1, ObjectSample{0, placed(7), 0, intro}, kChannelObjectSamples);
+  h.run(2 * 250'000);
+  CHECK(messages_to<HandoverAsk>(h, 1) == std::vector<HandoverAsk>{{placed(7), 0, 2}});
+}
+
+TEST_CASE("issue 150: the hold after an owner's event ends when another game takes the boss") {
+  // Its event's owner dies in the hold: the boss goes on (unfit wins), and the new owner keeps no hold of the old
+  // owner's event (a third player's chase is heard after the usual cooldown, not 15 s after the old owner's event).
+  SessionConfig config = quiet_config();
+  OwnerHarness h(config);
+  h.receive(1, ObjectGroup{0, {{placed(7), placed(7), object_group::boss}}}, kChannelOwnership);
+  h.stand(1, 40);
+  h.stand(2, 30);
+  ObjectState s = state_at(0, 12);
+  s.animation = Animation{"C01-Enemy_DungeonBoss_Gohma-A-0", 1.0f, 1.0f};
+  for (int i = 0; i < 8; ++i) {
+    h.receive(1, ObjectSample{0, placed(7), 0, s}, kChannelObjectSamples);
+    h.run(250'000);
+  }
+  s.animation = Animation{"Walk_Start", 1.0f, 1.0f};
+  h.receive(1, ObjectSample{0, placed(7), 0, s}, kChannelObjectSamples);
+  h.run(250'000);
+  REQUIRE(h.session.stats().boss_kept_after_event > 0);
+  h.clear();
+  h.receive(1, PlayerStatus{0, status::dead}, kChannelSession);
+  h.run(500'000);
+  REQUIRE(messages_to<HandoverAsk>(h, 1) == std::vector<HandoverAsk>{{placed(7), 0, 2}});
+  h.receive(1, HandoverState{0, placed(7), 0, s}, kChannelOwnership);
+  REQUIRE(h.session.object_owner(placed(7)) == owned(2, 1));
+  h.join(3, "Saria");
+  h.receive(3, present_in("Field", {placed(7)}), kChannelOwnership);
+  h.stand(3, 2);
+  h.receive(3, boss_presence(object_presence::awake | object_presence::targeting), kChannelOwnership);
+  h.clear();
+  for (int i = 0; i < 24; ++i) {  // 6 s: past the 5 s cooldown, well inside the old owner's 15 s hold
+    h.receive(2, ObjectSample{0, placed(7), 1, s}, kChannelObjectSamples);
+    h.run(250'000);
+  }
+  CHECK(messages_to<HandoverAsk>(h, 2) == std::vector<HandoverAsk>{{placed(7), 1, 3}});
 }
 
 TEST_CASE("boss-die-0116: a boss dying or in a cutscene never stalls: its fight lock stays (no hand-over mid-death)") {
@@ -7820,6 +10061,25 @@ TEST_CASE("row 149: a boss part first listed by another game takes its root's ow
   CHECK(told.back().owner == 1);
 }
 
+TEST_CASE("SH5: a fresh own_owner part keeps its own player at the link (no move to its root's owner)") {
+  // review-fix-boss-sync-adult1-p1 CHANGES 1, the server side of BossPartRoot: row 149's fresh-part rule would move a
+  // tentacle player 2 listed first to Morpha's owner (player 1), and part_owner would pick it back: two hand-overs.
+  OwnerHarness h;
+  h.receive(1, present_in("Field", {placed(7)}), kChannelOwnership);
+  h.receive(2, present_in("Field", {placed(7), placed(8)}), kChannelOwnership);
+  h.receive(1, present_in("Field", {placed(7), placed(8)}), kChannelOwnership);
+  REQUIRE(h.session.object_owner(placed(8)) == owned(2, 0));
+  h.clear();
+  h.receive(1, ObjectGroup{0, {{placed(8), placed(7), object_group::boss | object_group::own_owner}}},
+            kChannelOwnership);
+  CHECK(h.session.object_owner(placed(8)) == owned(2, 0));
+  CHECK(h.session.stats().parts_to_root == 0);
+  // (the link's own announce may tell it again; it never says the root's owner)
+  for (const ObjectOwner& told : messages_to<ObjectOwner>(h, 2)) {
+    if (told.id == placed(8)) CHECK(told.owner == 2);
+  }
+}
+
 TEST_CASE("row 149: an older part, or one whose root's owner does not have it, goes by the hand-over ask as before") {
   {
     OwnerHarness h;
@@ -7858,14 +10118,15 @@ TEST_CASE("player lift: passed to the one player named, only between sharing gam
   h.join(3, "Saria");
   h.clear();
   // Nobody shares yet: the lifter's own ask is dropped.
-  h.receive(1, LiftAsk{0, 2}, kChannelOwnership);
+  h.receive(1, LiftAsk{0, 2, 0}, kChannelOwnership);
   CHECK(h.sent.empty());
   CHECK(h.session.stats().lifts_dropped == 1);
   // The lifter shares, the lifted does not: the server answers not_sharing.
   h.receive(1, LiftShare{true}, kChannelOwnership);
-  h.receive(1, LiftAsk{0, 2}, kChannelOwnership);
+  h.receive(1, LiftAsk{0, 2, 6}, kChannelOwnership);
   CHECK(h.to(2).empty());
-  CHECK(only_message_to<LiftAnswer>(h, 1) == LiftAnswer{2, 1, LiftRefusal::not_sharing});
+  // lift-model: the server's own answer names the asked lift.
+  CHECK(only_message_to<LiftAnswer>(h, 1) == LiftAnswer{2, 1, LiftRefusal::not_sharing, 6});
   CHECK(h.session.stats().lifts_not_sharing == 1);
   // Both share: the ask goes to the lifted only, with the lifter written in.
   h.clear();
@@ -7874,27 +10135,60 @@ TEST_CASE("player lift: passed to the one player named, only between sharing gam
     h.receive(id, young_at("Graveyard", Vec3{1, 0, 0}), kChannelPlayerSamples);
   }
   h.clear();
-  h.receive(1, LiftAsk{0, 2}, kChannelOwnership);
+  h.receive(1, LiftAsk{0, 2, 9}, kChannelOwnership);
   CHECK(h.to(3).empty());
-  CHECK(only_message_to<LiftAsk>(h, 2) == LiftAsk{1, 2});
+  CHECK(only_message_to<LiftAsk>(h, 2) == LiftAsk{1, 2, 9});  // lift-model: the number passes through
   // The answer to the lifter only, and the places to the lifted only.
   h.clear();
-  h.receive(2, LiftAnswer{0, 1, LiftRefusal::none}, kChannelOwnership);
-  CHECK(only_message_to<LiftAnswer>(h, 1) == LiftAnswer{2, 1, LiftRefusal::none});
+  h.receive(2, LiftAnswer{0, 1, LiftRefusal::none, 0}, kChannelOwnership);
+  CHECK(only_message_to<LiftAnswer>(h, 1) == LiftAnswer{2, 1, LiftRefusal::none, 0});
   CHECK(h.to(3).empty());
   h.clear();
-  h.receive(1, LiftPlace{0, 2, LiftPhase::held, {1, 2, 3}}, kChannelPlayerSamples);
-  CHECK(only_message_to<LiftPlace>(h, 2) == LiftPlace{1, 2, LiftPhase::held, {1, 2, 3}});
+  h.receive(1, LiftPlace{0, 2, LiftPhase::held, {1, 2, 3}, 0, {}, {}}, kChannelPlayerSamples);
+  CHECK(only_message_to<LiftPlace>(h, 2) == LiftPlace{1, 2, LiftPhase::held, {1, 2, 3}, 0, {}, {}});
   CHECK(h.to(3).empty());
   CHECK(h.session.stats().lifts_relayed == 3);
   // To a player who is not there, or to itself: dropped.
   h.clear();
-  h.receive(1, LiftAsk{0, 4}, kChannelOwnership);
+  h.receive(1, LiftAsk{0, 4, 0}, kChannelOwnership);
   CHECK(h.sent.empty());
   // A game that stops sharing gets nothing more.
   h.receive(2, LiftShare{false}, kChannelOwnership);
-  h.receive(1, LiftPlace{0, 2, LiftPhase::landed, {1, 2, 3}}, kChannelPlayerSamples);
+  h.receive(1, LiftPlace{0, 2, LiftPhase::landed, {1, 2, 3}, 0, {}, {}}, kChannelPlayerSamples);
   CHECK(h.to(2).empty());
+}
+
+TEST_CASE("player lift: a third sharing game in the scene gets the places and the end, never the ask") {
+  Harness h;
+  h.join(1, "Link");
+  h.join(2, "Zelda");
+  h.join(3, "Saria");
+  h.join(4, "Darunia");
+  for (ConnectionId id = 1; id <= 4; ++id) {
+    h.receive(id, LiftShare{true}, kChannelOwnership);
+    h.receive(id, young_at(id == 4 ? "Kakariko" : "Graveyard", Vec3{1, 0, 0}), kChannelPlayerSamples);
+  }
+  h.clear();
+  h.receive(1, LiftAsk{0, 2, 5}, kChannelOwnership);
+  CHECK(only_message_to<LiftAsk>(h, 2) == LiftAsk{1, 2, 5});
+  CHECK(h.to(3).empty());  // an ask takes nothing on a third game
+  h.clear();
+  h.receive(1, LiftPlace{0, 2, LiftPhase::held, {1, 2, 3}, 5, {}, {}}, kChannelPlayerSamples);
+  CHECK(only_message_to<LiftPlace>(h, 2) == LiftPlace{1, 2, LiftPhase::held, {1, 2, 3}, 5, {}, {}});
+  CHECK(only_message_to<LiftPlace>(h, 3) == LiftPlace{1, 2, LiftPhase::held, {1, 2, 3}, 5, {}, {}});
+  CHECK(h.to(4).empty());  // another scene
+  CHECK(h.to(1).empty());  // never back to the sender
+  h.clear();
+  h.receive(2, LiftAnswer{0, 1, LiftRefusal::freed, 5}, kChannelOwnership);
+  CHECK(only_message_to<LiftAnswer>(h, 1) == LiftAnswer{2, 1, LiftRefusal::freed, 5});
+  CHECK(only_message_to<LiftAnswer>(h, 3) == LiftAnswer{2, 1, LiftRefusal::freed, 5});
+  CHECK(h.to(4).empty());
+  CHECK(h.session.stats().lifts_watched == 2);
+  // A third game that stops sharing gets nothing more.
+  h.receive(3, LiftShare{false}, kChannelOwnership);
+  h.clear();
+  h.receive(1, LiftPlace{0, 2, LiftPhase::landed, {1, 2, 3}, 5, {}, {}}, kChannelPlayerSamples);
+  CHECK(h.to(3).empty());
 }
 
 TEST_CASE("player lift: an ask whose lifter's place is not known, or not in the lifted's scene, is refused") {
@@ -7905,29 +10199,29 @@ TEST_CASE("player lift: an ask whose lifter's place is not known, or not in the 
   h.receive(2, LiftShare{true}, kChannelOwnership);
   h.clear();
   // No samples at all: answered too_far, nothing reaches the lifted.
-  h.receive(1, LiftAsk{0, 2}, kChannelOwnership);
+  h.receive(1, LiftAsk{0, 2, 0}, kChannelOwnership);
   CHECK(h.to(2).empty());
-  CHECK(only_message_to<LiftAnswer>(h, 1) == LiftAnswer{2, 1, LiftRefusal::too_far});
+  CHECK(only_message_to<LiftAnswer>(h, 1) == LiftAnswer{2, 1, LiftRefusal::too_far, 0});
   CHECK(h.session.stats().lifts_unplaced == 1);
   // Another scene than the lifted's.
   h.receive(1, young_at("Graveyard", Vec3{1, 0, 0}), kChannelPlayerSamples);
   h.receive(2, young_at("Kakariko", Vec3{1, 0, 0}), kChannelPlayerSamples);
   h.clear();
-  h.receive(1, LiftAsk{0, 2}, kChannelOwnership);
+  h.receive(1, LiftAsk{0, 2, 0}, kChannelOwnership);
   CHECK(h.to(2).empty());
-  CHECK(only_message_to<LiftAnswer>(h, 1) == LiftAnswer{2, 1, LiftRefusal::too_far});
+  CHECK(only_message_to<LiftAnswer>(h, 1) == LiftAnswer{2, 1, LiftRefusal::too_far, 0});
   // The same scene, but the lifter's position stale.
   h.receive(2, young_at("Graveyard", Vec3{1, 0, 0}), kChannelPlayerSamples);
   h.now += 6'000'000;
   h.receive(2, young_at("Graveyard", Vec3{1, 0, 0}), kChannelPlayerSamples);
   h.clear();
-  h.receive(1, LiftAsk{0, 2}, kChannelOwnership);
+  h.receive(1, LiftAsk{0, 2, 0}, kChannelOwnership);
   CHECK(h.to(2).empty());
   // Fresh and together: passed on.
   h.receive(1, young_at("Graveyard", Vec3{1, 0, 0}), kChannelPlayerSamples);
   h.clear();
-  h.receive(1, LiftAsk{0, 2}, kChannelOwnership);
-  CHECK(only_message_to<LiftAsk>(h, 2) == LiftAsk{1, 2});
+  h.receive(1, LiftAsk{0, 2, 0}, kChannelOwnership);
+  CHECK(only_message_to<LiftAsk>(h, 2) == LiftAsk{1, 2, 0});
   CHECK(h.session.stats().lifts_unplaced == 3);
 }
 
@@ -8119,26 +10413,26 @@ TEST_CASE("player lift: only a young Link is asked: an adult or an unknown age i
   h.receive(1, young_at("Graveyard", Vec3{1, 0, 0}, Age::adult), kChannelPlayerSamples);
   h.receive(2, sample_at("Graveyard", Vec3{1, 0, 0}), kChannelPlayerSamples);
   h.clear();
-  h.receive(1, LiftAsk{0, 2}, kChannelOwnership);
+  h.receive(1, LiftAsk{0, 2, 0}, kChannelOwnership);
   CHECK(h.to(2).empty());
-  CHECK(only_message_to<LiftAnswer>(h, 1) == LiftAnswer{2, 1, LiftRefusal::not_young});
+  CHECK(only_message_to<LiftAnswer>(h, 1) == LiftAnswer{2, 1, LiftRefusal::not_young, 0});
   // Adult: refused the same way.
   h.receive(2, young_at("Graveyard", Vec3{1, 0, 0}, Age::adult), kChannelPlayerSamples);
   h.clear();
-  h.receive(1, LiftAsk{0, 2}, kChannelOwnership);
+  h.receive(1, LiftAsk{0, 2, 0}, kChannelOwnership);
   CHECK(h.to(2).empty());
-  CHECK(only_message_to<LiftAnswer>(h, 1) == LiftAnswer{2, 1, LiftRefusal::not_young});
+  CHECK(only_message_to<LiftAnswer>(h, 1) == LiftAnswer{2, 1, LiftRefusal::not_young, 0});
   CHECK(h.session.stats().lifts_not_young == 2);
   // Young (the lifter is adult: its age is never a reason): passed on.
   h.receive(2, young_at("Graveyard", Vec3{1, 0, 0}), kChannelPlayerSamples);
   h.clear();
-  h.receive(1, LiftAsk{0, 2}, kChannelOwnership);
-  CHECK(only_message_to<LiftAsk>(h, 2) == LiftAsk{1, 2});
+  h.receive(1, LiftAsk{0, 2, 0}, kChannelOwnership);
+  CHECK(only_message_to<LiftAsk>(h, 2) == LiftAsk{1, 2, 0});
   // A later sample without an age keeps the last one (child).
   h.receive(2, sample_at("Graveyard", Vec3{1, 0, 0}), kChannelPlayerSamples);
   h.clear();
-  h.receive(1, LiftAsk{0, 2}, kChannelOwnership);
-  CHECK(only_message_to<LiftAsk>(h, 2) == LiftAsk{1, 2});
+  h.receive(1, LiftAsk{0, 2, 0}, kChannelOwnership);
+  CHECK(only_message_to<LiftAsk>(h, 2) == LiftAsk{1, 2, 0});
 }
 
 TEST_CASE("player lift: grown up while carried, the lifter's places stop at the server, its answers still go") {
@@ -8149,21 +10443,25 @@ TEST_CASE("player lift: grown up while carried, the lifter's places stop at the 
   h.receive(2, LiftShare{true}, kChannelOwnership);
   h.receive(1, young_at("Graveyard", Vec3{1, 0, 0}), kChannelPlayerSamples);
   h.receive(2, young_at("Graveyard", Vec3{1, 0, 0}), kChannelPlayerSamples);
-  h.receive(1, LiftAsk{0, 2}, kChannelOwnership);
-  h.receive(2, LiftAnswer{0, 1, LiftRefusal::none}, kChannelOwnership);
+  h.receive(1, LiftAsk{0, 2, 0}, kChannelOwnership);
+  h.receive(2, LiftAnswer{0, 1, LiftRefusal::none, 0}, kChannelOwnership);
   h.clear();
-  h.receive(1, LiftPlace{0, 2, LiftPhase::held, {1, 2, 3}}, kChannelPlayerSamples);
-  CHECK(only_message_to<LiftPlace>(h, 2) == LiftPlace{1, 2, LiftPhase::held, {1, 2, 3}});
+  h.receive(1, LiftPlace{0, 2, LiftPhase::held, {1, 2, 3}, 0, {}, {}}, kChannelPlayerSamples);
+  CHECK(only_message_to<LiftPlace>(h, 2) == LiftPlace{1, 2, LiftPhase::held, {1, 2, 3}, 0, {}, {}});
+  // lift-throw-0131-2: a throw's flying place reaches the lifted player with its velocity.
+  h.clear();
+  h.receive(1, LiftPlace{0, 2, LiftPhase::flying, {1, 2, 3}, 0, Vec3{5, 0, -1}, {}}, kChannelPlayerSamples);
+  CHECK(only_message_to<LiftPlace>(h, 2) == LiftPlace{1, 2, LiftPhase::flying, {1, 2, 3}, 0, Vec3{5, 0, -1}, {}});
   // The lifted player is adult now (the Master Sword): no place (flying or landed) reaches it.
   h.receive(2, young_at("Graveyard", Vec3{1, 0, 0}, Age::adult), kChannelPlayerSamples);
   h.clear();
-  h.receive(1, LiftPlace{0, 2, LiftPhase::flying, {1, 2, 3}}, kChannelPlayerSamples);
-  h.receive(1, LiftPlace{0, 2, LiftPhase::landed, {1, 2, 3}}, kChannelPlayerSamples);
+  h.receive(1, LiftPlace{0, 2, LiftPhase::flying, {1, 2, 3}, 0, {}, {}}, kChannelPlayerSamples);
+  h.receive(1, LiftPlace{0, 2, LiftPhase::landed, {1, 2, 3}, 0, {}, {}}, kChannelPlayerSamples);
   CHECK(messages_to<LiftPlace>(h, 2).empty());
   CHECK(messages_to<LiftAnswer>(h, 1).empty());  // a place gets no answer from the server
   // Its own freed answer still reaches the lifter.
-  h.receive(2, LiftAnswer{0, 1, LiftRefusal::not_young}, kChannelOwnership);
-  CHECK(only_message_to<LiftAnswer>(h, 1) == LiftAnswer{2, 1, LiftRefusal::not_young});
+  h.receive(2, LiftAnswer{0, 1, LiftRefusal::not_young, 0}, kChannelOwnership);
+  CHECK(only_message_to<LiftAnswer>(h, 1) == LiftAnswer{2, 1, LiftRefusal::not_young, 0});
 }
 
 TEST_CASE("lobby: the server console (coop_server --dedicated) lists, kicks, bans, unbans and mutes by number, never shows addresses") {
@@ -8279,14 +10577,14 @@ TEST_CASE("player lift by place: an adult lifts a child in the other era's scene
   h.receive(1, young_at("Graveyard_Adult", Vec3{1, 0, 0}, Age::adult), kChannelPlayerSamples);
   h.receive(2, young_at("Graveyard_Child", Vec3{1, 0, 0}), kChannelPlayerSamples);
   h.clear();
-  h.receive(1, LiftAsk{0, 2}, kChannelOwnership);
-  CHECK(only_message_to<LiftAsk>(h, 2) == LiftAsk{1, 2});
+  h.receive(1, LiftAsk{0, 2, 0}, kChannelOwnership);
+  CHECK(only_message_to<LiftAsk>(h, 2) == LiftAsk{1, 2, 0});
   // Another place, either era: still too far.
   h.receive(2, young_at("Kakariko_Child", Vec3{1, 0, 0}), kChannelPlayerSamples);
   h.clear();
-  h.receive(1, LiftAsk{0, 2}, kChannelOwnership);
+  h.receive(1, LiftAsk{0, 2, 0}, kChannelOwnership);
   CHECK(h.to(2).empty());
-  CHECK(only_message_to<LiftAnswer>(h, 1) == LiftAnswer{2, 1, LiftRefusal::too_far});
+  CHECK(only_message_to<LiftAnswer>(h, 1) == LiftAnswer{2, 1, LiftRefusal::too_far, 0});
 }
 
 TEST_CASE("pvp native by place: a strike and its result cross the two eras of one place, not two places (row 221)") {
@@ -8400,6 +10698,43 @@ TEST_CASE("row 212: owned by a copy holder, the guard is asked back, its maker u
   // Player 2's game unloads it (its Link left the cell): not handed to player 1's copy.
   h.receive(2, present_in("Field", {}), kChannelOwnership);
   CHECK(h.session.object_owner(placed(7)) == owned(0, 2));
+}
+
+TEST_CASE("fix-enemy-no-owner: a cell guard left with no owner goes to its logic's game when it lists it again") {
+  OwnerHarness h;  // player 1 listed it first; player 2's logic made it: asked back, player 2 owns it
+  h.receive(2, logic_present("Field", {placed(7)}), kChannelOwnership);
+  h.run(250'000);
+  h.receive(1, HandoverState{0, placed(7), 0, state_at(0, 12)}, kChannelOwnership);
+  REQUIRE(h.session.object_owner(placed(7)) == owned(2, 1));
+  // Player 2 walks out of the cell (or dies): nobody, player 1 holds a copy only (row 212).
+  h.receive(2, present_in("Field", {}), kChannelOwnership);
+  REQUIRE(h.session.object_owner(placed(7)) == owned(0, 2));
+  h.run(2 * kSecond);
+  h.receive(1, present_in("Field", {placed(7)}), kChannelOwnership);
+  CHECK(h.session.object_owner(placed(7)) == owned(0, 2));  // never to the copy
+  CHECK(h.session.stats().ownerless_taken == 0);
+  SUBCASE("player 2 comes back: its logic makes it again, it owns it, player 1's hits count") {
+    h.clear();
+    h.receive(2, logic_present("Field", {placed(7)}), kChannelOwnership);
+    CHECK(h.session.object_owner(placed(7)) == owned(2, 3));
+    CHECK(h.session.stats().ownerless_taken == 1);
+    const auto told = messages_to<ObjectOwner>(h, 1);
+    REQUIRE(told.size() == 1);
+    CHECK(told[0].owner == 2);
+    CHECK(told[0].epoch == 3);
+    CHECK(messages_to<HandoverState>(h, 2).size() == 1);  // its last state
+    h.clear();
+    h.receive(1, Damage{0, placed(7), 3, 2, 0, {}, {}}, kChannelOwnership);
+    CHECK(messages_to<Damage>(h, 2).size() == 1);
+    CHECK(h.session.stats().damage_dropped == 0);
+  }
+  SUBCASE("player 1 walks into the cell: its own logic makes it, it owns it") {
+    h.receive(1, logic_present("Field", {placed(7)}), kChannelOwnership);
+    CHECK(h.session.object_owner(placed(7)) == owned(1, 3));
+    h.clear();
+    h.receive(2, Damage{0, placed(7), 3, 2, 0, {}, {}}, kChannelOwnership);  // player 2 back with a copy
+    CHECK(messages_to<Damage>(h, 1).size() == 1);
+  }
 }
 
 // Row 222 (twinrova-222-2, option C): Twinrova's battle manager (object_presence::battle_manager) chose its sisters'
@@ -8518,6 +10853,39 @@ TEST_CASE("row 232: the grab hand-over waits for the owner's attack to end, and 
   }
 }
 
+// Row 306: a Cucco another player's Link holds (grabbed_here on a non-boss) goes to that game at once, through the
+// owner's fight lock (its own carry or area claim, 12 s) and the hand-over cooldown; a chase (targeting) alone waits.
+TEST_CASE("row 306: a held non-boss goes to its holder at once, fight lock or not, not while its owner holds it") {
+  for (const int mode : {0, 1, 2}) {  // 0: player 2 holds it, 1: only a chase from player 2, 2: both hold it
+    CAPTURE(mode);
+    OwnerHarness h(near_config());
+    h.receive(1, flagged_present("Field", {placed(7)}, object_presence::targeting), kChannelOwnership);  // its carry
+    h.receive(2, present_in("Field", {placed(7)}), kChannelOwnership);
+    REQUIRE(h.session.object_owner(placed(7)) == owned(1, 0));
+    REQUIRE(h.session.object_in_fight(placed(7), h.now));
+    h.clear();
+    h.run(kSecond);
+    CHECK(h.asks() == 0);
+    if (mode == 2) {
+      h.receive(1, flagged_present("Field", {placed(7)}, object_presence::targeting | object_presence::grabbed_here),
+                kChannelOwnership);
+    }
+    const std::uint8_t two = mode == 1 ? object_presence::targeting
+                                       : static_cast<std::uint8_t>(object_presence::targeting |
+                                                                   object_presence::grabbed_here);
+    h.receive(2, flagged_present("Field", {placed(7)}, two), kChannelOwnership);
+    h.run(250'000);
+    REQUIRE(h.session.object_in_fight(placed(7), h.now));  // (the owner's fight lock still holds)
+    if (mode == 0) {
+      CHECK(messages_to<HandoverAsk>(h, 1) == std::vector<HandoverAsk>{{placed(7), 0, 2}});
+      CHECK(h.session.stats().carried_to_holder == 1);
+    } else {
+      CHECK(h.asks() == 0);  // a chase waits out the fight; the owner's own carry keeps it
+      CHECK(h.session.stats().carried_to_holder == 0);
+    }
+  }
+}
+
 TEST_CASE("row 222: without the battle manager bit the same boss goes to the nearer player (as before)") {
   OwnerHarness h(near_config());
   h.receive(1, ObjectGroup{0, {{placed(7), placed(7), object_group::boss}}}, kChannelOwnership);
@@ -8610,4 +10978,1436 @@ TEST_CASE("world: entries counts every scene's breaks, places, hits and cuts (ro
   CHECK(world.scenes() == 1);
   world.forget("spot04");
   CHECK(world.entries() == 0);
+}
+
+namespace {
+ObjectState keyed_state(float x, std::optional<KeyedValues> plugs) {
+  ObjectState s = state_at(x, 12);
+  s.plugs = std::move(plugs);
+  return s;
+}
+}  // namespace
+
+TEST_CASE("keyed values (components 25-28, protocol 18) are kept merged, relayed as sent, handed over") {
+  ObjectHarness h;
+  h.receive(1, present_in("Graveyard", {placed(7)}), kChannelOwnership);
+  h.receive(2, present_in("Graveyard", {placed(7)}), kChannelOwnership);
+  h.clear();
+
+  h.receive(1, ObjectSample{0, placed(7), 0,
+                            keyed_state(1, KeyedValues{true, {{7, 1, std::int32_t{1}}, {7, 2, std::int32_t{2}}}})},
+            kChannelObjectSamples);
+  // A delta: relayed as it came (copies apply the change), kept merged.
+  const ObjectSample delta{0, placed(7), 0,
+                           keyed_state(2, KeyedValues{false, {{7, 2, KeyedRemove{}}, {7, 3, 4.5f}}})};
+  h.clear();
+  h.receive(1, delta, kChannelObjectSamples);
+  REQUIRE(h.sent.size() == 1);
+  ObjectSample relayed = delta;
+  relayed.player_number = 1;
+  CHECK(std::get<ObjectSample>(h.sent[0].message) == relayed);
+  // A sample with no keyed values keeps them.
+  h.receive(1, ObjectSample{0, placed(7), 0, keyed_state(3, std::nullopt)}, kChannelObjectSamples);
+  h.clear();
+
+  h.session.disconnected(1, h.now);
+  h.collect();
+  CHECK(h.session.object_owner(placed(7)) == owned(2, 1));
+  const auto handed = messages_to<HandoverState>(h, 2);
+  REQUIRE(handed.size() == 1);
+  CHECK(handed[0].state == keyed_state(3, KeyedValues{true, {{7, 1, std::int32_t{1}}, {7, 3, 4.5f}}}));
+  CHECK(h.session.stats().keyed_dropped == 0);
+}
+
+TEST_CASE("a late player gets a placed object's merged keyed values with its spawn (protocol 18)") {
+  ObjectHarness h;
+  h.receive(1, present_in("Graveyard", {placed(7)}), kChannelOwnership);
+  h.receive(1, ObjectSpawn{0, placed(7), "Room", 0,
+                           keyed_state(0, KeyedValues{true, {{7, 1, std::int32_t{1}}}})},
+            kChannelOwnership);
+  // The owner's spawn again (its own state kept): only its keyed values merge in.
+  h.receive(1, ObjectSpawn{0, placed(7), "Room", 0,
+                           keyed_state(5, KeyedValues{false, {{7, 2, std::uint64_t{99}}}})},
+            kChannelOwnership);
+  h.receive(1, ObjectSample{0, placed(7), 0, keyed_state(1, KeyedValues{false, {{7, 1, std::int32_t{0}}}})},
+            kChannelObjectSamples);
+  h.clear();
+
+  h.receive(2, present_in("Graveyard", {placed(7)}), kChannelOwnership);
+  const auto spawns = messages_to<ObjectSpawn>(h, 2);
+  REQUIRE(spawns.size() == 1);
+  CHECK(spawns[0].state.plugs ==
+        KeyedValues{true, {{7, 1, std::int32_t{0}}, {7, 2, std::uint64_t{99}}}});
+  CHECK(spawns[0].state.position == Vec3{1, 0, 0});
+}
+
+// design-boss-sync-adult1 SH5: boss parts with object_group::own_owner (Morpha's tentacles) get players of their own.
+namespace {
+constexpr std::uint8_t kOwnPart = object_group::boss | object_group::own_owner;
+
+// Players 1, 2 and 3 with boss 7 (player 1's) and its parts 8, 9 and 10 loaded; the parts carry `part_flags`.
+struct PartHarness : OwnerHarness {
+  explicit PartHarness(std::uint8_t part_flags = kOwnPart, SessionConfig config = quiet_config())
+      : OwnerHarness(std::move(config)) {
+    join(3, "Saria");
+    for (ConnectionId id : {1, 2, 3}) {
+      receive(id, present_in("Field", {placed(7), placed(8), placed(9), placed(10)}), kChannelOwnership);
+    }
+    receive(1, ObjectGroup{0, {{placed(7), placed(7), object_group::boss}, {placed(8), placed(7), part_flags},
+                               {placed(9), placed(7), part_flags}, {placed(10), placed(7), part_flags}}},
+            kChannelOwnership);
+    receive(1, ObjectSample{0, placed(7), 0, state_at(0, 11)}, kChannelObjectSamples);  // the fight
+    clear();
+  }
+  // The owner's game lets part `id` go (its HANDOVER_STATE answer).
+  void answer(ConnectionId from, const ObjectId& id, std::uint16_t epoch) {
+    receive(from, HandoverState{0, id, epoch, state_at(0, 3)}, kChannelOwnership);
+  }
+};
+}  // namespace
+
+TEST_CASE("SH5: own_owner parts spread over the players, keep them, and never follow the root's owner") {
+  PartHarness h;
+  REQUIRE(h.session.object_owner(placed(8)) == owned(1, 0));
+  REQUIRE(h.session.object_owner(placed(10)) == owned(1, 0));
+  h.run(250'000);
+  // One pass: one part to each empty-handed player (an asked part counts for the player it goes to).
+  CHECK(messages_to<HandoverAsk>(h, 1) == std::vector<HandoverAsk>{{placed(8), 0, 2}, {placed(9), 0, 3}});
+  h.answer(1, placed(8), 0);
+  h.answer(1, placed(9), 0);
+  CHECK(h.session.object_owner(placed(8)) == owned(2, 1));
+  CHECK(h.session.object_owner(placed(9)) == owned(3, 1));
+  CHECK(h.session.object_owner(placed(10)) == owned(1, 0));
+  // One each: kept. The root stays player 1's; its parts do not follow it back (the old group-follow rule would).
+  h.clear();
+  h.run(10 * kSecond);
+  CHECK(h.asks() == 0);
+  CHECK(messages_to<HandoverAsk>(h, 2).empty());
+  CHECK(messages_to<HandoverAsk>(h, 3).empty());
+  CHECK(h.session.object_owner(placed(7)) == owned(1, 0));
+
+  // A re-link without the bit (an older hook) clears it: the parts follow the root's owner again.
+  h.receive(1, ObjectGroup{0, {{placed(8), placed(7), object_group::boss}, {placed(9), placed(7), object_group::boss}}},
+            kChannelOwnership);
+  h.run(250'000);
+  CHECK(messages_to<HandoverAsk>(h, 2) == std::vector<HandoverAsk>{{placed(8), 1, 1}});
+  CHECK(messages_to<HandoverAsk>(h, 3) == std::vector<HandoverAsk>{{placed(9), 1, 1}});
+}
+
+TEST_CASE("SH5: a stun on a part hands the root only, every part keeps its player") {
+  PartHarness h;
+  h.run(250'000);
+  h.answer(1, placed(8), 0);
+  h.answer(1, placed(9), 0);
+  REQUIRE(h.session.object_owner(placed(8)) == owned(2, 1));
+  REQUIRE(h.session.object_owner(placed(9)) == owned(3, 1));
+  h.clear();
+  h.receive(2, Damage{0, placed(9), 1, 0, 0, {}, {}}, kChannelOwnership);  // player 2 stuns its copy of 3's tentacle
+  REQUIRE(messages_to<HandoverAsk>(h, 1) == std::vector<HandoverAsk>{{placed(7), 0, 2}});  // the root (root_id)
+  CHECK(messages_to<HandoverAsk>(h, 3).empty());
+  h.receive(1, HandoverState{0, placed(7), 0, state_at(0, 11)}, kChannelOwnership);
+  REQUIRE(h.session.object_owner(placed(7)) == owned(2, 1));
+  h.clear();
+  h.run(10 * kSecond);
+  // No part follows the root to player 2 (the group-follow rule would move 9 and 10).
+  CHECK(messages_to<HandoverAsk>(h, 1).empty());
+  CHECK(messages_to<HandoverAsk>(h, 3).empty());
+  CHECK(h.session.object_owner(placed(8)) == owned(2, 1));
+  CHECK(h.session.object_owner(placed(9)) == owned(3, 1));
+  CHECK(h.session.object_owner(placed(10)) == owned(1, 0));
+}
+
+TEST_CASE("SH5: without the bit (an older hook) parts follow the root's owner as before") {
+  PartHarness h(object_group::boss);
+  h.run(5 * kSecond);
+  CHECK(h.asks() == 0);
+  CHECK(h.session.object_owner(placed(8)) == owned(1, 0));
+  CHECK(h.session.object_owner(placed(9)) == owned(1, 0));
+}
+
+TEST_CASE("SH5: an unfit part owner's part is picked again, and a part in its attack is held") {
+  PartHarness h;
+  h.run(250'000);
+  h.answer(1, placed(8), 0);
+  h.answer(1, placed(9), 0);
+  REQUIRE(h.session.object_owner(placed(8)) == owned(2, 1));
+  h.clear();
+  // Player 2 paused past fight_owner_paused_us: its part goes to the fit player holding the fewest (1 and 3 hold one
+  // each: the lower number).
+  h.receive(2, PlayerStatus{0, status::paused}, kChannelSession);
+  h.run(250'000);
+  CHECK(messages_to<HandoverAsk>(h, 2).empty());
+  h.run(2 * kSecond);
+  CHECK(messages_to<HandoverAsk>(h, 2) == std::vector<HandoverAsk>{{placed(8), 1, 1}});
+
+  // A part whose owner's game says it attacks (a grab) stays on that player while the attack runs.
+  PartHarness held;
+  held.receive(1, ObjectSample{0, placed(8), 0, attack_state(3, true)}, kChannelObjectSamples);
+  held.run(250'000);
+  CHECK(messages_to<HandoverAsk>(held, 1) == std::vector<HandoverAsk>{{placed(9), 0, 2}, {placed(10), 0, 3}});
+}
+
+TEST_CASE("SH5 r5: at the root's finish every own part goes to the dying boss's game and is not picked again") {
+  PartHarness h;
+  h.run(250'000);
+  h.answer(1, placed(8), 0);
+  h.answer(1, placed(9), 0);
+  REQUIRE(h.session.object_owner(placed(8)) == owned(2, 1));
+  h.clear();
+  h.receive(1, ObjectSample{0, placed(7), 0, state_at(0, 0)}, kChannelObjectSamples);  // the root at life 0
+  h.run(250'000);
+  CHECK(messages_to<HandoverAsk>(h, 2) == std::vector<HandoverAsk>{{placed(8), 1, 1}});
+  CHECK(messages_to<HandoverAsk>(h, 3) == std::vector<HandoverAsk>{{placed(9), 1, 1}});
+  h.answer(2, placed(8), 1);
+  h.answer(3, placed(9), 1);
+  CHECK(h.session.object_owner(placed(8)) == owned(1, 2));
+  CHECK(h.session.object_owner(placed(9)) == owned(1, 2));
+  h.clear();
+  h.run(10 * kSecond);  // player 1 holds all three, 2 and 3 none: part_owner would spread them, the finish keeps them
+  CHECK(h.asks() == 0);
+}
+
+// design-boss-part-targets phase 1 (S1): an own part goes round at its own attack end, after its root's turn_rule.
+namespace {
+// Players 1 and 2 (3 too when `three`) taking turns, boss 7 (player 1's, named `root_actor`) and its own parts 8
+// (and 9 when `two_parts`), all in reach; boss turns on (boss_turn_us 4 s, the default).
+struct RotationHarness : OwnerHarness {
+  explicit RotationHarness(const char* root_actor, bool three, bool two_parts, SessionConfig config)
+      : OwnerHarness(std::move(config)) {
+    if (three) join(3, "Saria");
+    std::vector<ObjectId> ids{placed(7), placed(8)};
+    if (two_parts) ids.push_back(placed(9));
+    for (ConnectionId id : {1, 2, 3}) {
+      if (id == 3 && !three) continue;
+      receive(id, turns_present("Field", ids), kChannelOwnership);
+      // (a new object's first presenter's flags count from its next list: the hook sends one every kPresentEveryUs)
+      receive(id, turns_present("Field", ids), kChannelOwnership);
+      stand(id, static_cast<float>(id * 5));
+    }
+    receive(1, ObjectSpawn{0, placed(7), root_actor, 0, state_at(0, 11)}, kChannelOwnership);
+    std::vector<ObjectGroupEntry> group{{placed(7), placed(7), object_group::boss}, {placed(8), placed(7), kOwnPart}};
+    if (two_parts) group.push_back({placed(9), placed(7), kOwnPart});
+    receive(1, ObjectGroup{0, group}, kChannelOwnership);
+    receive(1, ObjectSample{0, placed(7), 0, state_at(0, 11)}, kChannelObjectSamples);  // the fight
+    clear();
+  }
+  void answer(ConnectionId from, const ObjectId& id, std::uint16_t epoch) {
+    receive(from, HandoverState{0, id, epoch, state_at(0, 3)}, kChannelOwnership);
+  }
+  // Part `id`'s attack runs and ends in its owner's game.
+  void part_attack_ends(ConnectionId owner, const ObjectId& id, std::uint16_t epoch) {
+    receive(owner, ObjectSample{0, id, epoch, attack_state(3, true)}, kChannelObjectSamples);
+    run(250'000);
+    receive(owner, ObjectSample{0, id, epoch, attack_state(3, false)}, kChannelObjectSamples);
+  }
+};
+
+SessionConfig rotation_config(std::vector<std::string>* lines = nullptr) {
+  SessionConfig config = quiet_config();
+  config.boss_turn_us = SessionConfig{}.boss_turn_us;
+  if (lines != nullptr) config.log = [lines](const std::string& line) { lines->push_back(line); };
+  return config;
+}
+}  // namespace
+
+TEST_CASE("bpt S1: 1 tentacle + 2 players: the tentacle changes player at each of its attack ends, after 4 s") {
+  std::vector<std::string> lines;
+  RotationHarness h("Enemy_DungeonBoss_Morpha", false, false, rotation_config(&lines));
+  REQUIRE(h.session.object_owner(placed(8)) == owned(1, 0));
+  h.run(5 * kSecond);
+  CHECK(h.asks() == 0);  // no attack end: kept
+  h.part_attack_ends(1, placed(8), 0);
+  h.run(250'000);
+  REQUIRE(messages_to<HandoverAsk>(h, 1) == std::vector<HandoverAsk>{{placed(8), 0, 2}});
+  CHECK(h.session.stats().boss_part_moves == 1);
+  CHECK(std::count(lines.begin(), lines.end(),
+                   "boss part: Enemy_DungeonBoss_Morpha part a part -> player 2 (rotation: its attack ended)") == 1);
+  h.answer(1, placed(8), 0);
+  REQUIRE(h.session.object_owner(placed(8)) == owned(2, 1));
+  h.clear();
+  // Right away an attack end in player 2's game: not yet (4 s with one owner).
+  h.part_attack_ends(2, placed(8), 1);
+  h.run(250'000);
+  CHECK(messages_to<HandoverAsk>(h, 2).empty());
+  h.run(4 * kSecond);
+  CHECK(messages_to<HandoverAsk>(h, 2).empty());  // the next edge, not the old one
+  h.part_attack_ends(2, placed(8), 1);
+  h.run(250'000);
+  CHECK(messages_to<HandoverAsk>(h, 2) == std::vector<HandoverAsk>{{placed(8), 1, 1}});
+  CHECK(h.session.stats().boss_part_moves == 2);}
+
+TEST_CASE("bpt S1: a Twinrova sister with 3 players moves only after 4 attack ends and 12 s with one player") {
+  RotationHarness h("Enemy_KotakeKoumeBattleManager", true, true, rotation_config());
+  // Even out: player 1 holds both sisters, the nearest free player (2) takes one.
+  h.run(250'000);
+  REQUIRE(messages_to<HandoverAsk>(h, 1) == std::vector<HandoverAsk>{{placed(8), 0, 2}});
+  h.answer(1, placed(8), 0);
+  h.clear();
+  // Sister 9 on player 1: three attack ends over 13 s, kept.
+  for (int i = 0; i < 3; ++i) {
+    h.run(4 * kSecond);
+    h.part_attack_ends(1, placed(9), 0);
+    h.run(250'000);
+  }
+  CHECK(h.asks() == 0);
+  h.part_attack_ends(1, placed(9), 0);  // the fourth
+  h.run(250'000);
+  CHECK(messages_to<HandoverAsk>(h, 1) == std::vector<HandoverAsk>{{placed(9), 0, 3}});
+}
+
+// design-boss-part-targets 6a: a joined attack. The body's owner's game sets object_state::parts_join on the body's
+// samples while its two-hand order (the clap) is out; every own part goes to the body's owner and stays until the
+// bit is gone and no part is mid-attack.
+namespace {
+ObjectState join_state(bool join) {
+  ObjectState s = state_at(0, 11);
+  if (join) s.state = object_state::parts_join;
+  return s;
+}
+}  // namespace
+
+TEST_CASE("bpt 6a: the join bit sends both own hands to the body's owner, holds them, and lets them go after") {
+  std::vector<std::string> lines;
+  RotationHarness h("Enemy_DungeonBoss_BongoBongo", false, true, rotation_config(&lines));
+  // Without the bit (an older game never sets it): S1 spreads the hands, one each.
+  h.run(250'000);
+  REQUIRE(messages_to<HandoverAsk>(h, 1) == std::vector<HandoverAsk>{{placed(8), 0, 2}});
+  h.answer(1, placed(8), 0);
+  REQUIRE(h.session.object_owner(placed(8)) == owned(2, 1));
+  h.clear();
+  h.run(2 * kSecond);
+  CHECK(h.asks() == 0);
+  // The clap order is out in player 1's game (the body's owner): player 2's hand comes over.
+  h.receive(1, ObjectSample{0, placed(7), 0, join_state(true)}, kChannelObjectSamples);
+  h.run(250'000);
+  CHECK(messages_to<HandoverAsk>(h, 2) == std::vector<HandoverAsk>{{placed(8), 1, 1}});
+  CHECK(std::count(lines.begin(), lines.end(),
+                   "boss part: Enemy_DungeonBoss_BongoBongo part a part -> player 1 (joined attack)") == 1);
+  h.answer(2, placed(8), 1);
+  REQUIRE(h.session.object_owner(placed(8)) == owned(1, 2));
+  h.clear();
+  // Held while the bit is on: no even out (player 1 holds both, player 2 none), no rotation at a hand's attack end.
+  h.run(5 * kSecond);
+  h.part_attack_ends(1, placed(9), 0);
+  h.run(250'000);
+  CHECK(h.asks() == 0);
+  // The clap: both hands attack; the bit goes, a hand is still mid-attack: still held.
+  h.receive(1, ObjectSample{0, placed(9), 0, attack_state(3, true)}, kChannelObjectSamples);
+  h.receive(1, ObjectSample{0, placed(7), 0, join_state(false)}, kChannelObjectSamples);
+  h.run(250'000);
+  CHECK(h.asks() == 0);
+  // Its attack ends: the hold is over and S1 spreads them again.
+  h.receive(1, ObjectSample{0, placed(9), 0, attack_state(3, false)}, kChannelObjectSamples);
+  h.run(250'000);
+  CHECK(messages_to<HandoverAsk>(h, 1).size() == 1);
+}
+
+TEST_CASE("bpt 6a: a hand mid-attack is not pulled by a join: it comes once its attack ends") {
+  RotationHarness h("Enemy_DungeonBoss_BongoBongo", true, true, rotation_config());
+  h.run(250'000);
+  REQUIRE(messages_to<HandoverAsk>(h, 1) == std::vector<HandoverAsk>{{placed(8), 0, 2}});
+  h.answer(1, placed(8), 0);
+  h.clear();
+  // 3 players: the hand on player 2 is in an attack when the clap order comes out in player 1's game.
+  h.receive(2, ObjectSample{0, placed(8), 1, attack_state(3, true)}, kChannelObjectSamples);
+  h.receive(1, ObjectSample{0, placed(7), 0, join_state(true)}, kChannelObjectSamples);
+  h.run(250'000);
+  CHECK(h.asks() == 0);
+  h.receive(2, ObjectSample{0, placed(8), 1, attack_state(3, false)}, kChannelObjectSamples);
+  h.run(250'000);
+  CHECK(messages_to<HandoverAsk>(h, 2) == std::vector<HandoverAsk>{{placed(8), 1, 1}});
+  CHECK(messages_to<HandoverAsk>(h, 3).empty());  // player 3 holds none: nothing to pull
+}
+
+TEST_CASE("bpt 6a: with the hands still plain parts (dev's Bongo Bongo) the bit changes nothing") {
+  // 6b makes the hands own_owner parts; until then they follow the body's owner, bit or no bit.
+  PartHarness h(object_group::boss);
+  h.run(2 * kSecond);
+  const auto before = h.asks();
+  h.receive(1, ObjectSample{0, placed(7), 0, join_state(true)}, kChannelObjectSamples);
+  h.run(2 * kSecond);
+  CHECK(h.asks() == before);
+  CHECK(h.session.stats().boss_part_moves == 0);
+  CHECK(h.session.object_owner(placed(8)) == owned(1, 0));
+  CHECK(h.session.object_owner(placed(9)) == owned(1, 0));
+}
+
+// design-boss-part-targets phase 4 (issue #150): Koume and Kotake as the hook sends them, own_owner parts of the
+// battle manager (object_presence::battle_manager: orders_root, row 222).
+namespace {
+// Players 1 and 2 (3 too when `three`) taking turns; the manager 7 (player 1's) and its sisters Koume 8 and
+// Kotake 9, all in reach.
+struct SistersHarness : RotationHarness {
+  explicit SistersHarness(bool three, std::vector<std::string>* lines = nullptr)
+      : RotationHarness("Enemy_KotakeKoumeBattleManager", three, true, rotation_config(lines)) {
+    for (ConnectionId id : {1, 2, 3}) {
+      if (id == 3 && !three) continue;
+      ObjectPresent p = turns_present("Field", {placed(7), placed(8), placed(9)});
+      p.objects[0].flags = static_cast<std::uint8_t>(p.objects[0].flags | object_presence::battle_manager);
+      receive(id, p, kChannelOwnership);
+    }
+    receive(1, ObjectSpawn{0, placed(8), "Enemy_DungeonBoss_Koume", 0, state_at(0, 11)}, kChannelOwnership);
+    receive(1, ObjectSpawn{0, placed(9), "Enemy_DungeonBoss_Kotake", 0, state_at(0, 11)}, kChannelOwnership);
+    clear();
+  }
+};
+}  // namespace
+
+TEST_CASE("bpt-4: 2 players: one sister each, kept for the stage, the manager stays on its owner") {
+  std::vector<std::string> lines;
+  SistersHarness h(false, &lines);
+  h.run(250'000);
+  // Player 1 holds both, player 2 none: Koume (the first) goes to player 2.
+  REQUIRE(messages_to<HandoverAsk>(h, 1) == std::vector<HandoverAsk>{{placed(8), 0, 2}});
+  CHECK(std::count(lines.begin(), lines.end(),
+                   "boss part: Enemy_KotakeKoumeBattleManager part Enemy_DungeonBoss_Koume -> player 2 (even out)") == 1);
+  h.answer(1, placed(8), 0);
+  REQUIRE(h.session.object_owner(placed(8)) == owned(2, 1));
+  h.clear();
+  // Each sister's attacks end in her own player's game, again and again: one each, kept (no rotation at parity).
+  for (int i = 0; i < 6; ++i) {
+    h.run(4 * kSecond);
+    h.part_attack_ends(1, placed(9), 0);
+    h.part_attack_ends(2, placed(8), 1);
+    h.run(250'000);
+  }
+  CHECK(h.asks() == 0);
+  CHECK(h.session.object_owner(placed(7)) == owned(1, 0));  // the manager: never turned (row 222)
+  CHECK(h.session.object_owner(placed(8)) == owned(2, 1));
+  CHECK(h.session.object_owner(placed(9)) == owned(1, 0));
+  // A third player joins mid-fight: nobody holds two, so no sister changes player at the join.
+  h.join(3, "Saria");
+  ObjectPresent p = turns_present("Field", {placed(7), placed(8), placed(9)});
+  p.objects[0].flags = static_cast<std::uint8_t>(p.objects[0].flags | object_presence::battle_manager);
+  h.receive(3, p, kChannelOwnership);
+  h.receive(3, p, kChannelOwnership);
+  h.stand(3, 15);
+  h.receive(1, ObjectSample{0, placed(9), 0, attack_state(3, true)}, kChannelObjectSamples);  // Kotake mid-attack
+  h.run(5 * kSecond);
+  CHECK(h.asks() == 0);
+}
+
+TEST_CASE("bpt-4: 3 players: a sister goes to the free player after 4 of her attack ends, a dying one never") {
+  std::vector<std::string> lines;
+  {
+    SistersHarness h(true, &lines);
+    h.run(250'000);
+    REQUIRE(messages_to<HandoverAsk>(h, 1) == std::vector<HandoverAsk>{{placed(8), 0, 2}});
+    h.answer(1, placed(8), 0);
+    h.clear();
+    lines.clear();
+    for (int i = 0; i < 3; ++i) {
+      h.run(4 * kSecond);
+      h.part_attack_ends(1, placed(9), 0);
+      h.run(250'000);
+    }
+    CHECK(h.asks() == 0);
+    h.part_attack_ends(1, placed(9), 0);  // the fourth
+    h.run(250'000);
+    CHECK(messages_to<HandoverAsk>(h, 1) == std::vector<HandoverAsk>{{placed(9), 0, 3}});
+    CHECK(std::count(lines.begin(), lines.end(),
+                     "boss part: Enemy_KotakeKoumeBattleManager part Enemy_DungeonBoss_Kotake -> player 3 "
+                     "(rotation: its attack ended)") == 1);
+    CHECK(messages_to<HandoverAsk>(h, 2).empty());  // Koume stays with player 2
+  }
+  {
+    // The same, but Kotake's fourth attack end comes with her life at 0 (her death flow): she stays.
+    SistersHarness h(true);
+    h.run(250'000);
+    h.answer(1, placed(8), 0);
+    h.clear();
+    for (int i = 0; i < 3; ++i) {
+      h.run(4 * kSecond);
+      h.part_attack_ends(1, placed(9), 0);
+      h.run(250'000);
+    }
+    h.part_attack_ends(1, placed(9), 0);
+    h.receive(1, ObjectSample{0, placed(9), 0, state_at(0, 0)}, kChannelObjectSamples);
+    h.run(5 * kSecond);
+    CHECK(messages_to<HandoverAsk>(h, 1).empty());
+    CHECK(h.session.object_owner(placed(9)) == owned(1, 0));
+  }
+}
+
+TEST_CASE("bpt-4: the manager's owner unfit: the manager and that player's sister move, the other sister stays") {
+  SistersHarness h(true);
+  h.run(250'000);
+  REQUIRE(messages_to<HandoverAsk>(h, 1) == std::vector<HandoverAsk>{{placed(8), 0, 2}});
+  h.answer(1, placed(8), 0);
+  h.clear();
+  h.receive(1, PlayerStatus{0, status::paused}, kChannelSession);
+  h.run(3 * kSecond);
+  std::vector<ObjectId> moved;
+  for (const HandoverAsk& a : messages_to<HandoverAsk>(h, 1)) moved.push_back(a.id);
+  CHECK(std::count(moved.begin(), moved.end(), placed(7)) == 1);  // the manager: from an unfit owner (row 222)
+  CHECK(std::count(moved.begin(), moved.end(), placed(9)) == 1);  // Kotake: her owner unfit
+  CHECK(messages_to<HandoverAsk>(h, 2).empty());                  // Koume stays with player 2
+  CHECK(h.session.object_owner(placed(8)) == owned(2, 1));
+}
+
+TEST_CASE("bpt S1: the turn table off gives a Twinrova sister the default row (1 attack end, 4 s)") {
+  SessionConfig config = rotation_config();
+  config.boss_turn_table = false;
+  RotationHarness h("Enemy_KotakeKoumeBattleManager", true, true, config);
+  h.run(250'000);
+  h.answer(1, placed(8), 0);
+  h.clear();
+  h.run(4 * kSecond);
+  h.part_attack_ends(1, placed(9), 0);
+  h.run(250'000);
+  CHECK(messages_to<HandoverAsk>(h, 1) == std::vector<HandoverAsk>{{placed(9), 0, 3}});
+}
+
+TEST_CASE("bpt S1: boss turns off (boss_turn_us 0): no rotation") {
+  SessionConfig config = rotation_config();
+  config.boss_turn_us = 0;
+  RotationHarness h("Enemy_DungeonBoss_Morpha", false, false, config);
+  h.run(5 * kSecond);
+  h.part_attack_ends(1, placed(8), 0);
+  h.run(250'000);
+  CHECK(h.asks() == 0);
+}
+
+// design-boss-part-targets phase 2 (S2 + S3): a boss root's turn by its row; Bongo Bongo's hands turn his group.
+namespace {
+// Players 1 and 2 taking turns; boss 7 (player 1's, named `actor`) with plain parts 8 and 9 (a boss's hands, or
+// Gohma's larvae), all in reach.
+struct TableHarness : OwnerHarness {
+  explicit TableHarness(const char* actor, SessionConfig config, std::vector<std::string>* lines = nullptr)
+      : OwnerHarness(with_log(std::move(config), lines)) {
+    const std::vector<ObjectId> ids{placed(7), placed(8), placed(9)};
+    for (ConnectionId id : {1, 2}) {
+      receive(id, turns_present("Field", ids), kChannelOwnership);
+      receive(id, turns_present("Field", ids), kChannelOwnership);
+      stand(id, static_cast<float>(id * 5));
+    }
+    receive(1, ObjectSpawn{0, placed(7), actor, 0, attack_state(11, false)}, kChannelOwnership);
+    receive(1, ObjectGroup{0,
+                           {{placed(7), placed(7), object_group::boss},
+                            {placed(8), placed(7), object_group::boss},
+                            {placed(9), placed(7), object_group::boss}}},
+            kChannelOwnership);
+    receive(1, ObjectSample{0, placed(7), 0, attack_state(11, false)}, kChannelObjectSamples);  // the fight
+    clear();
+  }
+  static SessionConfig with_log(SessionConfig config, std::vector<std::string>* lines) {
+    config.boss_turn_us = SessionConfig{}.boss_turn_us;
+    if (lines != nullptr) config.log = [lines](const std::string& line) { lines->push_back(line); };
+    return config;
+  }
+  void answer(ConnectionId from, std::uint16_t epoch) {
+    receive(from, HandoverState{0, placed(7), epoch, attack_state(11, false)}, kChannelOwnership);
+  }
+  // Part `id`'s attack runs and ends in `owner`'s game.
+  void part_attack_ends(ConnectionId owner, const ObjectId& id, std::uint16_t epoch) {
+    receive(owner, ObjectSample{0, id, epoch, attack_state(3, true)}, kChannelObjectSamples);
+    run(250'000);
+    receive(owner, ObjectSample{0, id, epoch, attack_state(3, false)}, kChannelObjectSamples);
+  }
+  std::vector<HandoverAsk> root_asks(ConnectionId to) {
+    std::vector<HandoverAsk> out;
+    for (const auto& a : messages_to<HandoverAsk>(*this, to)) {
+      if (a.id == placed(7)) out.push_back(a);
+    }
+    return out;
+  }
+};
+
+bool said(const std::vector<std::string>& lines, const std::string& text) {
+  return std::count(lines.begin(), lines.end(), text) == 1;
+}
+}  // namespace
+
+TEST_CASE("bpt S2: Queen Gohma turns at her second attack end and 6 s with one owner, counted again per owner") {
+  std::vector<std::string> lines;
+  TableHarness h("Enemy_DungeonBoss_Gohma", quiet_config(), &lines);
+  REQUIRE(h.session.object_owner(placed(7)) == owned(1, 0));
+  h.run(7 * kSecond);
+  attack_ends(h, 1, 0, 11);  // her first claw (7 s in): today a turn, now she stays
+  h.run(250'000);
+  CHECK(h.root_asks(1).empty());
+  h.run(kSecond);
+  attack_ends(h, 1, 0, 11);  // the second: player 2's turn
+  h.run(250'000);
+  REQUIRE(h.root_asks(1) == std::vector<HandoverAsk>{{placed(7), 0, 2}});
+  CHECK(said(lines, "boss turns: Enemy_DungeonBoss_Gohma of player 1: its attack ended: to player 2 (turn 1) (attack 2 of 2)"));
+  h.answer(1, 0);
+  REQUIRE(h.session.object_owner(placed(7)) == owned(2, 1));
+  h.clear();
+  // Player 2: two attack ends within 6 s are not enough, nor one after 6 s (counted from player 2's own first).
+  h.run(kSecond);
+  attack_ends(h, 2, 1, 11);
+  h.run(kSecond);
+  attack_ends(h, 2, 1, 11);
+  h.run(250'000);
+  CHECK(h.root_asks(2).empty());  // 2 ends, 2.5 s
+  h.run(4 * kSecond);
+  attack_ends(h, 2, 1, 11);  // the third, 6.75 s: back to player 1
+  h.run(250'000);
+  CHECK(h.root_asks(2) == std::vector<HandoverAsk>{{placed(7), 1, 1}});
+}
+
+TEST_CASE("bpt S2: the turn table off gives Gohma today's rule (every attack end, 4 s)") {
+  SessionConfig config = quiet_config();
+  config.boss_turn_table = false;
+  std::vector<std::string> lines;
+  TableHarness h("Enemy_DungeonBoss_Gohma", config, &lines);
+  h.run(2 * kSecond);
+  attack_ends(h, 1, 0, 11);  // (a quick first attack: under 4 s, as in today's default case)
+  h.run(5 * kSecond);
+  attack_ends(h, 1, 0, 11);
+  h.run(250'000);
+  CHECK(h.root_asks(1) == std::vector<HandoverAsk>{{placed(7), 0, 2}});
+  CHECK(said(lines, "boss turns: Enemy_DungeonBoss_Gohma of player 1: its attack ended: to player 2 (turn 1)"));
+}
+
+TEST_CASE("bpt S2: the fused Twinrova (her own root) turns after 4 attack ends and 12 s, a boss not listed at 1") {
+  {
+    TableHarness h("Enemy_DungeonBoss_Twinrova", quiet_config());
+    for (int i = 0; i < 3; ++i) {
+      h.run(4 * kSecond);
+      attack_ends(h, 1, 0, 11);
+      h.run(250'000);
+    }
+    CHECK(h.root_asks(1).empty());  // 3 ends, 13 s
+    attack_ends(h, 1, 0, 11);
+    h.run(250'000);
+    CHECK(h.root_asks(1) == std::vector<HandoverAsk>{{placed(7), 0, 2}});
+  }
+  {
+    TableHarness h("Enemy_DungeonBoss_Volvagia", quiet_config());
+    h.run(2 * kSecond);
+    attack_ends(h, 1, 0, 11);
+    h.run(5 * kSecond);
+    attack_ends(h, 1, 0, 11);
+    h.run(250'000);
+    CHECK(h.root_asks(1) == std::vector<HandoverAsk>{{placed(7), 0, 2}});
+  }
+}
+
+TEST_CASE("bpt S3: a hand's attack end turns Bongo Bongo's group, never while a hand attacks or was hit lately") {
+  std::vector<std::string> lines;
+  TableHarness h("Enemy_DungeonBoss_BongoBongo", quiet_config(), &lines);
+  REQUIRE(h.session.object_owner(placed(8)) == owned(1, 0));
+  REQUIRE(h.session.object_owner(placed(9)) == owned(1, 0));
+  h.run(2 * kSecond);
+  h.part_attack_ends(1, placed(8), 0);  // under 4 s with one owner: no turn
+  h.run(250'000);
+  CHECK(h.asks() == 0);
+  h.run(3 * kSecond);
+  // The left hand's attack ends while the right hand's still runs: no turn.
+  h.receive(1, ObjectSample{0, placed(9), 0, attack_state(3, true)}, kChannelObjectSamples);
+  h.part_attack_ends(1, placed(8), 0);
+  h.run(250'000);
+  CHECK(h.asks() == 0);
+  // A hit on the left hand (player 2's arrow) just now: no turn at the right hand's end either.
+  h.receive(2, Damage{0, placed(8), 0, 1, 0, {}, {}}, kChannelOwnership);
+  h.receive(1, ObjectSample{0, placed(9), 0, attack_state(3, false)}, kChannelObjectSamples);
+  h.run(250'000);
+  CHECK(h.root_asks(1).empty());
+  h.run(3 * kSecond);
+  // Calm, and the right hand's next attack ends (the body itself reads no attack: his hands' phase): the group turns.
+  h.part_attack_ends(1, placed(9), 0);
+  h.run(250'000);
+  CHECK(h.root_asks(1) == std::vector<HandoverAsk>{{placed(7), 0, 2}});
+  CHECK(said(lines, "boss turns: Enemy_DungeonBoss_BongoBongo of player 1: a part's attack ended: to player 2 (turn 1)"));
+}
+
+TEST_CASE("bpt S3: only Bongo Bongo's row: a Gohma larva's attack end does not turn her, nor Bongo Bongo's hand with the table off") {
+  {
+    TableHarness h("Enemy_DungeonBoss_Gohma", quiet_config());
+    h.run(7 * kSecond);
+    h.part_attack_ends(1, placed(8), 0);
+    h.run(250'000);
+    h.part_attack_ends(1, placed(9), 0);
+    h.run(250'000);
+    CHECK(h.root_asks(1).empty());
+  }
+  {
+    SessionConfig config = quiet_config();
+    config.boss_turn_table = false;
+    TableHarness h("Enemy_DungeonBoss_BongoBongo", config);
+    h.run(5 * kSecond);
+    h.part_attack_ends(1, placed(8), 0);
+    h.run(250'000);
+    CHECK(h.root_asks(1).empty());
+  }
+}
+
+namespace {
+HorseHit horse_hit_on(std::uint8_t owner, std::uint32_t seq) {
+  HorseHit m;
+  m.owner = owner;
+  m.seq = seq;
+  m.amount = 4;
+  m.at = {1, 2, 3};
+  m.from = {0, 2, 2};
+  return m;
+}
+PlayerRide ride_flags(std::uint8_t flags) {
+  PlayerRide r;
+  r.flags = flags;
+  r.horse = flags != 0 ? "Animal_Epona_Adult" : "";
+  return r;
+}
+}  // namespace
+
+TEST_CASE("horse hits: to the horse's player only, while her ride is fresh, in the hitter's scene") {
+  Harness h;
+  pvp_three(h, false);
+  // No PLAYER_RIDE from 2 yet: no horse out.
+  h.receive(1, horse_hit_on(2, 1), kChannelOwnership);
+  CHECK(h.to(2).empty());
+  CHECK(h.session.stats().horse_hits_dropped == 1);
+  h.receive(2, ride_flags(kRideFree), kChannelPlayerSamples);
+  h.clear();
+  h.receive(1, horse_hit_on(2, 2), kChannelOwnership);
+  HorseHit want = horse_hit_on(2, 2);
+  want.player_number = 1;
+  CHECK(only_message_to<HorseHit>(h, 2) == want);
+  CHECK(h.to(1).empty());
+  CHECK(h.to(3).empty());
+  CHECK(h.session.stats().horse_hits_relayed == 1);
+  // Stale ride, off, another scene: dropped.
+  h.now += 2'000'000;
+  h.receive(1, sample_at("Graveyard", Vec3{1, 0, 0}), kChannelPlayerSamples);
+  h.receive(2, sample_at("Graveyard", Vec3{1, 0, 0}), kChannelPlayerSamples);
+  h.clear();
+  h.receive(1, horse_hit_on(2, 3), kChannelOwnership);
+  CHECK(h.to(2).empty());
+  h.receive(2, ride_flags(0), kChannelPlayerSamples);
+  h.clear();
+  h.receive(1, horse_hit_on(2, 4), kChannelOwnership);
+  CHECK(h.to(2).empty());
+  h.receive(2, ride_flags(kRideFree), kChannelPlayerSamples);
+  h.receive(2, sample_at("Kakariko", Vec3{1, 0, 0}), kChannelPlayerSamples);
+  h.clear();
+  h.receive(1, horse_hit_on(2, 5), kChannelOwnership);
+  CHECK(h.to(2).empty());
+  CHECK(h.session.stats().horse_hits_dropped == 4);
+}
+
+TEST_CASE("horse hits: a ridden horse only while PvP is on, at most 10 a second from one hitter") {
+  Harness h;
+  pvp_three(h, false);
+  h.receive(2, ride_flags(kRideRiding), kChannelPlayerSamples);
+  h.clear();
+  h.receive(1, horse_hit_on(2, 1), kChannelOwnership);
+  CHECK(h.to(2).empty());
+  h.receive(1, PvpMode{0, true}, kChannelSession);
+  h.receive(2, ride_flags(kRideRiding), kChannelPlayerSamples);
+  h.clear();
+  for (std::uint32_t i = 0; i < 12; ++i) h.receive(1, horse_hit_on(2, 2 + i), kChannelOwnership);
+  CHECK(messages_to<HorseHit>(h, 2).size() == 10);
+  CHECK(h.session.stats().horse_hits_flood == 2);
+}
+
+TEST_CASE("difficulty: a Villain in the boss room is not counted in the boss fight") {
+  Harness h;
+  h.join(1, "Link");
+  h.join(2, "Zelda");
+  h.receive(1, ModSettings{0, {{"coop", "heroes_villains", "on"}}}, kChannelSession);
+  h.receive(2, SidePick{1}, kChannelSession);  // 2 a Villain
+  const BossRoom in{0, "InsideTheDekuTree", 0, BossState::in_room};
+  for (const ConnectionId id : {1, 2}) {
+    h.receive(id, sample_in("InsideTheDekuTree"), kChannelPlayerSamples);
+    h.receive(id, in, kChannelSession);
+  }
+  h.clear();
+  h.receive(1, BossDifficulty{}, kChannelSession);
+  REQUIRE(messages_to<BossDifficulty>(h, 1).size() == 1);
+  CHECK(messages_to<BossDifficulty>(h, 1)[0].players == 1);
+}
+
+TEST_CASE("heroes villains: only a Hero's hit on the enemy names the Villain") {
+  OwnerHarness h(quiet_config());
+  h.receive(1, ModSettings{0, {{"coop", "heroes_villains", "on"}}}, kChannelSession);
+  h.receive(2, SidePick{1}, kChannelSession);
+  h.stand(2, 2);
+  h.receive(2, PossessAsk{0, placed(7), "Enemy_Stalchild", {0, 0, 0}, 12}, kChannelSession);
+  REQUIRE(h.session.object_owner(placed(7)) == owned(2, 1));
+  h.receive(2, ObjectSample{0, placed(7), 1, state_at(0, 12)}, kChannelObjectSamples);
+  h.clear();
+  h.receive(2, ObjectSample{0, placed(7), 1, state_at(0, 10)}, kChannelObjectSamples);  // fire, a fall
+  CHECK(messages_to<PossessState>(h, 1).empty());
+  h.receive(1, Damage{0, placed(7), 1, 2, 0, {}, {}}, kChannelOwnership);
+  h.receive(2, ObjectSample{0, placed(7), 1, state_at(0, 8)}, kChannelObjectSamples);
+  REQUIRE(messages_to<PossessState>(h, 1).size() == 1);
+  CHECK(messages_to<PossessState>(h, 1)[0].revealed);
+}
+
+TEST_CASE("heroes villains: teammates never hurt each other, though the PvP switch is on") {
+  SessionConfig config = quiet_config();
+  config.pvp = true;  // the games run PvP hits (H&V turns them on anyway): the side filter still decides
+  OwnerHarness h(config);
+  h.receive(1, ModSettings{0, {{"coop", "heroes_villains", "on"}}}, kChannelSession);
+  h.clear();
+  // Two Heroes, friendly fire off (the default): dropped.
+  h.receive(2, PvpHit{0, 1, 1, 4, {1, 2, 3}, {0, 2, 3}}, kChannelOwnership);
+  CHECK(h.to(1).empty());
+  CHECK(h.session.stats().hv_hits_dropped == 1);
+  CHECK(h.session.stats().pvp_hits_relayed == 0);
+}
+
+TEST_CASE("heroes villains: SIDE_SET is the host's alone") {
+  OwnerHarness h(quiet_config());  // player 1 is the host
+  h.receive(1, ModSettings{0, {{"coop", "heroes_villains", "on"}, {"coop", "hv_sides", "host"}}}, kChannelSession);
+  h.clear();
+  h.receive(2, SideSet{2, 1}, kChannelSession);  // a guest's: nothing
+  CHECK(messages_to<SideState>(h, 1).empty());
+  h.receive(1, SideSet{2, 1}, kChannelSession);
+  const auto sides = messages_to<SideState>(h, 2);
+  REQUIRE(sides.size() == 1);
+  CHECK(sides[0].players[1].side == HvSide::villain);
+}
+
+TEST_CASE("heroes villains: a take locks the enemy to the Villain against the near rule, hits by side, a leaver frees it") {
+  SessionConfig config = quiet_config();
+  config.handover_back_us = 0;  // the near rule may give it back to the player it came from at once
+  OwnerHarness h(config);       // player 1 (the host) owns enemy 7 in the Field
+  h.receive(1, ModSettings{0, {{"coop", "heroes_villains", "on"}}}, kChannelSession);
+  h.receive(2, SidePick{1}, kChannelSession);
+  h.stand(2, 2);
+  h.clear();
+  // A spirit hits nobody, though PvP is off: the side rules decide.
+  h.receive(2, PvpHit{0, 1, 1, 4, {1, 2, 3}, {0, 2, 3}}, kChannelOwnership);
+  CHECK(h.to(1).empty());
+  CHECK(h.session.stats().hv_hits_dropped == 1);
+
+  h.receive(2, PossessAsk{0, placed(7), "Enemy_Stalchild", {0, 0, 0}, 12}, kChannelSession);
+  CHECK(h.session.object_owner(placed(7)) == owned(2, 1));
+  h.stand(2, 50);
+  const auto taken = messages_to<PossessState>(h, 1);
+  REQUIRE(taken.size() == 1);
+  CHECK(taken[0] == PossessState{2, placed(7), 1, PossessStatus::possessed, PossessReason::none, 0, 0});
+  // Player 1 stands on it, player 2 far off: the near rule would hand it over; the lock keeps it.
+  h.stand(1, 0);
+  h.clear();
+  h.run(10 * kSecond);  // past the hand-over cooldown (5 s) and the near rule's hold (3 s)
+  CHECK(messages_to<HandoverAsk>(h, 2).empty());
+  CHECK(h.session.object_owner(placed(7)) == owned(2, 1));
+  CHECK(h.session.stats().kept_by_possession > 0);
+  // Villain (possessing) to Hero: relayed.
+  h.clear();
+  h.receive(2, PvpHit{0, 1, 1, 4, {1, 2, 3}, {0, 2, 3}}, kChannelOwnership);
+  CHECK(messages_to<PvpHit>(h, 1).size() == 1);
+  REQUIRE(messages_to<PossessState>(h, 1).size() == 1);
+  CHECK(messages_to<PossessState>(h, 1)[0].revealed);  // its first hit names it
+  // A second ask for it from the host (a Hero) is refused.
+  h.clear();
+  h.receive(1, PossessAsk{0, placed(7), "Enemy_Stalchild", {0, 0, 0}, 12}, kChannelSession);
+  REQUIRE(messages_to<PossessState>(h, 1).size() == 1);
+  CHECK(messages_to<PossessState>(h, 1)[0].reason == PossessReason::not_villain);
+  // The Villain leaves: released to the others, the enemy back with the Hero.
+  h.clear();
+  h.session.disconnected(2, h.now);
+  h.collect();
+  const auto released = messages_to<PossessState>(h, 1);
+  REQUIRE(released.size() == 1);
+  CHECK(released[0].status == PossessStatus::released);
+  CHECK(h.session.object_owner(placed(7)) == owned(1, 2));
+}
+
+TEST_CASE("heroes villains: a take needs 4 m of reach, no event, no boss room") {
+  OwnerHarness h;
+  h.receive(1, ModSettings{0, {{"coop", "heroes_villains", "on"}}}, kChannelSession);
+  h.receive(2, SidePick{1}, kChannelSession);
+  const auto refusal = [&] {
+    h.clear();
+    h.receive(2, PossessAsk{0, placed(7), "Enemy_Stalchild", {0, 0, 0}, 12}, kChannelSession);
+    const auto got = messages_to<PossessState>(h, 2);
+    REQUIRE(got.size() == 1);
+    return got[0].reason;
+  };
+  CHECK(refusal() == PossessReason::range);  // no place of the Villain yet
+  h.stand(2, 5);
+  CHECK(refusal() == PossessReason::range);
+  h.stand(2, 2);
+  h.receive(2, BossRoom{0, "Field", 1, BossState::in_room}, kChannelSession);
+  CHECK(refusal() == PossessReason::event_or_boss_room);
+  h.receive(2, BossRoom{0, "Field", 1, BossState::left}, kChannelSession);
+  // Another player in the boss room: the Villain, elsewhere in the dungeon, takes as ever.
+  h.receive(1, BossRoom{0, "Field", 1, BossState::in_room}, kChannelSession);
+  CHECK(refusal() == PossessReason::none);
+}
+
+TEST_CASE("heroes villains: no take of an enemy that is fighting or has noticed a Hero") {
+  OwnerHarness h;  // player 1 (a Hero) owns enemy 7
+  h.receive(1, ModSettings{0, {{"coop", "heroes_villains", "on"}, {"coop", "hv_near_m", "0"}}}, kChannelSession);
+  h.receive(2, SidePick{1}, kChannelSession);
+  h.stand(2, 2);
+  const auto refusal = [&] {
+    h.clear();
+    h.receive(2, PossessAsk{0, placed(7), "Enemy_Stalchild", {0, 0, 0}, 12}, kChannelSession);
+    const auto got = messages_to<PossessState>(h, 2);
+    REQUIRE(got.size() == 1);
+    return got[0].reason;
+  };
+  ObjectPresent p = present_in("Field", {placed(7)});
+  p.objects[0].flags = object_presence::targeting;  // its owner, a Hero: it has noticed them
+  h.receive(1, p, kChannelOwnership);
+  CHECK(refusal() == PossessReason::engaged);
+  h.receive(1, present_in("Field", {placed(7)}), kChannelOwnership);
+  h.run(13 * kSecond);  // past the fight lock
+  h.stand(2, 2);
+  CHECK(refusal() == PossessReason::none);
+}
+
+TEST_CASE("heroes villains: Ambush protection off, a shorter lock, chasing only, no weak-Hero rule") {
+  OwnerHarness h;  // player 1 (a Hero) owns enemy 7
+  const auto settings = [&](std::vector<ModSetting> more) {
+    std::vector<ModSetting> all = {{"coop", "heroes_villains", "on"}, {"coop", "hv_near_m", "0"}};
+    all.insert(all.end(), more.begin(), more.end());
+    h.receive(1, ModSettings{0, all}, kChannelSession);
+  };
+  const auto refusal = [&] {
+    h.clear();
+    h.receive(2, PossessAsk{0, placed(7), "Enemy_Stalchild", {0, 0, 0}, 12}, kChannelSession);
+    const auto got = messages_to<PossessState>(h, 2);
+    REQUIRE(got.size() == 1);
+    return got[0].reason;
+  };
+  const auto present = [&](std::uint8_t flags) {
+    ObjectPresent p = present_in("Field", {placed(7)});
+    p.objects[0].flags = flags;
+    h.receive(1, p, kChannelOwnership);
+  };
+  settings({{"coop", "hv_lock_s", "3"}});
+  h.receive(2, SidePick{1}, kChannelSession);
+  h.stand(2, 2);
+  present(object_presence::in_fight);
+  CHECK(refusal() == PossessReason::engaged);  // fighting, noticed any player (the default)
+  settings({{"coop", "hv_engaged", "chasing"}});
+  CHECK(refusal() == PossessReason::none);  // a fight that chases no Hero
+  // A fresh game for the chase (that take stands in the first one).
+  h = OwnerHarness{};
+  settings({{"coop", "hv_engaged", "chasing"}, {"coop", "hv_lock_s", "3"}});
+  h.receive(2, SidePick{1}, kChannelSession);
+  h.stand(2, 2);
+  present(object_presence::targeting);  // its owner, a Hero: it chases them
+  CHECK(refusal() == PossessReason::engaged);
+  present(0);
+  CHECK(refusal() == PossessReason::engaged);  // still within the host's 3 s
+  h.run(4 * kSecond);
+  h.stand(2, 2);
+  CHECK(refusal() == PossessReason::none);
+
+  OwnerHarness off;
+  off.receive(1, ModSettings{0, {{"coop", "heroes_villains", "on"}, {"coop", "hv_near_m", "0"},
+                                 {"coop", "hv_ambush", "off"}, {"coop", "hv_protect", "off"}}},
+              kChannelSession);
+  off.receive(2, SidePick{1}, kChannelSession);
+  off.stand(1, 2);
+  off.stand(2, 2);
+  off.receive(1, PlayerStatus{0, status::paused}, kChannelSession);  // a weak Hero beside it
+  ObjectPresent p = present_in("Field", {placed(7)});
+  p.objects[0].flags = object_presence::targeting;
+  off.receive(1, p, kChannelOwnership);
+  off.clear();
+  off.receive(2, PossessAsk{0, placed(7), "Enemy_Stalchild", {0, 0, 0}, 12}, kChannelSession);
+  const auto got = messages_to<PossessState>(off, 2);
+  REQUIRE(got.size() == 1);
+  CHECK(got[0].reason == PossessReason::none);
+}
+
+TEST_CASE("heroes villains: the automatic difficulty counts the Heroes only") {
+  OwnerHarness h;
+  const auto two = h.session.difficulty().values;
+  h.receive(1, ModSettings{0, {{"coop", "heroes_villains", "on"}}}, kChannelSession);
+  CHECK(h.session.difficulty().values == two);  // two Heroes
+  h.clear();
+  h.receive(2, SidePick{1}, kChannelSession);
+  REQUIRE(h.difficulties.size() == 2);  // both are told
+  CHECK(h.difficulties[0].second.values.hp_pct < two.hp_pct);
+  h.clear();
+  h.receive(1, ModSettings{0, {{"coop", "heroes_villains", "off"}}}, kChannelSession);
+  REQUIRE(h.difficulties.size() == 2);
+  CHECK(h.difficulties[0].second.values == two);
+}
+
+TEST_CASE("heroes villains: off while the session is a race") {
+  OwnerHarness h;
+  h.receive(1, ModSettings{0, {{"coop", "race", "on"}, {"coop", "heroes_villains", "on"}}}, kChannelSession);
+  h.clear();
+  h.receive(2, SidePick{1}, kChannelSession);
+  const auto sides = messages_to<SideState>(h, 2);
+  REQUIRE(sides.size() == 1);
+  REQUIRE(sides[0].players.size() == 2);
+  CHECK(sides[0].players[1].side == HvSide::hero);  // the asker, player 2
+  CHECK(sides[0].players[1].reason == SideReason::mode_off);
+}
+
+TEST_CASE("horse hits: in Heroes vs Villains a ridden horse goes by the sides") {
+  Harness h;
+  pvp_three(h, false);
+  h.receive(1, ModSettings{0, {{"coop", "heroes_villains", "on"}}}, kChannelSession);
+  h.receive(2, SidePick{1}, kChannelSession);  // 2 a Villain
+  h.receive(2, ride_flags(kRideRiding), kChannelPlayerSamples);
+  h.receive(3, ride_flags(kRideRiding), kChannelPlayerSamples);
+  h.clear();
+  h.receive(1, horse_hit_on(3, 1), kChannelOwnership);  // Hero on Hero, friendly fire off
+  CHECK(h.to(3).empty());
+  CHECK(h.session.stats().horse_hits_dropped == 1);
+}
+
+// R4: a boss fight's values are fixed from the players in the boss room when the boss takes its first hit.
+TEST_CASE("difficulty: a boss fight is fixed for the players in the room at its first hit") {
+  Harness h;
+  h.join(1, "Link");
+  h.join(2, "Zelda");
+  h.join(3, "Saria");
+  h.join(4, "Darunia");  // elsewhere the whole time
+  const BossRoom in{0, "InsideTheDekuTree", 0, BossState::in_room};
+  const auto boss = [](std::size_t players) {
+    const DifficultyValues v = auto_difficulty(players);
+    return BossDifficulty{static_cast<std::uint8_t>(players), v.boss_hp_pct, v.boss_damage_pct};
+  };
+  for (const ConnectionId id : {1, 2, 3, 4}) {
+    h.receive(id, sample_in("InsideTheDekuTree"), kChannelPlayerSamples);
+  }
+  h.clear();
+  h.receive(4, BossDifficulty{}, kChannelSession);  // a mini-boss, outside the boss room
+  h.receive(1, in, kChannelSession);
+  h.receive(2, in, kChannelSession);
+  CHECK(messages_to<BossDifficulty>(h, 1).empty());  // no hit yet
+  h.receive(1, BossDifficulty{}, kChannelSession);
+  CHECK(messages_to<BossDifficulty>(h, 1) == std::vector<BossDifficulty>{boss(2)});
+  CHECK(messages_to<BossDifficulty>(h, 2) == std::vector<BossDifficulty>{boss(2)});
+  CHECK(messages_to<BossDifficulty>(h, 4).empty());
+  // A late joiner takes the fight's values and adds nothing.
+  h.clear();
+  h.receive(3, in, kChannelSession);
+  h.receive(3, BossDifficulty{}, kChannelSession);
+  CHECK(messages_to<BossDifficulty>(h, 3) == std::vector<BossDifficulty>{boss(2)});
+  CHECK(messages_to<BossDifficulty>(h, 1).empty());
+  // Leavers do not lower it; one who walks out is back on the session's values.
+  h.clear();
+  h.receive(2, BossRoom{0, "InsideTheDekuTree", 0, BossState::left}, kChannelSession);
+  h.session.disconnected(3, h.now);
+  h.collect();
+  CHECK(messages_to<BossDifficulty>(h, 2) == std::vector<BossDifficulty>{BossDifficulty{}});
+  CHECK(messages_to<BossDifficulty>(h, 1).empty());
+  // Everyone out (here: a scene change): the fight is over, and the next one counts again.
+  h.clear();
+  h.receive(1, sample_in("KokiriForest"), kChannelPlayerSamples);
+  CHECK(messages_to<BossDifficulty>(h, 1) == std::vector<BossDifficulty>{BossDifficulty{}});
+  h.clear();
+  h.receive(2, in, kChannelSession);
+  h.receive(2, BossDifficulty{}, kChannelSession);
+  CHECK(messages_to<BossDifficulty>(h, 2) == std::vector<BossDifficulty>{boss(1)});
+}
+
+// Issue 402: a load straight into the boss room (a teleport from another scene) sends BOSS_ROOM before the
+// first sample of the new scene reaches the server. That scene change must not forget the room.
+TEST_CASE("difficulty: a boss room said before the scene's first sample is kept") {
+  Harness h;
+  h.join(1, "Link");
+  h.join(2, "Zelda");
+  const BossRoom in{0, "InsideTheDekuTree", 0, BossState::in_room};
+  for (const ConnectionId id : {1, 2}) {
+    h.receive(id, sample_in("KokiriForest"), kChannelPlayerSamples);
+  }
+  h.receive(1, sample_in("InsideTheDekuTree"), kChannelPlayerSamples);
+  h.receive(1, in, kChannelSession);
+  h.receive(2, in, kChannelSession);  // before its first sample there
+  h.receive(2, sample_in("InsideTheDekuTree"), kChannelPlayerSamples);
+  h.clear();
+  h.receive(1, BossDifficulty{}, kChannelSession);
+  REQUIRE(messages_to<BossDifficulty>(h, 2).size() == 1);
+  CHECK(messages_to<BossDifficulty>(h, 2)[0].players == 2);
+  // A scene change elsewhere still takes the player out of the room.
+  h.clear();
+  h.receive(2, sample_in("KokiriForest"), kChannelPlayerSamples);
+  CHECK(messages_to<BossDifficulty>(h, 2) == std::vector<BossDifficulty>{BossDifficulty{}});
+}
+
+TEST_CASE("difficulty: paused and downed players in the boss room are not counted, and keep the fight") {
+  Harness h;
+  h.join(1, "Link");
+  h.join(2, "Zelda");
+  h.join(3, "Saria");
+  h.join(4, "Darunia");
+  const BossRoom in{0, "InsideTheDekuTree", 0, BossState::in_room};
+  for (const ConnectionId id : {1, 2, 3, 4}) {
+    h.receive(id, sample_in("InsideTheDekuTree"), kChannelPlayerSamples);
+    h.receive(id, in, kChannelSession);
+  }
+  h.receive(2, PlayerStatus{0, status::paused}, kChannelSession);
+  h.receive(3, DbnoStatus{0, DbnoState::downed, 400, 0, 0, 50}, kChannelSession);
+  h.clear();
+  h.receive(1, BossDifficulty{}, kChannelSession);
+  REQUIRE(messages_to<BossDifficulty>(h, 2).size() == 1);  // told the values, though not counted
+  CHECK(messages_to<BossDifficulty>(h, 2)[0].players == 2);
+  // The two counted leave: the paused and the downed one still hold the fight.
+  h.clear();
+  h.receive(1, BossRoom{0, "InsideTheDekuTree", 0, BossState::left}, kChannelSession);
+  h.receive(4, BossRoom{0, "InsideTheDekuTree", 0, BossState::left}, kChannelSession);
+  CHECK(messages_to<BossDifficulty>(h, 2).empty());
+  CHECK(messages_to<BossDifficulty>(h, 3).empty());
+}
+
+TEST_CASE("heroes villains: a boss fight counts the Heroes in the room, not a Villain") {
+  Harness h;
+  h.join(1, "Link");
+  h.join(2, "Zelda");
+  h.join(3, "Saria");
+  h.receive(1, ModSettings{0, {{"coop", "heroes_villains", "on"}}}, kChannelSession);
+  h.receive(3, SidePick{1}, kChannelSession);
+  const BossRoom in{0, "InsideTheDekuTree", 0, BossState::in_room};
+  for (const ConnectionId id : {1, 2, 3}) {
+    h.receive(id, sample_in("InsideTheDekuTree"), kChannelPlayerSamples);
+    h.receive(id, in, kChannelSession);
+  }
+  h.clear();
+  h.receive(1, BossDifficulty{}, kChannelSession);
+  const DifficultyValues v = auto_difficulty(2);
+  CHECK(messages_to<BossDifficulty>(h, 1) ==
+        std::vector<BossDifficulty>{BossDifficulty{2, v.boss_hp_pct, v.boss_damage_pct}});
+}
+
+// WHISPER (protocol 26, design-chat-global-private-0143 phase 2): a private chat line to one player.
+TEST_CASE("whisper: to the named player only, the sender written, CHAT still goes to everyone else") {
+  Harness h;
+  h.join(1, "Link");
+  h.join(2, "Zelda");
+  h.join(3, "Saria");
+  h.clear();
+  h.receive(1, Whisper{0, 2, "psst"}, kChannelSession);
+  CHECK(only_message_to<Whisper>(h, 2) == Whisper{1, 2, "psst"});
+  CHECK(h.to(1).empty());  // never echoed
+  CHECK(h.to(3).empty());  // a third player gets nothing
+  CHECK(h.session.stats().whispers_relayed == 1);
+  CHECK(h.session.stats().whisper_dropped == 0);
+  h.clear();
+  h.receive(1, Chat{0, "hello"}, kChannelSession);
+  CHECK(only_message_to<Chat>(h, 2) == Chat{1, "hello"});
+  CHECK(only_message_to<Chat>(h, 3) == Chat{1, "hello"});
+  CHECK(h.to(1).empty());
+}
+
+TEST_CASE("whisper: to nobody or to the sender itself is dropped and counted") {
+  Harness h;
+  h.join(1, "Link");
+  h.join(2, "Zelda");
+  h.clear();
+  h.receive(1, Whisper{0, 5, "anyone?"}, kChannelSession);  // nobody has number 5
+  h.receive(1, Whisper{0, 1, "me"}, kChannelSession);       // itself
+  CHECK(h.to(1).empty());
+  CHECK(h.to(2).empty());
+  CHECK(h.session.stats().whisper_dropped == 2);
+  // The target left: dropped too.
+  h.session.disconnected(2, h.now);
+  h.collect();
+  h.clear();
+  h.receive(1, Whisper{0, 2, "still there?"}, kChannelSession);
+  CHECK(h.to(1).empty());
+  CHECK(h.session.stats().whisper_dropped == 3);
+  CHECK(h.session.stats().whispers_relayed == 0);
+}
+
+TEST_CASE("whisper: a player the host muted reaches nobody, as their CHAT") {
+  Harness h;
+  h.join(1, "Link");
+  h.join(2, "Zelda");
+  h.join(3, "Saria");
+  h.receive(1, LobbyAction{LobbyActionKind::mute_chat, 2}, kChannelSession);
+  h.clear();
+  h.receive(2, Whisper{0, 3, "spam"}, kChannelSession);
+  h.receive(2, Chat{0, "spam"}, kChannelSession);
+  CHECK(h.to(1).empty());
+  CHECK(h.to(3).empty());
+  CHECK(h.session.stats().chat_muted == 2);
+  CHECK(h.session.stats().whisper_dropped == 1);
+}
+
+TEST_CASE("whisper: to a split-screen seat goes to its game's connection with the target kept, to a seat of its own game dropped") {
+  Harness h;
+  h.join(1, "Link");
+  h.join(2, "Zelda");
+  h.receive(1, LocalJoin{1, "Saria"}, kChannelSession);
+  REQUIRE(local_joined_to(h, 1).player_number == 3);
+  h.clear();
+  h.receive(2, Whisper{0, 3, "hi Saria"}, kChannelSession);
+  CHECK(only_message_to<Whisper>(h, 1) == Whisper{2, 3, "hi Saria"});  // the seat's parent, for the seat
+  CHECK(h.to(2).empty());
+  CHECK(nothing_to_local_players(h));
+  CHECK(h.session.stats().whispers_relayed == 1);
+  h.clear();
+  h.receive(1, Whisper{0, 3, "same screen"}, kChannelSession);  // its own game's seat
+  CHECK(h.to(1).empty());
+  CHECK(h.to(2).empty());
+  CHECK(h.session.stats().whisper_dropped == 1);
+}
+
+TEST_CASE("chat rate: both chats together, kChatLines in kChatWindowUs per player, the next is dropped") {
+  Harness h;
+  h.join(1, "Link");
+  h.join(2, "Zelda");
+  h.join(3, "Saria");
+  h.clear();
+  for (std::size_t i = 0; i + 1 < kChatLines; ++i) h.receive(1, Chat{0, "line"}, kChannelSession);
+  h.receive(1, Whisper{0, 2, "fifth"}, kChannelSession);
+  CHECK(messages_of<Chat>(h, 3).size() == kChatLines - 1);
+  CHECK(messages_of<Whisper>(h, 2).size() == 1);
+  h.clear();
+  h.receive(1, Chat{0, "sixth"}, kChannelSession);
+  h.receive(1, Whisper{0, 2, "seventh"}, kChannelSession);
+  CHECK(h.to(2).empty());
+  CHECK(h.to(3).empty());
+  CHECK(h.session.stats().chat_limited == 2);
+  // Another player has a rate of its own.
+  h.receive(2, Chat{0, "mine"}, kChannelSession);
+  CHECK(messages_of<Chat>(h, 3).size() == 1);
+  // The window passes: it goes again.
+  h.now += kChatWindowUs;
+  h.clear();
+  h.receive(1, Chat{0, "later"}, kChannelSession);
+  CHECK(only_message_to<Chat>(h, 2) == Chat{1, "later"});
+}
+
+// fix-net-stall-drop-0143 (rows 615 646 690 701): the silence rule.
+TEST_CASE("a loading player is kept past the silence limit, up to the loading limit") {
+  Harness h;
+  h.join(1, "Link");
+  h.join(2, "Zelda");
+  h.receive(2, PlayerStatus{0, status::loading}, kChannelSession);
+  h.clear();
+  CHECK(h.session.silence_limit_us(2) == 30'000'000);
+  CHECK(h.session.silence_limit_us(1) == 10'000'000);
+  CHECK(h.session.transport_timeout_ms(2, 10'000) == 30'000);  // ENet follows
+  CHECK(h.session.transport_timeout_ms(1, 10'000) == 10'000);
+  for (int i = 0; i < 119; ++i) {   // 29.75 s
+    h.now += 250'000;
+    h.receive(1, Ping{h.now}, kChannelSession);
+    h.session.tick(h.now);
+    h.collect();
+  }
+  CHECK(h.dropped.empty());
+  h.now += 250'000;   // 30 s: a truly silent loader still leaves
+  h.receive(1, Ping{h.now}, kChannelSession);
+  h.session.tick(h.now);
+  h.collect();
+  CHECK(h.dropped == std::vector<ConnectionId>{2});
+}
+
+TEST_CASE("a player whose load ended has the plain silence limit again") {
+  Harness h;
+  h.join(1, "Link");
+  h.receive(1, PlayerStatus{0, status::loading}, kChannelSession);
+  h.receive(1, PlayerStatus{0, 0}, kChannelSession);
+  CHECK(h.session.silence_limit_us(1) == 10'000'000);
+  CHECK(h.session.transport_timeout_ms(1, 10'000) == 10'000);
+}
+
+TEST_CASE("a server round that came late: the wait is not the players' silence, a silent one still leaves") {
+  Harness h;
+  h.join(1, "Link");
+  h.join(2, "Zelda");
+  h.clear();
+  // Zelda is quiet for 9 s, then the server's thread stands still 15 s (all of Link's packets wait in the socket).
+  for (int i = 0; i < 36; ++i) {
+    h.now += 250'000;
+    h.receive(1, Ping{h.now}, kChannelSession);
+    h.session.tick(h.now);
+    h.collect();
+  }
+  CHECK(h.dropped.empty());
+  h.now += 15'000'000;
+  h.receive(1, Ping{h.now}, kChannelSession);   // read before the tick (EnetServer::service)
+  h.session.tick(h.now, 15'000'000, 0);
+  h.collect();
+  CHECK(h.dropped.empty());           // 24 s of silence, 15 of them the server's own
+  CHECK(h.session.player_count() == 2);
+  for (int i = 0; i < 3; ++i) {       // 9.75 s of her own silence
+    h.now += 250'000;
+    h.receive(1, Ping{h.now}, kChannelSession);
+    h.session.tick(h.now);
+    h.collect();
+  }
+  CHECK(h.dropped.empty());
+  h.now += 250'000;                   // 10 s of her own: she leaves at the limit
+  h.receive(1, Ping{h.now}, kChannelSession);
+  h.session.tick(h.now);
+  h.collect();
+  CHECK(h.dropped == std::vector<ConnectionId>{2});
+}
+
+TEST_CASE("a round under a second late forgives nothing") {
+  Harness h;
+  h.join(1, "Link");
+  h.clear();
+  h.now += 10'000'000;
+  h.session.tick(h.now, 999'999, 0);
+  h.collect();
+  CHECK(h.dropped == std::vector<ConnectionId>{1});
+}
+
+// fix-rejoin-scene-forgotten-0143: player 2, alone in a dungeon room, broke a pot, cut grass and killed an enemy,
+// then dropped. Its auto-rejoin keeps the same game in the same room (nothing loaded anew), so the room's state is
+// kept for drop_keep_us and a player who walks in later still finds it.
+namespace {
+
+struct DropHarness : Harness {
+  DropHarness() {
+    join(1, "Link", kHomePc);
+    join(2, "Zelda", kOtherPc);
+    receive(1, sample_in("Market"), kChannelPlayerSamples);
+    receive(2, sample_in("DekuTree"), kChannelPlayerSamples);
+    receive(2, broke("DekuTree", 0x11), kChannelSession);
+    receive(2, cut_at("DekuTree", 1), kChannelSession);
+    receive(2, present_in("DekuTree", {placed(7), placed(8)}), kChannelOwnership);
+    receive(2, ObjectRemove{0, placed(7), 0, RemoveReason::dead, {1, 2, 3}}, kChannelOwnership);
+    receive(2, present_in("DekuTree", {placed(8)}), kChannelOwnership);
+    clear();
+  }
+  // The clock runs on; player 1 (and the rejoiner, when given) keep talking.
+  void pass(std::uint64_t us, std::optional<ConnectionId> also = std::nullopt) {
+    for (std::uint64_t t = 0; t < us; t += 250'000) {
+      now += 250'000;
+      receive(1, Ping{now}, kChannelSession);
+      if (also) receive(*also, Ping{now}, kChannelSession);
+      session.tick(now);
+      collect();
+    }
+  }
+  // Player 1 walks into the room: what it is told about the room's past.
+  void walk_in() {
+    clear();
+    receive(1, sample_in("DekuTree"), kChannelPlayerSamples);
+    receive(1, present_in("DekuTree", {placed(7), placed(8)}), kChannelOwnership);
+  }
+  bool told_all() {
+    const auto kills = messages_to<ObjectRemove>(*this, 1);
+    return messages_to<WorldBreak>(*this, 1).size() == 1 && messages_to<GrassCut>(*this, 1).size() == 1 &&
+           kills.size() == 1 && kills[0].id == placed(7) && kills[0].reason == RemoveReason::dead;
+  }
+  bool told_none() {
+    return messages_to<WorldBreak>(*this, 1).empty() && messages_to<GrassCut>(*this, 1).empty() &&
+           messages_to<ObjectRemove>(*this, 1).empty();
+  }
+};
+
+}  // namespace
+
+TEST_CASE("a room left empty by a drop keeps its breaks, grass and kills for the rejoin and later entrants") {
+  DropHarness h;
+  const RejoinTokenBytes token = token_of(h, 2);
+  h.pass(10'250'000);  // player 2 silent: timed out
+  REQUIRE(h.session.player_count() == 1);
+  CHECK(h.session.stats().drop_kept == 1);
+  // Back by its auto-rejoin inside the window, in the same room.
+  h.pass(20'000'000);
+  rejoin_on(h, 9, "Zelda", kOtherPc, token);
+  REQUIRE(h.session.player_count() == 2);
+  h.receive(9, sample_in("DekuTree"), kChannelPlayerSamples);
+  CHECK(messages_to<WorldBreak>(h, 9).size() == 1);  // (its own game shows it already: a repeat it ignores)
+  h.receive(9, present_in("DekuTree", {placed(8)}), kChannelOwnership);
+  h.walk_in();
+  CHECK(h.told_all());
+  // The window over, nothing is forgotten while players are in the room.
+  h.pass(120'000'000, 9);
+  CHECK(h.session.stats().drop_kept_forgotten == 0);
+  h.receive(1, sample_in("Market"), kChannelPlayerSamples);
+  h.receive(9, sample_in("Market"), kChannelPlayerSamples);  // both walk out: the games load it anew
+  h.walk_in();
+  CHECK(h.told_none());
+}
+
+TEST_CASE("a rejoin that replaces its quiet connection keeps the room too, and a later entrant is told") {
+  DropHarness h;
+  h.pass(1'500'000);  // quiet long enough for a takeover, not yet timed out
+  rejoin_on(h, 9, "Zelda", kOtherPc, token_of(h, 2));
+  REQUIRE(h.session.stats().rejoined == 1);
+  CHECK(h.session.stats().drop_kept == 1);
+  h.receive(9, sample_in("Market"), kChannelPlayerSamples);  // the rejoiner came back elsewhere
+  h.walk_in();
+  CHECK(h.told_all());
+}
+
+TEST_CASE("a dropped player's room stays kept when the others in it walk out before the rejoin") {
+  DropHarness h;
+  h.receive(1, sample_in("DekuTree"), kChannelPlayerSamples);  // player 1 is in the room too when player 2 drops
+  h.pass(10'250'000);
+  REQUIRE(h.session.player_count() == 1);
+  CHECK(h.session.stats().drop_kept == 1);
+  h.receive(1, sample_in("Market"), kChannelPlayerSamples);  // walks out: player 2's game still shows the room
+  h.walk_in();
+  CHECK(h.told_all());
+  h.receive(1, sample_in("Market"), kChannelPlayerSamples);
+  h.pass(120'000'000);  // nobody back in the window: forgotten
+  CHECK(h.session.stats().drop_kept_forgotten == 1);
+  h.walk_in();
+  CHECK(h.told_none());
+}
+
+TEST_CASE("a plain leave still forgets the empty room at once") {
+  DropHarness h;
+  h.session.disconnected(2, h.now);  // its game closed the connection: a leave
+  h.collect();
+  CHECK(h.session.stats().drop_kept == 0);
+  h.walk_in();
+  CHECK(h.told_none());
+}
+
+TEST_CASE("a dropped player's room is forgotten when nobody comes back in the window") {
+  DropHarness h;
+  h.pass(10'250'000);
+  REQUIRE(h.session.player_count() == 1);
+  h.pass(119'000'000);
+  CHECK(h.session.stats().drop_kept_forgotten == 0);
+  h.pass(1'500'000);
+  CHECK(h.session.stats().drop_kept_forgotten == 1);
+  h.walk_in();
+  CHECK(h.told_none());
+}
+
+TEST_CASE("drop_keep_us 0 forgets a dropped player's room at once, as a leave") {
+  SessionConfig off;
+  off.drop_keep_us = 0;
+  Harness h(off);
+  h.join(1, "Link", kHomePc);
+  h.join(2, "Zelda", kOtherPc);
+  h.receive(2, sample_in("DekuTree"), kChannelPlayerSamples);
+  h.receive(2, broke("DekuTree", 0x11), kChannelSession);
+  h.now += 6'000'000;
+  h.session.disconnected(2, h.now);  // silent long enough: timed out
+  h.collect();
+  CHECK(h.session.stats().drop_kept == 0);
+  h.clear();
+  h.receive(1, sample_in("DekuTree"), kChannelPlayerSamples);
+  CHECK(messages_to<WorldBreak>(h, 1).empty());
+}
+
+TEST_CASE("fix-join-status-missing-0143: a joiner is told each player's status at once, not on its next change") {
+  Harness h;
+  h.join(1, "Link");
+  h.join(2, "Zelda");
+  h.receive(1, LocalJoin{1, "Saria"}, kChannelSession);  // player 3: split screen in player 1's game
+  h.receive(1, PlayerStatus{0, status::paused}, kChannelSession);
+  h.receive(1, *local_envelope(1, PlayerStatus{0, static_cast<std::uint8_t>(status::in_cutscene | status::typing)}),
+            kChannelSession);
+  h.receive(2, PlayerStatus{0, status::loading}, kChannelSession);
+  h.receive(2, PlayerStatus{0, 0}, kChannelSession);  // back to 0: nothing to tell
+  h.clear();
+  h.join(4, "Darunia");
+  const auto msgs = h.to(4);
+  REQUIRE(!msgs.empty());
+  CHECK(std::holds_alternative<Welcome>(msgs.front().message));  // after WELCOME: the numbers are known
+  CHECK(messages_of<PlayerStatus>(h, 4) ==
+        std::vector<PlayerStatus>{{1, status::paused},
+                                  {3, static_cast<std::uint8_t>(status::in_cutscene | status::typing)}});
+  for (const auto& m : msgs) {
+    if (std::holds_alternative<PlayerStatus>(m.message)) CHECK(m.channel == kChannelSession);
+  }
+  // Nobody else is sent a status by the join.
+  CHECK(messages_of<PlayerStatus>(h, 1).empty());
+  CHECK(messages_of<PlayerStatus>(h, 2).empty());
+  // A player that leaves and comes back (a reconnect) is told again; its own old bits are gone with it.
+  h.receive(4, PlayerStatus{0, status::paused}, kChannelSession);
+  h.session.disconnected(4, h.now);
+  h.clear();
+  h.join(4, "Darunia");
+  CHECK(messages_of<PlayerStatus>(h, 4) ==
+        std::vector<PlayerStatus>{{1, status::paused},
+                                  {3, static_cast<std::uint8_t>(status::in_cutscene | status::typing)}});
 }

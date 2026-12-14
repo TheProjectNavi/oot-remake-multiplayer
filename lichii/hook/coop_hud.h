@@ -38,6 +38,13 @@ struct Life {
 };
 std::optional<Life> PlayerLife(std::uint8_t player);
 
+// Our own double defence (PlayerStatus.IsDefenseUP), every frame on the emulator thread: nullopt when it cannot be
+// read (no scene: the title, a load) keeps what was said. A change is told to the others as MOD_DATA coop/defence
+// (one byte 1, or cleared) and logged once. design-race-hearts-dd.
+void SetOwnDefence(std::optional<bool> flag);
+// Whether player `player`'s own game said it has double defence (MOD_DATA coop/defence). Any thread.
+bool PlayerDefence(std::uint8_t player);
+
 // The folder with the game look (font-regular.otf, font-medium.otf,
 // heart-0.png to heart-4.png, places.json; tools/puppet_pack/hud.py): the
 // puppet pack's coop_hud folder under load/<title id>, or

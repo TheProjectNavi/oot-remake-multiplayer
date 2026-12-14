@@ -2,6 +2,7 @@
 // The title's own buttons showing co-op's menu pages (hookshot/src/coop_title_native.h).
 #include <doctest/doctest.h>
 
+#include "coop_i18n.h"
 #include "coop_list_pages.h"
 #include "coop_title_native.h"
 
@@ -31,6 +32,24 @@ TEST_CASE("title native: a row's words on a title button") {
     CHECK(RowText(c) == "Players when you host: < 4");
     CHECK(RowText(R("", "Hosting on port 27510", RowKind::kNote)) == "Hosting on port 27510");
     CHECK(RowText(R(std::string(60, 'x'))).size() <= kTextBytes);
+    Row p = R("Your game", "Hosting");   // (native-tabs P6: a row that opens a page reads as the tabs', its arrow after)
+    p.right = true;
+    CHECK(RowText(p) == "Your game: Hosting >");
+    p.value.clear();
+    CHECK(RowText(p) == "Your game >");
+}
+
+TEST_CASE("title native: the footer keys a page shows (native-tabs P6)") {
+    Look one;
+    CHECK(KeysFor(one, false, false) == (kKeyA | kKeyB));
+    CHECK(KeysFor(one, true, false) == (kKeyA | kKeyB | kKeyY));
+    Look paged;
+    paged.pages = 3;
+    CHECK(KeysFor(paged, true, false) == (kKeyA | kKeyB | kKeyY | kKeyZL | kKeyZR));
+    CHECK(KeysFor(paged, false, false) == (kKeyA | kKeyB | kKeyZL | kKeyZR));
+    CHECK(KeysFor(paged, true, true) == (kKeyA | kKeyB));   // (typing a field: its keys only)
+    CHECK(std::string(kKeyParts[0]) == "Pa_CoopKeyB_00");   // (title_menu.py KEYS' order)
+    CHECK(std::string(kKeyParts[4]) == "Pa_CoopKeyZL_00");
 }
 
 TEST_CASE("title native: a field typed into turns the four buttons into its keys") {
@@ -81,6 +100,7 @@ TEST_CASE("title native: three rows a page and Back, the page that holds the sel
     CHECK(l.top == 0);
     CHECK(l.pages == 2);
     CHECK(l.hint == "Page 1/2 (ZL/ZR)");   // (the buttons in words: the title has no icon pane of the game's, row 264)
+    CHECK(LookFor(v, 0, kButtons, nullptr, 0, true).hint == "Page 1/2");   // (the pack's footer keys show ZL and ZR)
     v.selected = 4;   // (Port: the fourth shown row, the next page; never a scroll)
     l = LookFor(v, l.top);
     CHECK(l.top == 3);
@@ -181,6 +201,73 @@ TEST_CASE("title native: the column is raised until its lowest box ends on the s
     CHECK(500.0f + tall <= kScreenTop + 0.01f);
 }
 
+TEST_CASE("title native: the pages' cursor is the shared one: notes skipped, a held direction never goes round") {
+    View v;
+    v.rows = {R("Heading", "", RowKind::kHeading), R("Code", "X"), R("", "Players  1/4", RowKind::kNote),
+              R("Same network", "Copy"), R("Stop hosting")};
+    // (a fresh press: the next row that can be picked, the note stepped over; round at the ends)
+    CHECK(RowStep(v, 1, 1, false) == 3);
+    CHECK(RowStep(v, 3, -1, false) == 1);
+    CHECK(RowStep(v, 4, 1, false) == 1);    // (the heading is not picked either)
+    CHECK(RowStep(v, 1, -1, false) == 4);
+    // (held: on to the end, and it stays there)
+    CHECK(RowStep(v, 3, 1, true) == 4);
+    CHECK(RowStep(v, 4, 1, true) == 4);
+    CHECK(RowStep(v, 1, -1, true) == 1);
+    CHECK(RowStep(v, -1, 1, false) == -1);   // (no row: nothing)
+    // The typing keys: Letter, Delete, OK; round on a press, not while held
+    const int letter = static_cast<int>(Key::kLetter), ok = static_cast<int>(Key::kOk);
+    CHECK(KeyStep(ok, 1, false) == letter);
+    CHECK(KeyStep(ok, 1, true) == ok);
+    CHECK(KeyStep(letter, -1, true) == letter);
+    CHECK(KeyStep(letter, 1, true) == static_cast<int>(Key::kDelete));
+    CHECK(MoveKey(ok, 1) == letter);   // (MoveKey: a fresh press)
+    // Letter's letters: held Right runs on and stops at the last; a press there goes round to the first
+    const std::size_t last = Letters().size() - 1;
+    CHECK(LetterStep(0, 1, true) == 1);
+    CHECK(LetterStep(last, 1, true) == last);
+    CHECK(LetterStep(last, 1, false) == 0);
+    CHECK(LetterStep(0, -1, true) == 0);
+    CHECK(LetterStep(0, -1, false) == last);
+}
+
+TEST_CASE("title native: a co-op page's column is centred on the screen, the foot and the top kept on it") {
+    // (the game's four and the hint at their own place, low on the screen: raised until their middle is the screen's)
+    const float r = ColumnCentre(-1000.0f, -470.0f, 0.0f, 1.0f);
+    CHECK(r == doctest::Approx(735.0f));
+    // (drawn with that raise, the middle is the screen's: it stays)
+    CHECK(ColumnCentre(-1000.0f + r, -470.0f + r, r, 1.0f) == doctest::Approx(r));
+    // (a scale of 2 screen units a pane unit: half the raise in pane units)
+    CHECK(ColumnCentre(-1000.0f, -470.0f, 0.0f, 2.0f) == doctest::Approx(367.5f));
+    // (a column taller than the screen: its top kept on the screen, never raised past it)
+    const float tall = ColumnCentre(-1600.0f, 300.0f, 0.0f, 1.0f);
+    CHECK(300.0f + tall <= kScreenTop + 0.01f);
+    // (never below the game's own place)
+    CHECK(ColumnCentre(200.0f, 600.0f, 0.0f, 1.0f) == 0.0f);
+}
+
+TEST_CASE("title native: a row too long for its button cuts its name, never its value (the audit's item 16)") {
+    // (a game on the Join list: the players and the kind stay whole)
+    Row g = R("Kakariko-crew-of-good-friends (Saria)", "3/16  Public, password");
+    g.own_name = true;
+    const std::string t = RowText(g);
+    CHECK(t.size() <= kTextBytes);
+    CHECK(t.find("...: 3/16  Public, password") != std::string::npos);
+    CHECK(t.rfind("Kakariko", 0) == 0);
+    // (one that fits: as it is)
+    CHECK(FitRow("Host9", ": 0/16  Public", kTextBytes) == "Host9: 0/16  Public");
+    // (a value as long as the button: the whole cut at its end, as before)
+    const std::string longv = FitRow("Name", ": " + std::string(60, 'v'), kTextBytes);
+    CHECK(longv.size() <= kTextBytes);
+    CHECK(longv.rfind("Name: v", 0) == 0);
+    // (wide letters count twice: a Chinese name is cut to the width that is left)
+    const std::string zh = FitRow("\xE5\x8A\xA0\xE5\x85\xA5\xE5\x8A\xA0\xE5\x85\xA5\xE5\x8A\xA0\xE5\x85\xA5\xE5\x8A\xA0\xE5\x85\xA5",
+                                  ": 0/16  Public", 20);
+    CHECK(CoopTextFit::Halves(zh) <= 40);
+    CHECK(zh.size() <= 20);
+    CHECK(zh.find(": 0/16  Public") != std::string::npos);
+}
+
 TEST_CASE("title native: a row with two cells is the page's toggle, on its button, none without, none when fixed") {
     View v;
     Row who = R("Who can join", "Private", RowKind::kChoice);
@@ -208,4 +295,91 @@ TEST_CASE("title native: a row with two cells is the page's toggle, on its butto
     View none;
     none.rows = {R("Start hosting")};
     CHECK(LookFor(none, 0).toggle == -1);
+}
+
+// Seed gate (docs/seed-gate.md): the offer's pages on the title's own buttons: every line whole (no "..."), the one row
+// to press focused, Back last, nothing in the hint line.
+#include "coop_seed_gate.h"
+
+TEST_CASE("title native: the seed gate's pages fit the title's buttons whole") {
+    using CoopPauseMenu::Menu;
+    using CoopPauseMenu::SeedOffer;
+    coop::protocol::JoinWorld w;
+    w.host_name = "The Big Cheese";
+    w.host_seeds = {coop::protocol::ModEntry{"randomizer-jtst", "", {}}};
+    w.host_seeds[0].hash[0] = 5;
+    w.rando = {{"oot-remake-randomizer", "on", "1"}, {"oot-remake-randomizer", "seed", "JTST"},
+               {"oot-remake-randomizer", "preset", "default"}};
+    const CoopSeedGate::Offer o = CoopSeedGate::Plan(w, {}, "");
+    REQUIRE(o.action == CoopSeedGate::Action::kBuild);
+    Menu m;
+    m.SetTitle(true);
+    m.Show({});
+    const auto check = [&](SeedOffer page, const std::string& focused, const std::string& hint = {}) {
+        m.SetSeedOffer(page);
+        const Look l = LookFor(m.view(), 0, kListButtons);
+        CHECK(l.pages == 1);
+        for (int b = 0; b < l.buttons; ++b) {
+            const std::string& t = l.texts[static_cast<std::size_t>(b)];
+            const bool whole = t.find("...") == std::string::npos;
+            CHECK(whole);
+        }
+        CHECK(l.texts[static_cast<std::size_t>(l.back)] == "Back");
+        CHECK(l.texts[static_cast<std::size_t>(l.focus)] == focused);
+        CHECK(l.hint == hint);   // (whole: one hint line, never paged)
+    };
+    SeedOffer ask;
+    ask.lines = o.lines;
+    ask.yes = o.yes;
+    check(ask, "Yes");
+    SeedOffer working;
+    working.state = SeedOffer::State::kWorking;
+    working.lines = CoopSeedGate::WorkingLines(o);
+    working.help = CoopSeedGate::kBuildingHelp;
+    check(working, "Back", CoopSeedGate::kBuildingHelp);   // (nothing to press: the cursor rests on Back, which does nothing now)
+    SeedOffer done;
+    done.state = SeedOffer::State::kDone;
+    done.lines = CoopSeedGate::DoneLines(o.action);
+    check(done, "Okay");
+}
+
+TEST_CASE("title native: the footer keys close up where one is hidden (ntr-p6b)") {
+    const std::array<float, kKeyCount> own{1794.0f, 1334.0f, 874.0f, 414.0f, -46.0f};   // (title_menu.py KEYS)
+    CHECK(KeyXs(kKeyA | kKeyB | kKeyY | kKeyZL | kKeyZR, own) == own);   // (all shown: as the pack put them)
+    // Y hidden on a paged page: ZR takes Y's place, ZL ZR's (no gap between A and ZR)
+    const auto paged = KeyXs(kKeyA | kKeyB | kKeyZL | kKeyZR, own);
+    CHECK(paged[0] == 1794.0f);
+    CHECK(paged[1] == 1334.0f);
+    CHECK(paged[3] == 874.0f);
+    CHECK(paged[4] == 414.0f);
+    // A and B only: where they were
+    const auto two = KeyXs(kKeyA | kKeyB, own);
+    CHECK(two[0] == 1794.0f);
+    CHECK(two[1] == 1334.0f);
+    // the list on one page: A, B, Y as the pack put them
+    const auto list = KeyXs(kKeyA | kKeyB | kKeyY, own);
+    CHECK(list[2] == 874.0f);
+}
+
+TEST_CASE("title native: a help's key words are left off when the footer shows the keys (ntr-p6b)") {
+    const std::string code = "A friend's code, or a room name, IP or PC name.   B: Back   Y: Refresh";
+    CHECK(HintHelp(code, false) == code);   // (an older pack, no keys: the words stay)
+    CHECK(HintHelp(code, true) == "A friend's code, or a room name, IP or PC name.");
+    CHECK(HintHelp("Joins your friend's game.", true) == "Joins your friend's game.");
+    CHECK(HintHelp("A: Join   B: Back   Y: Refresh", true).empty());
+    CHECK(HintHelp("", true).empty());
+    // a zh game: the same parts off its own line, its sentence kept in its language
+    CoopI18n::ForceLanguage("zh-Hans");
+    CHECK(HintHelp(code, true) == "朋友的邀请码，或房间名、IP 或电脑名。");
+    CHECK(HintHelp(code, false) == "朋友的邀请码，或房间名、IP 或电脑名。   B：返回   Y：刷新");
+    CoopI18n::ForceLanguage("zh-Hant");
+    CHECK(HintHelp(code, true) == "朋友的邀請碼，或房間名、IP 或電腦名。");
+    CoopI18n::ForceLanguage(nullptr);
+    // the hint of the code row on the list: no key words with icons, the words without
+    View v;
+    v.rows.push_back(R("Enter a code or address"));
+    v.selected = 0;
+    v.help = code;
+    CHECK(LookFor(v, 0, kButtons, nullptr, 0, true).hint == "A friend's code, or a room name, IP or PC name.");
+    CHECK(LookFor(v, 0, kButtons, nullptr, 0, false).hint.find("B: Back") != std::string::npos);
 }

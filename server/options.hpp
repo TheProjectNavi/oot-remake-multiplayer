@@ -84,8 +84,14 @@ struct CommandLine {
   // on --game-port (27512 unless given).
   std::string join;
   std::uint16_t game_port = 27512;
-  // --pvp on|off: players hurt each other (docs/play-online.md, "PvP").
-  bool pvp = false;
+  // --pvp on|off: players hurt each other (docs/play-online.md, "PvP"); on by default (row 309, as the
+  // game's own Host and Host.bat: a bare coop_server, a dedicated one or a test's, starts the same session).
+  bool pvp = true;
+  // --party-wait on|off: wait for the party (docs/party-wait.md); on by default, as the game's own Host.
+  bool party_wait = true;
+  // --difficulty auto|easy|normal|hard|custom:LIFE,DAMAGE,ENEMIES: the lobby's difficulty from the start
+  // (docs/play-online.md, "Difficulty"); automatic by default. The host can change it in the game.
+  protocol::DifficultyChoice difficulty{};
   // --dbno on|off: down but not out (docs/play-online.md); on by default.
   bool dbno = true;
   // --approve-joins: the host lets each new player in (docs/protocol.md,
@@ -94,7 +100,7 @@ struct CommandLine {
   // --same-network-open: players from a private address join without the
   // join password (docs/protocol.md "Same network").
   bool same_network_open = false;
-  // --test-delay-ms / --test-jitter-ms: TEST ONLY (test_delay.hpp); main
+  // --test-delay-ms / --test-jitter-ms / --test-loss-pct / --test-rate-kbps: TEST ONLY (test_delay.hpp); main
   // refuses them unless the environment has OOT_COOP_TEST=1.
   TestDelay test_delay;
   bool help = false;
@@ -102,6 +108,10 @@ struct CommandLine {
 
 // Parses the arguments after the program name. On a mistake, returns nothing
 // and puts the reason in `error`.
+// --difficulty's value: auto, easy, normal, hard, or custom:LIFE,DAMAGE,ENEMIES (percent, steps of 25, each within
+// its slider's ends; bosses as the other enemies). Nothing when it is not one.
+std::optional<protocol::DifficultyChoice> parse_difficulty(const std::string& text);
+
 std::optional<CommandLine> parse_command_line(const std::vector<std::string>& args,
                                               std::string& error);
 

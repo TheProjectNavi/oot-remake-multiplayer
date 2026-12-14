@@ -6,6 +6,7 @@
 #include <functional>
 #include <map>
 #include <optional>
+#include <set>
 #include <vector>
 
 #include "coop_guard.h"
@@ -299,4 +300,64 @@ TEST_CASE("guard: another player's event here holds only its own actors, nothing
     CHECK(CoopGuard::Skip(removes, replay, Where, [](std::uint64_t a) { return a; }) == 1);
     REQUIRE(removes.size() == 1);
     CHECK(removes[0] == 0x100);
+}
+
+TEST_CASE("guard: an actor the game left out of our event (refused) follows its owner, the old rules hold for the rest (pause-run-v2 phase 3)") {
+    who = {{0x100, 0xa}, {0x200, 0xb}, {0x300, 0xc}};
+    // 0x100 near (2 m) and 0x300 (place unknown) were refused by the gate; 0x200 (30 m) is our event's partner.
+    std::set<std::uint64_t> refused{0x100, 0x300};
+    const auto partner = [](std::uint64_t a) { return a == 0x200; };
+    const auto follows = [&refused](std::uint64_t a) { return refused.contains(a); };
+    Local talking{true, Vec3{0, 0, 0}, partner, false, follows};
+    CHECK_FALSE(CoopGuard::WaitsFor(talking, 0x100, Where(0x100)));    // refused, near: lands at once
+    CHECK_FALSE(CoopGuard::WaitsFor(talking, 0x300, std::nullopt));    // refused, place unknown: lands at once
+    CHECK(CoopGuard::WaitsFor(talking, 0x400, std::nullopt));          // never refused, place unknown: waits
+    CHECK(CoopGuard::WaitsFor(talking, 0x500, Vec3{1, 0, 0}));         // never refused, near: waits (issue 144)
+    CHECK(CoopGuard::WaitsFor(talking, 0x200, Where(0x200)));          // partner: waits
+    refused.insert(0x200);
+    CHECK(CoopGuard::WaitsFor(talking, 0x200, Where(0x200)));          // partner + refused: the member test wins
+    // No follows function (none refused: solo, option off, the emulator): exactly the old rule.
+    const Local old{true, Vec3{0, 0, 0}, partner, false, {}};
+    CHECK(CoopGuard::WaitsFor(old, 0x100, Where(0x100)));
+    CHECK(CoopGuard::WaitsFor(old, 0x300, std::nullopt));
+    // No event: nothing waits.
+    const Local idle{false, Vec3{0, 0, 0}, partner, false, follows};
+    CHECK_FALSE(CoopGuard::WaitsFor(idle, 0x200, Where(0x200)));
+    // Skip (removes, places, plays): the refused actors are not left out.
+    std::vector<std::uint64_t> removes{0x100, 0x300, 0x400};
+    CHECK(CoopGuard::Skip(removes, talking, Where, [](std::uint64_t a) { return a; }) == 1);
+    CHECK(removes == std::vector<std::uint64_t>{0x100, 0x300});
+}
+
+TEST_CASE("guard: a held change lands mid-event once its actor is refused, a reused address is dropped, the rest wait (pause-run-v2 phase 3)") {
+    who = {{0x100, 0xa}, {0x300, 0xc}};
+    std::set<std::uint64_t> refused;
+    const auto follows = [&refused](std::uint64_t a) { return refused.contains(a); };
+    CoopGuard::Held<Change> held;
+    Local talking{true, Vec3{0, 0, 0}, {}, false, follows};
+    // A kill of the near 0x100 and one of 0x300 (place unknown) come in the event's first frame, before the walk
+    // asked to pause them: both wait.
+    auto r = held.Pass({{0x100, 1}, {0x300, 2}}, talking, Where, Who);
+    CHECK(r.apply.empty());
+    CHECK(held.Size() == 2);
+    // The next frame the gate has refused 0x100: its kill lands now, 0x300 keeps waiting.
+    refused.insert(0x100);
+    r = held.Pass({}, talking, Where, Who);
+    REQUIRE(r.apply.size() == 1);
+    CHECK(r.apply[0].address == 0x100);
+    CHECK(r.released == 1);
+    CHECK(held.Size() == 1);
+    // 0x300 refused too, but another actor is at its address now: dropped, as at an event's end.
+    refused.insert(0x300);
+    who[0x300] = 0xdead;
+    r = held.Pass({}, talking, Where, Who);
+    CHECK(r.apply.empty());
+    CHECK(r.dropped == 1);
+    CHECK(held.Size() == 0);
+    // Without follows a held change waits for the event's end, as before.
+    who = {{0x100, 0xa}};
+    const Local old{true, Vec3{0, 0, 0}, {}, false, {}};
+    held.Pass({{0x100, 3}}, old, Where, Who);
+    CHECK(held.Pass({}, old, Where, Who).apply.empty());
+    CHECK(held.Size() == 1);
 }

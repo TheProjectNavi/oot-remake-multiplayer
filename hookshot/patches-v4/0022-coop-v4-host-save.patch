@@ -1,0 +1,403 @@
+coop: v4 host save (v3 0008 0025) and HosCoopApi.host_sym (design-longshot4-p4 G1, R1)
+
+Base: Longshot v4.1.0 + patches-v4 0001-0021. Apply with: git apply hookshot/patches-v4/0022-coop-v4-host-save.patch
+
+- host/hos_coop_api.h: one new last member, host_sym(name): a host function by name (the module checks size covers it).
+  v4 exports no hos_coop_* names from the exe (the Linux link lists only its own), so the module asks here first and
+  the exe only after (hookshot/src/coop_host_sym.h). Same on Windows and Linux.
+- host/coop_bridge.c: the one host_sym table {name, function}; this patch's rows are the three save functions below.
+  Later P4 groups add their rows at its end.
+- host/nn_fs.c: v3 0008 (the account save mounted from the module's folder: <uid>-coop, <uid>-mp, <uid>-mp-coop, each
+  with its own work copy; the restage of a folder already mounted; the stale work copy rule; the RomFS not-found log,
+  also on v4's romfs.h path) and v3 0025 (the slot folder whose progress.sav the game opened last), re-based on v4:
+  the save root is hos_saves_root() (the launcher profile's saves/, or a mod's save profile) everywhere v3 had
+  hos_user_dir; a folder mounted direct is never staged (save_mount's direct rule, as the stock mount); never calls
+  hos_saves_profile. Not exported: rows of host_sym (host/hos_coop_fs.h).
+
+diff --git a/host/coop_bridge.c b/host/coop_bridge.c
+index c38a974fc..c81951511 100644
+--- a/host/coop_bridge.c
++++ b/host/coop_bridge.c
+@@ -11,6 +11,7 @@
+ #include "hos_coop_api.h"
+ #include "control.h"          /* (co-op patch 0019: the settings, as the control bridge lists them) */
+ #include "../game/game.h"     /* (co-op patch 0019: game_control_setting_row, a cut key's whole row) */
++#include "hos_coop_fs.h"   /* (patch-v4 0022: the host save rows of host_sym) */
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -164,6 +165,22 @@ static int bridge_setting_set(const char *key, int value, HosCoopSetting *out) {
+     return r;
+ }
+ 
++/* (patch-v4 0022, design-longshot4-p4 R1) The host functions the module finds by name: v3's exe exports
++   (hos_coop_fs_save_root, ...), which v4's Linux link does not export, are rows here instead, the same on Windows and
++   Linux. HosCoopApi.host_sym answers from this table; NULL for a name it does not have (the module then goes without, as
++   with an older game). Each P4 group adds its rows at the end. A lookup only: no call into the module, so no enter(). */
++static const struct { const char *name; void *fn; } host_syms[] = {
++    {"hos_coop_fs_save_root", (void *)hos_coop_fs_save_root},
++    {"hos_coop_fs_save_remount", (void *)hos_coop_fs_save_remount},
++    {"hos_coop_fs_save_slot_opened", (void *)hos_coop_fs_save_slot_opened},
++};
++static void *bridge_host_sym(const char *name) {
++    if (!name) return NULL;
++    for (size_t i = 0; i < sizeof host_syms / sizeof host_syms[0]; i++)
++        if (!strcmp(host_syms[i].name, name)) return host_syms[i].fn;
++    return NULL;
++}
++
+ /* The module's stop, once (2 -> 3 first, so no frame calls in after it): v4's close tail (host/hos_close.c
+    hos_close_finish, every close: the window's, the control bridge's quit, hos_quit) calls it before the mods' network
+    link closes, since the close ends in ExitProcess, which runs no atexit of the game's (so the server heard no leave and
+@@ -282,6 +299,7 @@ static void start(void) {
+     api.scratch = bridge_scratch;
+     api.setting = bridge_setting, api.setting_set = bridge_setting_set;   /* (co-op patch 0019) */
+     api.frame_cap = bridge_frame_cap;
++    api.host_sym = bridge_host_sym;
+     if (!coop_start(&api)) {
+         hos_log("coop: the module stays off");
+         __atomic_store_n(&state, 3, __ATOMIC_RELEASE);
+diff --git a/host/hos_coop_api.h b/host/hos_coop_api.h
+index 1b621e182..3269b948f 100644
+--- a/host/hos_coop_api.h
++++ b/host/hos_coop_api.h
+@@ -77,6 +77,10 @@ typedef struct HosCoopApi {
+        (host/nn_vi.c hos_vi_coop_cap) until called again; 0 gives back the game's own cap. Only ever LOWERS the cap the
+        Insert menu's row or HOS_FPS_MAX set (a 30 stays 30), applies at the next present and is never saved. 1. Any thread. */
+     int (*frame_cap)(int fps);
++    /* Added with Longshot v4 (check size covers it; patch-v4 0022): a host function by name, NULL when this game has none
++       of that name. v4 exports no hos_coop_* names from the exe (its Linux link lists only its own), so the module asks
++       here first and the exe (GetProcAddress / dlsym) only when this is missing or says NULL. Any thread. */
++    void *(*host_sym)(const char *name);
+ } HosCoopApi;
+ 
+ /* The module's exports (extern "C"). */
+diff --git a/host/hos_coop_fs.h b/host/hos_coop_fs.h
+new file mode 100644
+index 000000000..83ed8e5e6
+--- /dev/null
++++ b/host/hos_coop_fs.h
+@@ -0,0 +1,13 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later
++   Co-op (oot-remake-multiplayer, patch-v4 0022): host/nn_fs.c's save functions for the co-op module. Not exported from
++   the exe: host/coop_bridge.c hands them to the module through HosCoopApi.host_sym, by these names. */
++#ifndef HOS_COOP_FS_H
++#define HOS_COOP_FS_H
++#include <stddef.h>
++/* The folder the account save is mounted from (its committed folder); 1 when there is one and it fits in cap. */
++int hos_coop_fs_save_root(char *out, size_t cap);
++/* The account save mounted from `root` instead (made if missing; <saves>\save\<uid> itself = the stock mount); 1 done. */
++int hos_coop_fs_save_remount(const char *root);
++/* The count of the account save's progress.sav opens, the last one's slot folder in out, *write: opened for writing. */
++unsigned hos_coop_fs_save_slot_opened(char *out, size_t cap, int *write);
++#endif
+diff --git a/host/nn_fs.c b/host/nn_fs.c
+index 2a6a2ea5e..c0e5c960c 100644
+--- a/host/nn_fs.c
++++ b/host/nn_fs.c
+@@ -9,6 +9,7 @@
+ #include "romfs.h"
+ #include "romfs_index.h"
+ #include "save_dir.h"   /* (hos_saves_root: the profile's saves/, else the user folder) */
++#include "hos_coop_fs.h"   /* (oot-remake-multiplayer's patch-v4 0022: the module's save functions, coop_bridge.c's host_sym) */
+ #include "longshot_profile.h"   /* (LONGSHOT_PROFILE: the profile's saves/) */
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -1023,11 +1024,65 @@ void hos_saves_profile(const char *folder) {
+     hos_log("fs: the saves are kept in %s (a mod's save profile)", profile_dir);
+ }
+ 
++/* (oot-remake-multiplayer's patch 0008) the account save's last mount (name, user folder) and, once the module asks for
++   it, the folder it is mounted from instead of <saves>\save\<uid> (a guest's <uid>-coop, the multiplayer saves' <uid>-mp,
++   ...); empty while it is <saves>\save\<uid> itself. Each folder has its own work copy and Save (coop_work_name). */
++static char coop_save_name[32], coop_save_uid[40], coop_save_dir[HOS_FS_PATH];
++/* (patch 0008) set under save_lock by hos_coop_fs_save_remount for a remount of the folder already mounted: save_mount
++   copies it into its work copy again when nothing is open or unpublished there (files the module wrote into the folder
++   after its mount, the slot fixes on the title, are seen then) */
++static int coop_restage;
++/* (patch 0008) two folder paths the same: '\\' and '/' alike, no trailing separator, and on Windows without case */
++static int coop_same_dir(const char *a, const char *b) {
++    size_t na = strlen(a), nb = strlen(b);
++    while (na && (a[na - 1] == '\\' || a[na - 1] == '/')) na--;
++    while (nb && (b[nb - 1] == '\\' || b[nb - 1] == '/')) nb--;
++    if (na != nb) return 0;
++    for (size_t i = 0; i < na; i++) {
++        int x = (unsigned char)a[i], y = (unsigned char)b[i];
++        if (x == '/') x = '\\';
++        if (y == '/') y = '\\';
++#ifdef _WIN32
++        if (x >= 'A' && x <= 'Z') x += 'a' - 'A';
++        if (y >= 'A' && y <= 'Z') y += 'a' - 'A';
++#endif
++        if (x != y) return 0;
++    }
++    return 1;
++}
++/* (patch 0008) the work copy's name (in save-work) for the committed folder dir: a folder in <saves>\save keeps its own name
++   (<uid>, <uid>-coop, <uid>-mp, <uid>-mp-coop), so every folder stages in its own work copy and a Save never serves two
++   committed folders; any other folder <uid>-at-<hash of its path>. 1 when it fits. */
++static int coop_work_name(char *out, size_t cap, const char *dir, const char *uid) {
++    char saves[HOS_FS_PATH], parent[HOS_FS_PATH];
++    const char *base = dir + strlen(dir);
++    while (base > dir && base[-1] != '\\' && base[-1] != '/') base--;
++    const size_t n = base > dir ? (size_t)(base - dir - 1) : 0;
++    if (*base && base > dir && n < sizeof parent &&
++        snprintf(saves, sizeof saves, "%s\\save", hos_saves_root()) < (int)sizeof saves) {
++        memcpy(parent, dir, n);
++        parent[n] = 0;
++        if (coop_same_dir(parent, saves)) return snprintf(out, cap, "%s", base) < (int)cap;
++    }
++    unsigned h = 2166136261u;
++    for (const char *p = dir; *p; p++) {
++        int c = (unsigned char)*p;
++        if (c == '/') c = '\\';
++#ifdef _WIN32
++        if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
++#endif
++        h = (h ^ (unsigned)c) * 16777619u;
++    }
++    return snprintf(out, cap, "%s-at-%08x", uid, h) < (int)cap;
++}
++
+ static int user_mount(const char *name, const char *sub) {
+     char root[HOS_FS_PATH];
+     const int is_save = !strncmp(sub, "save\\", 5);
+     if (is_save) AcquireSRWLockExclusive(&save_lock);
+     snprintf(root, sizeof root, "%s\\%s", is_save ? hos_saves_root() : hos_user_dir, sub);
++    /* (patch 0008) the account save read-only: from the folder the module mounted it from, as MountSaveData */
++    if (is_save && coop_save_dir[0] && !strcmp(sub + 5, coop_save_uid)) snprintf(root, sizeof root, "%s", coop_save_dir);
+     make_dirs(root);
+     CreateDirectoryA(root, NULL);
+     const int ok = mount(name, root, 1);
+@@ -1060,11 +1115,18 @@ static int save_own(Save *s) {
+ }
+ 
+ static int save_mount(const char *name, const char *uid) {
+-    char committed[HOS_FS_PATH], work[HOS_FS_PATH], parent[HOS_FS_PATH];
++    char committed[HOS_FS_PATH], work[HOS_FS_PATH], parent[HOS_FS_PATH], coop_uid[64];
+     if (snprintf(committed, sizeof committed, "%s\\save\\%s", hos_saves_root(), uid) >= (int)sizeof committed ||
+         snprintf(parent, sizeof parent, "%s\\save-work", hos_saves_root()) >= (int)sizeof parent ||
+         !save_join(work, parent, uid)) return 0;
+     AcquireSRWLockExclusive(&save_lock);
++    if (coop_save_dir[0]) {   /* (oot-remake-multiplayer's patch 0008: the module's folder, with its own work copy) */
++        if (snprintf(committed, sizeof committed, "%s", coop_save_dir) >= (int)sizeof committed ||
++            !coop_work_name(coop_uid, sizeof coop_uid, coop_save_dir, uid) || !save_join(work, parent, coop_uid)) {
++            ReleaseSRWLockExclusive(&save_lock);
++            return 0;
++        }
++    }
+     Save *s;
+     for (s = saves; s && strcmp(s->work, work); s = s->next) {}
+     int live = 0, direct = s && s->direct;
+@@ -1080,6 +1142,26 @@ static int save_mount(const char *name, const char *uid) {
+         return mounted;
+     }
+     if (s && s->handles) live = 1;
++    /* (patch 0008) the module's remount of the folder already mounted: its work copy is the live mount, so it would be
++       kept as it is. With no file open in it and nothing staged and unpublished, it is copied again from the folder
++       (below, as a first mount); else it is kept (said) */
++    if (coop_restage && live && s && coop_same_dir(s->committed, committed)) {
++        if (!s->handles && !s->writers && !s->notes && !s->deleted && !s->lost) {
++            hos_log("fs: save: the work copy %s is copied again from %s (asked by the module)", s->work, committed);
++            live = 0;
++        } else {
++            hos_log("fs: save: the work copy %s is kept: %d open files, %s", s->work, s->handles,
++                    s->notes || s->deleted ? "changes not yet published" : "nothing unpublished");
++        }
++    }
++    /* (patch 0008) a Save staging another committed folder than this one is never reused as it is: in use, refused;
++       else its unfinished save goes into its own folder (save_replay below), then it stages this one */
++    const int stale = s && !coop_same_dir(s->committed, committed);
++    if (stale && live) {
++        hos_log("fs: save: the work copy %s is in use for %s; refusing to mount it for %s", s->work, s->committed, committed);
++        ReleaseSRWLockExclusive(&save_lock);
++        return 0;
++    }
+     int ok = strlen(work) + sizeof ".journal.tmp" <= HOS_FS_PATH, pending = 0;
+     if (ok && !s) {
+         s = calloc(1, sizeof *s);
+@@ -1119,6 +1201,10 @@ static int save_mount(const char *name, const char *uid) {
+             }
+             if (pending) ok = 0;
+         }
++        if (ok && stale) {
++            hos_log("fs: save: the work copy %s now stages %s (was %s)", s->work, committed, s->committed);
++            snprintf(s->committed, sizeof s->committed, "%s", committed);
++        }
+         if (ok) {
+             char tmp[HOS_FS_PATH];
+             ok = snprintf(tmp, sizeof tmp, "%s.tmp", s->journal) < (int)sizeof tmp && save_remove(tmp);
+@@ -1156,12 +1242,106 @@ static int save_mount(const char *name, const char *uid) {
+         if (!ok && s) s->direct = 1;
+         AcquireSRWLockExclusive(&mount_lock);
+         snprintf(save_root, sizeof save_root, "%s", committed);
++        snprintf(coop_save_name, sizeof coop_save_name, "%s", name);
++        snprintf(coop_save_uid, sizeof coop_save_uid, "%s", uid);
+         ReleaseSRWLockExclusive(&mount_lock);
+     }
+     ReleaseSRWLockExclusive(&save_lock);
+     return mounted;
+ }
+ 
++
++/* (oot-remake-multiplayer's patch 0008, the host's save for its guests, issue 167; on v4 patch-v4 0022) For
++   hookshot_coop: the folder the account save is mounted from (1 when there is one), and the account save mounted from
++   another folder (made if missing; 1 when done). Not exported: the module asks the bridge's HosCoopApi.host_sym for
++   them by name (host/coop_bridge.c, hos_coop_fs.h). A guest of another player's session plays from <folder>-coop, into
++   which the host's save comes; the module decides that when it joins (after game_init: hos_saves_profile is never
++   called here), before a save is loaded, and the game's next reads come from there. Saves are staged (a work copy,
++   published at Commit): the folder becomes the committed one and save_mount makes its own work copy
++   (save-work\<folder's name>), as for <saves>\save\<uid>; back to <saves>\save\<uid> is Longshot's own mount again
++   (save-work\<uid>). <saves> is hos_saves_root(): the launcher profile's saves/, or a mod's save profile folder (a mod
++   with "saves": "separate"), so <uid>-coop, <uid>-mp and <uid>-mp-coop are made beside that profile's <uid> folder,
++   inside the folder the sandbox gives the game. A folder mounted direct (save_mount's `direct`) is never staged, for
++   the module's folder as for the stock one. */
++int hos_coop_fs_save_root(char *out, size_t cap) {
++    if (!out || !cap) return 0;
++    AcquireSRWLockShared(&mount_lock);
++    const int have = save_root[0] && strlen(save_root) < cap;
++    if (have) snprintf(out, cap, "%s", save_root);
++    ReleaseSRWLockShared(&mount_lock);
++    return have;
++}
++int hos_coop_fs_save_remount(const char *root) {
++    char name[sizeof coop_save_name], uid[sizeof coop_save_uid], dir[HOS_FS_PATH], was[HOS_FS_PATH];
++    if (!root || !*root || strlen(root) >= sizeof dir) return 0;
++    AcquireSRWLockShared(&mount_lock);
++    snprintf(name, sizeof name, "%s", coop_save_name);
++    snprintf(uid, sizeof uid, "%s", coop_save_uid);
++    ReleaseSRWLockShared(&mount_lock);
++    if (!name[0] || !uid[0]) return 0;
++    snprintf(dir, sizeof dir, "%s", root);
++    for (size_t n = strlen(dir); n > 1 && (dir[n - 1] == '\\' || dir[n - 1] == '/');) dir[--n] = 0;
++    /* (back to <saves>\save\<uid> itself: no module folder, so Longshot's own work copy save-work\<uid> stages it again) */
++    char own[HOS_FS_PATH];
++    const int is_own = snprintf(own, sizeof own, "%s\\save\\%s", hos_saves_root(), uid) < (int)sizeof own && coop_same_dir(dir, own);
++    make_dirs(dir);
++    CreateDirectoryA(dir, NULL);
++    AcquireSRWLockExclusive(&save_lock);
++    snprintf(was, sizeof was, "%s", coop_save_dir);
++    snprintf(coop_save_dir, sizeof coop_save_dir, "%s", is_own ? "" : dir);
++    coop_restage = 1;   /* (only a remount of the folder already mounted finds its work copy live: save_mount) */
++    ReleaseSRWLockExclusive(&save_lock);
++    const int mounted = save_mount(name, uid);
++    AcquireSRWLockExclusive(&save_lock);
++    coop_restage = 0;
++    if (mounted) {
++        ReleaseSRWLockExclusive(&save_lock);
++        return 1;
++    }
++    snprintf(coop_save_dir, sizeof coop_save_dir, "%s", was);   /* (not mounted: the next mount stays where it was) */
++    ReleaseSRWLockExclusive(&save_lock);
++    return 0;
++}
++/* (oot-remake-multiplayer's patch 0025, player report 120; on v4 patch-v4 0022) The slot folder (<save root>\slot_NN)
++   whose progress.sav the game opened last on the account save's mount, read or write (which), and a count of those
++   opens. The host's module sends the guests the slot the game loaded and plays, not the newest file on disk (another
++   slot saved earlier). With patch 0024's load window, the open inside a save load is the loaded slot. */
++static char save_slot_open[HOS_FS_PATH];
++static unsigned save_slot_opens;
++static int save_slot_write;   /* the last open was for writing (the game saves into the slot it plays) */
++static void note_save_slot_open(const char *guest, const char *host, int write, const Save *save) {
++    static const char kProgress[] = "progress.sav";
++    char committed[HOS_FS_PATH];
++    /* (a staged save's files are opened in its work copy: the slot is named in the committed folder, where the module
++       reads the save root and its slots, published at each Commit) */
++    const size_t w = save ? strlen(save->work) : 0;
++    if (w && !_strnicmp(host, save->work, w) && (host[w] == '\\' || host[w] == '/') &&
++        snprintf(committed, sizeof committed, "%s%s", save->committed, host + w) < (int)sizeof committed)
++        host = committed;
++    const size_t k = sizeof kProgress - 1, n = strlen(host);
++    const char *colon = strstr(guest, ":/");
++    if (!colon || n <= k + 1 || _stricmp(host + n - k, kProgress) || (host[n - k - 1] != '\\' && host[n - k - 1] != '/'))
++        return;
++    AcquireSRWLockExclusive(&mount_lock);
++    const size_t m = strlen(coop_save_name);
++    if (m && m == (size_t)(colon - guest) && !strncmp(coop_save_name, guest, m)) {
++        snprintf(save_slot_open, sizeof save_slot_open, "%.*s", (int)(n - k - 1), host);
++        save_slot_write = write;
++        ++save_slot_opens;
++    }
++    ReleaseSRWLockExclusive(&mount_lock);
++}
++/* The count of the account save's progress.sav opens (0: none yet), the last one's slot folder in out, and in
++   *write whether it was opened for writing. (Not exported: host_sym, as the two above.) */
++unsigned hos_coop_fs_save_slot_opened(char *out, size_t cap, int *write) {
++    AcquireSRWLockShared(&mount_lock);
++    const unsigned opens = save_slot_opens;
++    if (out && cap) snprintf(out, cap, "%s", save_slot_open);
++    if (write) *write = save_slot_write;
++    ReleaseSRWLockShared(&mount_lock);
++    return opens;
++}
++
+ /* nn::fs::IsSaveDataExisting(ApplicationId, account::Uid const&) -> bool */
+ HLE(_ZN2nn2fs18IsSaveDataExistingENS_13ApplicationIdERKNS_7account3UidE) {
+     char root[HOS_FS_PATH];
+@@ -1285,6 +1465,42 @@ int hos_fs_resolve_read(const char *guest, char *path, size_t cap) {
+     fs_overlay_path(guest, path, cap);
+     return 1;
+ }
++/* (oot-remake-multiplayer's patch 0008, black-01112) a file of the game's RomFS that the game opens and that neither
++   the game nor any mod has: always logged, the first 32 distinct paths, then every 256th such open with the count. A mod
++   whose file names a file no folder has (player report 242: Character Select's Link models without their textures) made
++   the game wait for it for good, a black world with nothing in the log; the module's stuck-load line points here. */
++static int coop_rom_mount(const char *guest) {
++    const char *colon = strchr(guest, ':');
++    if (!colon || !hos_romfs_dir) return 0;
++    const size_t n = (size_t)(colon - guest);
++    int rom = 0;
++    AcquireSRWLockShared(&mount_lock);
++    for (int i = 0; i < nmounts; i++) {
++        if (strlen(mounts[i].name) == n && !strncmp(mounts[i].name, guest, n)) {
++            rom = !mounts[i].writable && !mounts[i].save && !strcmp(mounts[i].root, hos_romfs_dir);
++            break;
++        }
++    }
++    ReleaseSRWLockShared(&mount_lock);
++    return rom;
++}
++static void coop_rom_not_found(const char *guest) {
++    static SRWLOCK lock = SRWLOCK_INIT;
++    static char seen[32][160];
++    static int nseen;
++    static unsigned misses;
++    if (!coop_rom_mount(guest)) return;
++    AcquireSRWLockExclusive(&lock);
++    const unsigned count = ++misses;
++    int known = 0, first = 0;
++    for (int i = 0; i < nseen && !known; i++) known = !strncmp(seen[i], guest, sizeof seen[i] - 1);
++    if (!known && nseen < 32) { snprintf(seen[nseen++], sizeof seen[0], "%s", guest); first = 1; }
++    ReleaseSRWLockExclusive(&lock);
++    if (first)
++        hos_log("fs: OpenFile(%s): not found: neither the game nor any mod has it (%u such opens so far)", guest, count);
++    else if (count % 256 == 0)
++        hos_log("fs: %u opens of game files that neither the game nor any mod has (the latest %s)", count, guest);
++}
+ /* OpenFile(FileHandle*, char const* path, int mode): mode bit 0 read, bit 1 write, bit 2 append */
+ HLE(_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci) {
+     char path[HOS_FS_PATH];
+@@ -1337,6 +1553,7 @@ HLE(_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci) {
+     if (in_romfs && !rom) {
+         if (away) hos_vcore_back();
+         if (hos_trace || fs_trace()) hos_log("fs: OpenFile(%s): not found", g);
++        else coop_rom_not_found(g);   /* (patch 0008, black-01112: v4 reads the RomFS through romfs.h) */
+         RET(R_PATH_NOT_FOUND);
+         return;
+     }
+@@ -1346,6 +1563,7 @@ HLE(_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci) {
+     if (h == INVALID_HANDLE_VALUE) {
+         if (save) { ReleaseSRWLockExclusive(&save_lock); if (away) hos_vcore_back(); }
+         if (hos_trace || fs_trace()) hos_log("fs: OpenFile(%s): not found", g);
++        else if (!want_write && !save) coop_rom_not_found(g);   /* (patch 0008, black-01112) */
+         RET(R_PATH_NOT_FOUND);
+         return;
+     }
+@@ -1373,6 +1591,7 @@ HLE(_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci) {
+     }
+     snprintf(fh->path, sizeof fh->path, "%s", g);
+     G64(ARG(0)) = new_handle(fh);
++    note_save_slot_open(g, path, want_write, save);   /* (patch 0025) */
+     if (save) { ReleaseSRWLockExclusive(&save_lock); if (away) hos_vcore_back(); }
+     if (save && !want_write) game_save_note(1, relative);   /* (a slot's progress.sav read: the mods' storage loads it) */
+     if (hos_trace || fs_trace()) hos_log("fs: OpenFile(%s)", g);

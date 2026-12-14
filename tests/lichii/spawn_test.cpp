@@ -14,6 +14,8 @@
 #include <vector>
 
 #include "coop/protocol/codec.hpp"
+#include "coop_link_sound.h"  // row 343: NoteOurCastField
+#include "coop_frame_clock.h"
 #include "coop_spawn.h"
 
 namespace proto = coop::protocol;
@@ -67,6 +69,9 @@ public:
         }
     }
     bool Read(std::uint64_t address, void* out, std::size_t size) override {
+        if (forbidden_.count(address & ~0xfffULL) != 0) {
+            forbidden_read = true;  // design-copy-giveup-retry-0141: a request a load ended is never read again
+        }
         auto* o = static_cast<std::uint8_t*>(out);
         for (std::size_t i = 0; i < size; ++i) {
             const auto it = pages_.find((address + i) & ~0xfffULL);
@@ -94,9 +99,12 @@ public:
     void Set(std::uint64_t address, const T& v) {
         REQUIRE(Write(address, &v, sizeof(T)));
     }
+    void Forbid(std::uint64_t address) { forbidden_.insert(address & ~0xfffULL); }
+    bool forbidden_read = false;
 
 private:
     std::map<std::uint64_t, std::array<std::uint8_t, 0x1000>> pages_;
+    std::set<std::uint64_t> forbidden_;
 };
 
 } // namespace
@@ -478,15 +486,24 @@ TEST_CASE("spawn: another player's bomb becomes a copy that is never sent back")
     REQUIRE(copies.size() == 1);
     // 4.999 s: 9 of the 110 ms from 4.99 s (x 10) to 5.1 s (x 12).
     CHECK(copies[0].position[0] == doctest::Approx(10.0f + 2.0f * 9.0f / 110.0f));
+    REQUIRE(copies[0].velocity);
     copies.clear();
     now += 100 * kMs;
     sync.Tick(kScene, 2, now, {Made(0x9000, 12.0f)}, live, send, copies);
     CHECK(copies[0].position[0] == doctest::Approx(10.0f + 2.0f * 109.0f / 110.0f));
+    // Row 392: with the speed it is shown moving at ((2, -1, -2) m in 110 ms), so the director follows it each
+    // game frame.
+    REQUIRE(copies[0].velocity);
+    CHECK((*copies[0].velocity)[0] == doctest::Approx(2.0f / 0.11f).epsilon(0.01));
+    CHECK((*copies[0].velocity)[1] == doctest::Approx(-1.0f / 0.11f).epsilon(0.01));
+    CHECK((*copies[0].velocity)[2] == doctest::Approx(-2.0f / 0.11f).epsilon(0.01));
     copies.clear();
     now += 100 * kMs;
     sync.Tick(kScene, 2, now, {Made(0x9000, 12.0f)}, live, send, copies);
     // Past the newest sample: carried on by its velocity (99 ms at 10 m/s).
     CHECK(copies[0].position[0] == doctest::Approx(12.99f));
+    REQUIRE(copies[0].velocity);
+    CHECK((*copies[0].velocity)[0] == doctest::Approx(10.0f).epsilon(0.01));
 
     // The owner's bomb exploded: so does the copy, at the owner's place.
     proto::ObjectRemove remove;
@@ -500,6 +517,7 @@ TEST_CASE("spawn: another player's bomb becomes a copy that is never sent back")
     REQUIRE(copies.size() == 1);
     CHECK(copies[0].act == Act::explode);
     CHECK(copies[0].position[0] == doctest::Approx(14.0f));
+    CHECK_FALSE(copies[0].velocity);  // row 392: it goes off right at the owner's place (not followed)
     CHECK(send.empty());
 
     // A new scene forgets it.
@@ -574,6 +592,21 @@ TEST_CASE("spawn: the director creates a copy, moves it and explodes it") {
     CHECK(guest.Get<float>(actor + addr::kActorPosition) == doctest::Approx(5.0f));
     CHECK(d.Live().at(1) == actor);
 
+    // Row 392: a copy shown moving (Copy::velocity) is followed to each game frame: a frame with no new present
+    // carries it on by its speed (it was written at the same place again, then jumped at the next present).
+    copy.velocity = proto::Vec3{10.0f, 0.0f, 0.0f};
+    d.SetInput(base, {copy});
+    const std::uint64_t t0 = CoopFrameClock::SteadyUs() / 1000;
+    CHECK_FALSE(d.Step(guest, false, 0, t0));
+    CHECK(guest.Get<float>(actor + addr::kActorPosition) == doctest::Approx(5.0f).epsilon(0.05));
+    const float first = guest.Get<float>(actor + addr::kActorPosition);
+    CHECK_FALSE(d.Step(guest, false, 0, t0 + 33));
+    // (on the Cadence's even time: this director's earlier frames were ~17 ms apart, so less than 33 ms of it)
+    CHECK(guest.Get<float>(actor + addr::kActorPosition) - first > 0.1f);
+    CHECK(guest.Get<float>(actor + addr::kActorPosition) - first < 0.4f);
+    CHECK(guest.Get<float>(actor + addr::kActorPosition + 4) == doctest::Approx(6.0f));
+    copy.velocity.reset();
+
     // Exploded by the owner: life 0, never created again.
     copy.act = Act::explode;
     d.SetInput(base, {copy});
@@ -625,6 +658,66 @@ TEST_CASE("spawn: a seed copy the owner removed is deleted") {
     CHECK(c->x[0] == actor);
     CHECK_FALSE(d.Step(guest, true, 0, 33));
     CHECK(d.Live().empty());
+}
+
+// Row 479 (design-forms-0433 F3): the last list emptied (a form ended) must delete its live body, not forget it.
+TEST_CASE("spawn: row 479: a form list emptied deletes its live body, with base 0 too, and keeps the block with the base") {
+    namespace addr = CoopPuppet::addr;
+    constexpr std::uint64_t base = 0x8000000;
+    constexpr std::uint64_t block = 0x30000000;
+    constexpr std::uint64_t actor = 0x40000000;
+    constexpr std::uint64_t request = 0x50000000;
+    for (const bool zero : {true, false}) {
+        CAPTURE(zero);
+        FakeGuest guest;
+        guest.Map(base + addr::kActorManagerPtr, 8);
+        guest.Map(base + addr::kGotCreateDefault, 8);
+        guest.Set(base + addr::kActorManagerPtr, std::uint64_t{0x20000000});
+        guest.Map(block, CoopSpawn::Director::kSlots * CoopSpawn::Director::kSlotSize);
+        guest.Map(actor, 0x600);
+        guest.Map(request, 0x10);
+        guest.Set(actor, std::uint64_t{0xabc});
+        guest.Set(actor + addr::kActorState, std::uint32_t{addr::kStatePresent});
+
+        std::vector<std::string> said;
+        CoopSpawn::Director d([&](const std::string& s) { said.push_back(s); });
+        Copy form;
+        form.key = 7;
+        form.actor = "Enemy_Wolfos";
+        d.SetForms(base, {form});
+        auto c = d.Step(guest, false, 0, 0);
+        REQUIRE(c);
+        CHECK(c->function == base + addr::kMalloc);
+        c = d.Step(guest, true, block, 0);
+        REQUIRE(c);
+        CHECK(c->function == base + addr::kCreate);
+        const std::uint64_t handle = c->x[3];
+        d.Step(guest, true, 0, 0);
+        guest.Set(handle, request);
+        guest.Set(request, std::uint32_t{addr::kRequestReady});
+        REQUIRE(d.Step(guest, false, 0, 16));
+        d.Step(guest, true, actor, 16);
+        CHECK_FALSE(d.Step(guest, false, 0, 25));
+        CHECK(d.Live().at(7) == actor);
+
+        // The form ends: its list is emptied (alone in the world: no other list has a base).
+        d.SetForms(zero ? 0 : base, {});
+        c = d.Step(guest, false, 0, 33);
+        REQUIRE(c);
+        CHECK(c->function == base + addr::kRequestDelete);
+        CHECK(c->x[0] == actor);
+        CHECK_FALSE(d.Step(guest, true, 0, 33));
+        CHECK(d.Live().empty());
+        CHECK(std::count(said.begin(), said.end(), "spawn: Enemy_Wolfos: copy 7 deleted") == 1);
+        CHECK_FALSE(d.Step(guest, false, 0, 50));  // with base 0 the wipe comes now, no slot in use
+
+        // The next form: with the real base the block is kept (no second malloc); after base 0 it is made anew.
+        form.key = 8;
+        d.SetForms(base, {form});
+        c = d.Step(guest, false, 0, 66);
+        REQUIRE(c);
+        CHECK(c->function == base + (zero ? addr::kMalloc : addr::kCreate));
+    }
 }
 
 TEST_CASE("spawn: a rolled enemy copy that went by itself is made again, at most remakes times") {
@@ -867,6 +960,54 @@ TEST_CASE("spawn: a seed copy is the stand-in the pack has, placed as the puppet
     CHECK(rig.guest.Get<float>(R::actor + addr::kActorPositionRequest + 8) == doctest::Approx(7.0f));
     CHECK(rig.guest.Get<float>(R::actor + addr::kActorRotationRequest + 8) == doctest::Approx(1.0f));
     CHECK(d.Live().at(7) == R::actor);
+}
+
+// downed-move-0130-2: the game's own actor with no physics body (the downed child's CrawlAnchor, a SimpleActor) is
+// placed with the engine's pending transform too, as the setter main+0xc6fd60 stores it for such an actor: with the
+// place alone its calc put it back where it was made. One with a body gets the place only, as before.
+TEST_CASE("spawn: a real copy with no body is placed with the pending transform, one with a body is not") {
+    namespace addr = CoopPuppet::addr;
+    using R = StandInRig;
+    for (const bool body : {false, true}) {
+        CAPTURE(body);
+        StandInRig rig;
+        constexpr std::uint64_t parts = 0x60000000;
+        rig.guest.Map(parts, 0x100);
+        rig.guest.Set(R::actor + addr::kActorParts, parts);
+        rig.guest.Set(parts + addr::kPartsPhysics, std::uint64_t{body ? 0x61000000u : 0u});
+        CoopSpawn::Director d;
+        Copy copy;
+        copy.key = 9;
+        copy.actor = "CrawlAnchor";
+        copy.real = true;
+        copy.position = {1.0f, 2.0f, 3.0f};
+        copy.rotation = std::array<float, 9>{1, 0, 0, 0, 1, 0, 0, 0, 1};
+        d.SetInput(R::base, {copy});
+        REQUIRE(d.Step(rig.guest, false, 0, 0));  // malloc
+        auto c = d.Step(rig.guest, true, R::block, 0);
+        REQUIRE(c);
+        REQUIRE(c->function == R::base + addr::kCreate);
+        CHECK(rig.Name(*c) == "CrawlAnchor");
+        const std::uint64_t handle = c->x[3];
+        d.Step(rig.guest, true, 0, 0);
+        rig.guest.Set(handle, R::request);
+        rig.guest.Set(R::request, std::uint32_t{addr::kRequestReady});
+        REQUIRE(d.Step(rig.guest, false, 0, 16));  // take
+        d.Step(rig.guest, true, R::actor, 16);
+
+        // Our Link slid: the anchor is wanted elsewhere, turned.
+        copy.position = {5.0f, 6.0f, 7.0f};
+        copy.rotation = std::array<float, 9>{0, 0, 1, 0, 1, 0, -1, 0, 0};
+        d.SetInput(R::base, {copy});
+        d.Step(rig.guest, false, 0, 33);
+        REQUIRE(d.Live().count(9) == 1);
+        CHECK(d.Live().at(9) == R::actor);
+        CHECK(rig.guest.Get<float>(R::actor + addr::kActorPosition) == doctest::Approx(5.0f));
+        CHECK(rig.guest.Get<float>(R::actor + addr::kActorRotation + 8) == doctest::Approx(1.0f));
+        CHECK(rig.guest.Get<float>(R::actor + addr::kActorPositionRequest) == doctest::Approx(body ? 0.0f : 5.0f));
+        CHECK(rig.guest.Get<float>(R::actor + addr::kActorPositionRequest + 8) == doctest::Approx(body ? 0.0f : 7.0f));
+        CHECK(rig.guest.Get<float>(R::actor + addr::kActorRotationRequest + 8) == doctest::Approx(body ? 0.0f : 1.0f));
+    }
 }
 
 // A name the pack does not list is never asked for (an old pack, or no pack):
@@ -1114,6 +1255,89 @@ TEST_CASE("spawn: a landed seed copy plays its hit effect through the game's own
     }));
 }
 
+TEST_CASE("spawn: a landed seed copy plays its landing sound on its sound user after its hit effect") {
+    using R = FxRig;
+    constexpr std::uint64_t sound_user = 0x41006000;
+    constexpr std::uint64_t sound_resource = 0x41007000;
+    constexpr std::uint64_t sound_accessor = 0x41008000;
+    FxRig rig;
+    rig.guest.Map(sound_user, 0x100);
+    rig.guest.Map(sound_resource, 0x100);
+    rig.guest.Set(R::xlink + 0x78, sound_user);  // the stand-in's SLink user (ReactionHit)
+    rig.guest.Set(sound_user + 0x58, sound_resource);
+    rig.guest.Set(sound_resource + 0x18, sound_accessor);
+    std::vector<std::string> said;
+    CoopSpawn::Director d([&](const std::string& s) { said.push_back(s); });
+    d.SetStandIns({"CoopShot_Seed", "CoopShotFx_Seed"});
+    Copy copy;
+    copy.key = 7;
+    copy.actor = "Shootable_DekuSeed";
+    rig.MakeLive(d, copy);
+    copy.effect = "Hit_AdditionalAttacker";
+    copy.sound = "Hit_SlingShot_Bullet";
+    d.SetInput(R::base, {copy});
+    // The effect first: search and emit on the ELink user, as ever.
+    auto c = d.Step(rig.guest, false, 0, 50);
+    REQUIRE(c);
+    REQUIRE(c->function == R::base + R::kSearch);
+    CHECK(c->x[0] == R::accessor);
+    rig.guest.Set(c->x[1], R::found);
+    c = d.Step(rig.guest, true, 1, 50);
+    REQUIRE(c);
+    REQUIRE(c->function == R::base + R::kEmit);
+    CHECK(c->x[0] == R::user);
+    // Then the sound: the same search and emit, on the SLink user with its key.
+    c = d.Step(rig.guest, true, 0, 50);
+    REQUIRE(c);
+    REQUIRE(c->function == R::base + R::kSearch);
+    CHECK(c->x[0] == sound_accessor);
+    char key[32]{};
+    REQUIRE(rig.guest.Read(c->x[2], key, 31));
+    CHECK(std::string(key) == "Hit_SlingShot_Bullet");
+    rig.guest.Set(c->x[1], R::found);
+    c = d.Step(rig.guest, true, 1, 50);
+    REQUIRE(c);
+    REQUIRE(c->function == R::base + R::kEmit);
+    CHECK(c->x[0] == sound_user);
+    CHECK(c->x[3] == 0);
+    CHECK_FALSE(d.Step(rig.guest, true, 0, 50));
+    // Once for a copy.
+    for (std::uint64_t ms = 66; ms < 200; ms += 16) {
+        d.SetInput(R::base, {copy});
+        CHECK_FALSE(d.Step(rig.guest, false, 0, ms));
+    }
+    CHECK(std::any_of(said.begin(), said.end(), [](const std::string& s) {
+        return s.find("played its landing sound through the game's own emit") != std::string::npos;
+    }));
+    CHECK(std::any_of(said.begin(), said.end(), [](const std::string& s) {
+        return s.find("played its hit effect through the game's own emit") != std::string::npos;
+    }));
+}
+
+TEST_CASE("spawn: a copy with no sound user still plays its hit effect, and says why it has no sound") {
+    using R = FxRig;
+    FxRig rig;  // (no SLink user at xlink + 0x78)
+    std::vector<std::string> said;
+    CoopSpawn::Director d([&](const std::string& s) { said.push_back(s); });
+    d.SetStandIns({"CoopShot_Seed", "CoopShotFx_Seed"});
+    Copy copy;
+    copy.key = 7;
+    copy.actor = "Shootable_DekuSeed";
+    rig.MakeLive(d, copy);
+    copy.effect = "Hit_AdditionalAttacker";
+    copy.sound = "Hit_SlingShot_Bullet";
+    d.SetInput(R::base, {copy});
+    auto c = d.Step(rig.guest, false, 0, 50);
+    REQUIRE(c);
+    REQUIRE(c->function == R::base + R::kSearch);
+    CHECK_FALSE(d.Step(rig.guest, true, 0, 50));  // the effect's search answered false; no sound user
+    CHECK(std::any_of(said.begin(), said.end(), [](const std::string& s) {
+        return s.find("has no sound user; no landing sound") != std::string::npos;
+    }));
+    d.SetInput(R::base, {copy});
+    CHECK_FALSE(d.Step(rig.guest, false, 0, 66));  // and neither is asked again
+}
+
 TEST_CASE("spawn: no emit when the game's search does not know the key, or the copy has no effect user") {
     using R = FxRig;
     {
@@ -1185,6 +1409,54 @@ TEST_CASE("spawn: an effect stand-in the game will not make gives way to the pla
     CHECK(asked[2] == "CoopShotFx_Seed");
     CHECK(asked[3] == "CoopShot_Seed");  // seen as before, with no hit effect
     CHECK(std::any_of(said.begin(), said.end(), [](const std::string& s) {
+        return s.find("the plain stand-in is used") != std::string::npos;
+    }));
+}
+
+// Issue 198 (row 8): the seed copy with its trail is asked for first; a game that will not make it
+// gets the copy as before row 8 (CoopShotFx_Seed, still with its hit effect), said once.
+TEST_CASE("spawn: a trail stand-in the game will not make gives way to the effect stand-in") {
+    using R = StandInRig;
+    namespace addr = CoopPuppet::addr;
+    CHECK(std::string(CoopSpawn::TrailStandIn("Shootable_DekuSeed")) == "CoopShotTrail_Seed");
+    CHECK(CoopSpawn::TrailStandIn("NormalArrow").empty());
+    CHECK(CoopSpawn::StandInsIn("{\"shots\": [{\"actor\": \"CoopShotFx_Seed\"}, {\"actor\": \"CoopShotTrail_Seed\"}]}")
+              .count("CoopShotTrail_Seed") == 1);
+    CHECK(CoopSpawn::StandInsIn("{\"shots\": [{\"actor\": \"CoopShotFx_Seed\"}]}").count("CoopShotTrail_Seed") == 0);
+    StandInRig rig;
+    constexpr std::uint64_t failed = 0x51000000;
+    rig.guest.Map(failed, 0x10);
+    rig.guest.Set(failed, std::uint32_t{5});
+    std::vector<std::string> said;
+    CoopSpawn::Director d([&](const std::string& s) { said.push_back(s); });
+    d.SetStandIns({"CoopShot_Seed", "CoopShotFx_Seed", "CoopShotTrail_Seed"});
+    Copy copy;
+    copy.key = 1;
+    copy.actor = "Shootable_DekuSeed";
+    d.SetInput(R::base, {copy});
+    REQUIRE(d.Step(rig.guest, false, 0, 0));  // malloc
+    auto c = d.Step(rig.guest, true, R::block, 0);
+    std::uint64_t now = 0;
+    std::vector<std::string> asked;
+    for (int round = 0; round < 5 && c && c->function == R::base + addr::kCreate; ++round) {
+        asked.push_back(rig.Name(*c));
+        const std::uint64_t handle = c->x[3];
+        d.Step(rig.guest, true, 0, now);
+        now += 16;
+        rig.guest.Set(handle, failed);         // create failed
+        c = d.Step(rig.guest, false, 0, now);  // seen, made again at once
+        now += 16;
+    }
+    REQUIRE(asked.size() == 5);
+    CHECK(asked[0] == "CoopShotTrail_Seed");
+    CHECK(asked[1] == "CoopShotTrail_Seed");
+    CHECK(asked[2] == "CoopShotTrail_Seed");
+    CHECK(asked[3] == "CoopShotFx_Seed");  // the copy as before: hit effect, no trail
+    CHECK(asked[4] == "CoopShotFx_Seed");  // (its own failures count from 0)
+    CHECK(std::count_if(said.begin(), said.end(), [](const std::string& s) {
+              return s.find("no seed trail this session") != std::string::npos;
+          }) == 1);
+    CHECK(std::none_of(said.begin(), said.end(), [](const std::string& s) {
         return s.find("the plain stand-in is used") != std::string::npos;
     }));
 }
@@ -1542,6 +1814,96 @@ TEST_CASE("spawn: a bomb out of our Link's hands for two walks is let go, and no
     CHECK(other.HeldMine() == 0);
 }
 
+TEST_CASE("spawn: row 390: our Lifter holding our bomb keeps it held however its place jumps, let go by the Lifter") {
+    // rc4 A: 'bombs held: 1 of ours' / '0 of ours' flipped within one carry (our Link's lift said carrying all
+    // along; the put-away's top speed 20 m/s): each flip made B swap the held stand-in and the bomb copy.
+    CoopSpawn::Sync sync;
+    std::vector<proto::Message> send;
+    std::vector<Copy> copies;
+    const std::map<std::uint64_t, std::uint64_t> none;
+    std::uint64_t now = 1'000'000;
+    sync.SetLink(proto::Vec3{0.0f, 0.0f, 0.0f});
+    sync.Tick(kScene, 1, now, {}, none, send, copies);
+    auto bomb = [](proto::Vec3 at) {
+        Seen s = Bomb(0x6000, at);
+        s.actor_id = 0x42;
+        return s;
+    };
+    CoopLiftPlayer::GameHeld holds;
+    holds.state = 1;
+    holds.id = 0x42;
+    sync.SetOurHeld(holds);
+    now += 33 * kMs;
+    sync.Tick(kScene, 1, now, {bomb({0.0f, 1.3f, 0.0f})}, none, send, copies);
+    REQUIRE(sync.HeldMine() == 1);
+    // Its place jumps out of the box (and fast) for three walks: still held, never a sample saying let go.
+    for (const float z : {2.0f, 0.1f, 3.0f}) {
+        now += 33 * kMs;
+        sync.Tick(kScene, 1, now, {bomb({0.5f, 1.3f, z})}, none, send, copies);
+        CHECK(sync.HeldMine() == 1);
+    }
+    for (const auto& s : Of<proto::ObjectSample>(send)) {
+        CHECK(HeldBit(s.state));
+    }
+    // The Lifter holds something else (or nothing): let go after kLeaveHandsWalks, even inside the box.
+    CoopLiftPlayer::GameHeld other;
+    other.state = 1;
+    other.id = 0x77;
+    sync.SetOurHeld(other);
+    now += 33 * kMs;
+    sync.Tick(kScene, 1, now, {bomb({0.0f, 1.3f, 0.0f})}, none, send, copies);
+    CHECK(sync.HeldMine() == 1);
+    now += 33 * kMs;
+    sync.Tick(kScene, 1, now, {bomb({0.0f, 1.3f, 0.0f})}, none, send, copies);
+    CHECK(sync.HeldMine() == 0);
+    // The Lifter not read (or the bomb's id not read): the box decides, as before.
+    CHECK(CoopBombShare::LifterSays(std::nullopt, 0x42) == CoopBombShare::Lift::unknown);
+    CHECK(CoopBombShare::LifterSays(holds, CoopLiftPlayer::held::kNoId) == CoopBombShare::Lift::unknown);
+    CHECK(CoopBombShare::LifterSays(holds, 0x42) == CoopBombShare::Lift::holds);
+    CHECK(CoopBombShare::LifterSays(CoopLiftPlayer::GameHeld{}, 0x42) == CoopBombShare::Lift::not_it);
+}
+
+TEST_CASE("spawn: row 390: our own bomb put away after its first second is picked up, not exploded, nor a fuse") {
+    // rc4 A: #0x389ffac7 put away after 3398 ms was sent 'reason 2' (B: 'copy 6 exploded'), and the put-aways'
+    // lives (1.88-3.40 s) were taught to the fuse clock (1.99 s) while thrown bombs lived ~5.1 s.
+    for (const bool rose : {true, false}) {
+        CAPTURE(rose);
+        CoopSpawn::Sync sync;  // the share off: the put-away is the game's own all the same
+        std::vector<proto::Message> send;
+        std::vector<Copy> copies;
+        const std::map<std::uint64_t, std::uint64_t> none;
+        std::uint64_t now = 1'000'000;
+        sync.SetLink(proto::Vec3{0.0f, 0.0f, 0.0f});
+        sync.Tick(kScene, 1, now, {}, none, send, copies);
+        sync.SetPouch(10, now);
+        now += 33 * kMs;
+        sync.Tick(kScene, 1, now, {Bomb(0x6000, {0.0f, 1.3f, 0.0f}, "Lifted")}, none, send, copies);
+        now += 3'400 * kMs;
+        sync.Tick(kScene, 1, now, {Bomb(0x6000, {0.0f, 1.3f, 0.0f}, "Lifted")}, none, send, copies);
+        sync.SetPouch(rose ? 11 : 10, now + 10 * kMs);
+        send.clear();
+        now += 33 * kMs;
+        sync.Tick(kScene, 1, now, {}, none, send, copies);
+        now += 33 * kMs;
+        sync.Tick(kScene, 1, now, {}, none, send, copies);
+        const auto removes = Of<proto::ObjectRemove>(send);
+        REQUIRE(removes.size() == 1);
+        if (rose) {
+            CHECK(removes[0].reason == proto::RemoveReason::picked_up);
+            CHECK_FALSE(sync.Fuse().Fuse());
+        } else {
+            CHECK(removes[0].reason == proto::RemoveReason::exploded);
+            CHECK(sync.Fuse().Fuse());
+        }
+    }
+    // Only Item_Bomb is stashed; never a bomb flower's fruit, never without the rise.
+    CHECK(CoopBombShare::Stashed("Item_Bomb", false, true));
+    CHECK_FALSE(CoopBombShare::Stashed("Item_Bomb", true, true));
+    CHECK(CoopBombShare::Stashed("Item_Bombchu", false, true));  // fix-owner5b-u4: by its own pouch's word
+    CHECK_FALSE(CoopBombShare::Stashed("Item_Bombchu", false, false));
+    CHECK_FALSE(CoopBombShare::Stashed("Item_Bomb", false, false));
+}
+
 TEST_CASE("spawn: another player's held bomb is the held stand-in in the puppet's hands, then the bomb") {
     CoopSpawn::Sync sync;
     std::vector<proto::Message> send;
@@ -1642,9 +2004,11 @@ TEST_CASE("spawn: a held copy is the bomb stand-in, and the owner's animation is
     namespace addr = CoopPuppet::addr;
     using R = StandInRig;
     CHECK(std::string(CoopSpawn::HeldStandIn("Item_Bomb")) == "CoopShot_Bomb");
-    CHECK(CoopSpawn::HeldStandIn("Item_Bombchu").empty());
+    CHECK(std::string(CoopSpawn::HeldStandIn("Item_Bombchu")) == "CoopShot_Bombchu");  // fix-owner5c-u6
     CHECK(CoopSpawn::StandInsIn("{\"shots\": [{\"actor\": \"CoopShot_Bomb\"}]}") ==
           std::set<std::string>{"CoopShot_Bomb"});
+    CHECK(CoopSpawn::StandInsIn("{\"shots\": [{\"actor\": \"CoopShot_Bomb\"}, {\"actor\": \"CoopShot_Bombchu\"}]}") ==
+          std::set<std::string>{"CoopShot_Bomb", "CoopShot_Bombchu"});
 
     StandInRig rig;
     CoopSpawn::Director d;
@@ -1939,6 +2303,10 @@ TEST_CASE("bomb share: a lifted copy is asked for once, made ours by the hand-ov
 
     // Its owner's animation is played on it, and it is placed: no ask.
     CHECK(Of<proto::BombTake>(run.send).empty());
+    // Row 308: but the director leaves it to our lift while its slot 0 plays Lifted.
+    REQUIRE(run.CopyOf(key) != nullptr);
+    CHECK(run.CopyOf(key)->place);
+    CHECK(run.CopyOf(key)->yields_to_lift);
     // Our Link lifts it (step 2): one BOMB_TAKE, and the copy is no longer
     // placed or animated over the lift.
     run.Tick({BombAt(0x9000, "Lifted")});
@@ -1950,6 +2318,7 @@ TEST_CASE("bomb share: a lifted copy is asked for once, made ours by the hand-ov
     CHECK_FALSE(run.CopyOf(key)->place);
     CHECK_FALSE(run.CopyOf(key)->setter);
     CHECK_FALSE(run.CopyOf(key)->animation);
+    CHECK_FALSE(run.CopyOf(key)->yields_to_lift);  // taking: placing is off already
     run.Tick({BombAt(0x9000, "Lifted")});
     CHECK(Of<proto::BombTake>(run.send).empty());  // once per lift
 
@@ -2128,7 +2497,9 @@ TEST_CASE("bomb share: a taken unlit bomb gone as the pouch rose by one is a sta
     }
 }
 
-TEST_CASE("bomb share: a lit taken bomb gone early went off (a hit), even with the pouch up") {
+TEST_CASE("bomb share: a lit taken bomb put away before its fuse ran out is a stash (row 308)") {
+    // Every copy carries the owner's fuse once its game has seen one bomb go
+    // off: the put-away of such a bomb is the owner's +1 want, never a blast.
     BombRun run;
     run.sync.SetBombShare(true);
     run.Tick();
@@ -2136,6 +2507,94 @@ TEST_CASE("bomb share: a lit taken bomb gone early went off (a hit), even with t
     run.Tick({BombAt(0x9000, "Lifted")});
     run.sync.Receive(Wire(HandedTo(run.now, 2.5f), 1));
     run.Tick({BombAt(0x9000, "Lifted")});
+    REQUIRE(run.sync.Mine() == 1);
+    run.sync.SetPouch(10, run.now);
+    run.sync.SetPouch(11, run.now + 10 * kMs);
+    run.Tick();
+    run.Tick();
+    auto removes = Of<proto::ObjectRemove>(run.send);
+    REQUIRE(removes.size() == 1);
+    CHECK(removes[0].reason == proto::RemoveReason::picked_up);
+    CHECK(run.sync.BlowOwn().empty());
+}
+
+TEST_CASE("bomb share: bomb-putaway-0131: our Lifter holding the copy is the take, and its put-away a stash") {
+    // owner-final3: B lifted, carried and put away P1's bomb while the copy's slot 0 never said Lifted (it played
+    // the owner's Bomb_Blink): no BOMB_TAKE, so it stayed P1's and blew on P1's fuse on both games.
+    BombRun run;
+    run.sync.SetBombShare(true);
+    run.Tick();
+    const std::uint64_t key = TheirBomb(run);
+    // Before the fix's input: the animation alone, Bomb_Blink, asks for nothing (the bug's path).
+    run.Tick({BombAt(0x9000, "Bomb_Blink")});
+    CHECK(Of<proto::BombTake>(run.send).empty());
+    // The game's own word: our Link's Lifter holds this copy (Director::LiftedByUs), our Link's place not even
+    // read: one BOMB_TAKE, and the copy is left to the game's lift.
+    run.sync.SetLink(std::nullopt);
+    run.sync.SetLiftedByUs({key});
+    run.Tick({BombAt(0x9000, "Bomb_Blink")});
+    auto takes = Of<proto::BombTake>(run.send);
+    REQUIRE(takes.size() == 1);
+    CHECK(takes[0].id == kTheirs);
+    REQUIRE(run.CopyOf(key) != nullptr);
+    CHECK_FALSE(run.CopyOf(key)->place);
+    CHECK_FALSE(run.CopyOf(key)->animation);
+    run.Tick({BombAt(0x9000, "Bomb_Blink")});
+    CHECK(Of<proto::BombTake>(run.send).empty());  // once per lift
+    // The hand-over (2.5 s left), then the game's put-away: gone, the pouch up by one: picked up, never blown.
+    run.sync.Receive(Wire(HandedTo(run.now, 2.5f), 1));
+    run.Tick({BombAt(0x9000, "Bomb_Blink")});
+    REQUIRE(run.sync.Mine() == 1);
+    CHECK(run.sync.Copies() == 0);
+    run.sync.SetLiftedByUs({});
+    run.sync.SetPouch(10, run.now);
+    run.sync.SetPouch(11, run.now + 10 * kMs);
+    run.Tick();
+    run.Tick();
+    auto removes = Of<proto::ObjectRemove>(run.send);
+    REQUIRE(removes.size() == 1);
+    CHECK(removes[0].reason == proto::RemoveReason::picked_up);
+    CHECK(removes[0].epoch == 1);
+    CHECK(run.sync.BlowOwn().empty());
+}
+
+TEST_CASE("bomb share: bomb-putaway-0131: a copy its owner holds is never our take, Lifter or not") {
+    BombRun run;
+    run.sync.SetBombShare(true);
+    run.Tick();
+    proto::ObjectSpawn spawn;
+    spawn.id = kTheirs;
+    spawn.actor = "Item_Bomb";
+    spawn.flags = proto::object_spawn::projectile;
+    spawn.state.time = {run.now, 0};
+    spawn.state.position = proto::Vec3{10.0f, 1.0f, 2.0f};
+    spawn.state.fuse = 3.0f;
+    spawn.state.state = proto::object_state::held;
+    run.sync.Receive(Wire(spawn, 1));
+    run.Tick();
+    REQUIRE(run.copies.size() == 1);
+    const std::uint64_t key = run.copies[0].key;
+    run.live[key] = 0x9000;
+    run.sync.SetLiftedByUs({key});
+    run.Tick({BombAt(0x9000, "Lifted")});
+    run.Tick({BombAt(0x9000, "Lifted")});
+    CHECK(Of<proto::BombTake>(run.send).empty());
+}
+
+TEST_CASE("bomb share: a taken bomb whose fuse ran out went off, even with the pouch up") {
+    BombRun run;
+    run.sync.SetBombShare(true);
+    run.Tick();
+    TheirBomb(run);
+    run.Tick({BombAt(0x9000, "Lifted")});
+    run.sync.Receive(Wire(HandedTo(run.now, 0.1f), 1));
+    run.Tick({BombAt(0x9000, "Lifted")});
+    REQUIRE(run.sync.Mine() == 1);
+    const std::uint64_t until = run.now + 500 * kMs;
+    while (run.now < until && run.sync.BlowOwn().empty()) {
+        run.Tick({BombAt(0x9000, "Lifted")});
+    }
+    REQUIRE_FALSE(run.sync.BlowOwn().empty());  // fuse out: blown here (the list holds one tick's)
     run.sync.SetPouch(10, run.now);
     run.sync.SetPouch(11, run.now + 10 * kMs);
     run.Tick();
@@ -2194,4 +2653,1065 @@ TEST_CASE("bomb share: a Lifted copy away from our Link, or with our Link not re
     run.sync.SetLink(proto::Vec3{10.0f, 0.0f, 2.0f});
     run.Tick({BombAt(0x9000, "Lifted")});
     CHECK(Of<proto::BombTake>(run.send).size() == 1);
+}
+
+// Row 332: another player's bomb flower was never seen picked. The fruit is a placed actor (on the list from
+// the first walk), so it is ours only from our Link's lift, and goes out as an Item_Bomb.
+namespace {
+Seen Flower(float x, const char* animation) {
+    Seen s = Made(0x8000, x);
+    s.flower = true;  // the walk names it Item_Bomb (Obj_BombFlower_A_01)
+    s.animation = proto::Animation{animation, 0.0f, 1.0f};
+    return s;
+}
+} // namespace
+
+TEST_CASE("spawn: a bomb flower is shared from our Link's lift until it goes off (row 332)") {
+    CHECK(CoopSpawn::IsBombFlower("Obj_BombFlower_A_01"));
+    CHECK(CoopSpawn::IsBombFlower("Obj_BombFlower_A_04"));
+    CHECK(CoopSpawn::IsBombFlower("Obj_BombFlower_Fruit_For_Break_Obj_DeathMtTrail_BrokenRock_A_01"));
+    CHECK_FALSE(CoopSpawn::IsBombFlower("Obj_BombFlower_Grass_For_Break_Obj_DeathMtTrail_BrokenRock_A_01"));
+    CHECK_FALSE(CoopSpawn::IsBombFlower("BombFlowerChainExplosionManager"));
+    CHECK(CoopSpawn::FlowerEnd("Explode") == proto::RemoveReason::exploded);
+    CHECK(CoopSpawn::FlowerEnd("Regrow") == proto::RemoveReason::exploded);
+    CHECK_FALSE(CoopSpawn::FlowerEnd("Thrown").has_value());
+    CHECK_FALSE(CoopSpawn::FlowerEnd("Bomb_Blink").has_value());
+
+    CoopSpawn::Sync sync;
+    std::vector<proto::Message> send;
+    std::vector<Copy> copies;
+    const std::map<std::uint64_t, std::uint64_t> none;
+    std::uint64_t now = 1'000'000;
+    sync.SetLink(proto::Vec3{0.0f, 0.0f, 2.0f});
+
+    // On its plant: nobody's.
+    sync.Tick(kScene, 1, now, {Flower(0.0f, "Wait")}, none, send, copies);
+    now += 33 * kMs;
+    sync.Tick(kScene, 1, now, {Flower(0.0f, "Wait")}, none, send, copies);
+    CHECK(send.empty());
+    // Lifted, but far from our Link (another Link's in this game: a puppet never lifts): not ours.
+    sync.SetLink(proto::Vec3{20.0f, 0.0f, 2.0f});
+    now += 33 * kMs;
+    sync.Tick(kScene, 1, now, {Flower(0.0f, "Lifted")}, none, send, copies);
+    CHECK(send.empty());
+    // Our Link lifts it: one spawn of an Item_Bomb, held.
+    sync.SetLink(proto::Vec3{0.0f, 0.0f, 2.0f});
+    now += 33 * kMs;
+    sync.Tick(kScene, 1, now, {Flower(0.0f, "Lifted")}, none, send, copies);
+    auto spawns = Of<proto::ObjectSpawn>(send);
+    REQUIRE(spawns.size() == 1);
+    CHECK(spawns[0].actor == "Item_Bomb");
+    CHECK(spawns[0].id.maker == 1);
+    CHECK(spawns[0].state.state == proto::object_state::held);
+    const proto::ObjectId id = spawns[0].id;
+    // Thrown: sampled as it flies.
+    send.clear();
+    now += 40 * kMs;
+    sync.Tick(kScene, 1, now, {Flower(1.0f, "Thrown")}, none, send, copies);
+    auto samples = Of<proto::ObjectSample>(send);
+    REQUIRE(samples.size() == 1);
+    CHECK(samples[0].id == id);
+    CHECK(Of<proto::ObjectSpawn>(send).empty());
+    // It goes off: removed as exploded where it is.
+    send.clear();
+    now += 40 * kMs;
+    sync.Tick(kScene, 1, now, {Flower(3.0f, "Explode")}, none, send, copies);
+    auto removes = Of<proto::ObjectRemove>(send);
+    REQUIRE(removes.size() == 1);
+    CHECK(removes[0].id == id);
+    CHECK(removes[0].reason == proto::RemoveReason::exploded);
+    CHECK(removes[0].position[0] == doctest::Approx(3.0f));
+    CHECK(sync.Mine() == 0);
+    // Grown back on its plant: nothing more, until the next lift.
+    send.clear();
+    for (const char* a : {"Explode", "Regrow", "Wait"}) {
+        now += 33 * kMs;
+        sync.Tick(kScene, 1, now, {Flower(0.0f, a)}, none, send, copies);
+    }
+    CHECK(send.empty());
+    now += 33 * kMs;
+    sync.Tick(kScene, 1, now, {Flower(0.0f, "Lifted")}, none, send, copies);
+    REQUIRE(Of<proto::ObjectSpawn>(send).size() == 1);
+    CHECK(Of<proto::ObjectSpawn>(send)[0].id != id);
+}
+
+// Row 343 (owner 11-29): Din's Fire's dome is its own actor (ExpandFireField), not a key of the Link's user.
+TEST_CASE("spawn: our Din's Fire dome goes out as our Link's DinFire start, and its end when it goes (row 343)") {
+    CHECK(CoopSpawn::CastFieldKey("ExpandFireField") == "DinFire");
+    CHECK(CoopSpawn::CastFieldKey("CoopFx_DinFire").empty());  // another player's dome shown here: never sent back
+    CHECK(CoopSpawn::CastFieldStandIn("DinFire") == "CoopFx_DinFire");
+    CHECK(CoopSpawn::CastFieldStandIn("DinTrigger_00").empty());  // the Link's own keys stay row 310's
+    CHECK_FALSE(CoopSpawn::IsShared("ExpandFireField"));  // never a shot copy (the real field burns and hits)
+    using CoopLinkSound::EffectOut;
+    CoopLinkSound::TakeCaughtEffects();
+    CoopSpawn::Sync sync;
+    sync.CastFields({Made(0x9000, 0.0f, "ExpandFireField")});
+    CHECK(CoopLinkSound::TakeCaughtEffects().empty());  // our Link's place not known: not ours to send
+    sync.SetLink(CoopSpawn::Vec3{0.0f, 1.0f, 2.0f});
+    sync.CastFields({Made(0x9000, 10.0f, "ExpandFireField")});
+    CHECK(CoopLinkSound::TakeCaughtEffects().empty());  // made 10 m from our Link: not our cast
+    sync.CastFields({Made(0x9000, 0.0f, "ExpandFireField")});
+    CHECK(CoopLinkSound::TakeCaughtEffects() == std::vector<EffectOut>{{"DinFire", false, 0}});
+    sync.CastFields({Made(0x9000, 0.5f, "ExpandFireField")});
+    CHECK(CoopLinkSound::TakeCaughtEffects().empty());  // the same one: once
+    sync.CastFields({});
+    CHECK(CoopLinkSound::TakeCaughtEffects() == std::vector<EffectOut>{{"DinFire", true, 0}});
+    sync.CastFields({Made(0x9100, 0.0f, "ExpandFireField")});
+    CoopLinkSound::TakeCaughtEffects();
+    sync.Reset();  // our scene changed: the field went with it
+    CHECK(CoopLinkSound::TakeCaughtEffects() == std::vector<EffectOut>{{"DinFire", true, 0}});
+}
+
+TEST_CASE("spawn: another player's DinFire is shown as the stand-in at their puppet, its key played once (row 343)") {
+    CoopSpawn::TakeFieldCasts();
+    CoopSpawn::Sync sync;
+    std::vector<proto::Message> send;
+    std::vector<Copy> copies;
+    const std::map<std::uint64_t, std::uint64_t> none;
+    const auto fields = [&copies] {
+        std::vector<Copy> out;
+        for (const Copy& c : copies) {
+            if (c.actor == "CoopFx_DinFire") {
+                out.push_back(c);
+            }
+        }
+        return out;
+    };
+    CoopSpawn::PushFieldCast({3, "DinTrigger_00", false, {1.0f, 2.0f, 3.0f}});  // not a field key: nothing
+    CoopSpawn::PushFieldCast({3, "DinFire", false, {4.0f, 5.0f, 6.0f}});
+    sync.Tick(kScene, 2, 1'000'000, {}, none, send, copies);
+    REQUIRE(fields().size() == 1);
+    CHECK(fields()[0].effect == "DinFire");
+    CHECK_FALSE(fields()[0].place);  // made where the puppet stood, left there
+    CHECK(fields()[0].position == CoopPuppet::Vec3{4.0f, 5.0f, 6.0f});
+    CHECK(sync.FieldsShown() == 1);
+    copies.clear();
+    sync.Tick(kScene, 2, 1'033'000, {}, none, send, copies);
+    REQUIRE(fields().size() == 1);  // kept while the caster's dome lives
+    CoopSpawn::PushFieldCast({3, "DinFire", true, {}});
+    copies.clear();
+    sync.Tick(kScene, 2, 1'066'000, {}, none, send, copies);
+    CHECK(fields().empty());  // the caster's ended: the director deletes it
+    CHECK(send.empty());      // nothing sent for another player's cast
+    CoopSpawn::PushFieldCast({4, "DinFire", false, {0.0f, 0.0f, 0.0f}});
+    copies.clear();
+    sync.Tick(kScene, 2, 2'000'000, {}, none, send, copies);
+    REQUIRE(fields().size() == 1);
+    copies.clear();
+    sync.Tick(kScene, 2, 2'000'000 + CoopSpawn::kFieldLifeUs, {}, none, send, copies);
+    CHECK(fields().empty());  // a lost end: gone after kFieldLifeUs
+    CHECK(CoopSpawn::StandInsIn("{\"shots\": [{\"actor\": \"CoopFx_DinFire\"}]}") ==
+          std::set<std::string>{"CoopFx_DinFire"});
+}
+
+TEST_CASE("spawn: row 390: only a bomb's copy is blown on the owner's fuse, a bombchu's never (it has none)") {
+    for (const char* actor : {"Item_Bomb", "Item_Bombchu"}) {
+        CAPTURE(actor);
+        BombRun run;
+        run.Tick();
+        proto::ObjectSpawn spawn;
+        spawn.id = kTheirs;
+        spawn.actor = actor;
+        spawn.flags = proto::object_spawn::projectile;
+        spawn.state.time = {run.now, 0};
+        spawn.state.position = proto::Vec3{10.0f, 1.0f, 2.0f};
+        spawn.state.velocity = proto::Vec3{0.0f, 0.0f, 0.0f};
+        spawn.state.fuse = 0.2f;  // an older peer's bomb fuse on a bombchu
+        spawn.state.state = std::uint8_t{0};
+        run.sync.Receive(Wire(spawn, 1));
+        for (int i = 0; i < 12; ++i) {  // 0.4 s: past the 0.2 s
+            run.Tick();
+        }
+        CHECK((run.sync.BlownOnTime() > 0) == (std::string_view(actor) == "Item_Bomb"));
+    }
+    // Our own bombchu never carries our bombs' fuse, once one is known.
+    CoopSpawn::Sync sync;
+    std::vector<proto::Message> send;
+    std::vector<Copy> copies;
+    const std::map<std::uint64_t, std::uint64_t> none;
+    std::uint64_t now = 1'000'000;
+    sync.Tick(kScene, 1, now, {}, none, send, copies);
+    sync.Tick(kScene, 1, now += 33 * kMs, {Bomb(0x5000, {0.0f, 0.0f, 9.0f})}, none, send, copies);
+    sync.Tick(kScene, 1, now += 5'000 * kMs, {Bomb(0x5000, {0.0f, 0.0f, 9.0f})}, none, send, copies);
+    sync.Tick(kScene, 1, now += 33 * kMs, {}, none, send, copies);
+    sync.Tick(kScene, 1, now += 33 * kMs, {}, none, send, copies);  // went off: 5 s learnt
+    REQUIRE(sync.Fuse().Fuse());
+    send.clear();
+    Seen chu = Bomb(0x6000, {0.0f, 0.0f, 0.0f});
+    chu.name = "Item_Bombchu";
+    sync.Tick(kScene, 1, now += 33 * kMs, {chu, Bomb(0x7000, {0.0f, 0.0f, 5.0f})}, none, send, copies);
+    const auto spawns = Of<proto::ObjectSpawn>(send);
+    REQUIRE(spawns.size() == 2);
+    for (const auto& sp : spawns) {
+        CHECK(static_cast<bool>(sp.state.fuse) == (sp.actor == "Item_Bomb"));
+    }
+}
+
+// design-farore-puppet: Farore's Wind's point (FaroreWindWarpPoint) is a shared actor of the spawn sync.
+namespace {
+const std::string kPoint = "FaroreWindWarpPoint";
+
+proto::ObjectSpawn PointSpawn(std::uint8_t flags, std::string actor = kPoint) {
+    proto::ObjectSpawn spawn;
+    spawn.id = {proto::ObjectKind::made, 1, 91};
+    spawn.actor = std::move(actor);
+    spawn.flags = flags;
+    spawn.state.time = {4'990'000, 0};
+    spawn.state.position = proto::Vec3{10.0f, 1.0f, 2.0f};
+    spawn.state.velocity = proto::Vec3{0.0f, 0.0f, 0.0f};
+    return spawn;
+}
+
+// The copy a received spawn becomes, one walk later.
+Copy CopyOf(const proto::ObjectSpawn& spawn) {
+    CoopSpawn::Sync sync;
+    std::vector<proto::Message> send;
+    std::vector<Copy> copies;
+    const std::map<std::uint64_t, std::uint64_t> none;
+    sync.Tick(kScene, 2, 5'000'000, {}, none, send, copies);
+    sync.Receive(Wire(spawn, 1));
+    sync.Tick(kScene, 2, 5'033'000, {}, none, send, copies);
+    REQUIRE(copies.size() == 1);
+    return copies[0];
+}
+
+// What our first walk of a scene sends for the actors on it, our Link at `link` (none: not known).
+std::vector<proto::ObjectSpawn> FirstWalk(const std::vector<Seen>& seen, std::optional<proto::Vec3> link,
+                                          const std::map<std::uint64_t, std::uint64_t>& live = {}) {
+    CoopSpawn::Sync sync;
+    std::vector<proto::Message> send;
+    std::vector<Copy> copies;
+    sync.SetLink(link);
+    sync.Tick(kScene, 1, 1'000'000, seen, live, send, copies);
+    return Of<proto::ObjectSpawn>(send);
+}
+}  // namespace
+
+TEST_CASE("farore point: shared, own-made, sent with the projectile bit") {
+    CHECK(CoopSpawn::IsShared(kPoint));
+    CHECK(CoopSpawn::Flies(kPoint));
+    CHECK_FALSE(CoopSpawn::Explodes(kPoint));
+    CHECK(CoopSpawn::OwnMade(kPoint));
+    CHECK_FALSE(CoopSpawn::OwnMade("Item_Bomb"));
+    CHECK(CoopSpawn::StandIn(kPoint).empty());
+    CHECK(CoopSpawn::HeldStandIn(kPoint).empty());
+    CHECK(CoopSpawn::EffectStandIn(kPoint).empty());
+    CHECK_FALSE(CoopSpawn::StandInOnly(kPoint));
+}
+
+TEST_CASE("farore point: on the first walk it is sent as already there, another shared actor is not") {
+    const auto spawns = FirstWalk({Made(0x5000, 0.0f), Made(0x6000, 20.0f, kPoint)}, std::nullopt);
+    REQUIRE(spawns.size() == 1);
+    CHECK(spawns[0].actor == kPoint);
+    CHECK(spawns[0].flags == (proto::object_spawn::projectile | proto::object_spawn::settled));
+    CHECK((*spawns[0].state.position)[0] == doctest::Approx(20.0f));
+}
+
+TEST_CASE("farore point: at the first walk beside our Link it is where we came out of a warp") {
+    // Made() puts it at (x, 1, 2).
+    const auto near = FirstWalk({Made(0x6000, 2.0f, kPoint)}, proto::Vec3{0.0f, 1.0f, 2.0f});
+    REQUIRE(near.size() == 1);
+    CHECK(near[0].flags == (proto::object_spawn::projectile | proto::object_spawn::arrived));
+    const auto far = FirstWalk({Made(0x6000, 5.0f, kPoint)}, proto::Vec3{0.0f, 1.0f, 2.0f});
+    REQUIRE(far.size() == 1);
+    CHECK(far[0].flags == (proto::object_spawn::projectile | proto::object_spawn::settled));
+}
+
+TEST_CASE("farore point: first seen on a later walk it is just set (neither bit)") {
+    CoopSpawn::Sync sync;
+    std::vector<proto::Message> send;
+    std::vector<Copy> copies;
+    const std::map<std::uint64_t, std::uint64_t> none;
+    sync.SetLink(proto::Vec3{0.0f, 1.0f, 2.0f});
+    sync.Tick(kScene, 1, 1'000'000, {}, none, send, copies);
+    sync.Tick(kScene, 1, 1'033'000, {Made(0x6000, 1.0f, kPoint)}, none, send, copies);
+    const auto spawns = Of<proto::ObjectSpawn>(send);
+    REQUIRE(spawns.size() == 1);
+    CHECK(spawns[0].flags == proto::object_spawn::projectile);
+    // Still: sampled every half second, never sent again as new.
+    send.clear();
+    sync.Tick(kScene, 1, 1'600'000, {Made(0x6000, 1.0f, kPoint)}, none, send, copies);
+    CHECK(Of<proto::ObjectSpawn>(send).empty());
+    CHECK(Of<proto::ObjectSample>(send).size() == 1);
+}
+
+TEST_CASE("farore point: a copy the director still has after a reset is not taken for ours") {
+    const std::map<std::uint64_t, std::uint64_t> live{{7, 0x6000}};
+    CHECK(FirstWalk({Made(0x6000, 20.0f, kPoint)}, std::nullopt, live).empty());
+    // The same scene again after a reset: the sync's own copy set is empty, the director's word is enough.
+    CoopSpawn::Sync sync;
+    std::vector<proto::Message> send;
+    std::vector<Copy> copies;
+    sync.Tick(kScene, 1, 1'000'000, {}, {}, send, copies);
+    sync.Reset();
+    sync.Tick(kScene, 1, 1'033'000, {Made(0x6000, 20.0f, kPoint), Made(0x7000, 30.0f, kPoint)}, live, send, copies);
+    const auto spawns = Of<proto::ObjectSpawn>(send);
+    REQUIRE(spawns.size() == 1);
+    CHECK((*spawns[0].state.position)[0] == doctest::Approx(30.0f));
+}
+
+TEST_CASE("farore point: the copy plays the set or arrive flash once, none when already there") {
+    using namespace proto::object_spawn;
+    CHECK(CopyOf(PointSpawn(projectile)).effect == "Farore_WarpMarker_Set");
+    CHECK(CopyOf(PointSpawn(projectile | arrived)).effect == "Farore_WarpMarker_Arrive");
+    CHECK(CopyOf(PointSpawn(projectile | settled)).effect.empty());
+    CHECK(CopyOf(PointSpawn(projectile | settled | arrived)).effect.empty());
+    const Copy point = CopyOf(PointSpawn(projectile));
+    CHECK(point.actor == kPoint);
+    CHECK(point.act == Act::show);
+    CHECK(point.sound.empty());
+    // The bits on any other shared actor change nothing.
+    CHECK(CopyOf(PointSpawn(projectile, "Item_Bomb")).effect.empty());
+    CHECK(CopyOf(PointSpawn(projectile | arrived, "Item_Bomb")).effect.empty());
+    CHECK(CoopSpawn::OwnMadeEffect("Item_Bomb", 0).empty());
+}
+
+TEST_CASE("farore point: the owner's remove deletes the copy") {
+    CoopSpawn::Sync sync;
+    std::vector<proto::Message> send;
+    std::vector<Copy> copies;
+    const std::map<std::uint64_t, std::uint64_t> none;
+    std::uint64_t now = 5'000'000;
+    sync.Tick(kScene, 2, now, {}, none, send, copies);
+    const auto spawn = PointSpawn(proto::object_spawn::projectile | proto::object_spawn::settled);
+    sync.Receive(Wire(spawn, 1));
+    now += 33 * kMs;
+    sync.Tick(kScene, 2, now, {}, none, send, copies);
+    REQUIRE(copies.size() == 1);
+    proto::ObjectRemove remove;
+    remove.id = spawn.id;
+    remove.reason = proto::RemoveReason::gone;
+    remove.position = {10.0f, 1.0f, 2.0f};
+    sync.Receive(Wire(remove, 1));
+    bool removed = false;
+    for (int i = 0; i < 30 && !removed; ++i) {
+        copies.clear();
+        now += 33 * kMs;
+        sync.Tick(kScene, 2, now, {}, none, send, copies);
+        removed = copies.empty() || copies[0].act == Act::remove;
+    }
+    CHECK(removed);
+    CHECK(Of<proto::ObjectSpawn>(send).empty());  // never sent back
+}
+
+// anim-sync-all P2 (coord reports/design-anim-sync-all.md "Phase 2: shot poses"): our shots the others draw as a
+// stand-in are pose sources while they are on the list (newest first); another player's are pose targets of theirs.
+TEST_CASE("anim-sync-all P2: our hookshot tips are pose sources while they live, newest first, other shots never") {
+    CoopSpawn::Sync sync;
+    std::vector<proto::Message> send;
+    std::vector<Copy> copies;
+    const std::map<std::uint64_t, std::uint64_t> none;
+    std::uint64_t now = 1'000'000;
+    sync.Tick(kScene, 1, now, {}, none, send, copies);
+    CHECK(sync.PoseSources().empty());
+    now += 33 * kMs;
+    sync.Tick(kScene, 1, now, {Made(0x7200, 0.0f, "Shootable_Hook"), Made(0x7300, 1.0f, "Item_Bomb")}, none, send,
+              copies);
+    CHECK(sync.PoseSources() == std::vector<std::uint64_t>{0x7200});
+    now += 33 * kMs;
+    // A seed, an arrow, a lure and the boomerang are on the list too: stand-in shots, but no pose source (their
+    // bones would all be sent though none moves, in the chain's share).
+    const std::vector<Seen> others{Made(0x7300, 1.0f, "Item_Bomb"), Made(0x7400, 0.5f, "Weapon_Boomerang"),
+                                   Made(0x7500, 3.0f, "Shootable_DekuSeed"), Made(0x7600, 4.0f, "NormalArrow"),
+                                   Made(0x7700, 5.0f, "Weapon_Lure"), Made(0x7800, 6.0f, "Weapon_SinkingLure")};
+    auto with = others;
+    with.push_back(Made(0x7200, 2.0f, "Shootable_Hook"));
+    now += 33 * kMs;
+    sync.Tick(kScene, 1, now, with, none, send, copies);
+    CHECK(sync.PoseSources() == std::vector<std::uint64_t>{0x7200});
+    now += 33 * kMs;
+    with.push_back(Made(0x7900, 7.0f, "Shootable_HookLong"));
+    sync.Tick(kScene, 1, now, with, none, send, copies);
+    CHECK(sync.PoseSources() == std::vector<std::uint64_t>{0x7900, 0x7200});  // the newest first (B2)
+    // The tips back in the hand (off the list): no source left.
+    for (int i = 0; i < 3; ++i) {
+        now += 33 * kMs;
+        sync.Tick(kScene, 1, now, others, none, send, copies);
+    }
+    CHECK(sync.PoseSources().empty());
+}
+
+TEST_CASE("anim-sync-all P2: another player's hook copy takes that player's poses, other shot copies do not") {
+    CoopSpawn::Sync sync;
+    std::vector<proto::Message> send;
+    std::vector<Copy> copies;
+    std::map<std::uint64_t, std::uint64_t> live;
+    std::uint64_t now = 5'000'000;
+    sync.Tick(kScene, 2, now, {}, live, send, copies);
+    std::uint32_t n = 0;
+    for (const char* actor : {"Shootable_HookLong", "Item_Bomb", "Shootable_DekuSeed", "NormalArrow", "Weapon_Lure",
+                              "Weapon_SinkingLure", "Weapon_Boomerang"}) {
+        proto::ObjectSpawn spawn;
+        spawn.id = {proto::ObjectKind::made, 3, ++n};
+        spawn.actor = actor;
+        spawn.state.time = {4'990'000, 0};
+        spawn.state.position = proto::Vec3{10.0f, 1.0f, 2.0f};
+        spawn.state.velocity = proto::Vec3{0.0f, 0.0f, 0.0f};
+        sync.Receive(Wire(spawn, 3));
+    }
+    now += 33 * kMs;
+    copies.clear();
+    sync.Tick(kScene, 2, now, {}, live, send, copies);
+    REQUIRE(copies.size() == 7);
+    std::map<std::uint64_t, std::uint8_t> pose_of;
+    for (const Copy& c : copies) {
+        CHECK(c.pose_of == (c.actor == "Shootable_HookLong" ? 3 : 0));
+        if (c.pose_of != 0) pose_of[c.key] = c.pose_of;
+        live[c.key] = 0x9000 + c.key;
+    }
+    const auto targets = CoopSpawn::PoseTargetsOf(pose_of, live);
+    REQUIRE(targets.size() == 1);
+    CHECK(targets[0].number == 3);
+    CHECK(targets[0].actor == live[targets[0].order]);
+    // Not made yet (no actor): no target.
+    CHECK(CoopSpawn::PoseTargetsOf(pose_of, {}).empty());
+}
+
+// fix-owner5b-u4-3 (review CHANGES 1): a bombchu is not liftable, so a read Lifter (holding nothing, or something
+// else) is no word on it: held by the box, let go out of the box after kLeaveHandsWalks. A bomb still goes by the Lifter.
+TEST_CASE("spawn: fix-owner5b-u4-3: a read Lifter does not let our held bombchu go, the box does") {
+    for (const bool lifter_other : {false, true}) {  // false: the Lifter holds nothing; true: something else
+        CAPTURE(lifter_other);
+        CoopSpawn::Sync sync;
+        std::vector<proto::Message> send;
+        std::vector<Copy> copies;
+        const std::map<std::uint64_t, std::uint64_t> none;
+        std::uint64_t now = 1'000'000;
+        sync.SetLink(proto::Vec3{0.0f, 0.0f, 0.0f});
+        sync.Tick(kScene, 1, now, {}, none, send, copies);
+        CoopLiftPlayer::GameHeld held;  // state 0: holds nothing
+        if (lifter_other) {
+            held.state = 1;
+            held.id = 0x77;
+        }
+        sync.SetOurHeld(held);
+        auto chu = [](proto::Vec3 at) {
+            Seen s = Bomb(0x6000, at);
+            s.name = "Item_Bombchu";
+            s.actor_id = 0x42;  // Explodes() gives a bombchu its id too
+            return s;
+        };
+        for (int walk = 0; walk < 6; ++walk) {
+            now += 33 * kMs;
+            sync.Tick(kScene, 1, now, {chu({0.0f, 1.3f, 0.0f})}, none, send, copies);
+            CHECK(sync.HeldMine() == 1);
+        }
+        for (const auto& s : Of<proto::ObjectSample>(send)) {
+            CHECK(HeldBit(s.state));
+        }
+        // Out of the box: let go after kLeaveHandsWalks.
+        now += 33 * kMs;
+        sync.Tick(kScene, 1, now, {chu({0.0f, 1.3f, 3.0f})}, none, send, copies);
+        CHECK(sync.HeldMine() == 1);
+        now += 33 * kMs;
+        sync.Tick(kScene, 1, now, {chu({0.0f, 1.3f, 3.0f})}, none, send, copies);
+        CHECK(sync.HeldMine() == 0);
+    }
+    // A bomb with the same read Lifter is let go (row 390 unchanged).
+    CoopSpawn::Sync sync;
+    std::vector<proto::Message> send;
+    std::vector<Copy> copies;
+    const std::map<std::uint64_t, std::uint64_t> none;
+    std::uint64_t now = 1'000'000;
+    sync.SetLink(proto::Vec3{0.0f, 0.0f, 0.0f});
+    sync.Tick(kScene, 1, now, {}, none, send, copies);
+    sync.SetOurHeld(CoopLiftPlayer::GameHeld{});
+    Seen bomb = Bomb(0x6000, {0.0f, 1.3f, 0.0f});
+    bomb.actor_id = 0x42;
+    for (int walk = 0; walk < 3; ++walk) {
+        now += 33 * kMs;
+        sync.Tick(kScene, 1, now, {bomb}, none, send, copies);
+    }
+    CHECK(sync.HeldMine() == 0);
+}
+
+// fix-owner5b-u4 (owner5b symptom 3): P1 26206 our bombchu in the hands sent not held, P2 40271 its copy made free (it
+// fell through the hands), P1 26506 put away after 5049 ms sent as exploded, P2 41230 "copy 7 exploded".
+TEST_CASE("spawn: fix-owner5b-u4: our bombchu in the hands is sent held, and put away it is picked up by its own pouch") {
+    for (const int which : {0, 1, 2}) {  // 0: the bombchu pouch rose; 1: only the bomb pouch rose; 2: neither
+        CAPTURE(which);
+        CoopSpawn::Sync sync;
+        std::vector<proto::Message> send;
+        std::vector<Copy> copies;
+        const std::map<std::uint64_t, std::uint64_t> none;
+        std::uint64_t now = 1'000'000;
+        sync.SetLink(proto::Vec3{0.0f, 0.0f, 0.0f});
+        sync.Tick(kScene, 1, now, {}, none, send, copies);
+        sync.SetPouch(10, now);
+        sync.SetChuPouch(5, now);
+        Seen chu = Bomb(0x6000, {0.0f, 1.3f, 0.0f});
+        chu.name = "Item_Bombchu";
+        now += 33 * kMs;
+        sync.Tick(kScene, 1, now, {chu}, none, send, copies);
+        const auto spawns = Of<proto::ObjectSpawn>(send);
+        REQUIRE(spawns.size() == 1);
+        CHECK(spawns[0].actor == "Item_Bombchu");
+        CHECK(HeldBit(spawns[0].state));
+        CHECK(sync.HeldMine() == 1);
+        now += 5'000 * kMs;
+        sync.Tick(kScene, 1, now, {chu}, none, send, copies);
+        CHECK(sync.HeldMine() == 1);
+        sync.SetChuPouch(which == 0 ? 6 : 5, now + 10 * kMs);
+        sync.SetPouch(which == 1 ? 11 : 10, now + 10 * kMs);
+        send.clear();
+        now += 33 * kMs;
+        sync.Tick(kScene, 1, now, {}, none, send, copies);
+        now += 33 * kMs;
+        sync.Tick(kScene, 1, now, {}, none, send, copies);
+        const auto removes = Of<proto::ObjectRemove>(send);
+        REQUIRE(removes.size() == 1);
+        if (which == 0) {
+            CHECK(removes[0].reason == proto::RemoveReason::picked_up);
+        } else {
+            CHECK(removes[0].reason == proto::RemoveReason::exploded);
+        }
+    }
+}
+
+TEST_CASE("spawn: fix-owner5b-u4: another player's held bombchu is not made here until it is let go") {
+    BombRun run;
+    run.Tick();
+    proto::ObjectSpawn spawn;
+    spawn.id = kTheirs;
+    spawn.actor = "Item_Bombchu";
+    spawn.flags = proto::object_spawn::projectile;
+    spawn.state.time = {run.now, 0};
+    spawn.state.position = proto::Vec3{10.0f, 1.3f, 2.0f};
+    spawn.state.velocity = proto::Vec3{0.0f, 0.0f, 0.0f};
+    spawn.state.state = proto::object_state::held;
+    run.sync.Receive(Wire(spawn, 1));
+    run.Tick();
+    CHECK(run.copies.empty());  // no game bombchu falling through the puppet's hands
+    CHECK(run.sync.HeldCopies() == 1);
+    run.Tick();
+    CHECK(run.copies.empty());
+    proto::ObjectSample let_go;
+    let_go.id = kTheirs;
+    let_go.state.time = {run.now, 1};
+    let_go.state.position = proto::Vec3{10.0f, 0.0f, 3.0f};
+    let_go.state.velocity = proto::Vec3{0.0f, 0.0f, 0.0f};
+    let_go.state.state = std::uint8_t{0};
+    run.sync.Receive(Wire(let_go, 1));
+    run.Tick();
+    REQUIRE(run.copies.size() == 1);
+    CHECK(run.copies[0].actor == "Item_Bombchu");
+    CHECK_FALSE(run.copies[0].held);
+    CHECK(run.copies[0].act == Act::show);
+    CHECK(run.sync.HeldCopies() == 0);
+    // A bomb is still made in the hands (the stand-in or the game's bomb).
+    CHECK_FALSE(CoopBombShare::HiddenWhileHeld("Item_Bomb", true, false));
+    CHECK_FALSE(CoopBombShare::HiddenWhileHeld("Item_Bombchu", false, false));
+    CHECK(CoopBombShare::HiddenWhileHeld("Item_Bombchu", true, false));
+    CHECK_FALSE(CoopBombShare::HiddenWhileHeld("Item_Bombchu", true, true));  // fix-owner5c-u6: the stand-in
+}
+
+TEST_CASE("spawn: fix-owner5c-u6: another player's held bombchu is made in their hands when the pack has its stand-in") {
+    BombRun run;
+    run.sync.SetHeldChuStandIn(true);
+    run.Tick();
+    proto::ObjectSpawn spawn;
+    spawn.id = kTheirs;
+    spawn.actor = "Item_Bombchu";
+    spawn.flags = proto::object_spawn::projectile;
+    spawn.state.time = {run.now, 0};
+    spawn.state.position = proto::Vec3{10.0f, 1.3f, 2.0f};
+    spawn.state.velocity = proto::Vec3{0.0f, 0.0f, 0.0f};
+    spawn.state.state = proto::object_state::held;
+    run.sync.Receive(Wire(spawn, 1));
+    run.Tick();
+    REQUIRE(run.copies.size() == 1);
+    CHECK(run.copies[0].actor == "Item_Bombchu");
+    CHECK(run.copies[0].held);  // the director makes it as CoopShot_Bombchu (HeldStandIn)
+    CHECK(run.copies[0].act == Act::show);
+}
+
+TEST_CASE("spawn: fix-owner5c-u6: a held bombchu copy is created as CoopShot_Bombchu, never the game's own one") {
+    using R = StandInRig;
+    CHECK_FALSE(CoopSpawn::Director{}.HeldStandInReady("Item_Bombchu"));  // pack list not read: none
+    StandInRig rig;
+    CoopSpawn::Director d;
+    d.SetStandIns({"CoopShot_Bomb", "CoopShot_Bombchu"});
+    CHECK(d.HeldStandInReady("Item_Bombchu"));
+    CHECK(d.HeldStandInReady("Item_Bomb"));
+    CHECK_FALSE(d.HeldStandInReady("Item_DekuNut"));
+    Copy copy;
+    copy.key = 9;
+    copy.actor = "Item_Bombchu";
+    copy.position = {1.0f, 2.0f, 3.0f};
+    copy.setter = true;
+    copy.held = true;
+    d.SetInput(R::base, {copy});
+    REQUIRE(d.Step(rig.guest, false, 0, 0));  // malloc
+    auto c = d.Step(rig.guest, true, R::block, 0);
+    REQUIRE(c);
+    REQUIRE(c->function == R::base + CoopPuppet::addr::kCreate);
+    CHECK(rig.Name(*c) == "CoopShot_Bombchu");
+}
+
+TEST_CASE("spawn: fix-owner5b-u4: our bombchu that touches another player's puppet is blown there, its remove exploded") {
+    for (const bool near : {true, false}) {
+        CAPTURE(near);
+        CoopSpawn::Sync sync;
+        std::vector<proto::Message> send;
+        std::vector<Copy> copies;
+        const std::map<std::uint64_t, std::uint64_t> none;
+        std::uint64_t now = 1'000'000;
+        sync.SetLink(proto::Vec3{0.0f, 0.0f, 0.0f});
+        sync.Tick(kScene, 1, now, {}, none, send, copies);
+        Seen chu = Bomb(0x6000, {0.0f, 0.0f, 3.0f});  // on the ground, out of the hands
+        chu.name = "Item_Bombchu";
+        chu.vtable = 0xC4C;
+        sync.SetPuppetPlaces({{std::uint8_t{2}, proto::Vec3{0.0f, 0.0f, near ? 3.3f : 6.0f}}});
+        now += 33 * kMs;
+        sync.Tick(kScene, 1, now, {chu}, none, send, copies);
+        CHECK(sync.HeldMine() == 0);
+        now += 33 * kMs;
+        sync.Tick(kScene, 1, now, {chu}, none, send, copies);
+        if (near) {
+            REQUIRE(sync.BlowOwn().size() == 1);
+            CHECK(sync.BlowOwn()[0].address == 0x6000);
+            CHECK(sync.BlowOwn()[0].vtable == 0xC4C);
+        } else {
+            CHECK(sync.BlowOwn().empty());
+        }
+        now += 33 * kMs;
+        sync.Tick(kScene, 1, now, {chu}, none, send, copies);
+        CHECK(sync.BlowOwn().empty());  // once
+        send.clear();
+        now += 33 * kMs;
+        sync.Tick(kScene, 1, now, {}, none, send, copies);
+        now += 33 * kMs;
+        sync.Tick(kScene, 1, now, {}, none, send, copies);
+        const auto removes = Of<proto::ObjectRemove>(send);
+        REQUIRE(removes.size() == 1);
+        // Under a second: exploded only when blown at the puppet (else the help-box rule: gone).
+        CHECK((removes[0].reason == proto::RemoveReason::exploded) == near);
+    }
+    // Held in our hands, a puppet beside us is no touch.
+    CoopSpawn::Sync sync;
+    std::vector<proto::Message> send;
+    std::vector<Copy> copies;
+    const std::map<std::uint64_t, std::uint64_t> none;
+    std::uint64_t now = 1'000'000;
+    sync.SetLink(proto::Vec3{0.0f, 0.0f, 0.0f});
+    sync.Tick(kScene, 1, now, {}, none, send, copies);
+    Seen held = Bomb(0x6100, {0.0f, 1.3f, 0.0f});
+    held.name = "Item_Bombchu";
+    held.vtable = 0xC4C;
+    sync.SetPuppetPlaces({{std::uint8_t{2}, proto::Vec3{0.3f, 0.0f, 0.0f}}});
+    sync.Tick(kScene, 1, now += 33 * kMs, {held}, none, send, copies);
+    sync.Tick(kScene, 1, now += 33 * kMs, {held}, none, send, copies);
+    CHECK(sync.HeldMine() == 1);
+    CHECK(sync.BlowOwn().empty());
+    // The touch's reach; a bomb is never blown by a touch (its fuse).
+    CHECK(CoopBombShare::ChuTouches({0.0f, 0.0f, 0.0f}, {0.5f, 0.0f, 0.0f}));
+    CHECK_FALSE(CoopBombShare::ChuTouches({0.0f, 0.0f, 0.0f}, {0.7f, 0.0f, 0.0f}));
+    CHECK_FALSE(CoopBombShare::ChuTouches({0.0f, 2.5f, 0.0f}, {0.0f, 0.0f, 0.0f}));
+    CHECK(CoopBombShare::ChuTouches({0.0f, 1.5f, 0.2f}, {0.0f, 0.0f, 0.0f}));
+}
+
+
+// Row 622 (fix-spawn-create-giveup-0141): a create asked over a load was given up 3 s of WALL time later, before our
+// game could make any actor, and never asked again: the copy (a green rupee) never showed here.
+namespace {
+struct GiveUpRig {
+    static constexpr std::uint64_t base = 0x8000000;
+    static constexpr std::uint64_t block = 0x30000000;
+    static constexpr std::uint64_t request = 0x50000000;
+    static constexpr std::uint64_t actor = 0x60000000;
+    static constexpr std::uint64_t kForm = CoopSpawn::Director::kFormKeyBit | 1;
+    FakeGuest guest;
+    std::vector<std::string> said;
+    CoopSpawn::Director d{[this](const std::string& s) { said.push_back(s); }};
+    int creates = 0;
+    std::vector<std::uint64_t> takes;  // the requests a take was asked for
+    std::vector<std::uint64_t> deletes;
+    CoopSpawn::Copy copy;
+    bool form = false;
+    explicit GiveUpRig(bool own_form = false) : form(own_form) {
+        namespace addr = CoopPuppet::addr;
+        guest.Map(base + addr::kActorManagerPtr, 8);
+        guest.Map(base + addr::kGotCreateDefault, 8);
+        guest.Set(base + addr::kActorManagerPtr, std::uint64_t{0x20000000});
+        guest.Map(block, CoopSpawn::Director::kSlots * CoopSpawn::Director::kSlotSize);
+        guest.Map(request, 0x10);
+        guest.Map(actor, 0x10);
+        guest.Set(actor, std::uint64_t{0x9000000});  // its vtable
+        copy.key = form ? kForm : 7;
+        copy.actor = form ? "CoopForm_Stalchild" : "Obj_Rupee_Green";
+        copy.real = true;
+        Want(true);
+    }
+    void Want(bool on) {
+        if (form) {
+            d.SetForms(base, on ? std::vector<CoopSpawn::Copy>{copy} : std::vector<CoopSpawn::Copy>{});
+        } else {
+            d.SetInput(base, on ? std::vector<CoopSpawn::Copy>{copy} : std::vector<CoopSpawn::Copy>{});
+        }
+    }
+    void Ready(std::uint64_t handle, std::uint32_t state) {
+        guest.Set(handle, request);
+        guest.Set(request, state);
+    }
+    std::size_t Count(std::string_view what) const {
+        return std::size_t(std::count_if(said.begin(), said.end(),
+                                         [&](const std::string& s) { return s.find(what) != std::string::npos; }));
+    }
+    bool Said(std::string_view what) const {
+        return std::any_of(said.begin(), said.end(),
+                           [&](const std::string& s) { return s.find(what) != std::string::npos; });
+    }
+    // Frames every 16 ms from `from` to `to`; true when one of them asked a create (its handle in `handle`).
+    bool Frames(std::uint64_t from, std::uint64_t to, std::uint64_t* handle = nullptr) {
+        namespace addr = CoopPuppet::addr;
+        bool asked = false;
+        for (std::uint64_t t = from; t <= to; t += 16) {
+            auto c = d.Step(guest, false, 0, t);
+            for (int n = 0; c && n < 16; ++n) {
+                std::uint64_t result = 0;
+                if (c->function == base + addr::kMalloc) {
+                    result = block;
+                } else if (c->function == base + addr::kCreate) {
+                    asked = true;
+                    ++creates;
+                    if (handle != nullptr) *handle = c->x[3];
+                } else if (c->function == base + addr::kTakeCreated) {
+                    takes.push_back(c->x[0]);
+                    result = actor;  // the game gives the actor
+                } else if (c->function == base + addr::kRequestDelete) {
+                    deletes.push_back(c->x[0]);
+                }
+                c = d.Step(guest, true, result, t);
+            }
+        }
+        return asked;
+    }
+};
+}  // namespace
+
+TEST_CASE("spawn: no create is asked while our Link is not in the world, it is once he is (row 622)") {
+    GiveUpRig r;
+    r.d.SetOurLink(0);  // a load, the title
+    CHECK_FALSE(r.Frames(0, 2000));
+    r.d.SetOurLink(0x7000000);
+    std::uint64_t handle = 0;
+    CHECK(r.Frames(2016, 2100, &handle));
+    CHECK(handle != 0);
+}
+
+TEST_CASE("spawn: a create asked before a load is not given up over the load, made after it (row 622)") {
+    namespace addr = CoopPuppet::addr;
+    GiveUpRig r;
+    r.d.SetOurLink(0x7000000);
+    std::uint64_t handle = 0;
+    REQUIRE(r.Frames(0, 1000, &handle));
+    // A load: the main thread held (one long gap), then frames with no Link for 10 s.
+    r.d.SetOurLink(0);
+    CHECK_FALSE(r.Frames(30000, 40000));
+    // A held main thread with our Link still told: the 60 s gap is no play either.
+    r.d.SetOurLink(0x7100000);
+    CHECK_FALSE(r.Frames(100000, 101500));
+    CHECK_FALSE(r.Said("timed out"));
+    // The game answers: taken.
+    r.guest.Set(handle, GiveUpRig::request);
+    r.guest.Set(GiveUpRig::request, std::uint32_t{addr::kRequestReady});
+    const auto c = r.d.Step(r.guest, false, 0, 101516);
+    REQUIRE(c);
+    CHECK(c->function == GiveUpRig::base + addr::kTakeCreated);
+}
+
+TEST_CASE("spawn: a real no-answer is said after 3 s of play and asked again 1 s later (row 622, copy-giveup-retry)") {
+    GiveUpRig r;
+    r.d.SetOurLink(0x7000000);
+    REQUIRE(r.Frames(0, 2900));
+    CHECK_FALSE(r.Said("timed out"));
+    r.Frames(2916, 3200);
+    CHECK(r.Said("Obj_Rupee_Green: create timed out (no request after 3 s of play): copy 7: the create made no "
+                 "request (call returned 0"));
+    CHECK(r.Said("asked again after 1 s of play (re-ask 1 of 3)"));
+    CHECK(r.d.CreateState(7) == CoopSpawn::Director::Making::retrying);
+    CHECK_FALSE(r.Frames(3216, 3900));
+    CHECK(r.Frames(3916, 4400));  // the re-ask, in the same slot
+    CHECK(r.creates == 2);
+    CHECK(r.Said("Obj_Rupee_Green: create copy 7 (try 2, last: no request)"));
+}
+
+// design-copy-giveup-retry-0141 phase 0: the two causes of "no actor after 3 s" are told apart.
+TEST_CASE("spawn: an empty cell and a request still loading give two different lines (copy-giveup-retry P0)") {
+    GiveUpRig empty;
+    empty.d.SetOurLink(0x7000000);
+    empty.Frames(0, 3200);
+    CHECK(empty.Said("the create made no request"));
+    CHECK_FALSE(empty.Said("still loading"));
+
+    GiveUpRig loading;
+    loading.d.SetOurLink(0x7000000);
+    std::uint64_t handle = 0;
+    REQUIRE(loading.Frames(0, 0, &handle));
+    loading.Ready(handle, 2);
+    loading.Frames(16, 3200);
+    CHECK(loading.Said("Obj_Rupee_Green: copy 7 still loading after 3 s of play (request state 2"));
+    CHECK(loading.Said("our Link in an event: no"));
+    CHECK_FALSE(loading.Said("timed out"));
+    CHECK(loading.d.CreateState(7) == CoopSpawn::Director::Making::loading);
+}
+
+TEST_CASE("spawn: a request loading for 60 s of play is waited on and taken: one create (copy-giveup-retry P1)") {
+    namespace addr = CoopPuppet::addr;
+    GiveUpRig r;
+    r.d.SetOurLink(0x7000000);
+    std::uint64_t handle = 0;
+    REQUIRE(r.Frames(0, 0, &handle));
+    r.Ready(handle, 2);
+    r.Frames(16, 60000);
+    CHECK(r.creates == 1);
+    CHECK(r.Count("still loading") == 2);  // at 3 s and 33 s of play
+    r.guest.Set(GiveUpRig::request, std::uint32_t{addr::kRequestReady});
+    r.Frames(60016, 60200);
+    CHECK(r.creates == 1);
+    REQUIRE(r.takes.size() == 1);
+    CHECK(r.takes[0] == GiveUpRig::request);
+    CHECK(r.d.CreateState(7) == CoopSpawn::Director::Making::live);
+}
+
+TEST_CASE("spawn: an empty cell is asked again after 1, 2, 4 s of play, then given up once (copy-giveup-retry P1)") {
+    GiveUpRig r;
+    r.d.SetScene("A");
+    r.d.SetOurLink(0x7000000);
+    r.Frames(0, 60000);
+    CHECK(r.creates == 4);
+    CHECK(r.Count("given up after 3 re-asks (last: no request)") == 1);
+    CHECK(r.d.CreateState(7) == CoopSpawn::Director::Making::given_up);
+    // A scene change: one fresh round.
+    r.d.SetScene("B");
+    CHECK(r.Frames(60016, 60100));
+    CHECK(r.creates == 5);
+    CHECK(r.Said("1 given-up copies asked again (the scene changed to B)"));
+}
+
+TEST_CASE("spawn: a request filled just before the re-ask is taken, no new create (copy-giveup-retry P1)") {
+    namespace addr = CoopPuppet::addr;
+    GiveUpRig r;
+    r.d.SetOurLink(0x7000000);
+    std::uint64_t handle = 0;
+    REQUIRE(r.Frames(0, 3200, &handle));
+    REQUIRE(r.Said("re-ask 1 of 3"));
+    r.Ready(handle, addr::kRequestReady);
+    r.Frames(3216, 8000);
+    CHECK(r.creates == 1);
+    CHECK(r.Said("its request came after all"));
+    CHECK(r.takes.size() == 1);
+}
+
+TEST_CASE("spawn: a create the game refused (state 5) is asked again after 5 s of play (copy-giveup-retry P1)") {
+    GiveUpRig r;
+    r.d.SetOurLink(0x7000000);
+    std::uint64_t handle = 0;
+    REQUIRE(r.Frames(0, 0, &handle));
+    r.Ready(handle, 5);
+    r.Frames(16, 4900);
+    CHECK(r.creates == 1);
+    CHECK(r.Said("create failed (the game's request state 5"));
+    CHECK(r.Said("asked again after 5 s of play (re-ask 1 of 3)"));
+    CHECK(r.guest.Get<std::uint64_t>(handle) == 0);  // cleared
+    r.Frames(4916, 5300);
+    CHECK(r.creates == 2);
+}
+
+TEST_CASE("spawn: a copy that leaves the list while it waits is not asked again (copy-giveup-retry P1)") {
+    GiveUpRig r;
+    r.d.SetOurLink(0x7000000);
+    r.Frames(0, 3200);
+    REQUIRE(r.Said("re-ask 1 of 3"));
+    r.Want(false);
+    r.Frames(3216, 20000);
+    CHECK(r.creates == 1);
+    CHECK(r.Said("no longer wanted; not asked again"));
+}
+
+TEST_CASE("spawn: a copy that leaves while loading is taken and deleted when it lands (copy-giveup-retry P1)") {
+    namespace addr = CoopPuppet::addr;
+    GiveUpRig r;
+    r.d.SetOurLink(0x7000000);
+    std::uint64_t handle = 0;
+    REQUIRE(r.Frames(0, 0, &handle));
+    r.Ready(handle, 2);
+    r.Frames(16, 5000);
+    r.Want(false);
+    r.guest.Set(GiveUpRig::request, std::uint32_t{addr::kRequestReady});
+    r.Frames(5016, 5200);
+    CHECK(r.creates == 1);
+    CHECK(r.takes.size() == 1);
+    REQUIRE(r.deletes.size() == 1);
+    CHECK(r.deletes[0] == GiveUpRig::actor);
+}
+
+TEST_CASE("spawn: a scene change ends a creating copy, asked once in the new scene (copy-giveup-retry P1 rule E)") {
+    namespace addr = CoopPuppet::addr;
+    GiveUpRig r;
+    r.d.SetScene("A");
+    r.d.SetOurLink(0x7000000);
+    std::uint64_t handle = 0;
+    REQUIRE(r.Frames(0, 0, &handle));
+    r.Ready(handle, 2);
+    r.Frames(16, 1000);
+    r.guest.Forbid(GiveUpRig::request);  // the load freed it
+    r.d.SetScene("B");
+    std::uint64_t again = 0;
+    CHECK(r.Frames(1016, 1100, &again));
+    CHECK(r.creates == 2);
+    CHECK(r.Said("copy 7: asked in A, not made before the scene changed to B: the load ends its request; asked again here"));
+    CHECK(r.guest.Get<std::uint64_t>(again) == 0);
+    r.Frames(1116, 2000);
+    CHECK_FALSE(r.guest.forbidden_read);
+    CHECK(r.takes.empty());
+}
+
+TEST_CASE("spawn: an empty scene and back to the same one ends nothing (copy-giveup-retry P0/P1)") {
+    namespace addr = CoopPuppet::addr;
+    GiveUpRig r;
+    r.d.SetScene("A");
+    r.d.SetOurLink(0x7000000);
+    std::uint64_t handle = 0;
+    REQUIRE(r.Frames(0, 0, &handle));
+    r.Ready(handle, 2);
+    r.Frames(16, 500);
+    r.d.SetScene("");
+    r.Frames(516, 1000);
+    r.d.SetScene("A");
+    r.Frames(1016, 1500);
+    CHECK(r.Said("the scene went unknown and came back as A while 1 copies were being made (Obj_Rupee_Green)"));
+    r.guest.Set(GiveUpRig::request, std::uint32_t{addr::kRequestReady});
+    r.Frames(1516, 1600);
+    CHECK(r.creates == 1);
+    CHECK(r.takes.size() == 1);
+}
+
+TEST_CASE("spawn: our Link gone 10 s inside one scene while loading: one create in total, taken (copy-giveup-retry)") {
+    namespace addr = CoopPuppet::addr;
+    GiveUpRig r;
+    r.d.SetScene("A");
+    r.d.SetOurLink(0x7000000);
+    std::uint64_t handle = 0;
+    REQUIRE(r.Frames(0, 0, &handle));
+    r.Ready(handle, 2);
+    r.Frames(16, 1000);
+    r.d.SetOurLink(0);
+    r.Frames(1016, 11000);
+    CHECK(r.Said("our Link left the world in A while 1 copies were being made (Obj_Rupee_Green): waited on, not ended"));
+    r.d.SetOurLink(0x7000000);
+    r.Frames(11016, 12000);
+    r.guest.Set(GiveUpRig::request, std::uint32_t{addr::kRequestReady});
+    r.Frames(12016, 12100);
+    CHECK(r.creates == 1);
+    CHECK(r.takes.size() == 1);
+    CHECK(r.Said("made after our Link left the world in the same scene"));
+}
+
+TEST_CASE("spawn: our Link gone and back in one scene with a create waiting: a line, nothing ended (copy-giveup-retry P0)") {
+    GiveUpRig r;
+    r.d.SetScene("A");
+    r.d.SetOurLink(0x7000000);
+    REQUIRE(r.Frames(0, 0));
+    r.d.SetOurLink(0);
+    CHECK_FALSE(r.Frames(16, 500));
+    r.d.SetOurLink(0x7000000);
+    CHECK_FALSE(r.Frames(516, 1000));
+    CHECK(r.Said("our Link left the world in A"));
+    CHECK(r.creates == 1);
+    CHECK(r.d.CreateState(7) == CoopSpawn::Director::Making::asking);
+}
+
+TEST_CASE("spawn: a create asked with no scene told takes the first scene told, not ended (copy-giveup-retry P1)") {
+    GiveUpRig r;
+    r.d.SetOurLink(0x7000000);
+    std::uint64_t handle = 0;
+    REQUIRE(r.Frames(0, 0, &handle));
+    r.Ready(handle, 2);
+    r.d.SetScene("A");
+    r.Frames(16, 1000);
+    CHECK_FALSE(r.Said("not made before the scene changed"));
+    CHECK(r.creates == 1);
+}
+
+// design-copy-giveup-retry-0141 4.4 Solo (review Change 2 + the builder rule): our own form's key keeps its one create.
+TEST_CASE("spawn: our own form's create is never asked twice (copy-giveup-retry 4.4 Solo)") {
+    namespace addr = CoopPuppet::addr;
+    const std::uint64_t key = GiveUpRig::kForm;
+    SUBCASE("empty cell 10 s") {
+        GiveUpRig r(true);
+        r.d.SetOurLink(0x7000000);
+        r.Frames(0, 10000);
+        CHECK(r.creates == 1);
+        CHECK(r.Said("the create made no request"));
+        CHECK(r.Said("own form: not asked again"));
+        CHECK_FALSE(r.Said("given up"));
+        CHECK(r.d.CreateState(key) == CoopSpawn::Director::Making::none);
+    }
+    SUBCASE("state 5") {
+        GiveUpRig r(true);
+        r.d.SetOurLink(0x7000000);
+        std::uint64_t handle = 0;
+        REQUIRE(r.Frames(0, 0, &handle));
+        r.Ready(handle, 5);
+        r.Frames(16, 20000);
+        CHECK(r.creates == 1);
+        CHECK(r.Said("own form: not asked again"));
+    }
+    SUBCASE("loading past 3 s, dropped from the list at 4 s, then ready") {
+        GiveUpRig r(true);
+        r.d.SetOurLink(0x7000000);
+        std::uint64_t handle = 0;
+        REQUIRE(r.Frames(0, 0, &handle));
+        r.Ready(handle, 2);
+        r.Frames(16, 4000);
+        r.Want(false);
+        r.Frames(4016, 4500);
+        r.guest.Set(GiveUpRig::request, std::uint32_t{addr::kRequestReady});
+        r.Frames(4516, 4700);
+        CHECK(r.creates == 1);
+        CHECK(r.takes.size() == 1);
+        CHECK(r.deletes.size() == 1);
+    }
+    SUBCASE("scene A to B, no longer listed in B") {
+        GiveUpRig r(true);
+        r.d.SetScene("A");
+        r.d.SetOurLink(0x7000000);
+        std::uint64_t handle = 0;
+        REQUIRE(r.Frames(0, 0, &handle));
+        r.Ready(handle, 2);
+        r.Frames(16, 500);
+        r.Want(false);
+        r.d.SetScene("B");
+        r.Frames(516, 3000);
+        CHECK(r.creates == 1);
+        CHECK(r.guest.Get<std::uint64_t>(handle) == 0);
+    }
+    SUBCASE("scene A to B, still listed in B (builder rule: the key stays started)") {
+        GiveUpRig r(true);
+        r.d.SetScene("A");
+        r.d.SetOurLink(0x7000000);
+        std::uint64_t handle = 0;
+        REQUIRE(r.Frames(0, 0, &handle));
+        r.Ready(handle, 2);
+        r.Frames(16, 500);
+        r.d.SetScene("B");
+        r.Frames(516, 10000);
+        CHECK(r.creates == 1);
+        CHECK(r.guest.Get<std::uint64_t>(handle) == 0);
+        CHECK(r.Said("the load ends its request; own form: not asked again"));
+    }
+}
+
+TEST_CASE("spawn: fix-hv-spirit-415-0141, a wanted copy not asked yet (our Link not in the world) is queued, then asking") {
+    GiveUpRig r;
+    r.d.SetOurLink(0);  // a load: no create is asked
+    CHECK_FALSE(r.Frames(0, 2000));
+    CHECK(r.d.CreateState(7) == CoopSpawn::Director::Making::queued);
+    r.d.SetOurLink(0x7000000);
+    CHECK(r.Frames(2016, 2100));
+    CHECK(r.d.CreateState(7) == CoopSpawn::Director::Making::asking);
+    r.Want(false);  // no longer wanted: nothing
+    r.Frames(2116, 2200);
+    CHECK(r.d.CreateState(7) != CoopSpawn::Director::Making::queued);
 }

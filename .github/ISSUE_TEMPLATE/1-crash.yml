@@ -45,5 +45,5 @@ body:
     id: log
     attributes:
       label: Log
-      description: Paste the last co-op lines (`coop:`) of the game's log, addresses masked. Send the full log zip from `scripts\collect-logs.cmd` with `/bugreport` on the Squadala! Discord, not here, and give its report number here.
+      description: Paste the last co-op lines (`coop:`) of the game's log, addresses masked. Send the full log zip from `collect-logs.cmd` in the kit folder (kits before 0.14.0: `scripts\collect-logs.cmd`) with `/bugreport` on the Squadala! Discord, not here, and give its report number here.
       render: text

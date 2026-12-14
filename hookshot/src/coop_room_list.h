@@ -20,13 +20,39 @@ inline constexpr std::uint64_t kKeepMs = 30000;    // what was heard is kept thi
 
 struct Room {
     std::string room, host;
-    int players = 0, max = 0, protocol = 0;   // protocol: the host's version, the public bit off
+    int players = 0, max = 0, protocol = 0;   // protocol: the host's version (coop::protocol::listing_protocol)
     bool is_public = false;   // a public game (coop::protocol::kPublicListingBit): joined with no password
     bool official = false;    // the official public game (Proven): shown first, named so
+    // The lobby's difficulty as listed (coop::protocol::ListedDifficulty: 0 none said, an older host; 1 automatic,
+    // 2 easy, 3 normal, 4 hard, 5 custom), the host's choice when making the lobby or since.
+    int difficulty = 0;
+    std::string tag{};        // what world it plays (row 281, server/relay_wire.hpp kRoomTags): "Randomizer SEED
+                              // (settings)"; empty: the base game, or a relay before 0.12.0
+    bool not_scaled = false;  // the level does not scale with players (coop::protocol::kListingNotScaledBit)
 };
+// The listing's difficulty bits (coop::protocol::kListingDifficultyShift; checked equal in coop_room_list_text.cpp).
+inline constexpr int kListingDifficultyShift = 8;
+// A listed room's tag as the relay passed it on (kRoomTags).
+struct Tag {
+    std::string room, tag;
+};
+// Each room's tag from `tags`, by room name in lower case (as Proven matches proofs); rooms without one keep none.
+inline void ApplyTags(std::vector<Room>& rooms, const std::vector<Tag>& tags) {
+    const auto lower = [](std::string s) {
+        for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return s;
+    };
+    for (Room& r : rooms) {
+        r.tag.clear();
+        for (const Tag& t : tags) {
+            if (lower(t.room) == lower(r.room)) r.tag = t.tag;
+        }
+    }
+}
 
-// A public listing's version bit (coop::protocol::kPublicListingBit; checked equal in coop_room_list.cpp).
+// A public listing's version bit (coop::protocol::kPublicListingBit; checked equal in coop_room_list_text.cpp).
 inline constexpr int kPublicListingBit = 0x8000;
+inline constexpr int kListingNotScaledBit = 0x0800;  // (coop::protocol::kListingNotScaledBit, checked there too)
 // A listed room's proof as the relay passed it on (server/relay_wire.hpp kRoomProofs).
 struct Proof {
     std::string room;
@@ -41,7 +67,9 @@ inline bool Proven(const Room& r, const std::vector<Proof>& proofs, std::uint64_
                    const std::string& kits_relay,
                    const coop::protocol::OfficialPublicKey& key = coop::protocol::kOfficialPublicKey) {
     if (!r.is_public || relay.empty() || relay != kits_relay) return false;
-    const auto version = static_cast<std::uint16_t>(r.protocol | kPublicListingBit);
+    const auto version = static_cast<std::uint16_t>(r.protocol | kPublicListingBit |
+                                                    (r.difficulty << kListingDifficultyShift) |
+                                                    (r.not_scaled ? kListingNotScaledBit : 0));
     const auto lower = [](std::string s) {
         for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
         return s;
@@ -62,16 +90,21 @@ inline void Order(std::vector<Room>& rooms, const std::vector<Proof>& proofs, st
     const auto rank = [](const Room& r) { return r.official ? 0 : r.is_public ? 1 : 2; };
     std::stable_sort(rooms.begin(), rooms.end(), [&](const Room& a, const Room& b) { return rank(a) < rank(b); });
 }
-// A listing's version as a Room has it (the public bit taken off into is_public).
+// A listing's version as a Room has it (the public bit taken off into is_public, the difficulty into difficulty).
 Room FromListing(std::string room, std::string host, int players, int max, int version);
 
-// What a room's cell says: "kokiri (2/4)", "(full)", "(other version)" as the games on this network's rows.
+// What a room's cell says: "kokiri (2/4)", "(full)", "(runs 0.13.7)" / "(newer version)" as the games on this network's rows.
 std::string CellText(const Room& r, int my_protocol);
-// The line under it, plain words: "Public game, Players 2/4" or "Needs the host's password, Players 2/4" (and
-// "Full", "Needs an update" / "Another version"), as the Lobby and Find a game both show it.
+// The line under it, plain words: "Public game, Players 2/4, Hard" or "Needs the host's password, Players 2/4,
+// Automatic" (and "Full", "Needs an update" / "Another version"; no difficulty from an older host), as the Lobby
+// and Find a game both show it; then the room's tag (", Randomizer SEED (settings)", row 281) so players pick a game
+// on their seed.
 std::string DetailText(const Room& r, int my_protocol);
 // Whether it can be joined from here (same protocol, room for one more).
 bool Joinable(const Room& r, int my_protocol);
+// A listed difficulty's word ("Automatic": Normal scaled with players; "Easy", "Normal", "Hard", "Custom": the
+// Level row's names); "" for none.
+const char* DifficultyWord(int listed);
 
 struct Snapshot {
     std::vector<Room> rooms;

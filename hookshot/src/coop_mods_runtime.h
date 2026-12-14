@@ -4,15 +4,13 @@
 // loader.
 #pragma once
 
-#include <cstddef>
+#include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
-#include "coop_mod_api.h"
-
-#include <cstdint>
-#include <functional>
-
+#include "coop_mod_plugins.h"
+#include "coop_mod_screens.h"
 #include "coop_mods.h"
 #include "coop_rando.h"
 #include "hos_coop_api.h"
@@ -29,6 +27,31 @@ void Stop();
 // nullptr before Start.
 CoopMods::Loader* Loader();
 CoopRando::Rando* Rando();  // the built-in randomizer: its status line for the tab
+// The randomizer's settings in words (design-rando-settings-menu-0143 phase 1): what a settings string holds, as the
+// installed OOTRR reads it (CoopRandoTool::Tool::SummaryOf); "" until known or without OOTRR. Cheap: every frame.
+std::string RandoSettingsSummary(const std::string& settings_string);
+// Row 280 (coop_part_fallback.h): the line of each mod the running game uses whose part the kit made with files left
+// out (the game's own used), for the banner and the Mods tab. Read once, at the first call after Start (the kit
+// writes it before the game starts); empty before Start.
+std::vector<std::string> PartFallbackLines();
+
+// Seed gate (docs/seed-gate.md, coop_seed_gate.h): the answer to a join refused for the randomizer seed, as this
+// game's own choice (it stays so after the restart: the player's own randomizer settings, the Mods tab's).
+// AdoptSeed: the host's values (`seed`, `preset`, `settings`: a settings string or "") become this game's own and the
+// randomizer on: its seed is built in the background when it is not built yet, and switched on (the first row) with
+// every other seed folder off. SeedsOff: the randomizer off and every seed folder off (also one put in by hand). False
+// (and `problem`) when a setting or a switch could not be written.
+bool AdoptSeed(const std::string& seed, const std::string& preset, const std::string& settings, std::string* problem);
+bool SeedsOff(std::string* problem);
+// How AdoptSeed's seed stands: still building (`status` the randomizer's line), ready (its folder `folder` built and
+// switched on for the next start), or failed (`status` says why: its build's own failure line or what the randomizer's
+// settings plan instead, CoopRando::Rando::For; never a line left from an earlier step).
+struct Adoption {
+    bool building = false;
+    bool ready = false;
+    std::string status;
+};
+Adoption Adopting(const std::string& folder);
 
 // The module's exports' parts. Each is cheap when no code mod registered for it.
 void Frame();                                   // the calc thread, every frame (HOS_COOP_SITE_FRAME)
@@ -52,12 +75,23 @@ void Screen(void* ctx, std::uint64_t screen);
 // mods hold from the game now (COOP_MOD_HOLD_ALL: the sticks too), 0 none.
 void NotePad(std::uint64_t buttons);
 std::uint64_t HeldButtons();
+// (mod API v5, coop_mod_labels.h) The code mods' labels (CoopModPlugins::Host::Labels; empty while no host runs),
+// and dropping them (a scene change, the title; phase 2: an actor gone). Any thread.
+CoopModPlugins::LabelSnapshot Labels();
+void DropLabels(const std::string& why);
+void DropLabel(std::size_t mod, std::uint32_t slot, const std::string& why);
+
 // (mod API v2) Whether a save screen's file select runs now: a code mod whose mod.json says "file_select": true and
 // that asked for the game's menu screens (the title's own menu then has one Start row, CoopTitleMenu::MenuFor). Any
 // other menu-screen mod is not one. Takes no lock of co-op's.
 bool FileSelectRuns();
 
-// (API v5, Navi) The code mods' menu tabs (coop_mod_plugins.h Host::MenuTabs, MenuPage, MenuInput); none while the
+// A screen's own menu sound by name on its update (ctx may call()), with the caller's game table:
+// CoopModScreens::PlaySound through api's scratch + call (the user's search, then the screen sound call). The mod API's
+// play_sound, the - menu's pages and strip, and the title use it (row 424: what the game did, read from the search).
+CoopModScreens::Sound ScreenSound(const HosCoopApi* api, void* ctx, std::uint64_t screen, const char* name);
+
+// (API v6, Navi) The code mods' menu tabs (coop_mod_plugins.h Host::MenuTabs, MenuPage, MenuInput); none while the
 // mods do not run.
 std::vector<std::string> MenuTabs();
 bool MenuPage(std::size_t tab, CoopModMenuPage* out);

@@ -5,7 +5,7 @@ contact_links:
     about: Ask a question or share an idea in Discussions.
   - name: Bug report with logs (Discord /bugreport)
     url: https://discord.gg/GwtRKAqng5
-    about: Run scripts\collect-logs.cmd, then type /bugreport on the Squadala! Discord and attach the zip. Never attach the zip to a public issue.
+    about: Run collect-logs.cmd in the kit folder (kits before 0.14.0 have it in scripts), then type /bugreport on the Squadala! Discord and attach the zip. Never attach the zip to a public issue.
   - name: Discord
     url: https://discord.gg/GwtRKAqng5
     about: The Squadala! server - talk with players, testers and contributors, and get help setting up.

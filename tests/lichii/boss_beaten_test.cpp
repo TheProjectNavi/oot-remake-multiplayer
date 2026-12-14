@@ -202,7 +202,7 @@ TEST_CASE("boss beaten: the shared quests' steps agree with CoopQuests (the step
     for (const BeatenSet& s : CoopBossBeaten::Sets()) {
         const CoopQuests::Quest* q = CoopQuests::Find(s.quest);
         if (q == nullptr) {
-            continue;  // SageOfWater, SageOfShadow, SageOfSpirit are not shared (coop_quests.cpp)
+            continue;  // Defeat_Ganon is not shared (coop_quests.cpp)
         }
         CAPTURE(s.quest_name);
         CHECK(std::string_view(q->name) == s.quest_name);
@@ -214,7 +214,7 @@ TEST_CASE("boss beaten: the shared quests' steps agree with CoopQuests (the step
         }
         ++checked;
     }
-    CHECK(checked == 5);
+    CHECK(checked == 8);  // and SageOfWater, SageOfShadow, SageOfSpirit since fix-quests-sage-sync
 }
 
 TEST_CASE("boss beaten: record") {
@@ -226,6 +226,32 @@ TEST_CASE("boss beaten: record") {
     CHECK(r.Add(3));
     CHECK((r.Rooms() == std::vector<std::uint8_t>{0, 9, 3}));
     r.Clear();
+    CHECK(r.Rooms().empty());
+}
+
+TEST_CASE("boss beaten: record, a death told after the host's FLAG_RESET came in outlives that reset's clear") {
+    // fix-rejoin-stale-save-0143 round 2: a rejoiner is told the load it missed, then the deaths since it.
+    CoopBossBeaten::Record r;
+    CHECK(r.Add(0));    // before the load: gone with it
+    r.MarkReset();      // the FLAG_RESET came in (network thread)
+    CHECK(r.Add(3));    // the group beat it after the load
+    CHECK(!r.Add(0));   // told again after the load: kept too
+    r.Clear(true);      // the frame takes the reset (as a guest)
+    CHECK((r.Rooms() == std::vector<std::uint8_t>{3, 0}));
+    CHECK(r.SeenMask() == 0x0009);
+    r.Clear(true);      // a later reset with no mark: all gone
+    CHECK(r.Rooms().empty());
+    r.MarkReset();      // a mark left from our guest time, then our own load as host: all gone, the mark too
+    CHECK(r.Add(5));
+    r.Clear();
+    CHECK(r.Rooms().empty());
+    CHECK(r.Add(6));
+    r.Clear(true);
+    CHECK(r.Rooms().empty());
+    r.MarkReset();
+    r.ForgetSession();  // out of the session: the mark goes too
+    CHECK(r.Add(2));
+    r.Clear(true);
     CHECK(r.Rooms().empty());
 }
 
@@ -482,7 +508,7 @@ TEST_CASE("boss beaten: the host's older save, a boss alive in it: the Bools its
         // Once.
         CHECK(a.Check(dungeon, true, {}, std::ref(f), kAway).empty());
     }
-    CHECK(shared == 5);  // Gohma, King Dodongo, Barinade, Phantom Ganon, Volvagia
+    CHECK(shared == 8);  // Gohma, King Dodongo, Barinade, Phantom Ganon, Volvagia, Morpha, Bongo Bongo, Twinrova
 }
 
 TEST_CASE("boss beaten: after the host's reset Gohma's warp goes, her intro stays") {
@@ -688,7 +714,7 @@ TEST_CASE("boss beaten: the host reloads before the warp: a guest in the boss ro
         }
         CHECK(a.Check(dungeon, true, {}, std::ref(f), kNear, death).empty());  // once
     }
-    CHECK(shared == 5);
+    CHECK(shared == 8);
 }
 
 TEST_CASE("boss beaten: row 159, a host save that kept the kill or a boss beaten again leaves the guest's room") {
@@ -732,9 +758,6 @@ std::uint16_t Bit(std::uint8_t room) {
     return static_cast<std::uint16_t>(1u << room);
 }
 
-bool OwnQuest(const BeatenSet& s) {
-    return CoopQuests::Find(s.quest) == nullptr;
-}
 
 const Write* EnumWrite(const std::vector<Write>& w, std::uint32_t quest) {
     const auto it = std::find_if(w.begin(), w.end(), [&](const Write& x) { return x.is_enum && x.hash == quest; });
@@ -743,7 +766,7 @@ const Write* EnumWrite(const std::vector<Write>& w, std::uint32_t quest) {
 
 } // namespace
 
-TEST_CASE("boss beaten: BOSS_ALIVE, a boss whose quest is each game's own: quest and Bools back (row 159)") {
+TEST_CASE("boss beaten: BOSS_ALIVE, quests not shared (LICHII_COOP_QUESTS=0): quest and Bools back (row 159)") {
     // B #38: Morpha, Bongo Bongo and Twinrova (SageOfWater, SageOfShadow, SageOfSpirit: not in the host's
     // FLAG_RESET) stayed beaten in a guest's game while the host fought them again, and their rooms make the boss,
     // the warp and the container from that quest (romfs Logic: WaterTemple_Level_Room_23, ShadowTemple_Level_Room_
@@ -754,16 +777,13 @@ TEST_CASE("boss beaten: BOSS_ALIVE, a boss whose quest is each game's own: quest
         const BeatenSet* set = CoopBossBeaten::ForRoom(room);
         REQUIRE(set != nullptr);
         CAPTURE(set->boss);
-        if (!OwnQuest(*set)) {
-            continue;
-        }
-        ++own;
+        ++own;  // every boss's quest is each game's own with the quests off
         const std::string dungeon(CoopBoss::RoomByIndex(room)->scene);
         Flags f = BeatenThenReset(*set, set->step);
         bool runs = true;
         const std::function<bool(std::uint8_t)> death = [&](std::uint8_t r) { return r == room && runs; };
         Apply a;
-        a.HostAlive(Bit(room), Bit(room), true);
+        a.HostAlive(Bit(room), Bit(room), false);
         CHECK(a.Check(dungeon, true, {}, std::ref(f), kNear, death).empty());  // our own death may still run
         runs = false;
         const std::vector<Write> w = a.Check(dungeon, true, {}, std::ref(f), kNear, death);
@@ -781,30 +801,30 @@ TEST_CASE("boss beaten: BOSS_ALIVE, a boss whose quest is each game's own: quest
         }
         CHECK(a.Check(dungeon, true, {}, std::ref(f), kNear, death).empty());  // once
     }
-    CHECK(own == 3);  // Morpha, Bongo Bongo, Twinrova
+    CHECK(own == 8);  // Gohma .. Twinrova (Morpha, Bongo Bongo, Twinrova also with the quests on until fix-quests-sage-sync)
 }
 
 TEST_CASE("boss beaten: BOSS_ALIVE leaves a boss alive in ours, a quest gone on past it, a boss beaten again") {
     const BeatenSet* morpha = CoopBossBeaten::ForRoom(5);
     REQUIRE(morpha != nullptr);
-    REQUIRE(OwnQuest(*morpha));
+    // SageOfWater is shared since fix-quests-sage-sync (HostReset's): BOSS_ALIVE rewinds it with the quests off.
     const std::string water(CoopBoss::RoomByIndex(5)->scene);
     {  // alive in our save too: nothing
         Flags f = Alive(*morpha);
         Apply a;
-        a.HostAlive(Bit(5), Bit(5), true);
+        a.HostAlive(Bit(5), Bit(5), false);
         CHECK(a.Check(water, true, {}, std::ref(f), kAway).empty());
     }
     {  // our quest went on past the boss (the warp, the sage): ours stays
         Flags f = BeatenThenReset(*morpha, 0x12345678u);
         Apply a;
-        a.HostAlive(Bit(5), Bit(5), true);
+        a.HostAlive(Bit(5), Bit(5), false);
         CHECK(a.Check(water, true, {}, std::ref(f), kAway).empty());
     }
     {  // beaten again since (a proven death in the record): nothing goes back
         Flags f = BeatenThenReset(*morpha, morpha->step);
         Apply a;
-        a.HostAlive(Bit(5), Bit(5), true);
+        a.HostAlive(Bit(5), Bit(5), false);
         CHECK(a.Check(water, true, std::vector<std::uint8_t>{5}, std::ref(f), kAway).empty());
     }
     {  // the host's save has it beaten (known, not alive), or never read: nothing
@@ -832,7 +852,7 @@ TEST_CASE("boss beaten: BOSS_ALIVE leaves a boss alive in ours, a quest gone on 
     {  // Reset (out of the session) drops it
         Flags f = BeatenThenReset(*morpha, morpha->step);
         Apply a;
-        a.HostAlive(Bit(5), Bit(5), true);
+        a.HostAlive(Bit(5), Bit(5), false);
         a.Reset();
         CHECK(a.Check(water, true, {}, std::ref(f), kAway).empty());
     }
@@ -1124,4 +1144,161 @@ TEST_CASE("boss beaten: the host's step reaching our quest a frame after its res
     for (int i = 0; i < 5; ++i) {
         CHECK(b.Check(std::string("KokiriForest"), true, {}, std::ref(kept), kAway).empty());
     }
+}
+
+TEST_CASE("boss beaten: U14 an area wait with no end of its own is named and ends, a playing event waits longer") {
+    const BeatenSet& s = Gohma();
+    const std::string deku(CoopBoss::RoomByIndex(0)->scene);
+    const std::vector<std::uint8_t> rec{0};
+    const std::function<bool(std::uint8_t)> held = [](std::uint8_t) { return true; };
+    const auto has = [](const std::vector<std::string>& notes, std::string_view part) {
+        return std::any_of(notes.begin(), notes.end(),
+                           [&](const std::string& n) { return n.find(part) != std::string::npos; });
+    };
+    constexpr std::uint64_t t0 = 1'000'000;
+    {  // a hold that may last for ever (the boss director's own state): given at kHoldGiveUpUs, named
+        const std::function<CoopBossBeaten::WaitWhy(std::uint8_t)> why = [](std::uint8_t) {
+            return CoopBossBeaten::WaitWhy{"an outro_start of it not yet taken by the boss director", false};
+        };
+        Flags f = Alive(s);
+        Apply a;
+        CHECK(a.Check(deku, true, rec, std::ref(f), kNear, held, t0, why).empty());
+        CHECK(a.Check(deku, true, rec, std::ref(f), kNear, held, t0 + Apply::kHoldGiveUpUs - 1, why).empty());
+        CHECK(a.TakeNotes().empty());  // a normal kill's wait says nothing
+        const std::vector<Write> w = a.Check(deku, true, rec, std::ref(f), kNear, held, t0 + Apply::kHoldGiveUpUs, why);
+        CHECK_FALSE(w.empty());
+        const std::vector<std::string> notes = a.TakeNotes();
+        CHECK(has(notes, "outro_start of it not yet taken"));
+        CHECK(has(notes, "given now"));
+        CHECK(has(notes, "flag writes given here"));
+        CHECK(a.Check(deku, true, rec, std::ref(f), kNear, held, t0 + Apply::kHoldGiveUpUs + 1, why).empty());  // once
+    }
+    {  // an event playing in our game (the death cutscene): named at kWaitNoteUs, given only at kEventGiveUpUs
+        const std::function<CoopBossBeaten::WaitWhy(std::uint8_t)> why = [](std::uint8_t) {
+            return CoopBossBeaten::WaitWhy{"an event playing in our game", true};
+        };
+        Flags f = Alive(s);
+        Apply a;
+        CHECK(a.Check(deku, true, rec, std::ref(f), kNear, held, t0, why).empty());
+        CHECK(a.Check(deku, true, rec, std::ref(f), kNear, held, t0 + Apply::kWaitNoteUs, why).empty());
+        CHECK(has(a.TakeNotes(), "has waited 15 s in its area on: an event playing in our game"));
+        CHECK(a.Check(deku, true, rec, std::ref(f), kNear, held, t0 + Apply::kEventGiveUpUs - 1, why).empty());
+        CHECK_FALSE(a.Check(deku, true, rec, std::ref(f), kNear, held, t0 + Apply::kEventGiveUpUs, why).empty());
+    }
+    {  // the hold ends between: the clock starts again at the next wait; no clock (now 0): waits for ever
+        Flags f = Alive(s);
+        Apply a;
+        CHECK(a.Check(deku, true, rec, std::ref(f), kNear, held, t0).empty());
+        CHECK(a.Check(deku, true, rec, std::ref(f), kAway, held, t0 + 1).size() > 0);  // walked out: given there
+        Apply b;
+        for (std::uint64_t t = 0; t < 3; ++t) {
+            CHECK(b.Check(deku, true, rec, std::ref(f), kNear, held, 0).empty());
+        }
+        CHECK(b.Check(deku, true, rec, std::ref(f), kNear, held, 0).empty());
+    }
+    {  // our own kill (the set already matches): no "flag writes given here" line
+        Flags f = Alive(s);
+        for (const auto& b : s.bools) {
+            f.v[b.hash] = b.value ? 1 : 0;
+        }
+        f.v[s.quest] = s.step;
+        Apply a;
+        CHECK(a.Check(deku, true, rec, std::ref(f), kNear, [](std::uint8_t) { return false; }, t0).empty());
+        CHECK_FALSE(has(a.TakeNotes(), "flag writes given here"));
+    }
+}
+
+TEST_CASE("boss beaten: U14 r3 the limit counts from when ONE hold began, never from the first wait frame") {
+    const BeatenSet& s = Gohma();
+    const std::string deku(CoopBoss::RoomByIndex(0)->scene);
+    const std::vector<std::uint8_t> rec{0};
+    const std::function<bool(std::uint8_t)> held = [](std::uint8_t) { return true; };
+    const auto has = [](const std::vector<std::string>& notes, std::string_view part) {
+        return std::any_of(notes.begin(), notes.end(),
+                           [&](const std::string& n) { return n.find(part) != std::string::npos; });
+    };
+    constexpr std::uint64_t t0 = 1'000'000;
+    constexpr std::uint64_t kS = 1'000'000;
+    const CoopBossBeaten::WaitWhy playing{"an event playing in our game", true};
+    const CoopBossBeaten::WaitWhy director{"its death event the boss director still holds", false};
+    const CoopBossBeaten::WaitWhy asked{"our ask for the next part of its death", false};
+    {  // a 40 s death event, then the director's last tick (1 frame of a no-end hold): nothing given; 15 s of it: given
+        CoopBossBeaten::WaitWhy now = playing;
+        const std::function<CoopBossBeaten::WaitWhy(std::uint8_t)> why = [&](std::uint8_t) { return now; };
+        Flags f = Alive(s);
+        Apply a;
+        CHECK(a.Check(deku, true, rec, std::ref(f), kNear, held, t0, why).empty());
+        CHECK(a.Check(deku, true, rec, std::ref(f), kNear, held, t0 + 40 * kS, why).empty());
+        now = director;  // the event ended this frame; Director::Tick runs after Check: its event_ is a tick late
+        CHECK(a.Check(deku, true, rec, std::ref(f), kNear, held, t0 + 40 * kS + 16'667, why).empty());
+        CHECK(a.Check(deku, true, rec, std::ref(f), kNear, held, t0 + 40 * kS + 2 * 16'667, why).empty());
+        CHECK_FALSE(has(a.TakeNotes(), "given now"));
+        CHECK(a.Check(deku, true, rec, std::ref(f), kNear, held, t0 + 40 * kS + 16'667 + Apply::kHoldGiveUpUs - 1, why)
+                  .empty());
+        const std::vector<Write> w =
+            a.Check(deku, true, rec, std::ref(f), kNear, held, t0 + 40 * kS + 16'667 + Apply::kHoldGiveUpUs, why);
+        CHECK_FALSE(w.empty());
+        const std::vector<std::string> notes = a.TakeNotes();
+        CHECK(has(notes, "waited 15 s in its area on: its death event the boss director still holds (no end of its own) "
+                         "(55 s in all): given now"));
+    }
+    {  // Twinrova: Koume/Kotake's event, a short director hold, our ask, the SageOfSpirit_BossChange event, a lag tick:
+       // every part well past 15 s in all, none given mid-sequence; the sequence's end leaves no hold: no wait
+        CoopBossBeaten::WaitWhy now = playing;
+        const std::function<CoopBossBeaten::WaitWhy(std::uint8_t)> why = [&](std::uint8_t) { return now; };
+        Flags f = Alive(s);
+        Apply a;
+        std::uint64_t t = t0;
+        const auto step = [&](const CoopBossBeaten::WaitWhy& hold, std::uint64_t for_us) {
+            now = hold;
+            for (std::uint64_t end = t + for_us; t <= end; t += kS / 2) {
+                CHECK(a.Check(deku, true, rec, std::ref(f), kNear, held, t, why).empty());
+            }
+        };
+        step(playing, 30 * kS);
+        step(director, 10 * kS);
+        step(asked, 3 * kS);
+        step(playing, 60 * kS);
+        step(director, 14 * kS);
+        step(playing, 89 * kS);
+        CHECK_FALSE(has(a.TakeNotes(), "given now"));
+        CHECK_FALSE(a.Check(deku, true, rec, std::ref(f), kNear, [](std::uint8_t) { return false; }, t, why).empty());
+    }
+    {  // the same hold the whole time still ends at its own limit (no restart while it stays)
+        const std::function<CoopBossBeaten::WaitWhy(std::uint8_t)> why = [&](std::uint8_t) { return director; };
+        Flags f = Alive(s);
+        Apply a;
+        for (std::uint64_t t = t0; t < t0 + Apply::kHoldGiveUpUs; t += kS) {
+            CHECK(a.Check(deku, true, rec, std::ref(f), kNear, held, t, why).empty());
+        }
+        CHECK_FALSE(a.Check(deku, true, rec, std::ref(f), kNear, held, t0 + Apply::kHoldGiveUpUs, why).empty());
+    }
+}
+
+TEST_CASE("boss beaten: the host's BOSS_ALIVE stays due until a send is taken, newest bits, once (row 669)") {
+    using Step = CoopBossBeaten::AliveDue::Step;
+    CoopBossBeaten::AliveDue due;
+    int sends = 0;
+    CoopBossBeaten::AliveBits sent_bits{};
+    const auto refuse = [&](const CoopBossBeaten::AliveBits&) { ++sends; return false; };
+    const auto take = [&](const CoopBossBeaten::AliveBits& b) { ++sends; sent_bits = b; return true; };
+    CHECK(due.Try({0x3ff, 0x3fe}, take) == Step::none);  // never due (a guest, Try Again, solo)
+    CHECK(sends == 0);
+    due.Arm();
+    CHECK(due.Try({0, 0}, take) == Step::none);  // no quest reads yet: waits
+    CHECK(sends == 0);
+    CHECK(due.Try({0x3ff, 0x3fe}, refuse) == Step::refused_first);  // the drop: said once
+    CHECK(due.Try({0x3ff, 0x3fe}, refuse) == Step::refused_again);
+    CHECK(due.Due());
+    due.Arm();  // a second save load before the first went: one send
+    CHECK(due.Try({0x3ff, 0x2fe}, take) == Step::sent);
+    CHECK(sent_bits.known == 0x3ff);
+    CHECK(sent_bits.alive == 0x2fe);  // the newest bits
+    CHECK_FALSE(due.Due());
+    const int before = sends;
+    CHECK(due.Try({0x3ff, 0x2fe}, take) == Step::none);  // never twice
+    CHECK(sends == before);
+    due.Arm();
+    due.Drop();  // left, or no longer host
+    CHECK(due.Try({0x3ff, 0x3fe}, take) == Step::none);
 }

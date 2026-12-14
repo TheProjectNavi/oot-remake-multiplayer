@@ -1,0 +1,228 @@
+coop: v4 puppet guard (v3 0002): coop.puppetHair jump sites + the null page
+
+Base: Longshot v4.1.0 + patches-v4 0001-0003. Apply with: git apply hookshot/patches-v4/0004-coop-v4-puppet-guard.patch
+
+Since patches-v4 0057 (row 1113) the null page is no longer only for games with co-op puppets: 0035's draw job guard
+starts it at the game's start, Solo too (a null READ gives 0 and one log line instead of a close; a write still faults).
+The site below then finds it started. host/coop_null_page.c's head comment says so after 0057.
+
+diff --git a/builder/crates/sites/tests/site_owners.txt b/builder/crates/sites/tests/site_owners.txt
+index b91428158..8fbd96347 100644
+--- a/builder/crates/sites/tests/site_owners.txt
++++ b/builder/crates/sites/tests/site_owners.txt
+@@ -315,3 +315,5 @@ save.fileSlotThird	system/save-slots
+ coop.frameRare	core
+ coop.frame	core
+ coop.aiHold	core
++coop.puppetHair	core
++coop.puppetHairPart	core
+diff --git a/game/crates/game-core/src/engine.rs b/game/crates/game-core/src/engine.rs
+index 1a883b548..74e96b123 100644
+--- a/game/crates/game-core/src/engine.rs
++++ b/game/crates/game-core/src/engine.rs
+@@ -113,6 +113,8 @@ pub fn callbacks() -> Vec<EngineCallback> {
+         EngineCallback { site: "coop.frameRare", handler: Handler::C(host_sys::sites::coop_frame_rare()) },
+         EngineCallback { site: "coop.frame", handler: Handler::C(host_sys::sites::coop_frame()) },
+         EngineCallback { site: "coop.aiHold", handler: Handler::C(host_sys::sites::coop_hold()) },
++        EngineCallback { site: "coop.puppetHair", handler: Handler::C(host_sys::sites::coop_puppet_hair()) },
++        EngineCallback { site: "coop.puppetHairPart", handler: Handler::C(host_sys::sites::coop_puppet_hair_part()) },
+         // (the gameplay angle scaled by the mods' field-of-view factors; the mods' cameras' field of view)
+         rust("camera.lens", on_camera_lens),
+         // (heart protection, the Debug tab's, whichever mod set it: the Damage taken mod's handler scales before it)
+diff --git a/game/crates/host-sys/src/ffi.rs b/game/crates/host-sys/src/ffi.rs
+index a74331d28..dd67abf96 100644
+--- a/game/crates/host-sys/src/ffi.rs
++++ b/game/crates/host-sys/src/ffi.rs
+@@ -131,6 +131,10 @@ unsafe extern "C" {
+     pub fn hos_coop_site_frame(c: *mut Ctx) -> c_int;
+     /// host/coop_bridge.c: `coop.aiHold`, the co-op module's AI hold (x0 the component's calc bits); 0.
+     pub fn hos_coop_site_hold(c: *mut Ctx) -> c_int;
++    /// host/coop_bridge.c: `coop.puppetHair`, 1 (to the function's way out) when a co-op puppet has no slot-10 component.
++    pub fn hos_coop_site_puppet_hair(c: *mut Ctx) -> c_int;
++    /// host/coop_bridge.c: `coop.puppetHairPart`, 1 when that component's +0x20 is 0.
++    pub fn hos_coop_site_puppet_hair_part(c: *mut Ctx) -> c_int;
+ 
+     // ---- waits, virtual cores and the scheduling trace (host/hos_thread.c, host/hos_chain.c: hos.h) ----
+     /// 1 when this system has a wait on a word (WaitOnAddress); 0: [`hos_wait_on`] returns at once.
+diff --git a/game/crates/host-sys/src/sites.rs b/game/crates/host-sys/src/sites.rs
+index 451899f91..f94e9bdb8 100644
+--- a/game/crates/host-sys/src/sites.rs
++++ b/game/crates/host-sys/src/sites.rs
+@@ -37,6 +37,10 @@ site_fns! {
+     coop_frame => hos_coop_site_frame;
+     /// `coop.aiHold`: the co-op module's AI hold (host/coop_bridge.c).
+     coop_hold => hos_coop_site_hold;
++    /// `coop.puppetHair`: a co-op puppet's missing slot-10 component skips the hair marks (host/coop_bridge.c).
++    coop_puppet_hair => hos_coop_site_puppet_hair;
++    /// `coop.puppetHairPart`: that component's missing +0x20 skips them too (host/coop_bridge.c).
++    coop_puppet_hair_part => hos_coop_site_puppet_hair_part;
+     /// `present.eventPoll` and `present.eventPollLoop`: the game's present poll answered at once with the render thread,
+     /// else the call made (host/nvn_native.c).
+     present_event_poll => hos_site_present_event_poll;
+diff --git a/game/sites/sites.toml b/game/sites/sites.toml
+index b0f74ac6f..e00d2f671 100644
+--- a/game/sites/sites.toml
++++ b/game/sites/sites.toml
+@@ -4020,3 +4020,36 @@ signature = "d63f0100 79418aa8"   # (blr x8; ldrh w8, [x21, #0xc4])
+ offset = 0x2fc
+ at = "after"
+ builds.e0f3ccfa = { fn = "f_80389b00" }
++
++# Co-op's guard for the other players' Link (oot-remake-multiplayer patch 0002, host/coop_bridge.c). A co-op puppet (a
++# stripped copy of Link) has no component in slot 10; f_804d8240 (main+0x4b8240) follows [[actor+0x270]+0x50]+0x20 to
++# mark the hair's entries dirty and its own cbz (+0x108) skips to +0x178 when the end is 0. On the emulator the null
++# reads give 0 and that cbz is taken; here they fault. The callbacks answer 1 (jump to the function's own way out) when
++# x8 is 0, and the first one met starts the null page (host/coop_null_page.c). Link (who has the component) runs as shipped.
++[[site]]
++name = "coop.puppetHair"
++engine = "hos_coop_site_puppet_hair"
++doc = "A Link actor's hair marks are about to read its slot-10 component (x8); a co-op puppet has none"
++shape = "data"
++thread = "worker"
++args = ["x8:ptr:component", "x21:ptr:actor"]
++signature = "f9413aa8 f9402908 f9401108 f940e508 b4000388"   # (ldr x8,[x21,#0x270]; ldr x8,[x8,#0x50]; ldr x8,[x8,#0x20]; ldr x8,[x8,#0x1c8]; cbz x8)
++signature_offset = 0xf8
++offset = 0x100
++to = 0x178
++at = "jump"
++builds.e0f3ccfa = { fn = "f_804d8240" }
++
++[[site]]
++name = "coop.puppetHairPart"
++engine = "hos_coop_site_puppet_hair_part"
++doc = "A Link actor's slot-10 component's +0x20 (x8) is about to be read; 0 ends the hair marks as the game's cbz does"
++shape = "data"
++thread = "worker"
++args = ["x8:ptr:part"]
++signature = "f9413aa8 f9402908 f9401108 f940e508 b4000388"
++signature_offset = 0xf8
++offset = 0x104
++to = 0x178
++at = "jump"
++builds.e0f3ccfa = { fn = "f_804d8240" }
+diff --git a/host/coop_bridge.c b/host/coop_bridge.c
+index c377987c8..e7cdb3b97 100644
+--- a/host/coop_bridge.c
++++ b/host/coop_bridge.c
+@@ -238,3 +238,18 @@ int hos_coop_site_hold(Ctx *c) {
+ void hos_coop_present(void) {
+     if (__atomic_load_n(&state, __ATOMIC_ACQUIRE) == 2) coop_frame(NULL, HOS_COOP_SITE_PRESENT);
+ }
++
++/* (patch 0002) coop.puppetHair / coop.puppetHairPart (game/sites/sites.toml): a co-op puppet's missing slot-10 component
++   (or its +0x20) ends f_804d8240's hair marks at its own way out, as the emulator's null reads of 0 did; the first one met
++   starts the null page (host/coop_null_page.c: further null reads give 0). Link (who has it) runs as shipped. */
++void hos_coop_null_page(void);
++int hos_coop_site_puppet_hair(Ctx *c) {
++    if (c->x[8]) return 0;
++    static volatile long said;
++    hos_coop_null_page();
++    if (__atomic_fetch_add(&said, 1, __ATOMIC_RELAXED) < 8)
++        hos_log("coop: puppet guard: actor %#llx has no component in slot 10: its hair's marks skipped, as on the emulator",
++                (unsigned long long)c->x[21]);
++    return 1;
++}
++int hos_coop_site_puppet_hair_part(Ctx *c) { return c->x[8] == 0; }
+diff --git a/host/coop_null_page.c b/host/coop_null_page.c
+new file mode 100644
+index 000000000..1af3d2315
+--- /dev/null
++++ b/host/coop_null_page.c
+@@ -0,0 +1,84 @@
++/* (oot-remake-multiplayer's patch 0002, the site coop.puppetHair (host/coop_bridge.c)) Null-pointer reads give 0 once a co-op puppet exists.
++
++   On the emulator a guest read of an unmapped page gives 0, and the game's code for a co-op puppet (a stripped copy of
++   Link, CoopPuppet_*) relies on that without knowing it: it follows pointers of components the puppet does not have,
++   reads 0 and takes its own "nothing there" branch. Longshot's guest window leaves the first MB unmapped on purpose
++   (mkw_glue.c commit_on_touch: a null pointer is the game's own fault), so each such read crashed the game ("guest 0x20",
++   "guest 0x7d8").
++
++   hos_coop_null_page() is called the first time the site coop.puppetHair (host/coop_bridge.c) meets a puppet (so never in a game without
++   co-op puppets). It commits the guest's first MB read-only with PAGE_GUARD: a read there gives 0, as on the emulator,
++   and a write still faults and is reported as a crash. Only guest memory, only that MB. The guard bit makes each page's
++   first read since the last minute raise STATUS_GUARD_PAGE_VIOLATION once: the handler counts it, logs the first 32 (host
++   code as the game executable+offset, guest address), and lets the read go on. Once a minute a thread logs the minute's count and
++   puts the guard bits back, so null reads the game makes stay visible in the log.
++   HOS_COOP_NULL_READS=0: left as shipped (the puppet's update then crashes).
++   Linux: the whole guest window is mapped readable already (hos_main.c), so nothing changes there. */
++#include "hos.h"
++#include <stdlib.h>
++
++#ifdef _WIN32
++#define WIN32_LEAN_AND_MEAN
++#include <windows.h>
++
++enum { COOP_NULL_SIZE = 0x100000, COOP_NULL_SAID = 32 };
++static volatile LONG coop_null_hits, coop_null_minute;
++
++static LONG CALLBACK coop_null_read(EXCEPTION_POINTERS *info) {
++    const EXCEPTION_RECORD *rec = info->ExceptionRecord;
++    if (rec->ExceptionCode != STATUS_GUARD_PAGE_VIOLATION || rec->NumberParameters < 2) return EXCEPTION_CONTINUE_SEARCH;
++    const uint8_t *p = (const uint8_t *)rec->ExceptionInformation[1];
++    if (p < (const uint8_t *)GP(0) || p >= (const uint8_t *)GP(COOP_NULL_SIZE)) return EXCEPTION_CONTINUE_SEARCH;
++    InterlockedIncrement(&coop_null_minute);
++    if (InterlockedIncrement(&coop_null_hits) <= COOP_NULL_SAID)
++        hos_log("coop: null read: guest %#llx from longshot-game+%#llx (%s; reads 0, as on the emulator)",
++                (unsigned long long)(p - (const uint8_t *)GP(0)),
++                (unsigned long long)((uintptr_t)rec->ExceptionAddress - (uintptr_t)GetModuleHandleW(NULL)),
++                rec->ExceptionInformation[0] ? "a write: it faults next" : "a read");
++    return EXCEPTION_CONTINUE_EXECUTION;   /* (the guard bit is off for that page now: the access runs again) */
++}
++
++static DWORD WINAPI coop_null_rearm(LPVOID unused) {
++    (void)unused;
++    for (;;) {
++        Sleep(60000);
++        const LONG n = InterlockedExchange(&coop_null_minute, 0);
++        if (n) hos_log("coop: null reads in the last minute: %ld page(s) first touched (%ld since the first puppet)", n,
++                       coop_null_hits);
++        DWORD was;
++        VirtualProtect(GP(0), COOP_NULL_SIZE, PAGE_READONLY | PAGE_GUARD, &was);
++    }
++    return 0;
++}
++
++void hos_coop_null_page(void) {
++    static volatile LONG done;
++    if (done || InterlockedExchange(&done, 1)) return;
++    const char *v = getenv("HOS_COOP_NULL_READS");
++    if (v && v[0] == '0' && !v[1]) {
++        hos_log("coop: null-pointer reads fault (HOS_COOP_NULL_READS=0)");
++        return;
++    }
++    MEMORY_BASIC_INFORMATION mbi;
++    if (VirtualQuery(GP(0), &mbi, sizeof mbi) && mbi.State == MEM_COMMIT) {
++        hos_log("coop: the guest's first MB is mapped already (HOS_LARGE_PAGES?): null-pointer reads give 0, not counted");
++        return;
++    }
++    AddVectoredExceptionHandler(1, coop_null_read);
++    if (!VirtualAlloc(GP(0), COOP_NULL_SIZE, MEM_COMMIT, PAGE_READONLY | PAGE_GUARD)) {
++        hos_log("coop: the guest's first MB could not be mapped (error %lu): null-pointer reads still fault",
++                (unsigned long)GetLastError());
++        return;
++    }
++    CloseHandle(CreateThread(NULL, 0, coop_null_rearm, NULL, 0, NULL));
++    hos_log("coop: the guest's first MB reads as zeros from now on (null-pointer reads give 0, as on the emulator; "
++            "counted in this log; HOS_COOP_NULL_READS=0: off)");
++}
++#else
++void hos_coop_null_page(void) {
++    static int done;
++    if (done) return;
++    done = 1;
++    hos_log("coop: the guest window is readable whole on this system: null-pointer reads give 0 already");
++}
++#endif
+diff --git a/host/game_host.h b/host/game_host.h
+index 876473334..cbfaa9f58 100644
+--- a/host/game_host.h
++++ b/host/game_host.h
+@@ -198,6 +198,8 @@ int hos_zstd_stream(Ctx *c);
+ int hos_coop_site_frame_rare(Ctx *c);
+ int hos_coop_site_frame(Ctx *c);
+ int hos_coop_site_hold(Ctx *c);
++int hos_coop_site_puppet_hair(Ctx *c);        /* (coop.puppetHair, coop.puppetHairPart: 1 jumps past the hair marks) */
++int hos_coop_site_puppet_hair_part(Ctx *c);
+ /* host/hos_zstd.c: `zstd.frames`' whole-buffer decode. */
+ int hos_zstd_frames(Ctx *c);
+ 

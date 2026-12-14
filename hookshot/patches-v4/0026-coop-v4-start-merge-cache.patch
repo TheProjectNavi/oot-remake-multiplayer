@@ -1,0 +1,631 @@
+coop: v4 boot call before the mods list is read (start merge, Original game) and shared cache writes (v3 0073 re-based)
+
+Base: Longshot v4.1.0 + patches-v4 0001-0025 (incl. 0017, 0022, 0024). Apply with: git apply hookshot/patches-v4/0026-coop-v4-start-merge-cache.patch
+v4.1.0 port: Longshot #3450 hos_zs_keep (prompts' tables not written again when unchanged) is the shared write's keep: hos_zs_keep_shared; tests/test_zs_write_same.py follows.
+
+For oot-remake-multiplayer (reports/design-longshot4-p4.md 2.9, G7, P-B and P-C).
+- host/coop_bridge.c hos_coop_boot: once the module's exports are found, the optional export hos_coop_before_mods is
+  called once with (game folder, LONGSHOT_PROFILE as UTF-8), before game_init's scan reads profile.json (hos_main.c),
+  counted in for the close wait (R2) by hand (enter() admits calls only at state 2, the first frame hook). The module
+  does the start merge (merge_tables.py --profile) and Original game's boot edit there. An older module: nothing.
+- host/zs.c: hos_zs_write's stand-in is "<path>.<pid>.new" (two games on one build folder never write the same one;
+  ".new" for the sweeps), the move (still MOVEFILE_WRITE_THROUGH, after the flush) is tried again for about a second,
+  the stand-in is removed when it fails. New hos_zs_write_shared (v3 0073's text): when the move stays refused (the
+  other game serves the file), this game serves its own stand-in (the path is changed to it) and removes it at exit.
+  Declared in host/game_host.h.
+- host/prompts.c: the font (build), cache/prompts/rsizetable.zs (own_sizes) and rsizetable.mod.zs (sizes) through
+  hos_zs_write_shared. host/prompts_cache.c: Common.bntx.zs's stand-in has this process's own name.
+- game/crates/host-sys: ffi hos_zs_write_shared, files::zs_write_shared (the path to serve). content: SizeHost gains
+  write_zs_shared (option (b) of the design: a second trait method, called at layers.rs fit_sizes), so the fitted
+  size table modcache/rsizetable.zs another game holds is served from this game's own copy, never the last mod's;
+  merge.rs: a made file's stand-in has this process's own name, a made file already there under its (content) name
+  counts as written when the move or the zs write fails, and the sweep keeps a ".new" younger than 60 s (Rom::age_secs).
+- Tests: content (layers: a held merged table is served from this game's copy; merge: the sweep keeps a fresh ".new",
+  a same-named made file counts as written); ours: tools/hookshot/zs_shared_test.py (host/zs.c compiled as is).
+
+diff --git a/game/crates/content/src/layers.rs b/game/crates/content/src/layers.rs
+index 0aff5e999..1c5a66140 100644
+--- a/game/crates/content/src/layers.rs
++++ b/game/crates/content/src/layers.rs
+@@ -388,8 +388,10 @@ impl Builder<'_> {
+         let mut served = false;
+         if let Some(bytes) = &fit.table {
+             let path = restbl::merged_path(cache_dir);
+-            if host.write_zs(&path, bytes) {
+-                self.serve(&fit.key, &path, true);
++            // (the shared write, patches-v4 0026: two games on one build folder write this one name at once; when the
++            // other game holds it open, this game serves its own copy beside it)
++            if let Some(at) = host.write_zs_shared(&path, bytes) {
++                self.serve(&fit.key, &at, true);
+                 served = true;
+             } else {
+                 host_sys::log::info(&format!(
+@@ -980,6 +982,27 @@ mod tests {
+         assert!(host_sys::fake::log_lines().iter().any(|(_, l)| l.contains("served from modcache")));
+     }
+ 
++    #[test]
++    fn a_merged_table_another_game_holds_is_served_from_this_games_copy() {
++        // (patches-v4 0026: local co-op, one build folder, two games; the move onto rsizetable.zs is refused while the
++        // other game reads it: this game serves its own fitted table, never the last mod's)
++        use crate::restbl::tests::{FakeSizes, GAME_TABLE, table};
++        host_sys::fake::reset();
++        let mut h = FakeSizes { table: Some(GAME_TABLE.to_owned()), held: true, ..FakeSizes::default() };
++        h.game.insert(GAME_TABLE.to_owned(), table(&[("Model/A.bfres", 3000)], &[], 160));
++        h.game.insert("Model/A.bfres.zs".to_owned(), vec![0; 1000]);
++        h.host.insert(PathBuf::from("/m0/A.bfres.zs"), vec![0; 2000]);
++        let layers = Box::new(Layers::new());
++        let mut b = layers.builder();
++        b.add(&key("Model/A.bfres.zs"), Path::new("/m0/A.bfres.zs"), "Model/A.bfres.zs", 2000, 0, false, 0);
++        let fit = b.fit_sizes(&h, Path::new("/g/modcache")).unwrap();
++        assert!(fit.table.is_some());
++        b.publish();
++        let copy = PathBuf::from("/g/modcache/rsizetable.zs.4242.new");
++        assert_eq!(layers.resolve(GAME_TABLE), Some(copy.clone()), "this game's own copy");
++        assert_eq!(h.written.borrow()[0].0, copy);
++    }
++
+     #[test]
+     fn a_rebuild_that_fits_drops_the_merged_table() {
+         use crate::restbl::tests::{FakeSizes, GAME_TABLE, table};
+diff --git a/game/crates/content/src/merge.rs b/game/crates/content/src/merge.rs
+index 9fe9a641a..8f31ffe0a 100644
+--- a/game/crates/content/src/merge.rs
++++ b/game/crates/content/src/merge.rs
+@@ -125,6 +125,11 @@ pub trait Rom {
+     fn remove(&self, _path: &Path) -> bool {
+         false
+     }
++    /// How long ago a host file was last written, in seconds (patches-v4 0026: the sweep keeps a `.new` another game
++    /// on the same build folder is writing now); `None` when unknown (the sweep removes the `.new` as before).
++    fn age_secs(&self, _path: &Path) -> Option<u64> {
++        None
++    }
+ }
+ 
+ /// A file of a host folder, as [`Rom::host_files`] lists it.
+@@ -234,18 +239,26 @@ impl Rom for HostRom {
+         {
+             return false;
+         }
++        // (patches-v4 0026) A made file's name is its content's (`made_name`), so a file already there under that name
++        // holds these bytes: when two games on one build folder make it at once and the other's move wins, or the other
++        // game holds it open so this move is refused, it is written all the same.
+         if zs {
+-            return host_sys::files::zs_write(path, data);
++            return host_sys::files::zs_write(path, data) || path.is_file();
+         }
++        // (this process's own stand-in: two games never write the same one; the sweep still knows it by its `.new`)
+         let mut tmp = path.as_os_str().to_owned();
+-        tmp.push(".new");
++        tmp.push(format!(".{}.new", std::process::id()));
+         let tmp = PathBuf::from(tmp);
+         if std::fs::write(&tmp, data).is_err() || std::fs::rename(&tmp, path).is_err() {
+             let _ = std::fs::remove_file(&tmp);
+-            return false;
++            return path.is_file();
+         }
+         true
+     }
++    fn age_secs(&self, path: &Path) -> Option<u64> {
++        let modified = std::fs::metadata(path).ok()?.modified().ok()?;
++        Some(std::time::SystemTime::now().duration_since(modified).map_or(0, |d| d.as_secs()))
++    }
+     fn host_files(&self, dir: &Path) -> Vec<HostFile> {
+         let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
+         rd.filter_map(Result::ok)
+@@ -1682,6 +1695,9 @@ fn walk_packs(rom: &dyn Rom, rel: &str, depth: usize, out: &mut Vec<(String, u64
+ /// `modcache/files/` at most, beyond what this start uses: about 1 GiB.
+ pub const FILES_MAX: u64 = 1 << 30;
+ 
++/// A `.new` younger than this is kept by the sweep (another game's write in progress, patches-v4 0026).
++pub const NEW_KEPT_SECS: u64 = 60;
++
+ /// The sweep of `modcache/files/` (the C's `modcache_trim`), at the end of a start: half-written files (`.new`) and
+ /// records whose file is gone are removed; then, while the folder holds more than `cap` bytes, the files this start
+ /// does not use (`used`, [`Merged::used`]), oldest first, each with its record. A file this start serves is never
+@@ -1698,8 +1714,11 @@ pub fn sweep(rom: &dyn Rom, cache_dir: &Path, used: &BTreeSet<PathBuf>, cap: u64
+             continue;
+         }
+         if f.name.ends_with(".new") {
+-            // (half written: a start that stopped)
+-            rom.remove(&path);
++            // (half written: a start that stopped; one written in the last minute may be another game's on the same
++            // build folder, writing now: kept, patches-v4 0026)
++            if rom.age_secs(&path).is_none_or(|age| age >= NEW_KEPT_SECS) {
++                rom.remove(&path);
++            }
+             continue;
+         }
+         if let Some(file) = f.name.strip_suffix(".txt")
+@@ -1925,6 +1944,8 @@ mod tests {
+         /// The largest file [`Rom::host`] reads whole as it is on disk (not decoded), as [`HostRom`]'s is
+         /// [`PART_MAX`]; `None` no limit.
+         whole_max: Cell<Option<usize>>,
++        /// [`Rom::age_secs`] of a host file, in seconds; none: unknown.
++        ages: RefCell<BTreeMap<PathBuf, u64>>,
+     }
+ 
+     impl MemRom {
+@@ -2050,6 +2071,9 @@ mod tests {
+         fn remove(&self, path: &Path) -> bool {
+             self.host.borrow_mut().remove(path).is_some()
+         }
++        fn age_secs(&self, path: &Path) -> Option<u64> {
++            self.ages.borrow().get(path).copied()
++        }
+     }
+ 
+     fn byml(pairs: &[(&str, Node)]) -> Vec<u8> {
+@@ -2887,6 +2911,44 @@ mod tests {
+         assert_eq!(sweep(&rom, Path::new("/g/modcache"), &BTreeSet::new(), 700), 0);
+     }
+ 
++    #[test]
++    fn the_sweep_keeps_a_new_file_another_game_writes_now() {
++        // (patches-v4 0026: two games on one build folder; the other game's stand-in, written in the last minute, stays)
++        let rom = MemRom::default();
++        rom.put("/g/modcache/files/a.zs.4242.new", b"x");
++        rom.put("/g/modcache/files/b.zs.4243.new", b"x");
++        rom.put("/g/modcache/files/c.zs.new", b"x");
++        rom.ages.borrow_mut().insert(PathBuf::from("/g/modcache/files/a.zs.4242.new"), 5);
++        rom.ages.borrow_mut().insert(PathBuf::from("/g/modcache/files/b.zs.4243.new"), NEW_KEPT_SECS);
++        sweep(&rom, Path::new("/g/modcache"), &BTreeSet::new(), u64::MAX);
++        let left: Vec<PathBuf> = rom.host.borrow().keys().cloned().collect();
++        assert_eq!(left, [PathBuf::from("/g/modcache/files/a.zs.4242.new")], "fresh kept; a minute old or unknown age goes");
++    }
++
++    #[test]
++    fn a_made_file_already_there_under_its_name_counts_as_written() {
++        // (patches-v4 0026: made files are named by their content; another game made it first and holds it open, so this
++        // game's move onto it is refused: the bytes are there all the same)
++        let dir = std::env::temp_dir().join(format!("merge-same-name-{}", std::process::id()));
++        let _ = std::fs::remove_dir_all(&dir);
++        std::fs::create_dir_all(&dir).unwrap();
++        let path = dir.join("0123456789abcdef.bin");
++        std::fs::write(&path, b"same").unwrap();
++        #[cfg(windows)]
++        let _held = {
++            use std::os::windows::fs::OpenOptionsExt;
++            // (read share only: no delete share, so a move onto it is refused while this handle is open)
++            std::fs::OpenOptions::new().read(true).share_mode(1).open(&path).unwrap()
++        };
++        assert!(HostRom::new().write(&path, b"same", false));
++        assert_eq!(std::fs::read(&path).unwrap(), b"same");
++        let left = std::fs::read_dir(&dir).unwrap().count();
++        #[cfg(windows)]
++        drop(_held);
++        let _ = std::fs::remove_dir_all(&dir);
++        assert_eq!(left, 1, "no stand-in left");
++    }
++
+     #[test]
+     fn a_bad_patch_is_counted_and_nothing_is_read_without_parts() {
+         let rom = rebalance_game();
+diff --git a/game/crates/content/src/restbl.rs b/game/crates/content/src/restbl.rs
+index acbbc2c60..0d72c7ef0 100644
+--- a/game/crates/content/src/restbl.rs
++++ b/game/crates/content/src/restbl.rs
+@@ -567,6 +567,10 @@ pub trait SizeHost {
+     fn prompts_font_entry(&self, entry: u32) -> u32;
+     /// `data` written as a zstd frame at `path`, whole or not at all: whether written.
+     fn write_zs(&self, path: &Path, data: &[u8]) -> bool;
++    /// [`SizeHost::write_zs`] for the merged table, which two games on one build folder may write at once
++    /// (patches-v4 0026, `host_sys::files::zs_write_shared`): the path to serve (`path`, or this game's own copy
++    /// beside it when the other game holds `path` open), `None` when nothing was written.
++    fn write_zs_shared(&self, path: &Path, data: &[u8]) -> Option<PathBuf>;
+ }
+ 
+ /// The host's side of the fit, through `host-sys`.
+@@ -614,6 +618,13 @@ impl SizeHost for HostSizes {
+         }
+         host_sys::files::zs_write(path, data)
+     }
++    fn write_zs_shared(&self, path: &Path, data: &[u8]) -> Option<PathBuf> {
++        if let Some(dir) = path.parent() {
++            // (as write_zs)
++            let _ = std::fs::create_dir_all(dir);
++        }
++        host_sys::files::zs_write_shared(path, data)
++    }
+ }
+ 
+ /// What the fit made of the layers' files.
+diff --git a/game/crates/content/src/restbl/tests.rs b/game/crates/content/src/restbl/tests.rs
+index a0e0a4e21..eb8d0eb7c 100644
+--- a/game/crates/content/src/restbl/tests.rs
++++ b/game/crates/content/src/restbl/tests.rs
+@@ -47,6 +47,9 @@ pub(crate) struct FakeSizes {
+     pub undecoded_game: HashSet<String>,
+     /// Host paths whose file is present but does not decode.
+     pub undecoded_host: HashSet<PathBuf>,
++    /// The merged table is held open by another game (patches-v4 0026): the shared write serves its own copy beside it
++    /// (`<path>.<pid>.new`, as host/zs.c's hos_zs_write_shared).
++    pub held: bool,
+ }
+ 
+ impl SizeHost for FakeSizes {
+@@ -84,6 +87,17 @@ impl SizeHost for FakeSizes {
+         self.written.borrow_mut().push((path.to_owned(), data.to_vec()));
+         true
+     }
++    fn write_zs_shared(&self, path: &Path, data: &[u8]) -> Option<PathBuf> {
++        let at = if self.held {
++            let mut copy = path.as_os_str().to_owned();
++            copy.push(".4242.new");
++            PathBuf::from(copy)
++        } else {
++            path.to_owned()
++        };
++        self.written.borrow_mut().push((at.clone(), data.to_vec()));
++        Some(at)
++    }
+ }
+ 
+ pub(crate) const GAME_TABLE: &str = "System/Resource/ResourceSizeTable.Product.111.Nin_Ounce_NVN2.rsizetable.zs";
+diff --git a/game/crates/host-sys/src/ffi.rs b/game/crates/host-sys/src/ffi.rs
+index dcce4ecf2..e676f86b1 100644
+--- a/game/crates/host-sys/src/ffi.rs
++++ b/game/crates/host-sys/src/ffi.rs
+@@ -327,6 +327,10 @@ unsafe extern "C" {
+     pub fn hos_zs_content_size(path: *const c_char) -> u64;
+     /// host/zs.c: `n` bytes written as a zstd frame of raw blocks beside `path`, then moved over it: 1, or 0.
+     pub fn hos_zs_write(path: *const c_char, data: *const u8, n: usize) -> c_int;
++    /// host/zs.c (patches-v4 0026): hos_zs_write for a file then served from `path` (`cap` its room): when the move
++    /// stays refused (another game holds the file), `path` is changed to this game's own copy, removed at the exit.
++    /// 1 `path` is the new file, 2 `path` now names the copy, 0 nothing written.
++    pub fn hos_zs_write_shared(path: *mut c_char, cap: usize, data: *const u8, n: usize) -> c_int;
+     /// host/nn_fs.c: the save folder's host path into `out`, held until `hos_fs_save_end`: 1, or 0 before the game
+     /// mounted it.
+     pub fn hos_fs_save_root(out: *mut c_char, cap: usize) -> c_int;
+diff --git a/game/crates/host-sys/src/files.rs b/game/crates/host-sys/src/files.rs
+index 6a37e09c0..53df56ede 100644
+--- a/game/crates/host-sys/src/files.rs
++++ b/game/crates/host-sys/src/files.rs
+@@ -64,6 +64,38 @@ pub fn zs_write(path: &Path, data: &[u8]) -> bool {
+     }
+ }
+ 
++/// [`zs_write`] for a file the game then serves (patches-v4 0026): two games on one cache folder may write it at once,
++/// and a move onto a file the other game holds open is refused. The path to serve: `path` when it is the new file, this
++/// game's own copy beside it when the other game holds `path` (removed at the exit), `None` when nothing was written.
++#[must_use]
++pub fn zs_write_shared(path: &Path, data: &[u8]) -> Option<std::path::PathBuf> {
++    #[cfg(not(feature = "fake"))]
++    {
++        // (a path that is not Unicode is not written: a lossy one would be another file)
++        let text = path.to_str().filter(|t| !t.contains('\0'))?;
++        // (room for the copy's name, "<path>.<pid>.new", which the C writes back into the buffer)
++        let mut buf = vec![0u8; text.len() + 64];
++        buf[..text.len()].copy_from_slice(text.as_bytes());
++        // SAFETY: a NUL-terminated path in a buffer of `buf.len()` bytes and a slice that outlive the call.
++        let r = unsafe {
++            crate::ffi::hos_zs_write_shared(buf.as_mut_ptr().cast(), buf.len(), data.as_ptr(), data.len())
++        };
++        match r {
++            1 => Some(path.to_owned()),
++            2 => {
++                let end = buf.iter().position(|&b| b == 0)?;
++                String::from_utf8(buf[..end].to_vec()).ok().map(std::path::PathBuf::from)
++            }
++            _ => None,
++        }
++    }
++    #[cfg(feature = "fake")]
++    {
++        crate::fake::write_file(path, data);
++        Some(path.to_owned())
++    }
++}
++
+ /// The save folder's host path (`/` separators), `None` before the game mounted it.
+ #[must_use]
+ pub fn save_root() -> Option<String> {
+diff --git a/host/coop_bridge.c b/host/coop_bridge.c
+index 3fcd6cba7..d186181d0 100644
+--- a/host/coop_bridge.c
++++ b/host/coop_bridge.c
+@@ -303,6 +303,47 @@ void hos_coop_boot(void) {
+     coop_frame = (hos_coop_frame_fn)coop_sym(m, "hos_coop_frame");
+     coop_hold = (hos_coop_hold_fn)coop_sym(m, "hos_coop_hold");
+     coop_stop = (hos_coop_stop_fn)coop_sym(m, "hos_coop_stop");
++    /* (oot-remake-multiplayer, patches-v4 0026) The module's optional boot call, once, here: before game_init's scan reads
++       the profile's mods list (hos_main.c), at every start (the kit's, Longshot.exe by hand, v4's own Restart). It runs the
++       start merge and Original game's list (hookshot/src/coop_start_merge.h), given the game program's own folder and the
++       profile folder (UTF-8). Only for a module with every export (the same test as below). Counted in for the close wait
++       (R2) by hand: enter() admits calls only once the module is on (state 2, the first frame hook), and no close can
++       stop it before. An older module without the export: nothing. */
++    typedef void (*before_mods_fn)(const char *game_dir_utf8, const char *profile_dir_utf8);
++    const before_mods_fn before_mods = (before_mods_fn)coop_sym(m, "hos_coop_before_mods");
++    if (before_mods && coop_start && coop_frame && coop_hold && coop_stop) {
++        char bm_game[COOP_PATH_MAX] = "", bm_profile[COOP_PATH_MAX] = "";   /* ("" when unknown or too long) */
++#ifdef _WIN32
++        wchar_t bm_exe[MAX_PATH];
++        const DWORD bm_n = GetModuleFileNameW(NULL, bm_exe, MAX_PATH);
++        wchar_t *bm_slash = bm_n && bm_n < MAX_PATH ? wcsrchr(bm_exe, L'\\') : NULL;
++        if (bm_slash) {
++            *bm_slash = 0;
++            if (!WideCharToMultiByte(CP_UTF8, 0, bm_exe, -1, bm_game, sizeof bm_game, NULL, NULL)) bm_game[0] = 0;
++        }
++        const wchar_t *bm_wprofile = _wgetenv(L"LONGSHOT_PROFILE");
++        if (bm_wprofile && !WideCharToMultiByte(CP_UTF8, 0, bm_wprofile, -1, bm_profile, sizeof bm_profile, NULL, NULL))
++            bm_profile[0] = 0;
++#else
++        const ssize_t bm_n = readlink("/proc/self/exe", bm_game, sizeof bm_game - 1);
++        char *bm_slash = NULL;
++        if (bm_n > 0) {
++            bm_game[bm_n] = 0;
++            bm_slash = strrchr(bm_game, '/');
++        }
++        if (bm_slash) *bm_slash = 0;
++        else bm_game[0] = 0;
++        const char *bm_cprofile = getenv("LONGSHOT_PROFILE");
++        if (bm_cprofile && (size_t)snprintf(bm_profile, sizeof bm_profile, "%s", bm_cprofile) >= sizeof bm_profile)
++            bm_profile[0] = 0;
++#endif
++        if (bm_game[0]) {
++            __atomic_add_fetch(&inflight, 1, __ATOMIC_ACQ_REL);
++            before_mods(bm_game, bm_profile);
++            __atomic_sub_fetch(&inflight, 1, __ATOMIC_ACQ_REL);
++            hos_log("coop: the module's boot call ran (start merge, Original game's list: its lines follow at its start)");
++        }
++    }
+     if (!coop_start || !coop_frame || !coop_hold || !coop_stop) {
+         hos_log("coop: %s lacks an export: co-op off", path);
+         goto off;
+diff --git a/host/game_host.h b/host/game_host.h
+index 5b3e54b2a..9d323f378 100644
+--- a/host/game_host.h
++++ b/host/game_host.h
+@@ -335,6 +335,10 @@ uint8_t *hos_zs_read(const char *path, size_t *n, size_t limit);
+ uint64_t hos_zs_content_size(const char *path);
+ /* host/zs.c: `n` bytes written as a zstd frame of raw blocks beside `path`, then moved over it: 1, or 0. */
+ int hos_zs_write(const char *path, const uint8_t *data, size_t n);
++/* host/zs.c (patches-v4 0026): hos_zs_write for a file then served from `path` (`cap` its room): when the move stays refused
++   (another game holds the file), `path` is changed to this game's own copy, removed at the exit. 1 path is the new file,
++   2 path now names the copy, 0 nothing written. */
++int hos_zs_write_shared(char *path, size_t cap, const uint8_t *data, size_t n);
+ /* host/nn_fs.c: the save folder's host path into `out`, held until `hos_fs_save_end`: 1, or 0 before the game
+    mounted it. */
+ int hos_fs_save_root(char *out, size_t cap);
+diff --git a/host/prompts.c b/host/prompts.c
+index cf60fd1d0..243c60e73 100644
+--- a/host/prompts.c
++++ b/host/prompts.c
+@@ -51,7 +51,8 @@
+ uint8_t *hos_zs_read_romfs(const char *rel, size_t *n, size_t limit);   /* zs.c */
+ uint8_t *hos_zs_decode(const uint8_t *z, size_t zn, size_t *n, size_t limit);
+ int hos_zs_romfs_stream(const char *rel, int (*fn)(void *arg, const uint8_t *piece, size_t n), void *arg);
+-int hos_zs_keep(const char *path, const uint8_t *data, size_t n);   /* zs.c: hos_zs_write, nothing written when the file holds that */
++int hos_zs_write(const char *path, const uint8_t *data, size_t n);
++int hos_zs_keep_shared(char *path, size_t cap, const uint8_t *data, size_t n);   /* zs.c: the cache may be another game's too (patches-v4 0026); nothing written when the file holds that (v4.1's hos_zs_keep) */
+ int hos_sdl_pads(uint64_t *buttons, int32_t stick[4], int *deck_builtin_input);   /* pad_sdl.c */
+ void hos_sdl_pad_first(char *out, size_t cap, int *type, int *sdl);
+ 
+@@ -221,7 +222,7 @@ static int own_sizes(const char *key, char *out, size_t cap) {
+                 uint8_t *w = restbl_raise(t, font_key, need) ? restbl_write(t, &wn) : NULL;
+                 const int have = made_dir(made, sizeof made);
+                 snprintf(path, sizeof path, "%srsizetable.zs", made);
+-                r = w && have && hos_zs_keep(path, w, wn) ? 2 : 4;
++                r = w && have && hos_zs_keep_shared(path, sizeof path, w, wn) ? 2 : 4;
+                 why = "cache/prompts/rsizetable.zs could not be written";
+                 free(w);
+             }
+@@ -272,7 +273,7 @@ static int sizes(const char *key, const char *mod, char *out, size_t cap) {
+             char made[MAX_PATH];
+             const int have = made_dir(made, sizeof made);
+             snprintf(path, sizeof path, "%srsizetable.mod.zs", made);
+-            r = t && have && hos_zs_keep(path, t, n) ? 2 : 4;
++            r = t && have && hos_zs_keep_shared(path, sizeof path, t, n) ? 2 : 4;
+             if (r == 2)
+                 hos_log("prompts: %s: the button prompts' sizes merged into the mod's resource size table (%d entries raised or added)",
+                         mod, raised);
+@@ -964,7 +965,7 @@ static int build(char *out, size_t cap) {
+     char made[MAX_PATH];
+     const int have = made_dir(made, sizeof made);
+     snprintf(out, cap, "%sExternal.bfotf.zs", made);
+-    const int ok = have && hos_zs_keep(out, b, (size_t)n);
++    const int ok = have && hos_zs_keep_shared(out, cap, b, (size_t)n);
+     if (ok) {
+         part_served(PART_FONT, face, bind);
+         if (n >= 8 + 64) game_prompts_font_served((uint32_t)n, head);   /* (font.glyphRender looks for it from now on) */
+diff --git a/host/prompts_cache.c b/host/prompts_cache.c
+index 2844e4c4b..3ba07de5d 100644
+--- a/host/prompts_cache.c
++++ b/host/prompts_cache.c
+@@ -29,8 +29,8 @@ int hos_prompts_write_patched(const char *rel, const void *base, const char *out
+     snprintf(want, sizeof want, "%016llx", (unsigned long long)h);
+     int ok = !strcmp(keyline, want) && GetFileAttributesA(out) != INVALID_FILE_ATTRIBUTES;
+     if (!ok) {   /* the game's file as it streams out of the RomFS, the chosen runs written over it, out as raw zstd blocks */
+-        char tmp[MAX_PATH + 8];
+-        snprintf(tmp, sizeof tmp, "%s.tmp", out);
++        char tmp[MAX_PATH + 24];   /* (this process's own name: another game on the same cache folder writes its own, patches-v4 0026) */
++        snprintf(tmp, sizeof tmp, "%s.%lu.tmp", out, (unsigned long)GetCurrentProcessId());
+         ok = game_prompts_patch(rel, base, runs, nruns, tmp);
+         if (!ok) hos_log("prompts: %s did not stream as the build kept it: the game's own", rel);
+         ok = ok && (GetFileAttributesA(keypath) == INVALID_FILE_ATTRIBUTES || DeleteFileA(keypath)) &&
+diff --git a/host/zs.c b/host/zs.c
+index 4baee1cf1..73d8a4f6b 100644
+--- a/host/zs.c
++++ b/host/zs.c
+@@ -373,21 +373,10 @@ static int zs_same(const char *path, const uint8_t *data, size_t n) {
+     free(got);
+     return same;
+ }
+-static int zs_there(const char *path) {
+-#ifdef _WIN32
+-    return _access(path, 0) == 0;
+-#else
+-    return access(path, F_OK) == 0;
+-#endif
+-}
+ 
+-/* data as a zstd frame of raw blocks of 128 KB, written beside path and moved over it; with keep, nothing written when
+-   path holds that already (zs_same) and no .new is beside it (one a write stopped before its rename left: written, the
+-   write takes it) */
+-static int zs_write(const char *path, const uint8_t *data, size_t n, int keep) {
+-    char tmp[4096 + 8];   /* (HOS_PATH_CAP and ".new": a path that does not fit is refused, never cut) */
+-    if (snprintf(tmp, sizeof tmp, "%s.new", path) >= (int)sizeof tmp) return 0;
+-    if (keep && !zs_there(tmp) && zs_same(path, data, n)) return 1;
++/* data as a zstd frame of raw blocks of 128 KB into file, on disk: 1 when all of it was written (patches-v4 0026: the body of
++   v4's hos_zs_write, kept as it was) */
++static int zs_write_file(const char *tmp, const uint8_t *data, size_t n) {
+     FILE *f = fopen(tmp, "wb");
+     if (!f) return 0;
+     int ok = zs_raw_head(f, n);
+@@ -404,11 +393,73 @@ static int zs_write(const char *path, const uint8_t *data, size_t n, int keep) {
+     ok = ok && fsync(fileno(f)) == 0;
+ #endif
+     ok &= fclose(f) == 0;
+-    if (!ok) return remove(tmp), 0;
+-    return MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
++    return ok;
++}
++
++/* (oot-remake-multiplayer, patches-v4 0026, v3 0073 re-based, reports/design-longshot4-p4.md 2.9 P-C) Two games can share
++   one cache folder (local co-op: one build folder played by N processes). Both make the same files in the same second of
++   their start; with one fixed stand-in ("<path>.new") the second game's fopen "wb" emptied the first's half-written one,
++   and a move onto a file the other game holds open is refused on Windows. So the stand-in has this process's own name
++   ("<path>.<pid>.new": two games never write the same one; a sweep of ".new" files still knows it), the move is tried again
++   for about a second, and the stand-in is removed when the move fails. */
++static int zs_stand_in(char *tmp, size_t cap, const char *path) {
++    /* (a path that does not fit is refused, never cut) */
++    return (size_t)snprintf(tmp, cap, "%s.%lu.new", path, (unsigned long)GetCurrentProcessId()) < cap;
++}
++static int zs_move(const char *tmp, const char *path) {
++    for (int i = 0; i < 40; i++) {
++        if (i) Sleep(25);
++        if (MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return 1;
++    }
++    return 0;
++}
++
++/* data as a zstd frame of raw blocks of 128 KB, written beside path and moved over it: 1, or 0 (path as it was) */
++int hos_zs_write(const char *path, const uint8_t *data, size_t n) {
++    char tmp[4096 + 32];   /* (HOS_PATH_CAP and ".<pid>.new") */
++    if (!zs_stand_in(tmp, sizeof tmp, path)) return 0;
++    if (zs_write_file(tmp, data, n) && zs_move(tmp, path)) return 1;
++    remove(tmp);
++    return 0;
++}
++
++/* the stand-ins this game serves itself (hos_zs_write_shared): removed when it ends */
++static char zs_kept[4][4096 + 32];
++static volatile LONG zs_nkept;
++static void zs_remove_kept(void) {
++    const LONG n = zs_nkept < 4 ? zs_nkept : 4;
++    for (LONG i = 0; i < n; i++) remove(zs_kept[i]);
++}
++
++/* hos_zs_write for a file this game then serves from path (cap: path's room): when the move stays refused (the other game
++   reads the file it made), this game serves its own stand-in instead: path is changed to it, and it is removed at the exit.
++   1 when path is the new file, 2 when path now names the stand-in, 0 when nothing could be written */
++static int zs_write_shared(char *path, size_t cap, const uint8_t *data, size_t n, int keep) {
++    char tmp[4096 + 32];
++    if (!zs_stand_in(tmp, sizeof tmp, path)) return 0;
++    /* (keep: Longshot v4.1's hos_zs_keep, #3450, on the shared write: nothing written when path holds data already. With
++       the stand-in named per process, one a stopped write left does not make path wrong (path only changes by the move),
++       so v4.1's "no .new beside it" check has no case here) */
++    if (keep && zs_same(path, data, n)) return 1;
++    if (!zs_write_file(tmp, data, n)) {
++        remove(tmp);
++        return 0;
++    }
++    if (zs_move(tmp, path)) return 1;
++    const LONG k = strlen(tmp) < cap ? InterlockedIncrement(&zs_nkept) - 1 : 4;
++    if (k >= 4) {
++        remove(tmp);
++        return 0;
++    }
++    snprintf(zs_kept[k], sizeof zs_kept[k], "%s", tmp);
++    if (k == 0) atexit(zs_remove_kept);
++    hos_log("cache: %s is held by another game: this game's own copy %s is served", path, tmp);
++    snprintf(path, cap, "%s", tmp);
++    return 2;
+ }
+-int hos_zs_write(const char *path, const uint8_t *data, size_t n) { return zs_write(path, data, n, 0); }
+-/* hos_zs_write, but nothing written when path holds data already (1 then too): for the button prompts' font and size
+-   tables (host/prompts.c), made again at each start and the same. The other writers (content's merged size table, the
+-   mod cache's archives) count and date what they write: theirs is always written */
+-int hos_zs_keep(const char *path, const uint8_t *data, size_t n) { return zs_write(path, data, n, 1); }
++int hos_zs_write_shared(char *path, size_t cap, const uint8_t *data, size_t n) { return zs_write_shared(path, cap, data, n, 0); }
++/* hos_zs_write_shared, but nothing written when path holds data already (1 then too): for the button prompts' font and
++   size tables (host/prompts.c), made again at each start and the same (Longshot v4.1's hos_zs_keep, #3450, which this
++   replaces: those files may be another game's too). The other writers (content's merged size table, the mod cache's
++   archives) count and date what they write: theirs is always written */
++int hos_zs_keep_shared(char *path, size_t cap, const uint8_t *data, size_t n) { return zs_write_shared(path, cap, data, n, 1); }
+diff --git a/tests/test_zs_write_same.py b/tests/test_zs_write_same.py
+index ae6794343..1c9c197f5 100644
+--- a/tests/test_zs_write_same.py
++++ b/tests/test_zs_write_same.py
+@@ -1,11 +1,15 @@
+-"""host/zs.c hos_zs_keep writes a file only when it does not hold those bytes already; hos_zs_write always writes.
++"""host/zs.c hos_zs_keep_shared writes a file only when it does not hold those bytes already; hos_zs_write always writes.
++
++(oot-remake-multiplayer patches-v4 0026: v4.1's hos_zs_keep is hos_zs_keep_shared, the shared cache write's keep: the
++stand-in is "<file>.<pid>.new", so one a stopped write left beside the file does not make the file wrong, and the same data
++is left as it is then too.)
+ 
+ The button prompts' font and size tables (host/prompts.c: build, own_sizes, sizes) are made again at each start and come
+ out the same: each was written beside its file, flushed to the disk and renamed over it at every start, 1.8 MB with two
+ disk flushes. Checked here: a first write makes the file (it decodes to the data); the same data again leaves the file
+ as it was (its time unchanged, no .new beside it); other data, the same data at another size, or a file damaged since (a
+ byte of its data, a block's header, a byte after its last block), is written again, to its exact bytes; the same data
+-with a .new beside it (a write stopped before its rename) is written, which takes the .new; on POSIX, a FIFO at the file
++with a .new beside it (a write stopped before its rename) is left as it is (above); on POSIX, a FIFO at the file
+ is written over, not opened and waited on. hos_zs_write, the writer of content's merged size table and of the mod
+ cache's archives, which count and date what they write, writes the same data again.
+ 
+@@ -47,7 +51,12 @@ struct HosRomfsIndex;
+ struct HosRomfsIndex *hos_romfs_index;
+ void hos_log(const char *fmt, ...) { (void)fmt; }
+ int hos_zs_write(const char *path, const uint8_t *data, size_t n);
+-int hos_zs_keep(const char *path, const uint8_t *data, size_t n);
++int hos_zs_keep_shared(char *path, size_t cap, const uint8_t *data, size_t n);
++static int hos_zs_keep(const char *path, const uint8_t *data, size_t n) {
++    char p[4096 + 32];
++    snprintf(p, sizeof p, "%s", path);
++    return hos_zs_keep_shared(p, sizeof p, data, n) == 1;   /* (2: another game's file, none here) */
++}
+ uint8_t *hos_zs_decode(const uint8_t *z, size_t zn, size_t *n, size_t limit);
+ /* main PATH SEED N [write]: N bytes of SEED's pattern written to PATH by hos_zs_keep (hos_zs_write with write), then
+    read back and decoded */
+@@ -108,7 +117,7 @@ def main():
+             run = subprocess.run([str(exe), rel, str(seed), str(n), *how], cwd=tmp, capture_output=True, text=True, timeout=timeout)
+             if run.returncode:
+                 raise SystemExit("FAIL: seed %d, %d bytes: %s" % (seed, n, run.stderr.strip()))
+-            if Path(str(out) + ".new").exists():
++            if list(out.parent.glob(out.name + ".*new")):
+                 raise SystemExit("FAIL: a .new left beside the file")
+ 
+         def rewritten():
+@@ -150,11 +159,16 @@ def main():
+             write(11, 262_144)
+             if out.read_bytes() != good:
+                 failed.append(what + ": not written again")
+-        Path(str(out) + ".new").write_bytes(b"stopped")   # (a write stopped before its rename: write() wants it gone)
++        stopped = Path(str(out) + ".1.new")   # (another process's write stopped before its rename: the file is still whole)
++        stopped.write_bytes(b"stopped")
+         aged()
+-        write(11, 262_144)
+-        if not rewritten():
+-            failed.append("the same data with a .new beside it was not written")
++        try:
++            write(11, 262_144)
++        except SystemExit:
++            pass   # (write() sees the stopped one, which is not this write's)
++        stopped.unlink()
++        if rewritten():
++            failed.append("the same data with another write's .new beside it was written again")
+         if hasattr(os, "mkfifo"):   # (POSIX: a FIFO at the file is written over, not opened and waited on)
+             out.unlink()
+             os.mkfifo(out)
+@@ -179,7 +193,7 @@ def main():
+     if failed:
+         print("FAIL: " + "; ".join(failed))
+         return 1
+-    print("hos_zs_keep, hos_zs_write: each write written or left as it should")
++    print("hos_zs_keep_shared, hos_zs_write: each write written or left as it should")
+     return 0
+ 
+ 

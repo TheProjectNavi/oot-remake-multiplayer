@@ -1,0 +1,404 @@
+coop: v4 player status (v3 0085, root of fix-owner6-nayru-4): coop.status.* replace sites, another player's Player never writes our PlayerStatus
+
+Base: Longshot v4.1.0 + patches-v4 0001-0039. Apply with: git apply hookshot/patches-v4/0040-coop-v4-player-status.patch
+
+patches/0085-coop-player-status on v4: 11 `replace` sites on the movk that makes a PlayerStatus member hash right before
+its accessor call (NayruTime 0xd59b0d24 in the Player update f_82e93160 +0x3698, Nayru start f_82e97f90 +0x78, stop
+f_82e98050 +0x68 and Player make f_82e90950 +0x16e8; 0x56390f26 / 0xf1b4a5cc in the frame step f_806280c0 +0x2f0 /
++0x49c / +0x694; the request 0x53ce72f8 read and cleared in f_82e93160 +0x880 / +0x38a4; 0xf1b4a5cc = 0 in Player make
++0x1948; 0x239a10a3 in f_82e8f890 +0x1b0). host/coop_bridge.c status_hash: hash register 0 for another player's Player
+(other_player of the part's actor [part+0x18]), else the game's own movk. 0006's handlers are unchanged.
+
+diff --git a/builder/crates/sites/tests/site_owners.txt b/builder/crates/sites/tests/site_owners.txt
+index c7f28d5ed..4060b5a42 100644
+--- a/builder/crates/sites/tests/site_owners.txt
++++ b/builder/crates/sites/tests/site_owners.txt
+@@ -424,3 +424,14 @@ coop.poseWorld2	core
+ coop.poseWorld3	core
+ coop.poseWorld4	core
+ coop.poseWorld5	core
++coop.status.tickNayru	core
++coop.status.startNayru	core
++coop.status.stopNayru	core
++coop.status.makeNayru	core
++coop.status.stepFlag	core
++coop.status.stepDecay	core
++coop.status.stepWater	core
++coop.status.tickReq	core
++coop.status.tickReqClear	core
++coop.status.makeZero	core
++coop.status.partFlag	core
+diff --git a/game/crates/game-core/src/engine.rs b/game/crates/game-core/src/engine.rs
+index bdad09784..500ef76f2 100644
+--- a/game/crates/game-core/src/engine.rs
++++ b/game/crates/game-core/src/engine.rs
+@@ -126,6 +126,38 @@ pub fn callbacks() -> Vec<EngineCallback> {
+         EngineCallback { site: "coop.playerLifeSlot", handler: Handler::C(host_sys::sites::coop_player_life_slot()) },
+         EngineCallback { site: "coop.playerIdSlot", handler: Handler::C(host_sys::sites::coop_player_id_slot()) },
+         EngineCallback { site: "coop.playerIdClear", handler: Handler::C(host_sys::sites::coop_player_id_clear()) },
++        EngineCallback {
++            site: "coop.status.tickNayru",
++            handler: Handler::C(host_sys::sites::coop_status_tick_nayru()),
++        },
++        EngineCallback {
++            site: "coop.status.startNayru",
++            handler: Handler::C(host_sys::sites::coop_status_start_nayru()),
++        },
++        EngineCallback {
++            site: "coop.status.stopNayru",
++            handler: Handler::C(host_sys::sites::coop_status_stop_nayru()),
++        },
++        EngineCallback {
++            site: "coop.status.makeNayru",
++            handler: Handler::C(host_sys::sites::coop_status_make_nayru()),
++        },
++        EngineCallback { site: "coop.status.stepFlag", handler: Handler::C(host_sys::sites::coop_status_step_flag()) },
++        EngineCallback {
++            site: "coop.status.stepDecay",
++            handler: Handler::C(host_sys::sites::coop_status_step_decay()),
++        },
++        EngineCallback {
++            site: "coop.status.stepWater",
++            handler: Handler::C(host_sys::sites::coop_status_step_water()),
++        },
++        EngineCallback { site: "coop.status.tickReq", handler: Handler::C(host_sys::sites::coop_status_tick_req()) },
++        EngineCallback {
++            site: "coop.status.tickReqClear",
++            handler: Handler::C(host_sys::sites::coop_status_tick_req_clear()),
++        },
++        EngineCallback { site: "coop.status.makeZero", handler: Handler::C(host_sys::sites::coop_status_make_zero()) },
++        EngineCallback { site: "coop.status.partFlag", handler: Handler::C(host_sys::sites::coop_status_part_flag()) },
+         EngineCallback { site: "coop.padOffButtons", handler: Handler::C(host_sys::sites::coop_pad_off_buttons()) },
+         EngineCallback { site: "coop.padButtons", handler: Handler::C(host_sys::sites::coop_pad_buttons()) },
+         EngineCallback { site: "coop.padOffSticks", handler: Handler::C(host_sys::sites::coop_pad_off_sticks()) },
+diff --git a/game/crates/host-sys/src/ffi.rs b/game/crates/host-sys/src/ffi.rs
+index 5eaaac545..fbf8cd02d 100644
+--- a/game/crates/host-sys/src/ffi.rs
++++ b/game/crates/host-sys/src/ffi.rs
+@@ -158,6 +158,28 @@ unsafe extern "C" {
+     /// host/coop_bridge.c: `coop.playerIdClear`, the Player teardown's player id clear (skipped for another player's
+     /// Player).
+     pub fn hos_coop_site_player_id_clear(c: *mut Ctx) -> c_int;
++    /// host/coop_bridge.c: `coop.status.tickNayru`, PlayerStatus NayruTime (hash 0 for another player's Player).
++    pub fn hos_coop_site_status_tick_nayru(c: *mut Ctx) -> c_int;
++    /// host/coop_bridge.c: `coop.status.startNayru`, PlayerStatus NayruTime (hash 0 for another player's Player).
++    pub fn hos_coop_site_status_start_nayru(c: *mut Ctx) -> c_int;
++    /// host/coop_bridge.c: `coop.status.stopNayru`, PlayerStatus NayruTime (hash 0 for another player's Player).
++    pub fn hos_coop_site_status_stop_nayru(c: *mut Ctx) -> c_int;
++    /// host/coop_bridge.c: `coop.status.makeNayru`, PlayerStatus NayruTime (hash 0 for another player's Player).
++    pub fn hos_coop_site_status_make_nayru(c: *mut Ctx) -> c_int;
++    /// host/coop_bridge.c: `coop.status.stepFlag`, PlayerStatus 0x56390f26 (hash 0 for another player's Player).
++    pub fn hos_coop_site_status_step_flag(c: *mut Ctx) -> c_int;
++    /// host/coop_bridge.c: `coop.status.stepDecay`, PlayerStatus 0xf1b4a5cc (hash 0 for another player's Player).
++    pub fn hos_coop_site_status_step_decay(c: *mut Ctx) -> c_int;
++    /// host/coop_bridge.c: `coop.status.stepWater`, PlayerStatus 0xf1b4a5cc (hash 0 for another player's Player).
++    pub fn hos_coop_site_status_step_water(c: *mut Ctx) -> c_int;
++    /// host/coop_bridge.c: `coop.status.tickReq`, PlayerStatus 0x53ce72f8 (hash 0 for another player's Player).
++    pub fn hos_coop_site_status_tick_req(c: *mut Ctx) -> c_int;
++    /// host/coop_bridge.c: `coop.status.tickReqClear`, PlayerStatus 0x53ce72f8 (hash 0 for another player's Player).
++    pub fn hos_coop_site_status_tick_req_clear(c: *mut Ctx) -> c_int;
++    /// host/coop_bridge.c: `coop.status.makeZero`, PlayerStatus 0xf1b4a5cc (hash 0 for another player's Player).
++    pub fn hos_coop_site_status_make_zero(c: *mut Ctx) -> c_int;
++    /// host/coop_bridge.c: `coop.status.partFlag`, PlayerStatus 0x239a10a3 (hash 0 for another player's Player).
++    pub fn hos_coop_site_status_part_flag(c: *mut Ctx) -> c_int;
+     /// host/coop_bridge.c: `coop.padOffButtons`, the Player's pad read handed to the co-op module (pad site 22); 0.
+     pub fn hos_coop_site_pad_off_buttons(c: *mut Ctx) -> c_int;
+     /// host/coop_bridge.c: `coop.padButtons`, the Player's pad read handed to the co-op module (pad site 20); 0.
+diff --git a/game/crates/host-sys/src/sites.rs b/game/crates/host-sys/src/sites.rs
+index 734163502..eceaa82fe 100644
+--- a/game/crates/host-sys/src/sites.rs
++++ b/game/crates/host-sys/src/sites.rs
+@@ -57,6 +57,28 @@ site_fns! {
+     coop_player_id_slot => hos_coop_site_player_id_slot;
+     /// `coop.playerIdClear`: only our Link's teardown empties the game's player id slots (host/coop_bridge.c).
+     coop_player_id_clear => hos_coop_site_player_id_clear;
++    /// `coop.status.tickNayru`: only our Link writes (or takes) PlayerStatus NayruTime (host/coop_bridge.c).
++    coop_status_tick_nayru => hos_coop_site_status_tick_nayru;
++    /// `coop.status.startNayru`: only our Link writes (or takes) PlayerStatus NayruTime (host/coop_bridge.c).
++    coop_status_start_nayru => hos_coop_site_status_start_nayru;
++    /// `coop.status.stopNayru`: only our Link writes (or takes) PlayerStatus NayruTime (host/coop_bridge.c).
++    coop_status_stop_nayru => hos_coop_site_status_stop_nayru;
++    /// `coop.status.makeNayru`: only our Link writes (or takes) PlayerStatus NayruTime (host/coop_bridge.c).
++    coop_status_make_nayru => hos_coop_site_status_make_nayru;
++    /// `coop.status.stepFlag`: only our Link writes (or takes) PlayerStatus 0x56390f26 (host/coop_bridge.c).
++    coop_status_step_flag => hos_coop_site_status_step_flag;
++    /// `coop.status.stepDecay`: only our Link writes (or takes) PlayerStatus 0xf1b4a5cc (host/coop_bridge.c).
++    coop_status_step_decay => hos_coop_site_status_step_decay;
++    /// `coop.status.stepWater`: only our Link writes (or takes) PlayerStatus 0xf1b4a5cc (host/coop_bridge.c).
++    coop_status_step_water => hos_coop_site_status_step_water;
++    /// `coop.status.tickReq`: only our Link writes (or takes) PlayerStatus 0x53ce72f8 (host/coop_bridge.c).
++    coop_status_tick_req => hos_coop_site_status_tick_req;
++    /// `coop.status.tickReqClear`: only our Link writes (or takes) PlayerStatus 0x53ce72f8 (host/coop_bridge.c).
++    coop_status_tick_req_clear => hos_coop_site_status_tick_req_clear;
++    /// `coop.status.makeZero`: only our Link writes (or takes) PlayerStatus 0xf1b4a5cc (host/coop_bridge.c).
++    coop_status_make_zero => hos_coop_site_status_make_zero;
++    /// `coop.status.partFlag`: only our Link writes (or takes) PlayerStatus 0x239a10a3 (host/coop_bridge.c).
++    coop_status_part_flag => hos_coop_site_status_part_flag;
+     /// `coop.padOffButtons`: the Player's pad read, to the co-op module (host/coop_bridge.c).
+     coop_pad_off_buttons => hos_coop_site_pad_off_buttons;
+     /// `coop.padButtons`: the Player's pad read, to the co-op module (host/coop_bridge.c).
+diff --git a/game/sites/sites.toml b/game/sites/sites.toml
+index 1e9304408..c324a0380 100644
+--- a/game/sites/sites.toml
++++ b/game/sites/sites.toml
+@@ -5430,3 +5430,157 @@ signature_offset = 0x23c
+ offset = 0x240
+ at = "replace"
+ builds.e0f3ccfa = { fn = "f_80b4efc0" }
++
++# Co-op: another player's Player never writes (or takes) our PlayerStatus (oot-remake-multiplayer's v3 patch 0085, the root
++# of fix-owner6-nayru-4: P1 kept a Nayru's Love crystal P2 had cast). GameData PlayerStatus (0x060890b0) has one copy per
++# game, and every real Player runs the game's own Player code. Each site is the movk that makes a member hash's high half
++# right before its accessor call (nothing between writes that register); for a Player whose actor ([part + 0x18]) is
++# another player's (named Coop..., or listed by the module: a native copy, a local co-op seat's Link) the hash register
++# gets 0, which every accessor does nothing for (setters write nothing, getters give 0); our Link, puppets and every
++# other actor get the game's own movk (host/coop_bridge.c makes it). Functions: f_82e93160 the Player update,
++# f_82e97f90 / f_82e98050 Nayru's Love start / stop, f_82e90950 Player make (vtable 0x4b4c278), f_806280c0 the Player
++# component's frame step, f_82e8f890 a Player part step (0x239a10a3 through the PlayerStatus handle at +0x3bc0 of the
++# game-wide object at [main+0x4c7e0d0]). The part register is set once from x0 and only restored at the end.
++
++[[site]]
++name = "coop.status.tickNayru"
++engine = "hos_coop_site_status_tick_nayru"
++doc = "The Player update is about to make PlayerStatus NayruTime's member hash (w2) for its timer; another player's Player gets hash 0 (the accessor does nothing)"
++shape = "data"
++thread = "worker"
++args = ["x19:ptr:part"]
++signature = "910063e1 72bab362"   # (add x1, sp, #0x18; movk w2, #0xd59b, lsl #16)
++signature_offset = 0x3694
++offset = 0x3698
++at = "replace"
++builds.e0f3ccfa = { fn = "f_82e93160" }
++
++[[site]]
++name = "coop.status.startNayru"
++engine = "hos_coop_site_status_start_nayru"
++doc = "Nayru's Love's start is about to make PlayerStatus NayruTime's member hash (w2); another player's Player gets hash 0 (the accessor does nothing)"
++shape = "data"
++thread = "worker"
++args = ["x19:ptr:part"]
++signature = "1e270101 72bab362"   # (fmov s1, w8; movk w2, #0xd59b, lsl #16)
++signature_offset = 0x74
++offset = 0x78
++at = "replace"
++builds.e0f3ccfa = { fn = "f_82e97f90" }
++
++[[site]]
++name = "coop.status.stopNayru"
++engine = "hos_coop_site_status_stop_nayru"
++doc = "Nayru's Love's stop is about to make PlayerStatus NayruTime's member hash (w2); another player's Player gets hash 0 (the accessor does nothing)"
++shape = "data"
++thread = "worker"
++args = ["x19:ptr:part"]
++signature = "aa1403e0 72bab362"   # (mov x0, x20; movk w2, #0xd59b, lsl #16)
++signature_offset = 0x64
++offset = 0x68
++at = "replace"
++builds.e0f3ccfa = { fn = "f_82e98050" }
++
++[[site]]
++name = "coop.status.makeNayru"
++engine = "hos_coop_site_status_make_nayru"
++doc = "Player make is about to make PlayerStatus NayruTime's member hash (w3) to read it into the new timer; another player's Player gets hash 0 (the accessor does nothing)"
++shape = "data"
++thread = "worker"
++args = ["x20:ptr:part"]
++signature = "910103e2 72bab363"   # (add x2, sp, #0x40; movk w3, #0xd59b, lsl #16)
++signature_offset = 0x16e4
++offset = 0x16e8
++at = "replace"
++builds.e0f3ccfa = { fn = "f_82e90950" }
++
++[[site]]
++name = "coop.status.stepFlag"
++engine = "hos_coop_site_status_step_flag"
++doc = "The Player's frame step is about to make PlayerStatus 0x56390f26's member hash (w3); another player's Player gets hash 0 (the accessor does nothing)"
++shape = "data"
++thread = "worker"
++args = ["x19:ptr:part"]
++signature = "910023e2 aa1403e0 72aac723"   # (add x2, sp, #8; mov x0, x20; movk w3, #0x5639, lsl #16)
++signature_offset = 0x2e8
++offset = 0x2f0
++at = "replace"
++builds.e0f3ccfa = { fn = "f_806280c0" }
++
++[[site]]
++name = "coop.status.stepDecay"
++engine = "hos_coop_site_status_step_decay"
++doc = "The Player's frame step is about to make PlayerStatus 0xf1b4a5cc's member hash (w2) for its decayed value; another player's Player gets hash 0 (the accessor does nothing)"
++shape = "data"
++thread = "worker"
++args = ["x19:ptr:part"]
++signature = "bd0023e0 5294b982 910023e1 aa1403e0 72be3682"   # (str s0, [sp, #8]; mov w2, #0xa5cc; add x1, sp, #8; mov x0, x20; movk w2, #0xf1b4, lsl #16)
++signature_offset = 0x48c
++offset = 0x49c
++at = "replace"
++builds.e0f3ccfa = { fn = "f_806280c0" }
++
++[[site]]
++name = "coop.status.stepWater"
++engine = "hos_coop_site_status_step_water"
++doc = "The Player's frame step (water) is about to make PlayerStatus 0xf1b4a5cc's member hash (w2); another player's Player gets hash 0 (the accessor does nothing)"
++shape = "data"
++thread = "worker"
++args = ["x19:ptr:part"]
++signature = "2f00e40a 5294b982 910023e1 aa1403e0 72be3682"   # (movi d10, #0; mov w2, #0xa5cc; add x1, sp, #8; mov x0, x20; movk w2, #0xf1b4, lsl #16)
++signature_offset = 0x684
++offset = 0x694
++at = "replace"
++builds.e0f3ccfa = { fn = "f_806280c0" }
++
++[[site]]
++name = "coop.status.tickReq"
++engine = "hos_coop_site_status_tick_req"
++doc = "The Player update is about to make PlayerStatus 0x53ce72f8's member hash (w3) to read the request; another player's Player gets hash 0 (the accessor does nothing)"
++shape = "data"
++thread = "worker"
++args = ["x19:ptr:part"]
++signature = "aa1603e0 72aa79c3"   # (mov x0, x22; movk w3, #0x53ce, lsl #16)
++signature_offset = 0x87c
++offset = 0x880
++at = "replace"
++builds.e0f3ccfa = { fn = "f_82e93160" }
++
++[[site]]
++name = "coop.status.tickReqClear"
++engine = "hos_coop_site_status_tick_req_clear"
++doc = "The Player update is about to make PlayerStatus 0x53ce72f8's member hash (w3) to clear the request; another player's Player gets hash 0 (the accessor does nothing)"
++shape = "data"
++thread = "worker"
++args = ["x19:ptr:part"]
++signature = "2a1f03e1 72aa79c3"   # (mov w1, wzr; movk w3, #0x53ce, lsl #16)
++signature_offset = 0x38a0
++offset = 0x38a4
++at = "replace"
++builds.e0f3ccfa = { fn = "f_82e93160" }
++
++[[site]]
++name = "coop.status.makeZero"
++engine = "hos_coop_site_status_make_zero"
++doc = "Player make is about to make PlayerStatus 0xf1b4a5cc's member hash (w2) to set it to 0; another player's Player gets hash 0 (the accessor does nothing)"
++shape = "data"
++thread = "worker"
++args = ["x20:ptr:part"]
++signature = "910103e1 72be3682"   # (add x1, sp, #0x40; movk w2, #0xf1b4, lsl #16)
++signature_offset = 0x1944
++offset = 0x1948
++at = "replace"
++builds.e0f3ccfa = { fn = "f_82e90950" }
++
++[[site]]
++name = "coop.status.partFlag"
++engine = "hos_coop_site_status_part_flag"
++doc = "A Player part step is about to make PlayerStatus 0x239a10a3's member hash (w3); another player's Player gets hash 0 (the accessor does nothing)"
++shape = "data"
++thread = "worker"
++args = ["x19:ptr:part"]
++signature = "f940c108 72a47343 f9400100 52877808 8b0802a2"   # (ldr x8, [x8, #0x180]; movk w3, #0x239a, lsl #16; ldr x0, [x8]; mov w8, #0x3bc0; add x2, x21, x8)
++signature_offset = 0x1ac
++offset = 0x1b0
++at = "replace"
++builds.e0f3ccfa = { fn = "f_82e8f890" }
+diff --git a/host/coop_bridge.c b/host/coop_bridge.c
+index 87f526e2c..bdf68d6c8 100644
+--- a/host/coop_bridge.c
++++ b/host/coop_bridge.c
+@@ -1206,3 +1206,76 @@ int hos_coop_site_area_own_link(Ctx *c) {
+     }
+     return 0;
+ }
++
++/* (v3 patch 0085, patches-v4 0040) coop.status.* (`replace` on the movk that makes a PlayerStatus member hash's high
++   half right before its accessor call): for a Player whose actor ([part + 0x18], the part in x19 or x20) is another
++   player's (other_player above) the hash register gets 0, and the accessor does nothing for member hash 0 (a setter
++   writes nothing, a getter gives 0); for every other actor the game's own movk, made here. */
++static void status_hash(Ctx *c, int reg, int part, uint32_t high, const char *what, volatile long *said) {
++    const uint64_t p = c->x[part];
++    uint64_t a = 0;
++    int named = 0;
++    if (p >= 0x100000) memcpy(&a, A64_PTR(p + 0x18), sizeof a);
++    if (other_player(a, &named)) {
++        if (__atomic_fetch_add(said, 1, __ATOMIC_RELAXED) < 4)
++            hos_log("coop: player status: actor %#llx (%s) is another player's: PlayerStatus.%s stays our Link's",
++                    (unsigned long long)a, named ? "ours by name" : "listed", what);
++        c->x[reg] = 0;
++    } else
++        c->x[reg] = (uint64_t)(((uint32_t)c->x[reg] & 0xffffu) | high);   /* (the movk: a w register, the top half 0) */
++}
++int hos_coop_site_status_tick_nayru(Ctx *c) {
++    static volatile long said;
++    status_hash(c, 2, 19, 0xd59b0000u, "NayruTime(0xd59b0d24)", &said);
++    return 0;
++}
++int hos_coop_site_status_start_nayru(Ctx *c) {
++    static volatile long said;
++    status_hash(c, 2, 19, 0xd59b0000u, "NayruTime(0xd59b0d24)", &said);
++    return 0;
++}
++int hos_coop_site_status_stop_nayru(Ctx *c) {
++    static volatile long said;
++    status_hash(c, 2, 19, 0xd59b0000u, "NayruTime(0xd59b0d24)", &said);
++    return 0;
++}
++int hos_coop_site_status_make_nayru(Ctx *c) {
++    static volatile long said;
++    status_hash(c, 3, 20, 0xd59b0000u, "NayruTime(0xd59b0d24)", &said);
++    return 0;
++}
++int hos_coop_site_status_step_flag(Ctx *c) {
++    static volatile long said;
++    status_hash(c, 3, 19, 0x56390000u, "0x56390f26", &said);
++    return 0;
++}
++int hos_coop_site_status_step_decay(Ctx *c) {
++    static volatile long said;
++    status_hash(c, 2, 19, 0xf1b40000u, "0xf1b4a5cc", &said);
++    return 0;
++}
++int hos_coop_site_status_step_water(Ctx *c) {
++    static volatile long said;
++    status_hash(c, 2, 19, 0xf1b40000u, "0xf1b4a5cc", &said);
++    return 0;
++}
++int hos_coop_site_status_tick_req(Ctx *c) {
++    static volatile long said;
++    status_hash(c, 3, 19, 0x53ce0000u, "0x53ce72f8", &said);
++    return 0;
++}
++int hos_coop_site_status_tick_req_clear(Ctx *c) {
++    static volatile long said;
++    status_hash(c, 3, 19, 0x53ce0000u, "0x53ce72f8", &said);
++    return 0;
++}
++int hos_coop_site_status_make_zero(Ctx *c) {
++    static volatile long said;
++    status_hash(c, 2, 20, 0xf1b40000u, "0xf1b4a5cc", &said);
++    return 0;
++}
++int hos_coop_site_status_part_flag(Ctx *c) {
++    static volatile long said;
++    status_hash(c, 3, 19, 0x239a0000u, "0x239a10a3", &said);
++    return 0;
++}
+diff --git a/host/game_host.h b/host/game_host.h
+index a70f20ec7..b38365e44 100644
+--- a/host/game_host.h
++++ b/host/game_host.h
+@@ -220,6 +220,17 @@ int hos_coop_site_player_slot(Ctx *c);
+ int hos_coop_site_player_life_slot(Ctx *c);   /* (coop.playerLifeSlot/IdSlot: only our Link's setup writes M+0x468/0x480) */
+ int hos_coop_site_player_id_slot(Ctx *c);
+ int hos_coop_site_player_id_clear(Ctx *c);   /* (coop.playerIdClear: a copy's teardown leaves M+0x468/0x480 ours) */
++int hos_coop_site_status_tick_nayru(Ctx *c);   /* (coop.status.*: only our Link writes PlayerStatus) */
++int hos_coop_site_status_start_nayru(Ctx *c);
++int hos_coop_site_status_stop_nayru(Ctx *c);
++int hos_coop_site_status_make_nayru(Ctx *c);
++int hos_coop_site_status_step_flag(Ctx *c);
++int hos_coop_site_status_step_decay(Ctx *c);
++int hos_coop_site_status_step_water(Ctx *c);
++int hos_coop_site_status_tick_req(Ctx *c);
++int hos_coop_site_status_tick_req_clear(Ctx *c);
++int hos_coop_site_status_make_zero(Ctx *c);
++int hos_coop_site_status_part_flag(Ctx *c);
+ int hos_coop_site_pad_buttons(Ctx *c);       /* (coop.pad*: the Player's pad read to the module, ids 20-23; 0) */
+ int hos_coop_site_pad_sticks(Ctx *c);
+ int hos_coop_site_pad_off_buttons(Ctx *c);

@@ -1,4 +1,6 @@
 @echo off
+rem Windows PowerShell 5.1 must not get a PowerShell 7 parent's module list: it then finds no Get-FileHash.
+setlocal & set "PSModulePath="
 rem Runs a relay with join codes for hosts who cannot open a port (docs\play-online.md,
 rem "Relay with join codes"). Only useful on a PC whose UDP port 27530 is reachable from the
 rem internet (a forwarded port or a rented server). It forwards the games of the hosts that

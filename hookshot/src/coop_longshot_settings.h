@@ -14,7 +14,7 @@
 namespace CoopLongshotSettings {
 
 struct Setting {
-    std::string key;    // its line in longshot_options.ini
+    std::string key;    // its key (v3: its line in longshot_options.ini; v4: the game's settings, never settings.toml)
     std::string name;   // as the menu names it
     std::string text;   // its value as the menu shows it
     std::string tab;    // the menu's tab (Graphics, Audio, ...)
@@ -29,6 +29,11 @@ void Init(const HosCoopApi* api);
 bool Available();
 // The index-th row, nothing past the last (or without them).
 std::optional<Setting> At(int index);
+// The row with that key, nothing when there is none (or without them).
+std::optional<Setting> Find(const std::string& key);
+// Longshot's Skip title screen row (v4: system/skip-title, game/mods/skip-title/mod.toml; v3: the Insert menu's, the
+// same key): on, the title is passed by at the start (design-longshot4-ui 0028).
+inline constexpr const char* kSkipTitleKey = "skip_title_screen";
 // Every row, in the menu's order (at most kMaxRows).
 inline constexpr int kMaxRows = 512;
 std::vector<Setting> All();

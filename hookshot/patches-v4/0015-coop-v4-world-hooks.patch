@@ -1,0 +1,650 @@
+coop: v4 world sync part 2 (v3 0003 0007 0029 0074 0060 0062 0063 0079): 16 after/jump/replace sites for the lift's C hooks
+
+Base: Longshot v4.1.0 + patches-v4 0001-0014. Apply with: git apply hookshot/patches-v4/0015-coop-v4-world-hooks.patch
+
+diff --git a/builder/crates/sites/tests/site_owners.txt b/builder/crates/sites/tests/site_owners.txt
+index 5ecc2f36f..6d841ff65 100644
+--- a/builder/crates/sites/tests/site_owners.txt
++++ b/builder/crates/sites/tests/site_owners.txt
+@@ -394,3 +394,19 @@ coop.wrap.eventPauseQuick	core
+ coop.wrap.eventVeto	core
+ coop.wrap.killCount	core
+ coop.wrap.naviPos	core
++coop.world.counterStart	core
++coop.actor.createRequest	core
++coop.actor.deleteRequest	core
++coop.actor.lifeStep	core
++coop.actor.lifeStops	core
++coop.actor.lifeRevive	core
++coop.actor.shootFrom	core
++coop.node.pushStart	core
++coop.gauge.intake	core
++coop.gauge.refresh	core
++coop.gauge.refill	core
++coop.prompt.copySkip	core
++coop.prompt.lift	core
++coop.guide.choice	core
++coop.guide.remove	core
++coop.screens.fadeKeep	core
+diff --git a/game/crates/game-core/src/engine.rs b/game/crates/game-core/src/engine.rs
+index 8d949d6ce..957b61fc0 100644
+--- a/game/crates/game-core/src/engine.rs
++++ b/game/crates/game-core/src/engine.rs
+@@ -161,6 +161,22 @@ pub fn callbacks() -> Vec<EngineCallback> {
+         EngineCallback { site: "coop.posePlay", handler: Handler::C(host_sys::sites::pose_play()) },
+         EngineCallback { site: "coop.posePlay2", handler: Handler::C(host_sys::sites::pose_play2()) },
+         EngineCallback { site: "coop.poseSlot", handler: Handler::C(host_sys::sites::pose_slot()) },
++        EngineCallback { site: "coop.world.counterStart", handler: Handler::C(host_sys::sites::counter_start()) },
++        EngineCallback { site: "coop.actor.createRequest", handler: Handler::C(host_sys::sites::create_request()) },
++        EngineCallback { site: "coop.actor.deleteRequest", handler: Handler::C(host_sys::sites::delete_request()) },
++        EngineCallback { site: "coop.actor.lifeStep", handler: Handler::C(host_sys::sites::life_step()) },
++        EngineCallback { site: "coop.actor.lifeStops", handler: Handler::C(host_sys::sites::life_stops()) },
++        EngineCallback { site: "coop.actor.lifeRevive", handler: Handler::C(host_sys::sites::life_revive()) },
++        EngineCallback { site: "coop.actor.shootFrom", handler: Handler::C(host_sys::sites::shoot_from()) },
++        EngineCallback { site: "coop.node.pushStart", handler: Handler::C(host_sys::sites::push_start()) },
++        EngineCallback { site: "coop.gauge.intake", handler: Handler::C(host_sys::sites::gauge_intake()) },
++        EngineCallback { site: "coop.gauge.refresh", handler: Handler::C(host_sys::sites::gauge_refresh()) },
++        EngineCallback { site: "coop.gauge.refill", handler: Handler::C(host_sys::sites::gauge_refresh()) },
++        EngineCallback { site: "coop.prompt.copySkip", handler: Handler::C(host_sys::sites::prompt_copy_skip()) },
++        EngineCallback { site: "coop.prompt.lift", handler: Handler::C(host_sys::sites::prompt_lift()) },
++        EngineCallback { site: "coop.guide.choice", handler: Handler::C(host_sys::sites::guide_choice()) },
++        EngineCallback { site: "coop.guide.remove", handler: Handler::C(host_sys::sites::guide_remove()) },
++        EngineCallback { site: "coop.screens.fadeKeep", handler: Handler::C(host_sys::sites::fade_keep()) },
+         // (the gameplay angle scaled by the mods' field-of-view factors; the mods' cameras' field of view)
+         rust("camera.lens", on_camera_lens),
+         // (heart protection, the Debug tab's, whichever mod set it: the Damage taken mod's handler scales before it)
+diff --git a/game/crates/host-sys/src/ffi.rs b/game/crates/host-sys/src/ffi.rs
+index feac23efb..9774b5a22 100644
+--- a/game/crates/host-sys/src/ffi.rs
++++ b/game/crates/host-sys/src/ffi.rs
+@@ -161,6 +161,36 @@ unsafe extern "C" {
+     pub fn hos_coop_site_pose_play2(c: *mut Ctx) -> c_int;
+     /// host/coop_bridge.c: `coop.poseSlot`, the co-op module's pose play (wrap 40); 1 returns with x0 as the module set it.
+     pub fn hos_coop_site_pose_slot(c: *mut Ctx) -> c_int;
++    /// host/coop_bridge.c: `coop.world.counterStart` (patches-v4 0015, world sync).
++    pub fn hos_coop_site_counter_start(c: *mut Ctx) -> c_int;
++    /// host/coop_bridge.c: `coop.actor.createRequest` (patches-v4 0015, world sync).
++    pub fn hos_coop_site_create_request(c: *mut Ctx) -> c_int;
++    /// host/coop_bridge.c: `coop.actor.deleteRequest` (patches-v4 0015, world sync).
++    pub fn hos_coop_site_delete_request(c: *mut Ctx) -> c_int;
++    /// host/coop_bridge.c: `coop.actor.lifeStep` (patches-v4 0015, world sync).
++    pub fn hos_coop_site_life_step(c: *mut Ctx) -> c_int;
++    /// host/coop_bridge.c: `coop.actor.lifeStops` (patches-v4 0015, world sync).
++    pub fn hos_coop_site_life_stops(c: *mut Ctx) -> c_int;
++    /// host/coop_bridge.c: `coop.actor.lifeRevive` (patches-v4 0015, world sync).
++    pub fn hos_coop_site_life_revive(c: *mut Ctx) -> c_int;
++    /// host/coop_bridge.c: `coop.actor.shootFrom` (patches-v4 0015, world sync).
++    pub fn hos_coop_site_shoot_from(c: *mut Ctx) -> c_int;
++    /// host/coop_bridge.c: `coop.node.pushStart` (patches-v4 0015, world sync).
++    pub fn hos_coop_site_push_start(c: *mut Ctx) -> c_int;
++    /// host/coop_bridge.c: `coop.gauge.intake` (patches-v4 0015, world sync).
++    pub fn hos_coop_site_gauge_intake(c: *mut Ctx) -> c_int;
++    /// host/coop_bridge.c: `coop.gauge.refresh` (patches-v4 0015, world sync).
++    pub fn hos_coop_site_gauge_refresh(c: *mut Ctx) -> c_int;
++    /// host/coop_bridge.c: `coop.prompt.copySkip` (patches-v4 0015, world sync).
++    pub fn hos_coop_site_prompt_copy_skip(c: *mut Ctx) -> c_int;
++    /// host/coop_bridge.c: `coop.prompt.lift` (patches-v4 0015, world sync).
++    pub fn hos_coop_site_prompt_lift(c: *mut Ctx) -> c_int;
++    /// host/coop_bridge.c: `coop.guide.choice` (patches-v4 0015, world sync).
++    pub fn hos_coop_site_guide_choice(c: *mut Ctx) -> c_int;
++    /// host/coop_bridge.c: `coop.guide.remove` (patches-v4 0015, world sync).
++    pub fn hos_coop_site_guide_remove(c: *mut Ctx) -> c_int;
++    /// host/coop_bridge.c: `coop.screens.fadeKeep` (patches-v4 0015, world sync).
++    pub fn hos_coop_site_fade_keep(c: *mut Ctx) -> c_int;
+     /// host/coop_bridge.c: a co-op guard site (patches 0023/0076); 0, or 1 for the jump.
+     pub fn hos_coop_site_null_b8_x0_23(c: *mut Ctx) -> c_int;
+     /// host/coop_bridge.c: a co-op guard site (patches 0023/0076); 0, or 1 for the jump.
+diff --git a/game/crates/host-sys/src/sites.rs b/game/crates/host-sys/src/sites.rs
+index c204c8399..8e1dd12fb 100644
+--- a/game/crates/host-sys/src/sites.rs
++++ b/game/crates/host-sys/src/sites.rs
+@@ -67,6 +67,36 @@ site_fns! {
+     pose_play2 => hos_coop_site_pose_play2;
+     /// `coop.poseSlot`: a downed Link held lying stays lying (host/coop_bridge.c).
+     pose_slot => hos_coop_site_pose_slot;
++    /// `coop.world.counterStart`: co-op world sync (host/coop_bridge.c).
++    counter_start => hos_coop_site_counter_start;
++    /// `coop.actor.createRequest`: co-op world sync (host/coop_bridge.c).
++    create_request => hos_coop_site_create_request;
++    /// `coop.actor.deleteRequest`: co-op world sync (host/coop_bridge.c).
++    delete_request => hos_coop_site_delete_request;
++    /// `coop.actor.lifeStep`: co-op world sync (host/coop_bridge.c).
++    life_step => hos_coop_site_life_step;
++    /// `coop.actor.lifeStops`: co-op world sync (host/coop_bridge.c).
++    life_stops => hos_coop_site_life_stops;
++    /// `coop.actor.lifeRevive`: co-op world sync (host/coop_bridge.c).
++    life_revive => hos_coop_site_life_revive;
++    /// `coop.actor.shootFrom`: co-op world sync (host/coop_bridge.c).
++    shoot_from => hos_coop_site_shoot_from;
++    /// `coop.node.pushStart`: co-op world sync (host/coop_bridge.c).
++    push_start => hos_coop_site_push_start;
++    /// `coop.gauge.intake`: co-op world sync (host/coop_bridge.c).
++    gauge_intake => hos_coop_site_gauge_intake;
++    /// `coop.gauge.refresh`: co-op world sync (host/coop_bridge.c).
++    gauge_refresh => hos_coop_site_gauge_refresh;
++    /// `coop.prompt.copySkip`: co-op world sync (host/coop_bridge.c).
++    prompt_copy_skip => hos_coop_site_prompt_copy_skip;
++    /// `coop.prompt.lift`: co-op world sync (host/coop_bridge.c).
++    prompt_lift => hos_coop_site_prompt_lift;
++    /// `coop.guide.choice`: co-op world sync (host/coop_bridge.c).
++    guide_choice => hos_coop_site_guide_choice;
++    /// `coop.guide.remove`: co-op world sync (host/coop_bridge.c).
++    guide_remove => hos_coop_site_guide_remove;
++    /// `coop.screens.fadeKeep`: co-op world sync (host/coop_bridge.c).
++    fade_keep => hos_coop_site_fade_keep;
+     /// A co-op guard (host/coop_bridge.c).
+     null_b8_x0_23 => hos_coop_site_null_b8_x0_23;
+     /// A co-op guard (host/coop_bridge.c).
+diff --git a/game/sites/sites.toml b/game/sites/sites.toml
+index 988ac0a44..5fe19ce7d 100644
+--- a/game/sites/sites.toml
++++ b/game/sites/sites.toml
+@@ -5020,3 +5020,204 @@ thread = "worker"
+ signature_offset = 0x24
+ signature = "a90b4ff4 910203fd f00240a8"
+ builds.e0f3ccfa = { fn = "f_80487340" }
++
++# Co-op world sync, part 2 (oot-remake-multiplayer patches-v4 0015 = v3 0003 0007 0029 0074 0060 0062 0063 0079: the
++# lift's C hooks). Each v3 `Lifter.after` text is an `after` site here, a v3 goto out of one is a `jump` site, a v3
++# `Lifter.unless` is a `replace` (its instruction made in C when the guard does not hold). The handlers are in
++# host/coop_bridge.c; every v3 check word was found unchanged in this build's image.
++
++[[site]]
++name = "coop.world.counterStart"
++engine = "hos_coop_site_counter_start"
++doc = "v3 0003: an AI ExecuteGenericCounter node starts, after `mov x19, x0` (x0 the node): world event 1, the module's pause counters"
++shape = "data"
++thread = "worker"
++signature_offset = 0x10
++signature = "910043fd f9400008 aa0003f3 f940a108"
++offset = 0x18
++at = "after"
++builds.e0f3ccfa = { fn = "f_80606760" }
++
++[[site]]
++name = "coop.actor.createRequest"
++engine = "hos_coop_site_create_request"
++doc = "v3 0007: requestCreateActorAsync after its prologue (x1 the request, x2 and x3, x30 the caller): world events 5, 2 and 6; 1 takes the game's own 'no creates now' exit (main+0x372c88)"
++shape = "data"
++thread = "worker"
++signature_offset = 0x28
++signature = "39442408 37080f68"
++offset = 0x28
++to = 0x218
++at = "jump"
++builds.e0f3ccfa = { fn = "f_80392a70" }
++
++[[site]]
++name = "coop.actor.deleteRequest"
++engine = "hos_coop_site_delete_request"
++doc = "v3 0007: an actor's delete request, accepted, after `ldr x0, [x22]` (x19 the actor, x20 the asker): world event 3"
++shape = "data"
++thread = "worker"
++signature_offset = 0x13c
++signature = "37800128 f94002c0"
++offset = 0x140
++at = "after"
++builds.e0f3ccfa = { fn = "f_800c6490" }
++
++[[site]]
++name = "coop.actor.lifeStep"
++engine = "hos_coop_site_life_step"
++doc = "v3 0007: the Life component's step after `add w9, w10, w9` (w9 this frame's damage, x19 the Life): world event 4; the module may change w9"
++shape = "data"
++thread = "worker"
++signature_offset = 0x3f0
++signature = "0b090149 b940726a"
++offset = 0x3f0
++at = "after"
++builds.e0f3ccfa = { fn = "f_804bd8c0" }
++
++[[site]]
++name = "coop.actor.lifeStops"
++engine = "hos_coop_site_life_stops"
++doc = "v3 0007: the same step after `bic w9, w9, w9, asr #31` (w10 how many life stops): world event 8; the module may pass the stops (w10 0)"
++shape = "data"
++thread = "worker"
++signature_offset = 0x3fc
++signature = "0aa97d29 35006eaa"
++offset = 0x3fc
++at = "after"
++builds.e0f3ccfa = { fn = "f_804bd8c0" }
++
++[[site]]
++name = "coop.actor.lifeRevive"
++engine = "hos_coop_site_life_revive"
++doc = "v3 0007: life at 0, before the revive check's call (x0 its argument): world event 9; 1 = an owner's death: x0 0 and on at main+0x49dd18, no revive"
++shape = "data"
++thread = "worker"
++signature_offset = 0x1450
++signature = "97fffa68 7100041f"
++offset = 0x1450
++to = 0x458
++at = "jump"
++builds.e0f3ccfa = { fn = "f_804bd8c0" }
++
++[[site]]
++name = "coop.actor.shootFrom"
++engine = "hos_coop_site_shoot_from"
++doc = "v3 0007: the game's shoot code after `mov x22, x1` (x1 the shooter record, x0 the shot record): world event 7"
++shape = "data"
++thread = "worker"
++signature_offset = 0x34
++signature = "aa0103f6 aa0003f3 b50031a8"
++offset = 0x34
++at = "after"
++builds.e0f3ccfa = { fn = "f_80c36cf0" }
++
++[[site]]
++name = "coop.node.pushStart"
++engine = "hos_coop_site_push_start"
++doc = "v3 0029: a pushed block's push node starts, after `ldr x9, [x9, #0x1f0]` (x0 the node, x9 its actor): world event 16"
++shape = "data"
++thread = "worker"
++signature_offset = 0x30
++signature = "f940f929 f9413929 b40032e9"
++offset = 0x30
++at = "after"
++builds.e0f3ccfa = { fn = "f_82771790" }
++
++[[site]]
++name = "coop.gauge.intake"
++engine = "hos_coop_site_gauge_intake"
++doc = "v3 0074: the heart gauge's update after `ldrh w10, [x19, #0x780]` (w8 Life, w9 MaxLife from the game data): world event 17; the module may change both"
++shape = "data"
++thread = "worker"
++signature_offset = 0x1bc
++signature = "794f026a 37083c6a"
++offset = 0x1bc
++at = "after"
++builds.e0f3ccfa = { fn = "f_8019de20" }
++
++[[site]]
++name = "coop.gauge.refresh"
++engine = "hos_coop_site_gauge_refresh"
++doc = "v3 0074: the gauge refresh after both reads (Life at [x29+28], MaxLife at [x29+24]): world event 18"
++shape = "data"
++thread = "worker"
++signature_offset = 0x68
++signature = "9138a2b5 395de269"
++offset = 0x68
++at = "after"
++builds.e0f3ccfa = { fn = "f_833dc100" }
++
++[[site]]
++name = "coop.gauge.refill"
++engine = "hos_coop_site_gauge_refresh"
++doc = "v3 0074: the refresh's fill path after `mov w9, #0x3b49` (MaxLife again at [x29+24]): world event 18"
++shape = "data"
++thread = "worker"
++signature_offset = 0x98
++signature = "97369ee2 bd475a60 52876929"
++offset = 0xa0
++at = "after"
++builds.e0f3ccfa = { fn = "f_833dc100" }
++
++[[site]]
++name = "coop.prompt.copySkip"
++engine = "hos_coop_site_prompt_copy_skip"
++doc = "v3 0060: the Player step's one way into its HUD action prompt set and clear (x19 the Player component): 1 for another player's real Player, past both (main+0x2e73d9c)"
++shape = "data"
++thread = "worker"
++signature_offset = 0xc24
++signature = "b95c2e69 372067a9"
++offset = 0xc24
++to = 0xc3c
++at = "jump"
++builds.e0f3ccfa = { fn = "f_82e93160" }
++
++[[site]]
++name = "coop.prompt.lift"
++engine = "hos_coop_site_prompt_lift"
++doc = "v3 0062: `ldr w9, [x19, #0x1c2c]` there: our Link carried by another player shows no action prompt (w8 0, [x19+0x1854] 0, w9 0); else the load"
++shape = "data"
++thread = "worker"
++signature_offset = 0xc24
++signature = "b95c2e69 372067a9"
++offset = 0xc24
++at = "replace"
++builds.e0f3ccfa = { fn = "f_82e93160" }
++
++[[site]]
++name = "coop.guide.choice"
++engine = "hos_coop_site_guide_choice"
++doc = "v3 0063: `ldr x8, [x8, #0x68]`, the control guide's choice: 1 for another player's real Player (x19 the Player component), else the load"
++shape = "data"
++thread = "worker"
++signature_offset = 0x2ea8
++signature = "f9403508 b5000108"
++offset = 0x2ea8
++at = "replace"
++builds.e0f3ccfa = { fn = "f_804caa80" }
++
++[[site]]
++name = "coop.guide.remove"
++engine = "hos_coop_site_guide_remove"
++doc = "v3 0063: `ldr x8, [x8, #0x98]` in the control guide's remove: w0 63 for another player's real Player, then the load"
++shape = "data"
++thread = "worker"
++signature_offset = 0x1c
++signature = "f0023f0a f9404d08"
++offset = 0x20
++at = "replace"
++builds.e0f3ccfa = { fn = "f_804d4d20" }
++
++[[site]]
++name = "coop.screens.fadeKeep"
++engine = "hos_coop_site_fade_keep"
++doc = "v3 0079: a layout screen's unload (w21 its name's hash): 1 for LoadingFade_00 (0x012ea343), the unload skipped (main+0xe447cc)"
++shape = "data"
++thread = "worker"
++signature_offset = 0x44
++signature = "3100041f 54000320 b9400ac9"
++offset = 0x44
++to = 0xac
++at = "jump"
++builds.e0f3ccfa = { fn = "f_80e64720" }
+diff --git a/host/coop_bridge.c b/host/coop_bridge.c
+index 25cbc4bc3..13b3f9999 100644
+--- a/host/coop_bridge.c
++++ b/host/coop_bridge.c
+@@ -593,3 +593,193 @@ COOP_WRAPPER(8) COOP_WRAPPER(9) COOP_WRAPPER(10) COOP_WRAPPER(24) COOP_WRAPPER(2
+ COOP_WRAPPER(28) COOP_WRAPPER(29) COOP_WRAPPER(30) COOP_WRAPPER(31) COOP_WRAPPER(33) COOP_WRAPPER(34) COOP_WRAPPER(35)
+ COOP_WRAPPER(36) COOP_WRAPPER(37) COOP_WRAPPER(39) COOP_WRAPPER(41) COOP_WRAPPER(42) COOP_WRAPPER(43) COOP_WRAPPER(44)
+ COOP_WRAPPER(45) COOP_WRAPPER(46) COOP_WRAPPER(47)
++
++/* Co-op world sync, part 2 (patches-v4 0015 = v3 0003 0007 0029 0074 0060 0062 0063 0079: the lift's C hooks, the same
++   C on v4 sites). Each v3 `Lifter.after` text is an `after` site's handler; a v3 goto out of one is a `jump` site (1 =
++   the jump); a v3 `Lifter.unless` is a `replace` site whose handler makes the instruction itself when the guard does not
++   hold. The world events go to the module through coop_world.c's hos_coop_world_event (host/hos_coop_world.h numbers);
++   each handler counts itself in (0010's close wait) and, the module off or stopping, does what the game's code does. */
++void hos_coop_world_event(uint32_t event, uint64_t a, uint64_t b);
++unsigned hos_coop_lift_prompt(void);
++#define COOP_U32(a) (*(uint32_t *)A64_PTR(a))
++#define COOP_U64(a) (*(uint64_t *)A64_PTR(a))
++static void coop_put32(uint64_t a, uint32_t v) {
++    *(uint32_t *)A64_PTR(a) = v;
++    HOS_WRITTEN(A64_PTR(a), 4);
++}
++
++/* coop.world.counterStart (v3 0003): an AI ExecuteGenericCounter node starts (x0 the node): event 1, COUNTER_START. */
++int hos_coop_site_counter_start(Ctx *c) {
++    if (!enter()) return 0;
++    hos_coop_world_event(1u, c->x[0], 0);
++    leave();
++    return 0;
++}
++
++/* coop.actor.* (v3 0007, the actor events). createRequest: a jump before the manager's "no creates" test; 1 = the game's
++   own refusal exit (status 1, returns 0), so a copy enemy's create is never made. */
++int hos_coop_site_create_request(Ctx *c) {
++    if (!enter()) return 0;
++    uint32_t stop = 0;
++    hos_coop_world_event(5u, c->x[30], c->x[2]);   /* CREATE_FROM */
++    hos_coop_world_event(2u, c->x[1], c->x[3]);    /* CREATE_REQUEST */
++    hos_coop_world_event(6u, (uint64_t)(uintptr_t)&stop, 0);   /* CREATE_STOP */
++    leave();
++    return stop != 0;
++}
++int hos_coop_site_delete_request(Ctx *c) {
++    if (!enter()) return 0;
++    hos_coop_world_event(3u, c->x[19], c->x[20]);   /* DELETE_REQUEST: the actor, the asker */
++    leave();
++    return 0;
++}
++int hos_coop_site_life_step(Ctx *c) {
++    if (!enter()) return 0;
++    int32_t sum = (int32_t)(uint32_t)c->x[9];
++    hos_coop_world_event(4u, c->x[19], (uint64_t)(uintptr_t)&sum);   /* LIFE_STEP: this frame's damage, may change */
++    leave();
++    c->x[9] = (uint32_t)sum;
++    return 0;
++}
++int hos_coop_site_life_stops(Ctx *c) {
++    if (!enter()) return 0;
++    uint32_t pass = 0;
++    hos_coop_world_event(8u, c->x[19], (uint64_t)(uintptr_t)&pass);   /* LIFE_STOPS */
++    leave();
++    if (pass) c->x[10] = 0;   /* (the cbnz w10 to the stops falls through: life is not held at a stop) */
++    return 0;
++}
++/* lifeRevive: a jump before the revive check's call; 1 = an owner's death: x0 0 and on where no revive goes on. */
++int hos_coop_site_life_revive(Ctx *c) {
++    if (!enter()) return 0;
++    uint32_t dead = 0;
++    hos_coop_world_event(9u, c->x[19], (uint64_t)(uintptr_t)&dead);   /* LIFE_REVIVE */
++    leave();
++    if (!dead) return 0;
++    c->x[0] = 0;
++    return 1;
++}
++int hos_coop_site_shoot_from(Ctx *c) {
++    if (!enter()) return 0;
++    hos_coop_world_event(7u, c->x[1], c->x[0]);   /* SHOOT_FROM: the shooter record, the shot record */
++    leave();
++    return 0;
++}
++
++/* coop.node.pushStart (v3 0029): a pushed block's push node starts: event 16, NODE_START (the node, its actor). */
++int hos_coop_site_push_start(Ctx *c) {
++    if (!enter()) return 0;
++    hos_coop_world_event(16u, c->x[0], c->x[9]);
++    leave();
++    return 0;
++}
++
++/* coop.gauge.* (v3 0074, the heart gauge intake): the module may change the Life and MaxLife the gauge takes in, in
++   registers (event 17, the gauge's update) or in the refresh's stack words (event 18). */
++int hos_coop_site_gauge_intake(Ctx *c) {
++    if (!enter()) return 0;
++    int32_t life = (int32_t)(uint32_t)c->x[8], max = (int32_t)(uint32_t)c->x[9];
++    hos_coop_world_event(17u, (uint64_t)(uintptr_t)&life, (uint64_t)(uintptr_t)&max);
++    leave();
++    c->x[8] = (uint32_t)life;
++    c->x[9] = (uint32_t)max;
++    return 0;
++}
++int hos_coop_site_gauge_refresh(Ctx *c) {
++    if (!enter()) return 0;
++    const uint64_t l = c->x[29] + 28ull, m = c->x[29] + 24ull;
++    int32_t life = (int32_t)COOP_U32(l), max = (int32_t)COOP_U32(m);
++    const int32_t was_life = life, was_max = max;
++    hos_coop_world_event(18u, (uint64_t)(uintptr_t)&life, (uint64_t)(uintptr_t)&max);
++    leave();
++    if (life != was_life) coop_put32(l, (uint32_t)life);
++    if (max != was_max) coop_put32(m, (uint32_t)max);
++    return 0;
++}
++
++/* 1 when the Player component x19 belongs to another player's real Player (a native copy, patch 0053's test). */
++static int coop_copy_player(Ctx *c, uint64_t *actor) {
++    *actor = 0;
++    if (c->x[19] < 0x100000ull) return 0;
++    const uint64_t a = COOP_U64(c->x[19] + 0x18);
++    const uint64_t t = a >= 0x100000ull ? COOP_U64(a + 0x270) : 0;
++    *actor = a;
++    return t >= 0x100000ull && hos_coop_native_copy(t);
++}
++
++/* coop.prompt.copySkip (v3 0060): a jump before the Player step's set and clear of the HUD's action prompt; 1 for
++   another player's real Player, so only our Link sets the prompt. */
++int hos_coop_site_prompt_copy_skip(Ctx *c) {
++    if (!enter()) return 0;
++    uint64_t a;
++    const int copy = coop_copy_player(c, &a);
++    leave();
++    if (!copy) return 0;
++    static volatile long said;
++    if (said++ < 4)
++        hos_log("coop: copy prompt: another player's real Player %#llx leaves the action prompt to our Link "
++                "(patches-v4 0015, v3 0060)", (unsigned long long)a);
++    return 1;
++}
++/* coop.prompt.lift (v3 0062): `ldr w9, [x19, #0x1c2c]` replaced: another player carries our Link: no action prompt
++   (w8 0, the shown action [x19+0x1854] 0, w9 0); else the load itself. */
++int hos_coop_site_prompt_lift(Ctx *c) {
++    unsigned mode = 0u;
++    if (c->x[19] >= 0x100000ull && enter()) {
++        mode = hos_coop_lift_prompt();
++        leave();
++    }
++    if (mode == 1u) {   /* HOS_COOP_LIFT_PROMPT_CARRIED */
++        static volatile long said;
++        if (said++ < 4) hos_log("coop: lift prompt: our Link is carried: no action prompt (patches-v4 0015, v3 0062)");
++        c->x[8] = 0;
++        coop_put32(c->x[19] + 0x1854, 0);
++        c->x[9] = 0;
++    } else {
++        c->x[9] = COOP_U32(c->x[19] + 0x1c2c);
++    }
++    return 0;
++}
++
++/* coop.guide.* (v3 0063): the control guide (the button hints) stays our Link's. choice: `ldr x8, [x8, #0x68]` gives 1
++   for another player's real Player; remove: w0 63 for it, then `ldr x8, [x8, #0x98]`. */
++int hos_coop_site_guide_choice(Ctx *c) {
++    int copy = 0;
++    uint64_t a = 0;
++    if (enter()) {
++        copy = coop_copy_player(c, &a);
++        leave();
++    }
++    if (copy) {
++        static volatile long said;
++        if (said++ < 4)
++            hos_log("coop: copy guide: another player's real Player %#llx leaves the control guide to our Link "
++                    "(patches-v4 0015, v3 0063)", (unsigned long long)a);
++        c->x[8] = 1;
++    } else {
++        c->x[8] = COOP_U64(c->x[8] + 0x68);
++    }
++    return 0;
++}
++int hos_coop_site_guide_remove(Ctx *c) {
++    int copy = 0;
++    uint64_t a = 0;
++    if (enter()) {
++        copy = coop_copy_player(c, &a);
++        leave();
++    }
++    if (copy) c->x[0] = 63u;
++    c->x[8] = COOP_U64(c->x[8] + 0x98);
++    return 0;
++}
++
++/* coop.screens.fadeKeep (v3 0079): a jump before a layout screen's unload; 1 for LoadingFade_00 (w21 its hash
++   0x012ea343): it is never unloaded, so the next loading zone's fade has its screen (row 0079's black screen). */
++int hos_coop_site_fade_keep(Ctx *c) {
++    if ((uint32_t)c->x[21] != 0x012ea343u) return 0;
++    static volatile long kept;
++    if ((kept++ & 63) == 0)
++        hos_log("coop: screens: LoadingFade_00 kept: an unload of it skipped (%ld so far; patches-v4 0015, v3 0079)",
++                (long)kept);
++    return 1;
++}
+diff --git a/host/coop_lift_prompt.c b/host/coop_lift_prompt.c
+new file mode 100644
+index 000000000..5b78af68e
+--- /dev/null
++++ b/host/coop_lift_prompt.c
+@@ -0,0 +1,47 @@
++/* Co-op (oot-remake-multiplayer, GPL-3.0; its row 312, patch 0062): the lift's word for the action-prompt guard.
++
++   nx2/coop_copy_prompt.py's guard on main+0x2e73d84 (the Player step's one way into its set and clear of the HUD's
++   action-button prompt) asks hos_coop_lift_prompt for every Player that is not another player's copy:
++   HOS_COOP_LIFT_PROMPT_CARRIED (another player carries our Link: no action prompt), else HOS_COOP_LIFT_PROMPT_NONE
++   (as shipped). The
++   module gives the word (its export hos_coop_lift_prompt_word). The export is looked up once, after the module said
++   it is on (host/coop_world.c's hos_coop_world_on, patch 0053); without the module or the export the word is NONE. */
++#if !defined(_WIN32) && !defined(_GNU_SOURCE)
++#define _GNU_SOURCE   /* (RTLD_DEFAULT) */
++#endif
++#include "hos_coop_lift_prompt.h"
++#include <stddef.h>
++#ifdef _WIN32
++#define WIN32_LEAN_AND_MEAN
++#include <windows.h>
++#else
++#include <dlfcn.h>
++#endif
++
++extern int hos_coop_world_on(void);   /* host/coop_world.c (patch 0053) */
++
++static const uint32_t *word;   /* (atomic) the module's word, once looked up */
++static int looked;             /* (atomic) 1 once the lookup was made with the module on */
++
++static const uint32_t *find(void) {
++    if (__atomic_load_n(&looked, __ATOMIC_ACQUIRE)) return __atomic_load_n(&word, __ATOMIC_RELAXED);
++    if (!hos_coop_world_on()) return NULL;
++#ifdef _WIN32
++    HMODULE m = GetModuleHandleA("hookshot_coop.dll");
++    hos_coop_lift_prompt_word_fn f =
++        m ? (hos_coop_lift_prompt_word_fn)(void *)GetProcAddress(m, "hos_coop_lift_prompt_word") : NULL;
++#else
++    void *m = dlopen("hookshot_coop.so", RTLD_NOW | RTLD_NOLOAD);
++    hos_coop_lift_prompt_word_fn f = (hos_coop_lift_prompt_word_fn)(m ? dlsym(m, "hos_coop_lift_prompt_word")
++                                                                      : dlsym(RTLD_DEFAULT, "hos_coop_lift_prompt_word"));
++#endif
++    const uint32_t *w = f ? f() : NULL;   /* (NULL: a module without row 312's word) */
++    __atomic_store_n(&word, w, __ATOMIC_RELAXED);
++    __atomic_store_n(&looked, 1, __ATOMIC_RELEASE);
++    return w;
++}
++
++unsigned hos_coop_lift_prompt(void) {
++    const uint32_t *w = find();
++    return w ? __atomic_load_n(w, __ATOMIC_RELAXED) : HOS_COOP_LIFT_PROMPT_NONE;
++}
+diff --git a/host/game_host.h b/host/game_host.h
+index 7bc9db9bf..6767489c5 100644
+--- a/host/game_host.h
++++ b/host/game_host.h
+@@ -214,6 +214,21 @@ int hos_coop_site_bow_guard(Ctx *c);
+ int hos_coop_site_pose_play(Ctx *c);
+ int hos_coop_site_pose_play2(Ctx *c);
+ int hos_coop_site_pose_slot(Ctx *c);
++int hos_coop_site_counter_start(Ctx *c);   /* (coop.world.counterStart: co-op world sync, patches-v4 0015) */
++int hos_coop_site_create_request(Ctx *c);   /* (coop.actor.createRequest: co-op world sync, patches-v4 0015) */
++int hos_coop_site_delete_request(Ctx *c);   /* (coop.actor.deleteRequest: co-op world sync, patches-v4 0015) */
++int hos_coop_site_life_step(Ctx *c);   /* (coop.actor.lifeStep: co-op world sync, patches-v4 0015) */
++int hos_coop_site_life_stops(Ctx *c);   /* (coop.actor.lifeStops: co-op world sync, patches-v4 0015) */
++int hos_coop_site_life_revive(Ctx *c);   /* (coop.actor.lifeRevive: co-op world sync, patches-v4 0015) */
++int hos_coop_site_shoot_from(Ctx *c);   /* (coop.actor.shootFrom: co-op world sync, patches-v4 0015) */
++int hos_coop_site_push_start(Ctx *c);   /* (coop.node.pushStart: co-op world sync, patches-v4 0015) */
++int hos_coop_site_gauge_intake(Ctx *c);   /* (coop.gauge.intake: co-op world sync, patches-v4 0015) */
++int hos_coop_site_gauge_refresh(Ctx *c);   /* (coop.gauge.refresh: co-op world sync, patches-v4 0015) */
++int hos_coop_site_prompt_copy_skip(Ctx *c);   /* (coop.prompt.copySkip: co-op world sync, patches-v4 0015) */
++int hos_coop_site_prompt_lift(Ctx *c);   /* (coop.prompt.lift: co-op world sync, patches-v4 0015) */
++int hos_coop_site_guide_choice(Ctx *c);   /* (coop.guide.choice: co-op world sync, patches-v4 0015) */
++int hos_coop_site_guide_remove(Ctx *c);   /* (coop.guide.remove: co-op world sync, patches-v4 0015) */
++int hos_coop_site_fade_keep(Ctx *c);   /* (coop.screens.fadeKeep: co-op world sync, patches-v4 0015) */
+ int hos_coop_site_null_b8_x0_23(Ctx *c);
+ int hos_coop_site_null_b8_x0_2c(Ctx *c);
+ int hos_coop_site_null_b8_x0_2e(Ctx *c);
+diff --git a/host/hos_coop_lift_prompt.h b/host/hos_coop_lift_prompt.h
+new file mode 100644
+index 000000000..7eba81715
+--- /dev/null
++++ b/host/hos_coop_lift_prompt.h
+@@ -0,0 +1,21 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later
++   The lift's action-prompt word on Hookshot (oot-remake-multiplayer row 312; our patch 0062).
++
++   The game's one action-button prompt is set and cleared by the Player step main+0x2e73160 from the action its
++   picker gives each frame. Patch 0062 (nx2/coop_copy_prompt.py, the guard patch 0060 put on main+0x2e73d84) reads the
++   module's word for every Player that is not another player's copy: CARRIED, our Link is carried by another player
++   (no action prompt, as the game's Ruto carry shows none); NONE, the game's own prompt. The module's export
++   hos_coop_lift_prompt_word() gives the word; it writes it atomically (lichii/hook/coop_lift_prompt.h) and Hookshot
++   reads it with a relaxed atomic load. The word lives as long as the module (never unloaded). Hookshot's
++   host/hos_coop_lift_prompt.h is the same file. Plain C. */
++#ifndef HOS_COOP_LIFT_PROMPT_H
++#define HOS_COOP_LIFT_PROMPT_H
++
++#include <stdint.h>
++
++#define HOS_COOP_LIFT_PROMPT_NONE 0u
++#define HOS_COOP_LIFT_PROMPT_CARRIED 1u
++
++typedef const uint32_t *(*hos_coop_lift_prompt_word_fn)(void);   /* the module's lift mode word */
++
++#endif

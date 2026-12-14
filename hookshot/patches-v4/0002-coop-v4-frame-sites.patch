@@ -1,0 +1,521 @@
+coop: v4 P1 bridge: frame hook + AI hold sites, module start at the first frame hook, present hook
+
+Base: Longshot v4.1.0 + patches-v4 0001-0001. Apply with: git apply hookshot/patches-v4/0002-coop-v4-frame-sites.patch
+
+diff --git a/builder/crates/sites/tests/site_owners.txt b/builder/crates/sites/tests/site_owners.txt
+index ea7f5617b..b91428158 100644
+--- a/builder/crates/sites/tests/site_owners.txt
++++ b/builder/crates/sites/tests/site_owners.txt
+@@ -312,3 +312,6 @@ save.listClose	system/save-slots
+ save.fileSlot	system/save-slots
+ save.fileSlotOther	system/save-slots
+ save.fileSlotThird	system/save-slots
++coop.frameRare	core
++coop.frame	core
++coop.aiHold	core
+diff --git a/game/crates/game-core/src/engine.rs b/game/crates/game-core/src/engine.rs
+index 6f16aa898..1a883b548 100644
+--- a/game/crates/game-core/src/engine.rs
++++ b/game/crates/game-core/src/engine.rs
+@@ -109,6 +109,10 @@ pub fn callbacks() -> Vec<EngineCallback> {
+         rust("font.glyphRender", on_font_glyph_render),
+         EngineCallback { site: "zstd.stream", handler: Handler::C(host_sys::sites::zstd_stream()) },
+         EngineCallback { site: "zstd.frames", handler: Handler::C(host_sys::sites::zstd_frames()) },
++        // (co-op, oot-remake-multiplayer: the module's frame hook and AI hold, host/coop_bridge.c)
++        EngineCallback { site: "coop.frameRare", handler: Handler::C(host_sys::sites::coop_frame_rare()) },
++        EngineCallback { site: "coop.frame", handler: Handler::C(host_sys::sites::coop_frame()) },
++        EngineCallback { site: "coop.aiHold", handler: Handler::C(host_sys::sites::coop_hold()) },
+         // (the gameplay angle scaled by the mods' field-of-view factors; the mods' cameras' field of view)
+         rust("camera.lens", on_camera_lens),
+         // (heart protection, the Debug tab's, whichever mod set it: the Damage taken mod's handler scales before it)
+diff --git a/game/crates/host-sys/src/ffi.rs b/game/crates/host-sys/src/ffi.rs
+index 5810901c1..a74331d28 100644
+--- a/game/crates/host-sys/src/ffi.rs
++++ b/game/crates/host-sys/src/ffi.rs
+@@ -125,6 +125,12 @@ unsafe extern "C" {
+     pub fn hos_zstd_stream(c: *mut Ctx) -> c_int;
+     /// host/hos_zstd.c: `zstd.frames`' whole-buffer decode.
+     pub fn hos_zstd_frames(c: *mut Ctx) -> c_int;
++    /// host/coop_bridge.c (co-op, oot-remake-multiplayer): `coop.frameRare`, the co-op module's frame hook (site 0); 0.
++    pub fn hos_coop_site_frame_rare(c: *mut Ctx) -> c_int;
++    /// host/coop_bridge.c: `coop.frame`, the co-op module's every-frame hook (site 1); 0.
++    pub fn hos_coop_site_frame(c: *mut Ctx) -> c_int;
++    /// host/coop_bridge.c: `coop.aiHold`, the co-op module's AI hold (x0 the component's calc bits); 0.
++    pub fn hos_coop_site_hold(c: *mut Ctx) -> c_int;
+ 
+     // ---- waits, virtual cores and the scheduling trace (host/hos_thread.c, host/hos_chain.c: hos.h) ----
+     /// 1 when this system has a wait on a word (WaitOnAddress); 0: [`hos_wait_on`] returns at once.
+diff --git a/game/crates/host-sys/src/sites.rs b/game/crates/host-sys/src/sites.rs
+index 79867d704..451899f91 100644
+--- a/game/crates/host-sys/src/sites.rs
++++ b/game/crates/host-sys/src/sites.rs
+@@ -31,6 +31,12 @@ site_fns! {
+     zstd_stream => hos_zstd_stream;
+     /// `zstd.frames`: the whole-buffer decode (host/hos_zstd.c).
+     zstd_frames => hos_zstd_frames;
++    /// `coop.frameRare`: the co-op module's frame hook, moduleCalc_'s rare call (host/coop_bridge.c).
++    coop_frame_rare => hos_coop_site_frame_rare;
++    /// `coop.frame`: the co-op module's every-frame hook (host/coop_bridge.c).
++    coop_frame => hos_coop_site_frame;
++    /// `coop.aiHold`: the co-op module's AI hold (host/coop_bridge.c).
++    coop_hold => hos_coop_site_hold;
+     /// `present.eventPoll` and `present.eventPollLoop`: the game's present poll answered at once with the render thread,
+     /// else the call made (host/nvn_native.c).
+     present_event_poll => hos_site_present_event_poll;
+diff --git a/game/sites/sites.toml b/game/sites/sites.toml
+index 8b271cb2f..b0f74ac6f 100644
+--- a/game/sites/sites.toml
++++ b/game/sites/sites.toml
+@@ -3977,3 +3977,46 @@ builds.e0f3ccfa = { fn = "f_80bc7880" }
+ [[location]]
+ name = "saves.request"            # (an autosave asked of the save manager: (manager, reason, 0))
+ builds.e0f3ccfa = { fn = "f_80bc7730" }
++
++# Co-op (oot-remake-multiplayer, GPL-3.0; host/coop_bridge.c): the module's frame hook and AI hold, as its v3 nx2/coop_hooks.py
++# placed them. moduleCalc_ (f_80706be0, ModuleSystem::moduleCalc_) calls the frame function (main+0x3b4e300) from two places,
++# each right after `mov x0, x20`; the hook runs after that mov, before the call, on the game's calc thread (this frame's
++# actors have run). The callbacks always answer 0: they tell, the game goes on as it would.
++[[site]]
++name = "coop.frameRare"
++engine = "hos_coop_site_frame_rare"
++doc = "moduleCalc_'s rare call of the frame function is about to run (the co-op module's frame hook, site 0)"
++shape = "data"
++thread = "serial"
++signature_offset = 0x1f4
++signature = "aa1403e0 94d19d4a"   # (mov x0, x20; bl main+0x3b4e300)
++offset = 0x1f4
++at = "after"
++builds.e0f3ccfa = { fn = "f_80706be0" }
++
++[[site]]
++name = "coop.frame"
++engine = "hos_coop_site_frame"
++doc = "moduleCalc_'s every-frame call of the frame function is about to run (the co-op module's frame hook, site 1)"
++shape = "data"
++thread = "serial"
++signature_offset = 0x514
++signature = "aa1403e0 94d19c82"   # (mov x0, x20; bl main+0x3b4e300)
++offset = 0x514
++at = "after"
++builds.e0f3ccfa = { fn = "f_80706be0" }
++
++# The AI hold: main+0x369df8 (f_80389b00 + 0x2f8) is `blr x8`, the call whose answer (w0) gives a BSA component (x21) its
++# calc bits; after the next instruction (an ldrh into w8, which leaves w0 alone) the module may change those bits (x0).
++[[site]]
++name = "coop.aiHold"
++engine = "hos_coop_site_hold"
++doc = "A BSA component's calc bits (w0, the component x21) were just answered; the co-op module may hold its AI"
++shape = "data"
++thread = "worker"
++args = ["x21:ptr:component", "w0:u32:bits"]
++signature_offset = 0x2f8
++signature = "d63f0100 79418aa8"   # (blr x8; ldrh w8, [x21, #0xc4])
++offset = 0x2fc
++at = "after"
++builds.e0f3ccfa = { fn = "f_80389b00" }
+diff --git a/host/coop_bridge.c b/host/coop_bridge.c
+index 88924ad53..d8d402f74 100644
+--- a/host/coop_bridge.c
++++ b/host/coop_bridge.c
+@@ -1,65 +1,148 @@
+-/* Co-op (oot-remake-multiplayer, GPL-3.0; its docs/hookshot.md): the bridge between the game and the co-op module, v4 P0.
++/* Co-op (oot-remake-multiplayer, GPL-3.0; its docs/hookshot.md): the bridge between the game and the co-op module, v4.
+ 
+-   At start (host/hos_main.c, once the log is open) this loads hookshot_coop.dll (hookshot_coop.so) from beside the game,
+-   unless HOS_COOP is 0/off, finds the module's exports and says so in the log. P0 only proves the load: the module's
+-   hos_coop_start is not called yet (it needs the guest memory, game calls and frame hook of the full bridge, P1).
+-   Without the module (no file) nothing happens and nothing is logged. */
++   At start (host/hos_main.c, once the log is open) hos_coop_boot loads hookshot_coop.dll (hookshot_coop.so) from beside
++   the game, unless HOS_COOP is 0/off, and finds the module's exports. The sites coop.frameRare and coop.frame
++   (game/sites/sites.toml: moduleCalc_'s two calls of the frame function) are the module's frame hook; the first one
++   reached hands the module the table in hos_coop_api.h (guest memory, game function calls, the log) through
++   hos_coop_start, on the game's calc thread, as the v3 bridge did at its first frame hook. coop.aiHold is the AI hold;
++   nvnQueuePresentTexture (host/nvn_native.c) the present. The module owns its sockets and network thread; the game never
++   waits for them. Without the module (no file, refused, or co-op off in its settings) every site answers at once. */
+ #include "hos.h"
++#include "hos_coop_api.h"
++#include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+-#include <wchar.h>
+ #ifdef _WIN32
+ #define WIN32_LEAN_AND_MEAN
+ #include <windows.h>
++#include <wchar.h>
+ #else
+ #include <dlfcn.h>
+ #include <limits.h>
+ #include <unistd.h>
++short GetAsyncKeyState(int vk);   /* (host/posix/win32_posix.c: the SDL window's keys, as nn_hid.c reads them) */
+ #endif
+ 
+ #ifdef _WIN32
+ #define COOP_DLL "hookshot_coop.dll"
+ #define COOP_DLL_W L"hookshot_coop.dll"
+-#else
+-#define COOP_DLL "hookshot_coop.so"
+-#endif
+-
+-#ifdef _WIN32
+ typedef HMODULE coop_lib;
+ #define COOP_PATH_MAX (MAX_PATH * 3)
+ #define coop_sym(m, n) ((void *)GetProcAddress((m), (n)))
+ #else
++#define COOP_DLL "hookshot_coop.so"
+ typedef void *coop_lib;   /* (Linux: plain dlopen/dlsym, not the win32 shim of host/posix) */
+ #define COOP_PATH_MAX PATH_MAX
+ #define coop_sym(m, n) dlsym((m), (n))
+ #endif
+ 
++extern volatile uint64_t hos_hid_given;   /* (nn_hid.c npad_states: player 1's word as the game got it) */
++
++static int state;   /* (atomic) 0 not started, 1 starting, 2 on, 3 off */
+ static coop_lib coop_module;
++static hos_coop_start_fn coop_start;
++static hos_coop_frame_fn coop_frame;
++static hos_coop_hold_fn coop_hold;
++static hos_coop_stop_fn coop_stop;
++static char game_dir[COOP_PATH_MAX];      /* (UTF-8) */
++static char module_path[COOP_PATH_MAX];   /* (UTF-8, for the log) */
++
++static int in_guest(uint64_t a, size_t n) { return n == 0 || (a + n > a && hos_mem_region(a, n)); }
++
++static int bridge_read(uint64_t a, void *out, size_t n) {
++    if (!in_guest(a, n)) return 0;
++    if (n) memcpy(out, A64_PTR(a), n);
++    return 1;
++}
++static int bridge_write(uint64_t a, const void *in, size_t n) {
++    if (!in_guest(a, n)) return 0;
++    if (n) {
++        memcpy(A64_PTR(a), in, n);
++        HOS_WRITTEN(A64_PTR(a), n);
++    }
++    return 1;
++}
++static int bridge_cas32(uint64_t a, uint32_t expected, uint32_t desired, uint32_t *seen) {
++    if ((a & 3) || !in_guest(a, 4)) return 0;
++    uint32_t *p = (uint32_t *)A64_PTR(a);
++    uint32_t e = expected;
++    if (__atomic_compare_exchange_n(p, &e, desired, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) HOS_WRITTEN(p, 4);
++    if (seen) *seen = e;
++    return 1;
++}
++/* A game function from the frame hook: the game's own context (the site's, registers synced), saved and put back whole,
++   with the call's arguments, four words at a stack pointer below the game's, and s0. Lifted code returns to us like any
++   C function. */
++static int bridge_call(void *ctx, const HosCoopCall *k, uint64_t *x0) {
++    Ctx *c = (Ctx *)ctx;
++    A64Fn f = k && k->function ? hos_game_lookup(k->function) : NULL;
++    if (!c || !f) return 0;
++    const Ctx saved = *c;
++    const uint64_t sp = (c->x[31] - 0x200) & ~0xfULL;
++    if (!in_guest(sp, sizeof k->stack)) return 0;
++    for (int i = 0; i < 4; i++) recomp_store64(c, sp + 8 * i, k->stack[i]);
++    for (int i = 0; i < 8; i++) c->x[i] = k->x[i];
++    c->x[8] = (saved.x[31] - 0xb0) & ~0xfULL;   /* (an indirect result's place: free stack above scratch's, below the hook's sp) */
++    uint32_t s0;
++    memcpy(&s0, &k->s0, sizeof s0);
++    c->vreg[0][0] = s0, c->vreg[0][1] = 0;
++    c->x[30] = 0;
++    c->x[31] = sp;
++    f(c);
++    if (x0) *x0 = c->x[0];
++    *c = saved;
++    return 1;
++}
++static void bridge_log(const char *line) { hos_log("%s", line ? line : ""); }
++/* Bytes for the next call's pointers: in the game's stack between the call's stack words (bridge_call's sp + 32) and the
++   hook's own sp, which the called function does not touch: [sp - 0x1c0, sp - 0xc0). */
++static uint64_t bridge_scratch(void *ctx, const void *data, size_t n) {
++    Ctx *c = (Ctx *)ctx;
++    if (!c || n > 256) return 0;
++    const uint64_t at = (c->x[31] - 0x1c0) & ~0xfULL;
++    if (!in_guest(at, n ? n : 1)) return 0;
++    if (n) memcpy(A64_PTR(at), data, n);
++    return at;
++}
++static uint64_t bridge_pad_buttons(void) { return __atomic_load_n(&hos_hid_given, __ATOMIC_RELAXED); }
++/* (a key held now, by virtual-key code: Windows' own, or the SDL window's keys on Linux) */
++static int bridge_key_down(uint32_t vk) { return vk < 256 && (GetAsyncKeyState((int)vk) & 0x8000) != 0; }
++
++static void at_exit(void) {
++    if (__atomic_load_n(&state, __ATOMIC_ACQUIRE) == 2 && coop_stop) coop_stop();
++}
+ 
++/* At start: the module's file and exports (no game call yet). */
+ void hos_coop_boot(void) {
+     const char *e = getenv("HOS_COOP");
+     if (e && (!strcmp(e, "0") || !strcmp(e, "off") || !strcmp(e, "OFF") || !strcmp(e, "no") || !strcmp(e, "false"))) {
+         hos_log("coop: off (HOS_COOP=%s)", e);
++        __atomic_store_n(&state, 3, __ATOMIC_RELEASE);
+         return;
+     }
+-    char path[COOP_PATH_MAX];
++    char *path = module_path;
+ #ifdef _WIN32
++    /* Wide calls, so a game folder whose name has characters outside the ANSI code page still loads the module. */
+     wchar_t wpath[MAX_PATH];
+     const DWORD wn = GetModuleFileNameW(NULL, wpath, MAX_PATH);
+     wchar_t *wslash = wn && wn < MAX_PATH ? wcsrchr(wpath, L'\\') : NULL;
+-    if (!wslash || (size_t)(wslash + 1 - wpath) + sizeof COOP_DLL > MAX_PATH) return;
++    if (!wslash || (size_t)(wslash + 1 - wpath) + sizeof COOP_DLL > MAX_PATH) goto off;
++    *wslash = 0;
++    if (!WideCharToMultiByte(CP_UTF8, 0, wpath, -1, game_dir, sizeof game_dir, NULL, NULL)) goto off;
+     memcpy(wslash, L"\\" COOP_DLL_W, sizeof(L"\\" COOP_DLL_W));
+-    if (!WideCharToMultiByte(CP_UTF8, 0, wpath, -1, path, sizeof path, NULL, NULL)) return;
+-    if (GetFileAttributesW(wpath) == INVALID_FILE_ATTRIBUTES) return;   /* (not a co-op game folder: nothing to say) */
++    snprintf(path, sizeof module_path, "%s\\" COOP_DLL, game_dir);
++    if (GetFileAttributesW(wpath) == INVALID_FILE_ATTRIBUTES) goto off;   /* (not a co-op game folder: nothing to say) */
+     coop_lib m = LoadLibraryW(wpath);
+ #else
+-    const ssize_t n = readlink("/proc/self/exe", path, sizeof path - 1);
+-    if (n <= 0) return;
++    const ssize_t n = readlink("/proc/self/exe", path, sizeof module_path - 1);
++    if (n <= 0) goto off;
+     path[n] = 0;
+     char *slash = strrchr(path, '/');
+-    if (!slash || (size_t)(slash + 1 - path) + sizeof COOP_DLL > sizeof path) return;
++    if (!slash || (size_t)(slash + 1 - path) + sizeof COOP_DLL > sizeof module_path) goto off;
++    *slash = 0;
++    snprintf(game_dir, sizeof game_dir, "%s", path);
+     memcpy(slash, "/" COOP_DLL, sizeof "/" COOP_DLL);
+-    if (access(path, F_OK) != 0) return;   /* (not a co-op game folder: nothing to say) */
++    if (access(path, F_OK) != 0) goto off;   /* (not a co-op game folder: nothing to say) */
+     coop_lib m = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+ #endif
+     if (!m) {
+@@ -69,11 +152,81 @@ void hos_coop_boot(void) {
+         const char *why = dlerror();
+         hos_log("coop: %s did not load (%s): co-op off", path, why ? why : "?");
+ #endif
+-        return;
++        goto off;
+     }
+     coop_module = m;
+-    const int start = coop_sym(m, "hos_coop_start") != NULL, frame = coop_sym(m, "hos_coop_frame") != NULL,
+-              hold = coop_sym(m, "hos_coop_hold") != NULL, stop = coop_sym(m, "hos_coop_stop") != NULL;
+-    hos_log("coop: module loaded (%s): v4 P0 bridge, exports start=%d frame=%d hold=%d stop=%d; start not called (P1)", path,
+-            start, frame, hold, stop);
++    coop_start = (hos_coop_start_fn)coop_sym(m, "hos_coop_start");
++    coop_frame = (hos_coop_frame_fn)coop_sym(m, "hos_coop_frame");
++    coop_hold = (hos_coop_hold_fn)coop_sym(m, "hos_coop_hold");
++    coop_stop = (hos_coop_stop_fn)coop_sym(m, "hos_coop_stop");
++    if (!coop_start || !coop_frame || !coop_hold || !coop_stop) {
++        hos_log("coop: %s lacks an export: co-op off", path);
++        goto off;
++    }
++    hos_log("coop: module found (%s): it starts at the first frame hook", path);
++    return;
++off:
++    __atomic_store_n(&state, 3, __ATOMIC_RELEASE);
++}
++
++/* At the first frame hook, on the game's calc thread: the module's table. */
++static void start(void) {
++    if (!coop_start) {   /* (hos_coop_boot found no module: it set 3 already, or was not called) */
++        __atomic_store_n(&state, 3, __ATOMIC_RELEASE);
++        return;
++    }
++    static HosCoopApi api;
++    api.version = HOS_COOP_API_VERSION;
++    api.size = sizeof api;
++    api.main_base = 0x80020000ULL;
++    api.main_build_id = hos_main_build_id;
++    api.game_dir = game_dir;
++    api.read = bridge_read, api.write = bridge_write, api.cas32 = bridge_cas32, api.call = bridge_call, api.log = bridge_log;
++    api.pad_buttons = bridge_pad_buttons;
++    api.key_down = bridge_key_down;
++    api.scratch = bridge_scratch;
++    /* (setting / setting_set: the Insert menu's rows (v3 control bridge) have no v4 home yet, P3; frame_cap: the local
++       pace's hold in nn_vi.c, P4. NULL: the module checks each and goes without) */
++    api.setting = NULL, api.setting_set = NULL, api.frame_cap = NULL;
++    if (!coop_start(&api)) {
++        hos_log("coop: the module stays off");
++        __atomic_store_n(&state, 3, __ATOMIC_RELEASE);
++        return;
++    }
++    atexit(at_exit);
++    hos_log("coop: module started (%s)", module_path);
++    __atomic_store_n(&state, 2, __ATOMIC_RELEASE);
++}
++
++static void frame(Ctx *c, int site) {
++    int s = __atomic_load_n(&state, __ATOMIC_ACQUIRE);
++    if (s == 0) {
++        int expected = 0;
++        if (!__atomic_compare_exchange_n(&state, &expected, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
++        start();   /* (sets 2 or 3) */
++        s = __atomic_load_n(&state, __ATOMIC_ACQUIRE);
++    }
++    if (s == 2) coop_frame(c, site);
++}
++
++/* The sites (game/sites/sites.toml coop.*, host/game_host.h): each answers 0, the game goes on as it would. */
++int hos_coop_site_frame_rare(Ctx *c) {
++    frame(c, HOS_COOP_SITE_RARE);
++    return 0;
++}
++int hos_coop_site_frame(Ctx *c) {
++    frame(c, HOS_COOP_SITE_FRAME);
++    return 0;
++}
++/* After the calc-bits call and the ldrh after it: w0 the component's (x21) bits, the module's answer put back in x0. */
++int hos_coop_site_hold(Ctx *c) {
++    if (__atomic_load_n(&state, __ATOMIC_ACQUIRE) != 2) return 0;
++    const uint32_t was = (uint32_t)c->x[0], now = coop_hold(c->x[21], was);
++    if (now != was) c->x[0] = now;   /* (a w register write: the top half 0, as the v3 hook had it) */
++    return 0;
++}
++
++/* nvn_native.c nvnQueuePresentTexture: every present, once the module is on. */
++void hos_coop_present(void) {
++    if (__atomic_load_n(&state, __ATOMIC_ACQUIRE) == 2) coop_frame(NULL, HOS_COOP_SITE_PRESENT);
+ }
+diff --git a/host/game_host.h b/host/game_host.h
+index 69465dd17..876473334 100644
+--- a/host/game_host.h
++++ b/host/game_host.h
+@@ -194,6 +194,10 @@ uint64_t hos_rt_pool_size(uint64_t game);
+ /* ---- the host's C site callbacks (a site's `Handler::C`): 1 when it made the call or took the branch, 0 not */
+ /* host/hos_zstd.c: `zstd.stream`'s decode on the host's libzstd (x0 its result when it did the call). */
+ int hos_zstd_stream(Ctx *c);
++/* (co-op, oot-remake-multiplayer: host/coop_bridge.c) the sites coop.frameRare, coop.frame and coop.aiHold; each answers 0 */
++int hos_coop_site_frame_rare(Ctx *c);
++int hos_coop_site_frame(Ctx *c);
++int hos_coop_site_hold(Ctx *c);
+ /* host/hos_zstd.c: `zstd.frames`' whole-buffer decode. */
+ int hos_zstd_frames(Ctx *c);
+ 
+diff --git a/host/hos_coop_api.h b/host/hos_coop_api.h
+new file mode 100644
+index 000000000..1b621e182
+--- /dev/null
++++ b/host/hos_coop_api.h
+@@ -0,0 +1,113 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later
++   The co-op module's interface to Hookshot (oot-remake-multiplayer, docs/hookshot.md).
++
++   Hookshot's host/coop_bridge.c loads hookshot_coop.dll (hookshot_coop.so on Linux) from beside the game when
++   HOS_COOP=1 (or a coop.ini beside the game names a server), and calls its four exports. The same file is in
++   Hookshot's host/ through our patch (hookshot/patches) and in our repository (hookshot/src): keep them equal
++   (tests/hookshot/api_test.cpp checks it). Plain C, so both sides' compilers agree on the layout. */
++#ifndef HOS_COOP_API_H
++#define HOS_COOP_API_H
++#include <stddef.h>
++#include <stdint.h>
++
++#define HOS_COOP_API_VERSION 1u
++
++/* Where the frame hook ran (nx2/coop_hooks.py): the two calls of the frame function in moduleCalc_, as the emulator's
++   cave has them (lichii/hook/coop_svc.h kHooks). */
++#define HOS_COOP_SITE_RARE 0    /* main+0x6e6dd8 */
++#define HOS_COOP_SITE_FRAME 1   /* main+0x6e70f8: every frame */
++/* Added after the first version: the game's present (nvnQueuePresentTexture, the emulator's composite), loads and
++   pause included; ctx is NULL there and call() may not be used. Only once the module is loaded. */
++#define HOS_COOP_SITE_PRESENT 2
++
++/* One game function call (CoopPuppet::Call): x0-x7, four words at sp, s0. */
++typedef struct HosCoopCall {
++    uint64_t function;   /* guest address */
++    uint64_t x[8];
++    uint64_t stack[4];
++    float s0;
++} HosCoopCall;
++
++/* One of the Insert menu's settings (host/control.h HosControlSetting's fields): its key in the options file, its name
++   and the value as the menu shows them, its tab; the value and its range; restart: it applies at the next start;
++   fixed: nothing to choose on this PC. */
++typedef struct HosCoopSetting {
++    char key[32], name[48], text[64], tab[16];
++    int value, lo, hi, step;
++    int restart, fixed;
++} HosCoopSetting;
++
++typedef struct HosCoopApi {
++    uint32_t version;             /* HOS_COOP_API_VERSION */
++    uint32_t size;                /* sizeof(HosCoopApi) */
++    uint64_t main_base;           /* main's guest address (0x80020000) */
++    const char *main_build_id;    /* main's build id, hex (32 digits) */
++    const char *game_dir;         /* the folder of the game's executable, UTF-8, no trailing separator */
++    /* Guest memory, any thread. 0 when any byte is outside mapped guest memory (nothing copied). */
++    int (*read)(uint64_t address, void *out, size_t size);
++    int (*write)(uint64_t address, const void *in, size_t size);   /* also marks the pages for the GPU mirror */
++    /* Atomic compare-and-swap of a guest u32; 1 when mapped, *seen = the value that was there. */
++    int (*cas32)(uint64_t address, uint32_t expected, uint32_t desired, uint32_t *seen);
++    /* Calls a game function, only from inside hos_coop_frame (on the game's thread, with its context). 0 when there is
++       no function at that address. *x0 = what it returned. */
++    int (*call)(void *ctx, const HosCoopCall *call, uint64_t *x0);
++    void (*log)(const char *line);   /* one line into hookshot_log.txt */
++    /* Added after the first version (check size covers it): the buttons word the game was last given for player 1
++       (Switch NpadButton bits, as nn::hid::GetNpadStates hands them, note keys included while the game waits for a
++       note), any thread. */
++    uint64_t (*pad_buttons)(void);
++    /* Added with Linux's keys (check size covers it): 1 while the key (a Windows virtual-key code) is held in the
++       game's window, any thread: GetAsyncKeyState's on Windows, the SDL window's keys on Linux (as nn_hid.c reads
++       them: nothing while the window does not have the keyboard). */
++    int (*key_down)(uint32_t vk);
++    /* Added with the title menu (check size covers it): copies `n` bytes (at most 256) into the game's stack, above
++       where the next call()'s stack words go, for that call's pointers (a name, room for a result); their guest address,
++       0 when they do not fit. Only with the ctx of a hook that may call(), for the next call made with it. With it,
++       call() also points x8 (where a function puts a result it returns in memory) at 128 free bytes of that stack. */
++    uint64_t (*scratch)(void *ctx, const void *data, size_t n);
++    /* Added with the pause menu's Settings tab (check size covers it): the Insert menu's settings, as the control
++       bridge has them (host/control.h HosControlSetting, rx_backend.c rx_control_setting). setting: the index-th row,
++       to list them (0 past the last). setting_set: that key to `value`, as the menu's Left and Right do (clamped to
++       its range, the Quality preset to Custom, a restart noted, the options file saved): 1 set, 0 no such row (or no
++       key), -1 nothing to choose on this PC, -2 no step of a list row reaches value (left as it was); *out its row
++       after when not 0. Any thread. */
++    int (*setting)(int index, HosCoopSetting *out);
++    int (*setting_set)(const char *key, int value, HosCoopSetting *out);
++    /* Added with the local pace (check size covers it; rows 436 + 83): holds this game's frame rate to at most `fps`
++       (host/nn_vi.c hos_vi_coop_cap) until called again; 0 gives back the game's own cap. Only ever LOWERS the cap the
++       Insert menu's row or HOS_FPS_MAX set (a 30 stays 30), applies at the next present and is never saved. 1. Any thread. */
++    int (*frame_cap)(int fps);
++} HosCoopApi;
++
++/* The module's exports (extern "C"). */
++typedef int (*hos_coop_start_fn)(const HosCoopApi *api);   /* 1: co-op on; 0: off (the bridge unloads it) */
++typedef void (*hos_coop_frame_fn)(void *ctx, int site);   /* the game's calc thread at a frame hook; the presenting
++                                                             thread at HOS_COOP_SITE_PRESENT */
++typedef uint32_t (*hos_coop_hold_fn)(uint64_t component, uint32_t bits);   /* the AI hold: a BSA component's calc bits */
++typedef void (*hos_coop_stop_fn)(void);                    /* at exit */
++/* Typing, added after the first version (optional exports; an older module has none): Hookshot's window (display.c)
++   offers each key press (virtual-key code, repeat 1 for an auto-repeat) and each character (WM_CHAR of the ANSI window:
++   a byte of the active code page; on Linux, host/posix/display_sdl.c: SDL's typed text as Unicode code points) to the
++   module first; 1 = taken, Hookshot does nothing more with it. While
++   hos_coop_keys_taken says 1, the game reads no keys or mouse buttons (nn_hid.c key), as while the Insert menu is open. */
++typedef int (*hos_coop_key_fn)(uint32_t vk, int repeat);   /* the window's thread */
++typedef int (*hos_coop_char_fn)(uint32_t ch);              /* the window's thread */
++typedef int (*hos_coop_keys_taken_fn)(void);               /* any thread, often: cheap */
++/* The mouse, added with the cheats panel's clicks (an optional export): the cursor as a fraction of the window's client
++   area (0 to 1 across and down), offered first while neither Hookshot's menu nor a game menu has the mouse; 1 = taken,
++   Hookshot does nothing more with it (a click taken does not capture the mouse for the camera). */
++enum { HOS_COOP_MOUSE_MOVE = 0, HOS_COOP_MOUSE_LEFT = 1, HOS_COOP_MOUSE_WHEEL_UP = 2, HOS_COOP_MOUSE_WHEEL_DOWN = 3 };
++typedef int (*hos_coop_mouse_fn)(float fx, float fy, int event);   /* the window's thread */
++/* The title menu (optional exports, docs/hookshot.md "The title menu"):
++   - the pad: player 1's buttons (Switch NpadButton bits) and sticks (left x, y, right x, y) as Hookshot made them,
++     at each read of the pads (several a frame), before the game gets them; it returns the buttons the game gets and
++     may clear the sticks (nn_hid.c npad_states);
++   - the title screen: nx2/coop_hooks.py calls it from the game's UITitleScreen on the game's calc thread, with a ctx
++     call() may use, as hos_coop_frame's; `screen` is the screen object, `event` one of HOS_COOP_TITLE_*. */
++#define HOS_COOP_TITLE_GONE 0    /* its deleting destructor (0x834267a0, main+0x34067a0) */
++#define HOS_COOP_TITLE_SETUP 1   /* its set-up, its buttons made (0x834267d0, main+0x34067d0: vtable slot 93) */
++#define HOS_COOP_TITLE_STEP 2    /* its active step (0x83426d70, main+0x3406d70: vtable slot 96) */
++typedef uint64_t (*hos_coop_pad_fn)(uint64_t buttons, int32_t stick[4]);   /* the game's input thread */
++typedef void (*hos_coop_title_fn)(void *ctx, uint64_t screen, int event);   /* the game's calc thread */
++
++#endif
+diff --git a/host/nvn_native.c b/host/nvn_native.c
+index 971bae81f..22aa67750 100644
+--- a/host/nvn_native.c
++++ b/host/nvn_native.c
+@@ -3259,6 +3259,8 @@ NV(nvnQueuePresentTexture) {
+     extern volatile LONG64 hos_present_count;   /* display.c */
+     InterlockedIncrement64(&hos_present_count);
+     hos_vi_native_presented(phases);
++    void hos_coop_present(void);   /* (oot-remake-multiplayer, coop_bridge.c: co-op's per-present work) */
++    hos_coop_present();
+ }
+ 
+ /* ---- NVN2 (mkw-recomp): what the Switch 2's NVN adds, as MKW uses it ---- */

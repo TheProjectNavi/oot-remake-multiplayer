@@ -1,0 +1,72 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: coop-fetch <coop-fetch@localhost>
+Date: Sat, 28 Nov 2026 16:00:00 -0600
+Subject: [PATCH] Co-op attention pick: the game's attention pick to the module
+
+One more wrapped game function in patch 0005's table
+(nx2/coop_world_wraps.py WRAPS; its id in host/hos_coop_attention_pick.h),
+for oot-remake-multiplayer's row 337 (a downed child gets the game's own
+crawl):
+- 33: main+0x206d80, an attention receiver's pick (x0 the receiver, x1 an
+  ActionType mask, w2 / w3 filters; returns the picked list entry or 0).
+  The game takes the first target with an action in category 0 of the
+  receiver's sorted list only, so the CrawlAnchor made for a downed child
+  was never picked when another target came first (no Crawl offer, no
+  crawl, no crawl camera).
+The module answers, for its own downed child's receiver and the
+arguments (0, -1, -1) only, the list's valid Crawl record (its anchor's);
+every other call runs the game's pick. Nothing else changes: the wrap
+machinery, the checks (build id, first words) and the hello's bits are
+0005's.
+---
+ host/hos_coop_attention_pick.h | 23 +++++++++++++++++++++++
+ nx2/coop_world_wraps.py        |  4 ++++
+ 2 files changed, 27 insertions(+)
+ create mode 100644 host/hos_coop_attention_pick.h
+
+diff --git a/host/hos_coop_attention_pick.h b/host/hos_coop_attention_pick.h
+new file mode 100644
+index 0000000..0000000
+--- /dev/null
++++ b/host/hos_coop_attention_pick.h
+@@ -0,0 +1,23 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later
++   The game's attention pick, on Hookshot (oot-remake-multiplayer, docs/play-online.md "Down but not out", row 337:
++   a downed child gets the game's own crawl).
++
++   One wrapped game function more in the one wrap table (patch 0005's nx2/coop_world_wraps.py WRAPS; the id is in the
++   one wrap space of hos_coop_world.h). Patch 0051 adds its row and this file (Hookshot's host/hos_coop_attention_pick.h
++   is the same file). The module's hos_coop_wrap gets it; Hookshot announces it in HOS_COOP_WORLD_HELLO's bits. The row:
++     (33, 0x206d80, (0xd503237f, 0xd10203ff, 0xa9027bfd, 0xa9036ffc, 0xa90467fa, 0xa9055ff8)),
++   Plain C. */
++#ifndef HOS_COOP_ATTENTION_PICK_H
++#define HOS_COOP_ATTENTION_PICK_H
++
++/* main+0x206d80: an attention receiver's pick (x0 the receiver, [actor+0x270]+0x158; x1 a mask of ActionTypes, 0 =
++   any; w2, w3 -1 = no other filter). Returns the picked entry (a pointer to the receiver's list slot: entry[0] -> the
++   target record, u16 +0x20 bit 0 valid, u32 +0x34 ActionType), or 0. The game takes the first record whose ActionType
++   is not 0 in category 0 of the receiver's sorted list only. Both the do-action writer (main+0x203b70) and the crawl's
++   enter (ExecutePlayerCrawl, main+0x27d2bf0, through main+0x2dc6980) call it with (receiver, 0, -1, -1). The module
++   answers, for its own downed child's receiver and those arguments only, the list's valid Crawl (ActionType 14)
++   record, our CrawlAnchor's, when one is there: so another target sorted before it (a Talk, the other player) or
++   another category no longer hides it, and the game offers its own crawl. Every other call runs the game's pick. */
++#define HOS_COOP_WRAP_ATTENTION_PICK 33u
++
++#endif
+diff --git a/nx2/coop_world_wraps.py b/nx2/coop_world_wraps.py
+index 0000000..0000000 100644
+--- a/nx2/coop_world_wraps.py
++++ b/nx2/coop_world_wraps.py
+@@ -81,4 +81,8 @@ WRAPS = (
+     # answers 1 (as played, the request's own skip-if-same answer) for its own downed Link held in a lying pose, slot 0,
+     # any command but the pose, so the game's ground verbs move him without turning him back to their Wait
+     (32, 0x2022a0, (0xd503237f, 0xd10203ff, 0xa9047bfd, 0xf9002bf7, 0xa90657f6, 0xa9074ff4)),  # pacibsp; sub sp, sp, #0x80; stp x29, x30, [sp, #0x40]; str x23, [sp, #0x50]; stp x22, x21, [sp, #0x60]; stp x20, x19, [sp, #0x70]
++    # HOS_COOP_WRAP_ATTENTION_PICK (patch 0051): an attention receiver's pick (x0 the receiver; returns the list entry).
++    # The module answers its list's Crawl record (the CrawlAnchor's) for its own downed child's receiver, arguments
++    # (0, -1, -1) only, so a target sorted before it no longer hides the game's own crawl offer
++    (33, 0x206d80, (0xd503237f, 0xd10203ff, 0xa9027bfd, 0xa9036ffc, 0xa90467fa, 0xa9055ff8)),  # pacibsp; sub sp, sp, #0x80; stp x29, x30, [sp, #0x20]; stp x28, x27, [sp, #0x30]; stp x26, x25, [sp, #0x40]; stp x24, x23, [sp, #0x50]
+ )
+
+
+--
+2.56.0.windows.4

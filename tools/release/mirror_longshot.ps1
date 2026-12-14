@@ -5,19 +5,23 @@
 # after Longshot's own servers
 # (kit-mirror, 0.11.1). It publishes nothing itself.
 #
-#   powershell -NoProfile -ExecutionPolicy Bypass -File tools\release\mirror_longshot.ps1 [-Out <folder>] [-Feed <url>]
+#   powershell -NoProfile -ExecutionPolicy Bypass -File tools\release\mirror_longshot.ps1 [-Out <folder>] [-Feed <url>] [-StallSec <s>]
 #
+# -StallSec (default 120): a download try that gets no data for that long fails and the next try goes on from the
+# .part file (kit-paths.ps1's stall mode); big files print how far they are every 15 s. 0 = the kits' plain fetch.
 # -Feed: get the files from there (<feed>/<asset name>, e.g. an existing mirror, to check it) instead of Longshot's.
 # Exits 1 when a file cannot be had with the right SHA-256.
 param(
     [string]$Out = '',
-    [string]$Feed = ''
+    [string]$Feed = '',
+    [int]$StallSec = 120
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $repo = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 . (Join-Path $PSScriptRoot 'kit\scripts\kit-paths.ps1')   # (Get-KitDownload, Set-KitTls)
 Set-KitTls
+$script:KitFetchStallSec = [Math]::Max(0, $StallSec)
 
 function Read-Pin([string]$Path) {
     $map = @{}

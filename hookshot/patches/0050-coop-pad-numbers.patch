@@ -1,0 +1,357 @@
+From b85155651932593bef0dc2f4da802b7e886ca93a Mon Sep 17 00:00:00 2001
+From: daurosk <354202035+daurosk@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 13:09:19 -0900
+Subject: [PATCH] Co-op pad numbers: one numbering for this PC's games
+
+oot-remake-multiplayer's patch 0050 (host only, no lift), on top of patch
+0015. Patch 0015 numbered each game's controllers itself, in the order it
+opened them. A game started after the pads were plugged in opens them in
+SDL's list order, so two games on one PC could give one controller two
+numbers: game 1's pad 1 and game 2's pad 2 the same pad, the other pad
+read by no game (player report, 0.12.0 local co-op: "only one
+controller detected"). The numbers now live in one table the games share
+(named shared memory under a named mutex, host/pad_numbers.h): a pad is
+known by a hash of its device path (else its name, USB ids and SDL player
+index) and gets the number it already has, else the lowest number no game
+has open. A game that ended without letting go is found by its process
+id. With no table (not Windows, an error, the mutex busy) a game numbers
+its pads alone, as before.
+---
+ host/hos_sdl.c     |  13 +++++
+ host/hos_sdl.h     |   1 +
+ host/pad_numbers.h | 126 +++++++++++++++++++++++++++++++++++++++++++++
+ host/pad_sdl.c     | 118 +++++++++++++++++++++++++++++++++++++++---
+ 4 files changed, 251 insertions(+), 7 deletions(-)
+ create mode 100644 host/pad_numbers.h
+
+diff --git a/host/hos_sdl.c b/host/hos_sdl.c
+index 3b0d9110..743f2662 100644
+--- a/host/hos_sdl.c
++++ b/host/hos_sdl.c
+@@ -1211,6 +1211,19 @@ const char *hos_sdl_pad_path(void *pad) {
+     const char *p = path_of && pad ? ((const char *(*)(void *))path_of)(pad) : NULL;
+     return p ? p : "";
+ }
++/* (oot-remake-multiplayer's patch 0050, pad_sdl.c's pad numbers) SDL_GetGamepadPlayerIndex /
++   SDL_GameControllerGetPlayerIndex, looked up on first use as the path is; -1 when none */
++int hos_sdl_pad_player_index(void *pad) {
++    static void *index_of;
++    static int looked;
++    if (!looked) {
++        looked = 1;
++        HMODULE m = load_one(version == 3 ? "SDL3.dll" : "SDL2.dll");
++        if (m) *(FARPROC *)&index_of = GetProcAddress(m, version == 3 ? "SDL_GetGamepadPlayerIndex"
++                                                                       : "SDL_GameControllerGetPlayerIndex");
++    }
++    return index_of && pad ? ((int (*)(void *))index_of)(pad) : -1;
++}
+ int hos_sdl_hid_can(void) { return f.HidOpenPath && f.HidWrite && f.HidClose; }
+ void *hos_sdl_hid_open(const char *path) {
+     if (!hos_sdl_hid_can() || !path || !*path) return NULL;
+diff --git a/host/hos_sdl.h b/host/hos_sdl.h
+index 7fa5d887..107e7ddf 100644
+--- a/host/hos_sdl.h
++++ b/host/hos_sdl.h
+@@ -121,6 +121,7 @@ uint64_t hos_sdl_pad_steam_handle(void *pad);
+ int hos_sdl_pad_wireless(void *pad);
+ int hos_sdl_pad_rumble_triggers(void *pad, uint16_t left, uint16_t right, uint32_t ms);
+ const char *hos_sdl_pad_path(void *pad);
++int hos_sdl_pad_player_index(void *pad);   /* (patch 0050) SDL's player index for it (an XInput pad's user index), -1 none */
+ int hos_sdl_hid_can(void);
+ void *hos_sdl_hid_open(const char *path);
+ int hos_sdl_hid_write(void *hid, const void *data, int size);   /* the bytes written, -1 on failure */
+diff --git a/host/pad_numbers.h b/host/pad_numbers.h
+new file mode 100644
+index 00000000..f417282e
+--- /dev/null
++++ b/host/pad_numbers.h
+@@ -0,0 +1,126 @@
++/* (oot-remake-multiplayer's patch 0050) One pad numbering for all the games on this PC.
++
++   Patch 0015 numbers each game's controllers itself: the lowest number no open pad has, given when the pad opens. Two
++   games on one PC (local co-op: game 1 reads pad 1, game N pad N) then disagree when they opened the pads in another
++   order: a game started after the pads were plugged in opens them in SDL's list order, the game that was running
++   numbered them in the order they were plugged in. Player report (0.12.0): both controllers plugged in, only one
++   detected: game 1's pad 1 and game 2's pad 2 were the same controller, and the other one drove nothing.
++
++   So the numbers live in one table all the games share (pad_sdl.c keeps it in named shared memory, under a named
++   mutex): a pad is known by a key the same in every game (a hash of its device path, else of its name, USB ids and
++   SDL player index), and gets the number that key already has, else the lowest number no game has open. Each game
++   holds a bit in each entry it has open; a game that ended without letting go (a crash) is found by its process id
++   and its bits are cleared. Pure functions over the table (no locks, no OS calls), so they are tested alone. */
++#ifndef HOS_PAD_NUMBERS_H
++#define HOS_PAD_NUMBERS_H
++#include <stdint.h>
++#include <string.h>
++
++#define HOS_PAD_NUMBERS_MAGIC 0x50414431u   /* "PAD1": the table's layout */
++#define HOS_PAD_NUMBERS_GAMES 32
++#define HOS_PAD_NUMBERS_ENTRIES 32
++#define HOS_PAD_NUMBERS_TOP 8                /* (MAX_PADS: the numbers given are 1 to this) */
++
++typedef struct {
++    uint64_t key;      /* 0: a free entry */
++    int32_t number;    /* 1 to HOS_PAD_NUMBERS_TOP */
++    uint32_t open;     /* the games (bit g: game slot g) that have this pad open now */
++} HosPadNumberEntry;
++
++typedef struct {
++    uint32_t magic;
++    uint32_t pid[HOS_PAD_NUMBERS_GAMES];   /* each game slot's process id, 0 free */
++    HosPadNumberEntry e[HOS_PAD_NUMBERS_ENTRIES];
++} HosPadNumbers;
++
++/* FNV-1a, 64 bits, continued from h (start: hos_pad_key_start()); never 0 at the end (0 is a free entry) */
++static inline uint64_t hos_pad_key_start(void) { return 1469598103934665603ull; }
++static inline uint64_t hos_pad_key_add(uint64_t h, const void *data, size_t n) {
++    const uint8_t *p = (const uint8_t *)data;
++    for (size_t i = 0; i < n; i++) h = (h ^ p[i]) * 1099511628211ull;
++    return h;
++}
++static inline uint64_t hos_pad_key_end(uint64_t h) { return h ? h : 1; }
++
++/* A fresh table (all zero) gets its magic; another layout's table is not used (-1). */
++static inline int hos_pad_numbers_ready(HosPadNumbers *t) {
++    if (t->magic == 0) {
++        memset(t, 0, sizeof *t);
++        t->magic = HOS_PAD_NUMBERS_MAGIC;
++    }
++    return t->magic == HOS_PAD_NUMBERS_MAGIC ? 0 : -1;
++}
++
++/* Clears game slot g: its process id and its bits in every entry. */
++static inline void hos_pad_numbers_leave(HosPadNumbers *t, int g) {
++    if (g < 0 || g >= HOS_PAD_NUMBERS_GAMES) return;
++    t->pid[g] = 0;
++    for (int i = 0; i < HOS_PAD_NUMBERS_ENTRIES; i++) t->e[i].open &= ~(1u << g);
++}
++
++/* This game's slot (its pid's, else a free one, after the slots of games that are gone, alive(pid) == 0, are
++   cleared); -1 when every slot is a running game's. */
++static inline int hos_pad_numbers_join(HosPadNumbers *t, uint32_t pid, int (*alive)(uint32_t)) {
++    int mine = -1, free_slot = -1;
++    for (int g = 0; g < HOS_PAD_NUMBERS_GAMES; g++) {
++        if (t->pid[g] == pid && pid) mine = g;
++        else if (t->pid[g] && alive && !alive(t->pid[g])) hos_pad_numbers_leave(t, g);
++        if (!t->pid[g] && free_slot < 0) free_slot = g;
++    }
++    if (mine >= 0) return mine;
++    if (free_slot >= 0) t->pid[free_slot] = pid;
++    return free_slot;
++}
++
++/* Whether any game has an entry other than `skip` with this number open. */
++static inline int hos_pad_numbers_open_elsewhere(const HosPadNumbers *t, int number, int skip) {
++    for (int i = 0; i < HOS_PAD_NUMBERS_ENTRIES; i++)
++        if (i != skip && t->e[i].key && t->e[i].open && t->e[i].number == number) return 1;
++    return 0;
++}
++
++/* Game g opens the pad of `key`: its number (1 to HOS_PAD_NUMBERS_TOP), or 0 when the table cannot give one (the
++   caller numbers it alone, as patch 0015 did). in_use(n, user): this game already has number n on another pad of its
++   own (the table cannot know a pad numbered alone). The key's number when it has one that no other pad has open now;
++   else the lowest number none has open (an entry that is open nowhere gives its number up to a new key). */
++static inline int hos_pad_numbers_take(HosPadNumbers *t, int g, uint64_t key, int (*in_use)(int, void *), void *user) {
++    if (g < 0 || g >= HOS_PAD_NUMBERS_GAMES || !key) return 0;
++    int at = -1;
++    for (int i = 0; i < HOS_PAD_NUMBERS_ENTRIES && at < 0; i++)
++        if (t->e[i].key == key) at = i;
++    if (at >= 0) {
++        const int n = t->e[at].number;
++        if (n >= 1 && n <= HOS_PAD_NUMBERS_TOP && !hos_pad_numbers_open_elsewhere(t, n, at) &&
++            !(in_use && in_use(n, user))) {
++            t->e[at].open |= 1u << g;
++            return n;
++        }
++        t->e[at].key = 0, t->e[at].open = 0;   /* (its number went to another pad meanwhile: a new one below) */
++    }
++    int n = 0;
++    for (int k = 1; k <= HOS_PAD_NUMBERS_TOP && !n; k++)
++        if (!hos_pad_numbers_open_elsewhere(t, k, -1) && !(in_use && in_use(k, user))) n = k;
++    if (!n) return 0;
++    /* an entry for it: a free one, else one open nowhere (that number's own first, then any) */
++    int slot = -1;
++    for (int i = 0; i < HOS_PAD_NUMBERS_ENTRIES && slot < 0; i++)
++        if (t->e[i].key && !t->e[i].open && t->e[i].number == n) slot = i;
++    for (int i = 0; i < HOS_PAD_NUMBERS_ENTRIES && slot < 0; i++)
++        if (!t->e[i].key) slot = i;
++    for (int i = 0; i < HOS_PAD_NUMBERS_ENTRIES && slot < 0; i++)
++        if (!t->e[i].open) slot = i;
++    if (slot < 0) return 0;
++    t->e[slot].key = key;
++    t->e[slot].number = n;
++    t->e[slot].open = 1u << g;
++    return n;
++}
++
++/* Game g closed the pad of `key` (its number stays the key's, for when it comes back, until another pad needs it). */
++static inline void hos_pad_numbers_drop(HosPadNumbers *t, int g, uint64_t key) {
++    if (g < 0 || g >= HOS_PAD_NUMBERS_GAMES || !key) return;
++    for (int i = 0; i < HOS_PAD_NUMBERS_ENTRIES; i++)
++        if (t->e[i].key == key) t->e[i].open &= ~(1u << g);
++}
++
++#endif
+diff --git a/host/pad_sdl.c b/host/pad_sdl.c
+index 54fce7f1..9939d1ae 100644
+--- a/host/pad_sdl.c
++++ b/host/pad_sdl.c
+@@ -26,6 +26,7 @@
+ #include "pad_speaker.h"
+ #include "hos_motion.h"
+ #include "steam_pads.h"
++#include "pad_numbers.h"   /* (oot-remake-multiplayer's patch 0050) */
+ #include "../gpu/vk/vk_api.h"   /* (HOS_PAD_*) */
+ #ifndef LONGSHOT_ENV_H   /* (env_on: the switches' one rule) */
+ #include "../gpu/vk/compat/longshot_env.h"
+@@ -233,10 +234,13 @@ static int hd_poll(int i, const uint8_t side[3][4], long long now) {
+    keyboard and mouse with the window in front (Hookshot's own way), 1 the keys also behind other windows (no mouse),
+    2 neither. pad_rank: each slot's number (1 and up, 0 closed), given when it opens: the lowest one no open pad has,
+    so the pads number 1, 2, ... in the order they were connected, a pad that goes away and comes back gets its number
+-   back and the others keep theirs (both games on the PC see the same order, so they agree). pad_names by number, set
+-   at each scan (under state_lock) */
++   back and the others keep theirs. pad_names by number, set at each scan (under state_lock).
++   (patch 0050) The numbers are this PC's, not this game's: pad_numbers.h's table, shared by every game on the PC, so a
++   game started after the pads were plugged in (which opens them in SDL's list order) gives each the number the
++   running games gave it. pad_key: each slot's key in that table (0 closed, or numbered alone) */
+ static volatile LONG pad_pick, keyboard_mode, pads_any;
+ static int pad_rank[MAX_PADS];
++static uint64_t pad_key[MAX_PADS];
+ static char pad_names[MAX_PADS][64];
+ /* (player report 202) A Valve pad under Steam Input is two pads in SDL's list, each with its own number: the real one
+    (motion only, host/steam_pads.h) and Steam's stand-in, which carries its buttons and sticks. With exactly one
+@@ -566,6 +570,101 @@ static int trigger_pull(int i, int t, int a, int64_t now) {
+ }
+ 
+ /* one poll: controllers plugged in or gone (each second), then every open one's buttons, sticks and rumble */
++/* (oot-remake-multiplayer's patch 0050) This PC's pad numbers (pad_numbers.h): the table in named shared memory under a
++   named mutex, made by the first game that needs it and kept while any game has it open. No table (another OS, an
++   error, the mutex not had in time): 0, and patch 0015 numbers the pad alone. The poll's thread. */
++static int pad_number_in_use(int n, void *user) {
++    const int slot = *(const int *)user;
++    for (int i = 0; i < MAX_PADS; i++)
++        if (i != slot && pads[i].gc && pad_rank[i] == n) return 1;
++    return 0;
++}
++#ifdef _WIN32
++static HANDLE pad_numbers_mutex;
++static int pad_number_alive(uint32_t pid) {
++    if (pid == GetCurrentProcessId()) return 1;
++    HANDLE h = OpenProcess(SYNCHRONIZE, FALSE, pid);
++    if (!h) return GetLastError() == ERROR_ACCESS_DENIED;   /* (another user's: there; gone: invalid parameter) */
++    const int alive = WaitForSingleObject(h, 0) == WAIT_TIMEOUT;
++    CloseHandle(h);
++    return alive;
++}
++static HosPadNumbers *pad_numbers_lock(int *game) {
++    static HANDLE map;
++    static HosPadNumbers *table;
++    static int tried, said;
++    if (!tried) {
++        tried = 1;
++        pad_numbers_mutex = CreateMutexW(NULL, FALSE, L"Local\\SquadalaPadNumbers.lock");
++        map = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, sizeof(HosPadNumbers),
++                                 L"Local\\SquadalaPadNumbers.1");
++        if (map) table = (HosPadNumbers *)MapViewOfFile(map, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(HosPadNumbers));
++        if (!pad_numbers_mutex || !table)
++            hos_log("hid: no pad numbers shared with this PC's other games (error %lu): this game numbers its "
++                    "controllers alone", GetLastError());
++    }
++    if (!pad_numbers_mutex || !table) return NULL;
++    const DWORD w = WaitForSingleObject(pad_numbers_mutex, 500);
++    if (w != WAIT_OBJECT_0 && w != WAIT_ABANDONED) {
++        if (!said++) hos_log("hid: this PC's pad numbers were busy: this controller is numbered by this game alone");
++        return NULL;
++    }
++    if (hos_pad_numbers_ready(table) < 0 ||
++        (*game = hos_pad_numbers_join(table, GetCurrentProcessId(), pad_number_alive)) < 0) {
++        ReleaseMutex(pad_numbers_mutex);
++        if (!said++) hos_log("hid: this PC's pad numbers are full or another layout: this game numbers alone");
++        return NULL;
++    }
++    return table;
++}
++static void pad_numbers_unlock(void) { ReleaseMutex(pad_numbers_mutex); }
++#else
++static HosPadNumbers *pad_numbers_lock(int *game) { (void)game; return NULL; }
++static void pad_numbers_unlock(void) {}
++#endif
++/* The slot's key: its device path, else its name, USB ids and SDL player index; a second pad of this game with the
++   same key (two of one model with no path) adds how many it follows */
++static uint64_t pad_number_key(int slot) {
++    uint64_t h = hos_pad_key_start();
++    const char *path = hos_sdl_pad_path(pads[slot].gc);
++    if (*path) {
++        h = hos_pad_key_add(h, "path", 4);
++        h = hos_pad_key_add(h, path, strlen(path));   /* (hashed only: a path is never logged) */
++    } else {
++        const char *name = hos_sdl_pad_name(pads[slot].gc);
++        const int index = hos_sdl_pad_player_index(pads[slot].gc);
++        h = hos_pad_key_add(h, "pad", 3);
++        h = hos_pad_key_add(h, name, strlen(name));
++        h = hos_pad_key_add(h, &pads[slot].vendor, sizeof pads[slot].vendor);
++        h = hos_pad_key_add(h, &pads[slot].product, sizeof pads[slot].product);
++        h = hos_pad_key_add(h, &index, sizeof index);
++    }
++    int twins = 0;
++    for (int i = 0; i < MAX_PADS; i++)
++        if (i != slot && pads[i].gc && pad_key[i] &&
++            pad_key[i] == hos_pad_key_end(hos_pad_key_add(h, &twins, sizeof twins)))
++            twins++, i = -1;
++    return hos_pad_key_end(hos_pad_key_add(h, &twins, sizeof twins));
++}
++static int pad_number_take(int slot) {
++    pad_key[slot] = 0;
++    int game = -1;
++    HosPadNumbers *t = pad_numbers_lock(&game);
++    if (!t) return 0;
++    const uint64_t key = pad_number_key(slot);
++    const int n = hos_pad_numbers_take(t, game, key, pad_number_in_use, &slot);
++    pad_numbers_unlock();
++    if (n) pad_key[slot] = key;
++    return n;
++}
++static void pad_number_drop(int slot) {
++    if (!pad_key[slot]) return;
++    int game = -1;
++    HosPadNumbers *t = pad_numbers_lock(&game);
++    if (t) hos_pad_numbers_drop(t, game, pad_key[slot]), pad_numbers_unlock();
++    pad_key[slot] = 0;
++}
++
+ static void pads_poll(void) {
+     static int64_t next_scan = 0;
+     if (vib_force < 0) vib_force = vibration_force(getenv("HOS_RUMBLE_BACKEND"));
+@@ -584,6 +683,7 @@ static void pads_poll(void) {
+                     pads[i].rumble_ns = 0;
+                     pads[i].motion = pads[i].motion_on = 0;
+                     pad_rank[i] = 0;   /* (patch 0015: its number is free for the next pad, or for it again) */
++                    pad_number_drop(i);   /* (patch 0050: and in this PC's table) */
+                 }
+             int32_t ids[32];
+             int opens[32];
+@@ -628,12 +728,16 @@ static void pads_poll(void) {
+                 pads[slot].steam = hos_sdl_pad_steam_handle(gc);
+                 pads[slot].motion_only = 0;   /* (the poll below decides, and says so) */
+                 hos_sdl_pad_log_connection(gc, pads[slot].motion, pads[slot].steam != 0);
+-                {   /* (patch 0015) its number: the lowest no open pad has */
+-                    int n = 1;
+-                    for (int i = 0; i < MAX_PADS; i++)
+-                        if (i != slot && pads[i].gc && pad_rank[i] == n) n++, i = -1;
++                {   /* (patch 0015) its number: this PC's for it (patch 0050), else the lowest no open pad has */
++                    int n = pad_number_take(slot);
++                    const int shared = n > 0;
++                    if (!shared) {
++                        n = 1;
++                        for (int i = 0; i < MAX_PADS; i++)
++                            if (i != slot && pads[i].gc && pad_rank[i] == n) n++, i = -1;
++                    }
+                     pad_rank[slot] = n;
+-                    hos_log("hid: that controller is pad %d", n);   /* (its name: the line before, Longshot's own) */
++                    hos_log("hid: that controller is pad %d%s", n, shared ? "" : " (this game's own numbering)");
+                 }
+             }
+             {   /* (patch 0015) the open pads' names by number */
+-- 
+2.56.0.windows.4
+

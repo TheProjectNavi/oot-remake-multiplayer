@@ -215,6 +215,45 @@ class Reader {
 
 // ---------------------------------------------------------------- bodies: encode
 
+bool valid_mod_id(std::string_view id);
+bool valid_mod_key(std::string_view key);
+
+// Seed gate: HELLO's and REFUSED's seed entries: u8 count (0 to kMaxHelloSeeds), then per seed str id
+// (a mod id), 16 bytes hash. No version (ModEntry::version must be empty), no id twice.
+Error check_seeds(const std::vector<ModEntry>& seeds, bool hashed) {
+  if (seeds.size() > kMaxHelloSeeds) return Error::bad_value;
+  for (std::size_t i = 0; i < seeds.size(); ++i) {
+    if (!valid_mod_id(seeds[i].id) || !seeds[i].version.empty()) return Error::bad_value;
+    if (hashed && seeds[i].hash == ModHash{}) return Error::bad_value;
+    for (std::size_t j = 0; j < i; ++j) {
+      if (seeds[j].id == seeds[i].id) return Error::bad_value;
+    }
+  }
+  return Error::none;
+}
+
+void write_seeds(Writer& w, const std::vector<ModEntry>& seeds) {
+  w.u8(static_cast<std::uint8_t>(seeds.size()));
+  for (const ModEntry& e : seeds) {
+    w.str(e.id);
+    w.bytes(e.hash.data(), e.hash.size());
+  }
+}
+
+Error read_seeds(Reader& r, std::vector<ModEntry>& seeds, bool hashed) {
+  std::uint8_t count = 0;
+  COOP_READ(r.u8(count));
+  if (count > kMaxHelloSeeds) return Error::bad_value;
+  seeds.assign(count, ModEntry{});
+  for (ModEntry& e : seeds) {
+    COOP_TRY(r.str(e.id, kMaxModIdChars));
+    std::span<const std::uint8_t> hash;
+    COOP_READ(r.take(e.hash.size(), hash));
+    std::copy(hash.begin(), hash.end(), e.hash.begin());
+  }
+  return check_seeds(seeds, hashed);
+}
+
 Error encode_body(const Hello& m, Writer& w) {
   COOP_TRY(check_string(m.build_id, kMaxBuildIdChars));
   COOP_TRY(check_string(m.game_build_id, kMaxGameBuildIdChars));
@@ -226,6 +265,8 @@ Error encode_body(const Hello& m, Writer& w) {
   w.str(m.game_build_id);
   w.str(m.game_version);
   w.str(m.nickname);
+  COOP_TRY(check_seeds(m.seeds, /*hashed=*/true));
+  write_seeds(w, m.seeds);
   if (m.key_share) w.bytes(m.key_share->data(), m.key_share->size());
   if (m.previous_number) {
     if (!valid_player(*m.previous_number)) return Error::bad_value;
@@ -256,8 +297,53 @@ Error encode_body(const Welcome& m, Writer& w) {
   return Error::none;
 }
 
+// MOD_SETTINGS' and REFUSED's mod settings: valid ids and keys, a mod id and key once, each value at most
+// kMaxModSettingValueChars and all values together at most kMaxModSettingValuesBytes (protocol 20, row 447).
+Error check_mod_setting_values(const std::vector<ModSetting>& settings) {
+  std::size_t bytes = 0;
+  for (std::size_t i = 0; i < settings.size(); ++i) {
+    const ModSetting& s = settings[i];
+    if (!valid_mod_id(s.mod_id) || !valid_mod_key(s.key)) return Error::bad_value;
+    COOP_TRY(check_string(s.value, kMaxModSettingValueChars));
+    bytes += s.value.size();
+    if (bytes > kMaxModSettingValuesBytes) return Error::string_too_long;
+    for (std::size_t j = 0; j < i; ++j) {
+      if (settings[j].mod_id == s.mod_id && settings[j].key == s.key) return Error::bad_value;
+    }
+  }
+  return Error::none;
+}
+
+// REFUSED: u8 reason; with wrong_world (and only then) the host's world: u8 mismatch (1 to 3), str host name, str host
+// release, the host's seeds (as HELLO's, hashes may be zero), u8 count and per randomizer setting str mod id, str key,
+// str value.
+Error check_join_world(const JoinWorld& w) {
+  const auto mismatch = static_cast<std::uint8_t>(w.mismatch);
+  if (mismatch < 1 || mismatch > 3) return Error::bad_value;
+  COOP_TRY(check_string(w.host_name, kMaxNicknameChars));
+  if (w.host_name.empty()) return Error::bad_value;
+  COOP_TRY(check_string(w.host_release, kMaxBuildIdChars));
+  COOP_TRY(check_seeds(w.host_seeds, /*hashed=*/false));
+  if (w.rando.size() > kMaxModSettingEntries) return Error::bad_value;
+  return check_mod_setting_values(w.rando);
+}
+
 Error encode_body(const Refused& m, Writer& w) {
+  if (m.world.has_value() != (m.reason == RefuseReason::wrong_world)) return Error::bad_value;
   w.u8(static_cast<std::uint8_t>(m.reason));
+  if (m.world) {
+    COOP_TRY(check_join_world(*m.world));
+    w.u8(static_cast<std::uint8_t>(m.world->mismatch));
+    w.str(m.world->host_name);
+    w.str(m.world->host_release);
+    write_seeds(w, m.world->host_seeds);
+    w.u8(static_cast<std::uint8_t>(m.world->rando.size()));
+    for (const ModSetting& s : m.world->rando) {
+      w.str(s.mod_id);
+      w.str(s.key);
+      w.str(s.value);
+    }
+  }
   return Error::none;
 }
 
@@ -285,6 +371,16 @@ Error encode_body(const RejoinClaim& m, Writer& w) {
 
 Error encode_body(const PlayerJoined& m, Writer& w) {
   if (!valid_player(m.player_number)) return Error::bad_value;
+  COOP_TRY(check_string(m.nickname, kMaxNicknameChars));
+  if (m.nickname.empty()) return Error::bad_value;
+  w.u8(m.player_number);
+  w.str(m.nickname);
+  return Error::none;
+}
+
+// PLAYER_NAME: u8 player, nickname (1 to kMaxNicknameChars).
+Error encode_body(const PlayerName& m, Writer& w) {
+  if (!valid_player_or_self(m.player_number)) return Error::bad_value;
   COOP_TRY(check_string(m.nickname, kMaxNicknameChars));
   if (m.nickname.empty()) return Error::bad_value;
   w.u8(m.player_number);
@@ -333,12 +429,17 @@ Error encode_body(const PlayerLife& m, Writer& w) {
 
 Error check_player_ride(const PlayerRide& m) {
   if (!valid_player_or_self(m.player_number)) return Error::bad_value;
-  if ((m.flags & ~kRideRiding) != 0) return Error::bad_value;
+  if ((m.flags & ~(kRideRiding | kRideFree)) != 0) return Error::bad_value;
+  const bool unridden = (m.flags & kRideFree) != 0;
+  if (unridden && (m.flags & kRideRiding) != 0) return Error::bad_value;  // ridden or free, never both
   COOP_TRY(check_string(m.horse, kMaxRideHorseChars));
-  if ((m.flags & kRideRiding) != 0 && m.horse.empty()) return Error::bad_value;
-  if (!all_finite(m.offset) || !all_finite(m.rotation)) return Error::bad_value;
+  if (m.flags != 0 && m.horse.empty()) return Error::bad_value;
+  if (!all_finite(m.offset) || !all_finite(m.rotation) || !all_finite(m.place)) return Error::bad_value;
   for (float f : m.offset) {
-    if (std::fabs(f) > kMaxRideOffset) return Error::bad_value;
+    if (std::fabs(f) > kMaxRideOffset || (unridden && f != 0.0f)) return Error::bad_value;
+  }
+  for (float f : m.place) {
+    if (std::fabs(f) > kMaxRidePlace || (!unridden && f != 0.0f)) return Error::bad_value;
   }
   if (m.animation) {
     COOP_TRY(check_string(m.animation->name, kMaxAnimationChars));
@@ -350,7 +451,7 @@ Error check_player_ride(const PlayerRide& m) {
 }
 
 // u8 player, u8 flags, horse name, offset 3 x f32, rotation 4 x f32, u8 1 when an
-// animation follows (name, f32 frame, f32 rate), else 0.
+// animation follows (name, f32 frame, f32 rate), else 0; with kRideFree, place 3 x f32.
 Error encode_body(const PlayerRide& m, Writer& w) {
   COOP_TRY(check_player_ride(m));
   w.u8(m.player_number);
@@ -364,6 +465,9 @@ Error encode_body(const PlayerRide& m, Writer& w) {
     w.f32(m.animation->frame);
     w.f32(m.animation->rate);
   }
+  if ((m.flags & kRideFree) != 0) {
+    for (float f : m.place) w.f32(f);
+  }
   return Error::none;
 }
 
@@ -371,6 +475,17 @@ Error encode_body(const Chat& m, Writer& w) {
   if (!valid_player_or_self(m.player_number)) return Error::bad_value;
   COOP_TRY(check_string(m.text, kMaxChatChars));
   w.u8(m.player_number);
+  w.str(m.text);
+  return Error::none;
+}
+
+Error check_whisper(const Whisper& m);
+
+Error encode_body(const Whisper& m, Writer& w) {
+  COOP_TRY(check_whisper(m));
+  COOP_TRY(check_string(m.text, kMaxChatChars));
+  w.u8(m.player_number);
+  w.u8(m.target);
   w.str(m.text);
   return Error::none;
 }
@@ -388,6 +503,18 @@ Error encode_body(const PlayerSample& m, Writer& w) {
       return Error::bad_value;
     }
   }
+  if (m.as_vars && (!std::isfinite(m.as_vars->left_stick_length) || !std::isfinite(m.as_vars->linear_vel_xz) ||
+                    !std::isfinite(m.as_vars->xz_speed))) {
+    return Error::bad_value;
+  }
+  if (m.as_vars && m.as_vars->move) {
+    for (const float f : m.as_vars->move->f) {
+      if (!std::isfinite(f)) return Error::bad_value;
+    }
+  }
+
+  // build-pvp-shield-block-p1: component 12 carries only its known bits.
+  if (m.guard_state && (*m.guard_state & ~kGuardStateBits) != 0) return Error::bad_value;
 
   auto component = [&w](SampleComponent id, auto&& write) {
     w.u16(static_cast<std::uint16_t>(id));
@@ -413,6 +540,28 @@ Error encode_body(const PlayerSample& m, Writer& w) {
       w.f32(m.animation->rate);
     });
   }
+  if (m.as_vars) {
+    component(SampleComponent::as_vars, [&] {
+      w.f32(m.as_vars->left_stick_length);
+      w.f32(m.as_vars->linear_vel_xz);
+      w.f32(m.as_vars->xz_speed);
+      w.u8(m.as_vars->bits);
+    });
+    if (m.as_vars->ints) {
+      component(SampleComponent::as_ints, [&] {
+        for (const std::int32_t v : *m.as_vars->ints) w.u32(static_cast<std::uint32_t>(v));
+      });
+    }
+    if (m.as_vars->move) {
+      component(SampleComponent::as_move, [&] {
+        w.u8(static_cast<std::uint8_t>(m.as_vars->move->f.size()));
+        for (const float f : m.as_vars->move->f) w.f32(f);
+        w.u32(m.as_vars->move->bits);
+      });
+    }
+  }
+  if (m.shield_state) component(SampleComponent::shield_state, [&] { w.u32(*m.shield_state); });
+  if (m.guard_state) component(SampleComponent::guard_state, [&] { w.u8(*m.guard_state); });
   return Error::none;
 }
 
@@ -653,6 +802,92 @@ void write_object_id(const ObjectId& id, Writer& w) {
   w.u64(id.value);
 }
 
+// Components 25-28 (KeyedValues): keys rising (owner, then name), each once; no remove in a full list; finite.
+bool keyed_before(const KeyedValue& a, const KeyedValue& b) {
+  return a.owner != b.owner ? a.owner < b.owner : a.name < b.name;
+}
+
+Error check_keyed_value(const KeyedValue& v, bool full) {
+  if (std::holds_alternative<KeyedRemove>(v.value)) return full ? Error::bad_value : Error::none;
+  if (const auto* f = std::get_if<float>(&v.value); f && !std::isfinite(*f)) return Error::bad_value;
+  if (const auto* p = std::get_if<Vec3>(&v.value); p && !all_finite(*p)) return Error::bad_value;
+  return Error::none;
+}
+
+Error check_keyed(const KeyedValues& k) {
+  if (k.values.size() > kMaxKeyedValues) return Error::bad_value;
+  for (std::size_t i = 0; i < k.values.size(); ++i) {
+    if (i > 0 && !keyed_before(k.values[i - 1], k.values[i])) return Error::bad_value;
+    COOP_TRY(check_keyed_value(k.values[i], k.full));
+  }
+  return Error::none;
+}
+
+void write_keyed(const KeyedValues& k, Writer& w) {
+  w.u8(k.full ? 1 : 0);
+  w.u16(static_cast<std::uint16_t>(k.values.size()));
+  for (const KeyedValue& v : k.values) {
+    w.u64(v.owner);
+    w.u32(v.name);
+    w.u8(static_cast<std::uint8_t>(v.value.index()));
+    if (const auto* i = std::get_if<std::int32_t>(&v.value)) w.u32(static_cast<std::uint32_t>(*i));
+    if (const auto* f = std::get_if<float>(&v.value)) w.f32(*f);
+    if (const auto* p = std::get_if<Vec3>(&v.value)) {
+      for (float f : *p) w.f32(f);
+    }
+    if (const auto* t = std::get_if<std::uint64_t>(&v.value)) w.u64(*t);
+  }
+}
+
+// Component 23's body (BossOrders), also each part's in component 32.
+Error check_orders(const BossOrders& b) {
+  if (b.recent.size() > kMaxBossOrders) return Error::bad_value;
+  std::uint32_t before = 0;
+  for (const BossOrder& o : b.recent) {
+    if (o.seq == 0 || o.seq <= before || o.seq > b.seq) return Error::bad_value;
+    before = o.seq;
+  }
+  return Error::none;
+}
+
+void write_orders(const BossOrders& b, Writer& w) {
+  w.u32(b.seq);
+  w.u8(static_cast<std::uint8_t>(b.recent.size()));
+  for (const BossOrder& o : b.recent) {
+    w.u32(o.seq);
+    w.u32(o.type);
+    w.bytes(o.payload.data(), o.payload.size());
+  }
+}
+
+Error read_orders(Reader& c, BossOrders& b) {
+  std::uint8_t count = 0;
+  COOP_READ(c.u32(b.seq));
+  COOP_READ(c.u8(count));
+  if (count > kMaxBossOrders) return Error::bad_value;
+  std::uint32_t before = 0;
+  for (std::uint8_t i = 0; i < count; ++i) {
+    BossOrder& o = b.recent.emplace_back();
+    COOP_READ(c.u32(o.seq));
+    COOP_READ(c.u32(o.type));
+    if (o.seq == 0 || o.seq <= before || o.seq > b.seq) return Error::bad_value;
+    before = o.seq;
+    for (std::uint8_t& byte : o.payload) COOP_READ(c.u8(byte));
+  }
+  return Error::none;
+}
+
+// Component 32 (design-boss-part-targets S4): at most kMaxBossPartOrders parts, each `to` once, each as component 23.
+Error check_part_orders(const BossPartOrders& p) {
+  if (p.parts.size() > kMaxBossPartOrders) return Error::bad_value;
+  std::array<bool, 256> seen{};
+  for (const BossPartOrder& part : p.parts) {
+    if (std::exchange(seen[part.to], true)) return Error::bad_value;
+    COOP_TRY(check_orders(part.orders));
+  }
+  return Error::none;
+}
+
 Error check_object_state(const ObjectState& s) {
   if (s.position && !all_finite(*s.position)) return Error::bad_value;
   if (s.velocity && !all_finite(*s.velocity)) return Error::bad_value;
@@ -678,11 +913,49 @@ Error check_object_state(const ObjectState& s) {
   }
   if (s.hit && s.hit->seq == 0) return Error::bad_value;  // (seqs count from 1)
   if (s.strike && s.strike->seq == 0) return Error::bad_value;
-  if (s.orders) {
-    if (s.orders->recent.size() > kMaxBossOrders) return Error::bad_value;
+  if (s.variants) {
+    if (s.variants->recent.size() > kMaxBossVariants) return Error::bad_value;
     std::uint32_t before = 0;
-    for (const BossOrder& o : s.orders->recent) {
-      if (o.seq == 0 || o.seq <= before || o.seq > s.orders->seq) return Error::bad_value;
+    for (const BossVariant& v : s.variants->recent) {
+      if (v.seq == 0 || v.seq <= before || !ValidVariantName(v.name)) return Error::bad_value;
+      for (const auto& p : v.places) {
+        if (p && (v.name.empty() || !all_finite(*p))) return Error::bad_value;
+      }
+      before = v.seq;
+    }
+  }
+  if (s.shots) {
+    if (s.shots->recent.size() > kMaxBossShots) return Error::bad_value;
+    std::uint32_t before = 0;
+    for (const BossShot& o : s.shots->recent) {
+      if (o.seq == 0 || o.seq <= before || o.seq > s.shots->seq || !ValidShotName(o.name) || !all_finite(o.position)) {
+        return Error::bad_value;
+      }
+      before = o.seq;
+    }
+  }
+  for (const auto* k : {&s.brain, &s.plugs, &s.clocks, &s.events}) {
+    if (*k) COOP_TRY(check_keyed(**k));
+  }
+  if (s.orders) COOP_TRY(check_orders(*s.orders));
+  if (s.part_orders) COOP_TRY(check_part_orders(*s.part_orders));
+  if (s.look) {
+    const ObjectLook& l = *s.look;
+    for (const float v : {l.stun, l.stun_shown, l.hurt[0], l.hurt[1], l.hurt[2], l.hurt[3], l.damage, l.damage_shown}) {
+      if (!std::isfinite(v)) return Error::bad_value;
+    }
+  }
+  if (s.shooter) {
+    if (s.shooter->recent.size() > kMaxBossShooterCalls) return Error::bad_value;
+    std::uint32_t before = 0;
+    for (const BossShooterCall& o : s.shooter->recent) {
+      if (o.seq == 0 || o.seq <= before || o.seq > s.shooter->seq) return Error::bad_value;
+      const auto k = static_cast<std::uint8_t>(o.kind);
+      if (k < 1 || k > 3) return Error::bad_value;
+      // Bytes past the kind's wire tail never go out: a list that holds any would not read back the same.
+      for (std::size_t i = BossShooterTailOnWire(o.kind); i < o.tail.size(); ++i) {
+        if (o.tail[i] != 0) return Error::bad_value;
+      }
       before = o.seq;
     }
   }
@@ -804,17 +1077,139 @@ void write_object_state(const ObjectState& s, Writer& w) {
     });
   }
   if (s.orders) {
-    component(ObjectComponent::orders, [&] {
-      w.u32(s.orders->seq);
-      w.u8(static_cast<std::uint8_t>(s.orders->recent.size()));
-      for (const BossOrder& o : s.orders->recent) {
+    component(ObjectComponent::orders, [&] { write_orders(*s.orders, w); });
+  }
+  if (s.part_orders) {
+    component(ObjectComponent::part_orders, [&] {  // design-boss-part-targets S4
+      w.u8(static_cast<std::uint8_t>(s.part_orders->parts.size()));
+      for (const BossPartOrder& p : s.part_orders->parts) {
+        w.u8(p.to);
+        write_orders(p.orders, w);
+      }
+    });
+  }
+  if (s.shots) {
+    component(ObjectComponent::shots, [&] {
+      w.u32(s.shots->seq);
+      w.u8(static_cast<std::uint8_t>(s.shots->recent.size()));
+      for (const BossShot& o : s.shots->recent) {
         w.u32(o.seq);
-        w.u32(o.type);
-        w.bytes(o.payload.data(), o.payload.size());
+        w.str(o.name);
+        for (float f : o.position) w.f32(f);
+      }
+    });
+  }
+  if (s.variants) {
+    component(ObjectComponent::variants, [&] {
+      w.u8(static_cast<std::uint8_t>(s.variants->recent.size()));
+      for (const BossVariant& v : s.variants->recent) {
+        w.u32(v.seq);
+        w.str(v.name);
+        std::uint8_t mask = 0;  // (row 222: a named ask's places, BossVariant::places)
+        for (std::size_t i = 0; i < v.places.size(); ++i) {
+          if (v.places[i]) mask |= static_cast<std::uint8_t>(1u << i);
+        }
+        w.u8(mask);
+        for (const auto& p : v.places) {
+          if (p) {
+            for (float f : *p) w.f32(f);
+          }
+        }
+        w.u32(v.kind);  // (row 222: the ask's place kind)
+      }
+    });
+  }
+  if (s.brain) component(ObjectComponent::brain, [&] { write_keyed(*s.brain, w); });
+  if (s.plugs) component(ObjectComponent::plugs, [&] { write_keyed(*s.plugs, w); });
+  if (s.clocks) component(ObjectComponent::clocks, [&] { write_keyed(*s.clocks, w); });
+  if (s.events) component(ObjectComponent::events, [&] { write_keyed(*s.events, w); });
+  if (s.shooter) {
+    component(ObjectComponent::shooter, [&] {
+      w.u32(s.shooter->seq);
+      w.u8(static_cast<std::uint8_t>(s.shooter->recent.size()));
+      for (const BossShooterCall& o : s.shooter->recent) {
+        w.u32(o.seq);
+        w.u8(static_cast<std::uint8_t>(o.kind));
+        w.u32(o.key);
+        w.u32(static_cast<std::uint32_t>(o.asked));
+        w.u32(static_cast<std::uint32_t>(o.index));
+        w.bytes(o.tail.data(), BossShooterTailOnWire(o.kind));
+      }
+    });
+  }
+  if (s.look) {
+    component(ObjectComponent::look, [&] {  // row 344: the stun pair; row 349: the hurt and damage looks when not 0
+      const ObjectLook& l = *s.look;
+      const bool hurt = l.hurt != std::array<float, 4>{};
+      const bool damage = l.damage != 0.0f || l.damage_shown != 0.0f;
+      w.u8(static_cast<std::uint8_t>(object_look::stun | object_look::stun_shown | (hurt ? object_look::hurt : 0) |
+                                     (damage ? object_look::damage | object_look::damage_shown : 0)));
+      w.f32(l.stun);
+      w.f32(l.stun_shown);
+      if (hurt) {
+        for (const float v : l.hurt) w.f32(v);
+      }
+      if (damage) {
+        w.f32(l.damage);
+        w.f32(l.damage_shown);
       }
     });
   }
 }
+
+}  // namespace
+
+bool ValidShotName(std::string_view name) {
+  return !name.empty() && name.size() <= kMaxBossShotChars &&
+         std::all_of(name.begin(), name.end(), [](char ch) { return ch >= 0x21 && ch <= 0x7e; });
+}
+
+bool ValidVariantName(std::string_view name) {
+  if (name.size() > kMaxBossVariantChars) return false;
+  for (const char ch : name) {
+    if (ch < 0x21 || ch > 0x7e) return false;  // printable ASCII, no space
+  }
+  return true;
+}
+
+KeyedValues MergeKeyed(const KeyedValues* kept, const KeyedValues& in, std::size_t& dropped) {
+  KeyedValues out;
+  out.full = true;
+  if (!in.full && kept) out.values = kept->values;
+  for (const KeyedValue& v : in.values) {
+    const auto at = std::lower_bound(out.values.begin(), out.values.end(), v, keyed_before);
+    const bool there = at != out.values.end() && at->owner == v.owner && at->name == v.name;
+    if (std::holds_alternative<KeyedRemove>(v.value)) {
+      if (there) out.values.erase(at);
+    } else if (there) {
+      at->value = v.value;
+    } else if (out.values.size() >= kMaxKeyedValues) {
+      ++dropped;
+    } else {
+      out.values.insert(at, v);
+    }
+  }
+  return out;
+}
+
+std::size_t KeepKeyed(const ObjectState* kept, ObjectState& s) {
+  std::size_t dropped = 0;
+  auto keep = [&](std::optional<KeyedValues> ObjectState::*list) {
+    const std::optional<KeyedValues>* old = kept ? &(kept->*list) : nullptr;
+    if (!(s.*list)) {
+      if (old && *old) s.*list = **old;
+      return;
+    }
+    s.*list = MergeKeyed(old && *old ? &**old : nullptr, *(s.*list), dropped);
+  };
+  keep(&ObjectState::brain);
+  keep(&ObjectState::plugs);
+  keep(&ObjectState::clocks);
+  keep(&ObjectState::events);
+  return dropped;
+}
+
+namespace {
 
 bool has_duplicate_id(const std::vector<ObjectPresence>& objects) {
   std::vector<ObjectId> ids;
@@ -878,7 +1273,7 @@ Error check_group(const ObjectGroup& m) {
   for (const ObjectGroupEntry& e : m.entries) {
     COOP_TRY(check_object_id(e.member));
     COOP_TRY(check_object_id(e.root));
-    if (e.flags & ~object_group::boss) return Error::bad_value;
+    if (e.flags & ~(object_group::boss | object_group::own_owner)) return Error::bad_value;
     members.push_back(e.member);
   }
   std::sort(members.begin(), members.end());
@@ -991,8 +1386,8 @@ Error encode_body(const Damage& m, Writer& w) {
 
 
 // Bones in increasing order; per bone u16 bone, u8 parts, u8 flags, then the
-// parts it has: rotation 4 x s16, translation 3 x s16, scale 3 x s16. -32768
-// is refused in a rotation, so each value fits [-1, 1].
+// parts it has: rotation u32 (smallest three; a 10-bit part of 1023 is refused),
+// translation 3 x s16, scale 3 x s16.
 Error encode_body(const PlayerPose& m, Writer& w) {
   if (!valid_player_or_self(m.player_number)) return Error::bad_value;
   if (m.bones.size() > kMaxPoseBones) return Error::bad_value;
@@ -1000,11 +1395,7 @@ Error encode_body(const PlayerPose& m, Writer& w) {
     const PoseBone& b = m.bones[i];
     if (b.bone >= kMaxPoseBones) return Error::bad_value;
     if (i > 0 && b.bone <= m.bones[i - 1].bone) return Error::bad_value;
-    if (b.rotation) {
-      for (std::int16_t v : *b.rotation) {
-        if (v == std::numeric_limits<std::int16_t>::min()) return Error::bad_value;
-      }
-    }
+    if (b.rotation && !valid_pose_rotation(*b.rotation)) return Error::bad_value;
   }
   w.u8(m.player_number);
   w.u64(m.time.server_time_us);
@@ -1018,7 +1409,7 @@ Error encode_body(const PlayerPose& m, Writer& w) {
     w.u16(b.bone);
     w.u8(parts);
     w.u8(b.flags);
-    if (b.rotation) for (std::int16_t v : *b.rotation) w.u16(static_cast<std::uint16_t>(v));
+    if (b.rotation) w.u32(*b.rotation);
     if (b.translation) for (std::int16_t v : *b.translation) w.u16(static_cast<std::uint16_t>(v));
     if (b.scale) for (std::int16_t v : *b.scale) w.u16(static_cast<std::uint16_t>(v));
   }
@@ -1041,6 +1432,7 @@ Error decode_body(Reader& r, Hello& m) {
   COOP_TRY(r.str(m.game_version, kMaxGameVersionChars));
   COOP_TRY(r.str(m.nickname, kMaxNicknameChars));
   if (m.nickname.empty()) return Error::bad_value;
+  COOP_TRY(read_seeds(r, m.seeds, /*hashed=*/true));
   // Nothing more, the key share, the previous number (protocol 10), or both
   // in that order; anything else is trailing bytes.
   if (r.left() == kKeyShareBytes || r.left() == kKeyShareBytes + 1) {
@@ -1079,10 +1471,28 @@ Error decode_body(Reader& r, Welcome& m) {
 }
 
 Error decode_body(Reader& r, Refused& m) {
+  m = Refused{};
   std::uint8_t v = 0;
   COOP_READ(r.u8(v));
   m.reason = static_cast<RefuseReason>(v);
-  return Error::none;
+  if (m.reason != RefuseReason::wrong_world) return Error::none;  // (any bytes after: trailing, as before)
+  JoinWorld& w = m.world.emplace();
+  std::uint8_t mismatch = 0;
+  COOP_READ(r.u8(mismatch));
+  w.mismatch = static_cast<WorldMismatch>(mismatch);
+  COOP_TRY(r.str(w.host_name, kMaxNicknameChars));
+  COOP_TRY(r.str(w.host_release, kMaxBuildIdChars));
+  COOP_TRY(read_seeds(r, w.host_seeds, /*hashed=*/false));
+  std::uint8_t count = 0;
+  COOP_READ(r.u8(count));
+  if (count > kMaxModSettingEntries) return Error::bad_value;
+  w.rando.assign(count, ModSetting{});
+  for (ModSetting& s : w.rando) {
+    COOP_TRY(r.str(s.mod_id, kMaxModIdChars));
+    COOP_TRY(r.str(s.key, kMaxModSettingKeyChars));
+    COOP_TRY(r.str(s.value, kMaxModSettingValueChars));
+  }
+  return check_join_world(w);
 }
 
 
@@ -1106,6 +1516,14 @@ Error decode_body(Reader& r, RejoinClaim& m) { return read_array(r, m.token); }
 Error decode_body(Reader& r, PlayerJoined& m) {
   COOP_READ(r.u8(m.player_number));
   if (!valid_player(m.player_number)) return Error::bad_value;
+  COOP_TRY(r.str(m.nickname, kMaxNicknameChars));
+  if (m.nickname.empty()) return Error::bad_value;
+  return Error::none;
+}
+
+Error decode_body(Reader& r, PlayerName& m) {
+  COOP_READ(r.u8(m.player_number));
+  if (!valid_player_or_self(m.player_number)) return Error::bad_value;
   COOP_TRY(r.str(m.nickname, kMaxNicknameChars));
   if (m.nickname.empty()) return Error::bad_value;
   return Error::none;
@@ -1149,6 +1567,12 @@ Error decode_body(Reader& r, PlayerRide& m) {
   m = PlayerRide{};
   COOP_READ(r.u8(m.player_number));
   COOP_READ(r.u8(m.flags));
+  // The flags say what follows (a place with kRideFree), so a bad flags byte is refused as a bad value
+  // here, before it can make the reader run past the end looking for a place that was never sent.
+  if ((m.flags & ~(kRideRiding | kRideFree)) != 0 ||
+      (m.flags & (kRideRiding | kRideFree)) == (kRideRiding | kRideFree)) {
+    return Error::bad_value;
+  }
   COOP_TRY(r.str(m.horse, kMaxRideHorseChars));
   for (float& f : m.offset) COOP_READ(r.f32(f));
   for (float& f : m.rotation) COOP_READ(r.f32(f));
@@ -1162,7 +1586,112 @@ Error decode_body(Reader& r, PlayerRide& m) {
     COOP_READ(r.f32(a.rate));
     m.animation = std::move(a);
   }
+  if ((m.flags & kRideFree) != 0) {
+    for (float& f : m.place) COOP_READ(r.f32(f));
+  }
   return check_player_ride(m);
+}
+
+Error check_navi_sample(const NaviSample& m) {
+  if (!valid_player_or_self(m.player_number)) return Error::bad_value;
+  if ((m.flags & ~kNaviShown) != 0) return Error::bad_value;
+  if (!all_finite(m.offset) || !all_finite(m.rotation)) return Error::bad_value;
+  const bool shown = (m.flags & kNaviShown) != 0;
+  for (float f : m.offset) {
+    if (std::fabs(f) > kMaxNaviOffset || (!shown && f != 0.0f)) return Error::bad_value;
+  }
+  if (!shown && m.rotation != Quat{0.0f, 0.0f, 0.0f, 1.0f}) return Error::bad_value;
+  return Error::none;
+}
+
+// NAVI_SAMPLE: u8 player, u8 flags, offset 3 x f32, rotation 4 x f32.
+Error encode_body(const NaviSample& m, Writer& w) {
+  COOP_TRY(check_navi_sample(m));
+  w.u8(m.player_number);
+  w.u8(m.flags);
+  for (float f : m.offset) w.f32(f);
+  for (float f : m.rotation) w.f32(f);
+  return Error::none;
+}
+
+Error decode_body(Reader& r, NaviSample& m) {
+  m = NaviSample{};
+  COOP_READ(r.u8(m.player_number));
+  COOP_READ(r.u8(m.flags));
+  for (float& f : m.offset) COOP_READ(r.f32(f));
+  for (float& f : m.rotation) COOP_READ(r.f32(f));
+  return check_navi_sample(m);
+}
+
+Error check_navi_state(const NaviState& m) {
+  if (!valid_player_or_self(m.player_number)) return Error::bad_value;
+  if (m.type > kNaviAttentionAsEnemyGimmick) return Error::bad_value;
+  if ((m.flags & ~(kNaviLockingOn | kNaviHidden)) != 0) return Error::bad_value;
+  if (m.target > kMaxPlayers) return Error::bad_value;
+  if (m.target != 0 && m.target == m.player_number) return Error::bad_value;
+  if (!all_finite(m.rel)) return Error::bad_value;
+  for (float f : m.rel) {
+    if (std::fabs(f) > kMaxNaviOffset || (m.target == 0 && f != 0.0f)) return Error::bad_value;
+  }
+  return Error::none;
+}
+
+// NAVI_STATE: u8 player, u8 type, u8 flags, u8 target, rel 3 x f32.
+Error encode_body(const NaviState& m, Writer& w) {
+  COOP_TRY(check_navi_state(m));
+  w.u8(m.player_number);
+  w.u8(m.type);
+  w.u8(m.flags);
+  w.u8(m.target);
+  for (float f : m.rel) w.f32(f);
+  return Error::none;
+}
+
+Error decode_body(Reader& r, NaviState& m) {
+  m = NaviState{};
+  COOP_READ(r.u8(m.player_number));
+  COOP_READ(r.u8(m.type));
+  COOP_READ(r.u8(m.flags));
+  COOP_READ(r.u8(m.target));
+  for (float& f : m.rel) COOP_READ(r.f32(f));
+  return check_navi_state(m);
+}
+
+Error check_player_input(const PlayerInput& m) {
+  if (!valid_player_or_self(m.player_number)) return Error::bad_value;
+  for (float f : m.view) {
+    if (!std::isfinite(f) || std::fabs(f) > 1.5f) return Error::bad_value;  // unit vectors on the ground
+  }
+  const auto& b = m.frames;
+  if (b.empty() || b[0] == 0 || b[0] > kMaxPlayerInputRuns ||
+      b.size() != 1 + std::size_t{b[0]} * (1 + kPlayerInputFrameBytes)) {
+    return Error::bad_value;
+  }
+  for (std::size_t n = 0; n < b[0]; ++n) {
+    if (b[1 + n * (1 + kPlayerInputFrameBytes)] == 0) return Error::bad_value;  // a run of 0 frames
+  }
+  return Error::none;
+}
+
+// PLAYER_INPUT: u8 player, u32 sequence, view 4 x f32, the batch to the end.
+Error encode_body(const PlayerInput& m, Writer& w) {
+  COOP_TRY(check_player_input(m));
+  w.u8(m.player_number);
+  w.u32(m.sequence);
+  for (float f : m.view) w.f32(f);
+  w.bytes(m.frames.data(), m.frames.size());
+  return Error::none;
+}
+
+Error decode_body(Reader& r, PlayerInput& m) {
+  m = PlayerInput{};
+  COOP_READ(r.u8(m.player_number));
+  COOP_READ(r.u32(m.sequence));
+  for (float& f : m.view) COOP_READ(r.f32(f));
+  std::span<const std::uint8_t> rest;
+  r.take(r.left(), rest);
+  m.frames.assign(rest.begin(), rest.end());
+  return check_player_input(m);
 }
 
 Error decode_body(Reader& r, Chat& m) {
@@ -1170,6 +1699,21 @@ Error decode_body(Reader& r, Chat& m) {
   if (!valid_player_or_self(m.player_number)) return Error::bad_value;
   COOP_TRY(r.str(m.text, kMaxChatChars));
   return Error::none;
+}
+
+// WHISPER: u8 player field, u8 target (1 to kMaxPlayers, not the sender), text (1 to kMaxChatChars characters).
+Error check_whisper(const Whisper& m) {
+  if (!valid_player_or_self(m.player_number) || !valid_player(m.target)) return Error::bad_value;
+  if (m.player_number == m.target) return Error::bad_value;
+  if (m.text.empty()) return Error::bad_value;
+  return Error::none;
+}
+
+Error decode_body(Reader& r, Whisper& m) {
+  COOP_READ(r.u8(m.player_number));
+  COOP_READ(r.u8(m.target));
+  COOP_TRY(r.str(m.text, kMaxChatChars));
+  return check_whisper(m);
 }
 
 template <std::size_t N>
@@ -1211,6 +1755,69 @@ Error decode_component(SampleComponent id, Reader& c, PlayerSample& m, bool& kno
       if (!std::isfinite(a.frame) || !std::isfinite(a.rate)) return Error::bad_value;
       return Error::none;
     }
+    case SampleComponent::as_vars: {
+      // Row 324: as_ints may come first; its values are kept (row 380: as_move's too).
+      auto ints = m.as_vars ? m.as_vars->ints : std::nullopt;
+      auto move = m.as_vars ? m.as_vars->move : std::nullopt;
+      auto& v = m.as_vars.emplace();
+      v.ints = ints;
+      v.move = move;
+      COOP_READ(c.f32(v.left_stick_length));
+      COOP_READ(c.f32(v.linear_vel_xz));
+      COOP_READ(c.f32(v.xz_speed));
+      COOP_READ(c.u8(v.bits));
+      if (!std::isfinite(v.left_stick_length) || !std::isfinite(v.linear_vel_xz) || !std::isfinite(v.xz_speed)) {
+        return Error::bad_value;
+      }
+      return Error::none;
+    }
+    case SampleComponent::as_ints: {
+      // One s32 per kAsVarIntNames entry; a newer build's further names are read and dropped.
+      // carry-walk-fable-4: an older build sends fewer (the first names only): the rest stay kAsVarIntUnsent.
+      if (c.left() % 4 != 0 || c.left() < 4) return Error::bad_length;
+      std::array<std::int32_t, kAsVarIntNames.size()> ints{};
+      ints.fill(kAsVarIntUnsent);
+      for (auto& v : ints) {
+        if (c.left() == 0) break;
+        std::uint32_t raw = 0;
+        COOP_READ(c.u32(raw));
+        v = static_cast<std::int32_t>(raw);
+      }
+      while (c.left() != 0) {
+        std::uint32_t skip = 0;
+        COOP_READ(c.u32(skip));
+      }
+      if (!m.as_vars) m.as_vars.emplace();
+      m.as_vars->ints = ints;
+      return Error::none;
+    }
+    case SampleComponent::as_move: {
+      // Row 380: a count, one f32 per name (kAsVarMoveFloatNames; a newer build's further ones are read and
+      // dropped), then the bools' u32.
+      std::uint8_t count = 0;
+      COOP_READ(c.u8(count));
+      if (count < kAsVarMoveFloatNames.size() || c.left() != 4u * count + 4u) return Error::bad_length;
+      AsMove move;
+      for (std::size_t i = 0; i < count; ++i) {
+        float f = 0.0f;
+        COOP_READ(c.f32(f));
+        if (!std::isfinite(f)) return Error::bad_value;
+        if (i < move.f.size()) move.f[i] = f;
+      }
+      COOP_READ(c.u32(move.bits));
+      if (!m.as_vars) m.as_vars.emplace();
+      m.as_vars->move = move;
+      return Error::none;
+    }
+    case SampleComponent::shield_state:
+      COOP_READ(c.u32(m.shield_state.emplace()));
+      return Error::none;
+    case SampleComponent::guard_state:
+      COOP_READ(c.u8(m.guard_state.emplace()));
+      // Bits this build does not know are dropped, not refused: a later build may add some under no bump, and a
+      // refusal here (game or server) would drop that player's whole sample.
+      *m.guard_state &= kGuardStateBits;
+      return Error::none;
   }
   known = false;
   return Error::none;
@@ -1467,6 +2074,45 @@ Error read_boss_action(Reader& c, BossAction& a) {
   return Error::none;
 }
 
+Error read_keyed(Reader& c, KeyedValues& k) {
+  std::uint8_t mode = 0;
+  std::uint16_t count = 0;
+  COOP_READ(c.u8(mode));
+  COOP_READ(c.u16(count));
+  if (mode > 1 || count > kMaxKeyedValues) return Error::bad_value;
+  k.full = mode == 1;
+  if (c.left() < std::size_t{count} * 13) return Error::truncated;
+  k.values.reserve(count);
+  for (std::uint16_t i = 0; i < count; ++i) {
+    KeyedValue& v = k.values.emplace_back();
+    std::uint8_t type = 0;
+    COOP_READ(c.u64(v.owner));
+    COOP_READ(c.u32(v.name));
+    COOP_READ(c.u8(type));
+    switch (type) {
+      case 0: v.value = KeyedRemove{}; break;
+      case 1: {
+        std::uint32_t word = 0;
+        COOP_READ(c.u32(word));
+        v.value = static_cast<std::int32_t>(word);
+        break;
+      }
+      case 2: {
+        float f = 0;
+        COOP_READ(c.f32(f));
+        v.value = f;
+        break;
+      }
+      case 3: COOP_TRY(read_floats(c, v.value.emplace<Vec3>())); break;
+      case 4: COOP_READ(c.u64(v.value.emplace<std::uint64_t>())); break;
+      default: return Error::bad_value;
+    }
+    if (i > 0 && !keyed_before(k.values[i - 1], v)) return Error::bad_value;
+    COOP_TRY(check_keyed_value(v, k.full));
+  }
+  return Error::none;
+}
+
 Error decode_component(ObjectComponent id, Reader& c, ObjectState& s, bool& known) {
   known = true;
   switch (id) {
@@ -1529,23 +2175,119 @@ Error decode_component(ObjectComponent id, Reader& c, ObjectState& s, bool& know
       for (std::uint32_t& word : h.record) COOP_READ(c.u32(word));
       return Error::none;
     }
-    case ObjectComponent::orders: {
-      BossOrders& b = s.orders.emplace();
+    case ObjectComponent::orders:
+      return read_orders(c, s.orders.emplace());
+    case ObjectComponent::part_orders: {  // design-boss-part-targets S4
+      BossPartOrders& p = s.part_orders.emplace();
       std::uint8_t count = 0;
-      COOP_READ(c.u32(b.seq));
       COOP_READ(c.u8(count));
-      if (count > kMaxBossOrders) return Error::bad_value;
-      std::uint32_t before = 0;
+      if (count > kMaxBossPartOrders) return Error::bad_value;
+      std::array<bool, 256> seen{};
       for (std::uint8_t i = 0; i < count; ++i) {
-        BossOrder& o = b.recent.emplace_back();
-        COOP_READ(c.u32(o.seq));
-        COOP_READ(c.u32(o.type));
-        if (o.seq == 0 || o.seq <= before || o.seq > b.seq) return Error::bad_value;
-        before = o.seq;
-        for (std::uint8_t& byte : o.payload) COOP_READ(c.u8(byte));
+        BossPartOrder& part = p.parts.emplace_back();
+        COOP_READ(c.u8(part.to));
+        if (std::exchange(seen[part.to], true)) return Error::bad_value;
+        COOP_TRY(read_orders(c, part.orders));
       }
       return Error::none;
     }
+    case ObjectComponent::look: {
+      // Row 344: a u8 mask, one f32 for each bit set (lowest first). Row 349: bits 2-5 the hurt flash, 6-7 the
+      // damage look (a row-344 build skipped them by their f32s).
+      ObjectLook& l = s.look.emplace();
+      std::uint8_t mask = 0;
+      COOP_READ(c.u8(mask));
+      for (unsigned bit = 0; bit < 8; ++bit) {
+        if (!(mask & (1u << bit))) continue;
+        float v = 0.0f;
+        COOP_READ(c.f32(v));
+        if (!std::isfinite(v)) return Error::bad_value;
+        if (bit == 0) l.stun = v;
+        if (bit == 1) l.stun_shown = v;
+        if (bit >= 2 && bit <= 5) l.hurt[bit - 2] = v;
+        if (bit == 6) l.damage = v;
+        if (bit == 7) l.damage_shown = v;
+      }
+      return Error::none;
+    }
+    case ObjectComponent::shooter: {
+      BossShooterCalls& b = s.shooter.emplace();
+      std::uint8_t count = 0;
+      COOP_READ(c.u32(b.seq));
+      COOP_READ(c.u8(count));
+      if (count > kMaxBossShooterCalls) return Error::bad_value;
+      std::uint32_t before = 0;
+      for (std::uint8_t i = 0; i < count; ++i) {
+        BossShooterCall& o = b.recent.emplace_back();
+        std::uint8_t kind = 0;
+        std::uint32_t asked = 0;
+        std::uint32_t index = 0;
+        COOP_READ(c.u32(o.seq));
+        COOP_READ(c.u8(kind));
+        COOP_READ(c.u32(o.key));
+        COOP_READ(c.u32(asked));
+        COOP_READ(c.u32(index));
+        if (o.seq == 0 || o.seq <= before || o.seq > b.seq || kind < 1 || kind > 3) return Error::bad_value;
+        before = o.seq;
+        o.kind = static_cast<BossShooterKind>(kind);
+        o.asked = static_cast<std::int32_t>(asked);
+        o.index = static_cast<std::int32_t>(index);
+        for (std::size_t k = 0; k < BossShooterTailOnWire(o.kind); ++k) COOP_READ(c.u8(o.tail[k]));
+      }
+      return Error::none;
+    }
+    case ObjectComponent::shots: {
+      BossShots& b = s.shots.emplace();
+      std::uint8_t count = 0;
+      COOP_READ(c.u32(b.seq));
+      COOP_READ(c.u8(count));
+      if (count > kMaxBossShots) return Error::bad_value;
+      std::uint32_t before = 0;
+      for (std::uint8_t i = 0; i < count; ++i) {
+        BossShot& o = b.recent.emplace_back();
+        COOP_READ(c.u32(o.seq));
+        COOP_TRY(c.str(o.name, kMaxBossShotChars));
+        for (float& f : o.position) COOP_READ(c.f32(f));
+        if (o.seq == 0 || o.seq <= before || o.seq > b.seq || !ValidShotName(o.name) || !all_finite(o.position)) {
+          return Error::bad_value;
+        }
+        before = o.seq;
+      }
+      return Error::none;
+    }
+    case ObjectComponent::variants: {
+      BossVariants& b = s.variants.emplace();
+      std::uint8_t count = 0;
+      COOP_READ(c.u8(count));
+      if (count > kMaxBossVariants) return Error::bad_value;
+      std::uint32_t before = 0;
+      for (std::uint8_t i = 0; i < count; ++i) {
+        BossVariant& v = b.recent.emplace_back();
+        COOP_READ(c.u32(v.seq));
+        COOP_TRY(c.str(v.name, kMaxBossVariantChars));
+        if (v.seq == 0 || v.seq <= before || !ValidVariantName(v.name)) return Error::bad_value;
+        std::uint8_t mask = 0;
+        COOP_READ(c.u8(mask));
+        if (mask > 0x7 || (mask != 0 && v.name.empty())) return Error::bad_value;
+        for (std::size_t k = 0; k < v.places.size(); ++k) {
+          if (mask & (1u << k)) {
+            COOP_TRY(read_floats(c, v.places[k].emplace()));
+            if (!all_finite(*v.places[k])) return Error::bad_value;
+          }
+        }
+        COOP_READ(c.u32(v.kind));
+        before = v.seq;
+      }
+      return Error::none;
+    }
+    case ObjectComponent::brain:
+      return read_keyed(c, s.brain.emplace());
+    case ObjectComponent::plugs:
+      return read_keyed(c, s.plugs.emplace());
+    case ObjectComponent::clocks:
+      return read_keyed(c, s.clocks.emplace());
+    case ObjectComponent::events:
+      return read_keyed(c, s.events.emplace());
     case ObjectComponent::strike: {
       ObjectStrike& k = s.strike.emplace();
       COOP_READ(c.u32(k.seq));
@@ -1594,7 +2336,7 @@ Error decode_component(ObjectComponent id, Reader& c, ObjectState& s, bool& know
 // The rest of the body: components, as in PLAYER_SAMPLE. time is required.
 Error read_object_state(Reader& r, ObjectState& s) {
   s = ObjectState{};
-  std::uint32_t seen = 0;
+  std::uint64_t seen = 0;  // bit per known component id (32, part_orders, is the first over 31)
   while (r.left() > 0) {
     std::uint16_t id = 0;
     std::uint16_t length = 0;
@@ -1602,8 +2344,8 @@ Error read_object_state(Reader& r, ObjectState& s) {
     COOP_READ(r.u16(length));
     std::span<const std::uint8_t> data;
     if (!r.take(length, data)) return Error::bad_length;
-    const bool may_be_known = id >= 1 && id <= 31;
-    if (may_be_known && (seen & (1u << id))) return Error::duplicate_component;
+    const bool may_be_known = id >= 1 && id <= 63;
+    if (may_be_known && (seen & (std::uint64_t{1} << id))) return Error::duplicate_component;
     Reader c(data);
     bool known = false;
     const Error e = decode_component(static_cast<ObjectComponent>(id), c, s, known);
@@ -1611,9 +2353,9 @@ Error read_object_state(Reader& r, ObjectState& s) {
     if (e == Error::truncated) return Error::bad_length;
     if (e != Error::none) return e;
     if (c.left() != 0) return Error::bad_length;
-    seen |= 1u << id;
+    seen |= std::uint64_t{1} << id;
   }
-  if (!(seen & (1u << static_cast<unsigned>(ObjectComponent::time)))) {
+  if (!(seen & (std::uint64_t{1} << static_cast<unsigned>(ObjectComponent::time)))) {
     return Error::missing_component;
   }
   return Error::none;
@@ -1756,10 +2498,10 @@ Error read_s16s(Reader& r, std::array<std::int16_t, N>& v) {
 }
 
 // u8 player, u32 seconds since midnight (below one day), u8 flags (bit 0
-// jump, the others 0).
+// jump, bit 1 held, bit 2 test_gate, the others 0).
 Error encode_body(const TimeOfDay& m, Writer& w) {
   if (!valid_player_or_self(m.player_number)) return Error::bad_value;
-  if (m.seconds >= kSecondsPerDay || (m.flags & ~time_of_day::jump) != 0) return Error::bad_value;
+  if (m.seconds >= kSecondsPerDay || (m.flags & ~time_of_day::known) != 0) return Error::bad_value;
   w.u8(m.player_number);
   w.u32(m.seconds);
   w.u8(m.flags);
@@ -1771,6 +2513,111 @@ Error encode_body(const OcarinaNote& m, Writer& w) {
   w.u8(m.player_number);
   w.u8(m.note);
   return Error::none;
+}
+
+Error check_ocarina_sound(const OcarinaSound& m) {
+  if (!valid_player_or_self(m.player_number)) return Error::bad_value;
+  if (m.what == ocarina_sound::stop_all) return m.id == 0 ? Error::none : Error::bad_value;
+  if (m.what != ocarina_sound::start && m.what != ocarina_sound::stop) return Error::bad_value;
+  return m.id >= kOcarinaSoundFirst && m.id <= kOcarinaSoundLast ? Error::none : Error::bad_value;
+}
+
+Error encode_body(const OcarinaSound& m, Writer& w) {
+  COOP_TRY(check_ocarina_sound(m));
+  w.u8(m.player_number);
+  w.u8(m.id);
+  w.u8(m.what);
+  w.u8(m.seq);
+  return Error::none;
+}
+
+Error decode_body(Reader& r, OcarinaSound& m) {
+  m = OcarinaSound{};
+  COOP_READ(r.u8(m.player_number));
+  COOP_READ(r.u8(m.id));
+  COOP_READ(r.u8(m.what));
+  COOP_READ(r.u8(m.seq));
+  return check_ocarina_sound(m);
+}
+
+Error check_ocarina_bend(const OcarinaBend& m) {
+  if (!valid_player_or_self(m.player_number) || m.vibrato > kOcarinaVibratoMost) return Error::bad_value;
+  return Error::none;
+}
+
+Error encode_body(const OcarinaBend& m, Writer& w) {
+  COOP_TRY(check_ocarina_bend(m));
+  w.u8(m.player_number);
+  w.u8(static_cast<std::uint8_t>(m.pitch));
+  w.u8(m.vibrato);
+  return Error::none;
+}
+
+Error decode_body(Reader& r, OcarinaBend& m) {
+  m = OcarinaBend{};
+  std::uint8_t pitch = 0;
+  COOP_READ(r.u8(m.player_number));
+  COOP_READ(r.u8(pitch));
+  COOP_READ(r.u8(m.vibrato));
+  m.pitch = static_cast<std::int8_t>(pitch);
+  return check_ocarina_bend(m);
+}
+
+Error check_flag_digest(const FlagDigest& m) {
+  return valid_player_or_self(m.player_number) ? Error::none : Error::bad_value;
+}
+
+Error encode_body(const FlagDigest& m, Writer& w) {
+  COOP_TRY(check_flag_digest(m));
+  w.u8(m.player_number);
+  w.u32(m.list_id);
+  w.u16(m.count);
+  w.u64(m.held);
+  for (const std::uint32_t b : m.buckets) w.u32(b);
+  return Error::none;
+}
+
+Error decode_body(Reader& r, FlagDigest& m) {
+  m = FlagDigest{};
+  COOP_READ(r.u8(m.player_number));
+  COOP_READ(r.u32(m.list_id));
+  COOP_READ(r.u16(m.count));
+  COOP_READ(r.u64(m.held));
+  for (std::uint32_t& b : m.buckets) COOP_READ(r.u32(b));
+  return check_flag_digest(m);
+}
+
+Error check_flag_digest_ask(const FlagDigestAsk& m) {
+  if (!valid_player_or_self(m.player_number) || m.buckets.empty() || m.buckets.size() > kFlagDigestBuckets) {
+    return Error::bad_value;
+  }
+  std::uint64_t seen = 0;
+  for (const std::uint8_t b : m.buckets) {
+    if (b >= kFlagDigestBuckets || (seen & (std::uint64_t{1} << b)) != 0) return Error::bad_value;
+    seen |= std::uint64_t{1} << b;
+  }
+  return Error::none;
+}
+
+Error encode_body(const FlagDigestAsk& m, Writer& w) {
+  COOP_TRY(check_flag_digest_ask(m));
+  w.u8(m.player_number);
+  w.u32(m.list_id);
+  w.u8(static_cast<std::uint8_t>(m.buckets.size()));
+  for (const std::uint8_t b : m.buckets) w.u8(b);
+  return Error::none;
+}
+
+Error decode_body(Reader& r, FlagDigestAsk& m) {
+  m = FlagDigestAsk{};
+  std::uint8_t n = 0;
+  COOP_READ(r.u8(m.player_number));
+  COOP_READ(r.u32(m.list_id));
+  COOP_READ(r.u8(n));
+  if (n == 0 || n > kFlagDigestBuckets) return Error::bad_value;
+  m.buckets.resize(n);
+  for (std::uint8_t& b : m.buckets) COOP_READ(r.u8(b));
+  return check_flag_digest_ask(m);
 }
 
 Error check_voice_frame(const VoiceFrame& m) {
@@ -1867,13 +2714,39 @@ Error decode_body(Reader& r, LinkSound& m) {
   return Error::none;
 }
 
+Error check_link_effect(const LinkEffect& m) {
+  if (!valid_player_or_self(m.player_number) || (m.flags & ~kLinkEffectFlags) != 0 ||
+      !valid_link_sound_name(m.name) || m.piece > kLinkEffectNavi) {
+    return Error::bad_value;
+  }
+  return Error::none;
+}
+
+Error encode_body(const LinkEffect& m, Writer& w) {
+  COOP_TRY(check_link_effect(m));
+  w.u8(m.player_number);
+  w.u8(m.flags);
+  w.u8(m.piece);
+  w.str(m.name);
+  return Error::none;
+}
+
+Error decode_body(Reader& r, LinkEffect& m) {
+  m = LinkEffect{};
+  COOP_READ(r.u8(m.player_number));
+  COOP_READ(r.u8(m.flags));
+  COOP_READ(r.u8(m.piece));
+  COOP_TRY(r.str(m.name, kMaxLinkSoundChars));
+  return check_link_effect(m);
+}
+
 Error decode_body(Reader& r, TimeOfDay& m) {
   m = TimeOfDay{};
   COOP_READ(r.u8(m.player_number));
   if (!valid_player_or_self(m.player_number)) return Error::bad_value;
   COOP_READ(r.u32(m.seconds));
   COOP_READ(r.u8(m.flags));
-  if (m.seconds >= kSecondsPerDay || (m.flags & ~time_of_day::jump) != 0) return Error::bad_value;
+  if (m.seconds >= kSecondsPerDay || (m.flags & ~time_of_day::known) != 0) return Error::bad_value;
   return Error::none;
 }
 
@@ -2073,6 +2946,84 @@ Error decode_body(Reader& r, DungeonEvent& m) {
   COOP_TRY(r.str(m.scene, kMaxSceneChars));
   COOP_TRY(r.str(m.name, kMaxEventNameChars));
   return check_dungeon_event(m);
+}
+
+// DOOR_PLAY: u8 player, u64 placement, u32 command.
+Error check_door_play(const DoorPlay& m) {
+  if (!valid_player_or_self(m.player_number) || m.placement == 0 || m.placement == ~std::uint64_t{0} ||
+      m.command == 0) {
+    return Error::bad_value;
+  }
+  return Error::none;
+}
+
+// STORY_END: u8 player, u32 name hash, u8 bits.
+Error check_story_end(const StoryEnd& m) {
+  if (!valid_player_or_self(m.player_number) || m.name == 0 || (m.bits & ~story_end::skipped) != 0) {
+    return Error::bad_value;
+  }
+  return Error::none;
+}
+
+Error encode_body(const DoorPlay& m, Writer& w) {
+  COOP_TRY(check_door_play(m));
+  w.u8(m.player_number);
+  w.u64(m.placement);
+  w.u32(m.command);
+  return Error::none;
+}
+
+Error decode_body(Reader& r, DoorPlay& m) {
+  m = DoorPlay{};
+  COOP_READ(r.u8(m.player_number));
+  COOP_READ(r.u64(m.placement));
+  COOP_READ(r.u32(m.command));
+  return check_door_play(m);
+}
+
+// PICKUP_SHARE: u8 player, u32 epoch (not 0), u32 seq, u8 kind (below kPickupShareKinds), u16 amount (1 to 1000).
+Error check_pickup_share(const PickupShare& m) {
+  if (!valid_player_or_self(m.player_number) || m.epoch == 0 || m.kind >= kPickupShareKinds || m.amount == 0 ||
+      m.amount > kMaxPickupShareAmount) {
+    return Error::bad_value;
+  }
+  return Error::none;
+}
+
+Error encode_body(const PickupShare& m, Writer& w) {
+  COOP_TRY(check_pickup_share(m));
+  w.u8(m.player_number);
+  w.u32(m.epoch);
+  w.u32(m.seq);
+  w.u8(m.kind);
+  w.u16(m.amount);
+  return Error::none;
+}
+
+Error decode_body(Reader& r, PickupShare& m) {
+  m = PickupShare{};
+  COOP_READ(r.u8(m.player_number));
+  COOP_READ(r.u32(m.epoch));
+  COOP_READ(r.u32(m.seq));
+  COOP_READ(r.u8(m.kind));
+  COOP_READ(r.u16(m.amount));
+  return check_pickup_share(m);
+}
+
+Error encode_body(const StoryEnd& m, Writer& w) {
+  COOP_TRY(check_story_end(m));
+  w.u8(m.player_number);
+  w.u32(m.name);
+  w.u8(m.bits);
+  return Error::none;
+}
+
+Error decode_body(Reader& r, StoryEnd& m) {
+  m = StoryEnd{};
+  COOP_READ(r.u8(m.player_number));
+  COOP_READ(r.u32(m.name));
+  COOP_READ(r.u8(m.bits));
+  return check_story_end(m);
 }
 
 // SWITCH_STATE: u8 player, scene, name, 3 x f32 place, u32 plug, u8 on.
@@ -2299,56 +3250,7 @@ Error decode_body(Reader& r, ModList& m) {
 
 Error check_mod_settings(const ModSettings& m) {
   if (!valid_player_or_self(m.player_number) || m.settings.size() > kMaxModSettingEntries) return Error::bad_value;
-  for (std::size_t i = 0; i < m.settings.size(); ++i) {
-    const ModSetting& s = m.settings[i];
-    if (!valid_mod_id(s.mod_id) || !valid_mod_key(s.key)) return Error::bad_value;
-    COOP_TRY(check_string(s.value, kMaxModSettingValueChars));
-    for (std::size_t j = 0; j < i; ++j) {
-      if (m.settings[j].mod_id == s.mod_id && m.settings[j].key == s.key) return Error::bad_value;
-    }
-  }
-  return Error::none;
-}
-
-bool valid_mod_data_key(std::string_view key) {
-  if (key.empty() || key.size() > kMaxModDataKeyChars) return false;
-  for (const char c : key) {
-    if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_')) return false;
-  }
-  return true;
-}
-
-Error check_mod_data(const ModData& m) {
-  if (!valid_player_or_self(m.player_number) || !valid_mod_id(m.mod_id) || !valid_mod_data_key(m.key) ||
-      m.value.size() > kMaxModDataValueBytes) {
-    return Error::bad_value;
-  }
-  return Error::none;
-}
-
-// MOD_DATA: u8 player, str mod id, str key, u8 length, the value's bytes.
-Error encode_body(const ModData& m, Writer& w) {
-  COOP_TRY(check_mod_data(m));
-  w.u8(m.player_number);
-  w.str(m.mod_id);
-  w.str(m.key);
-  w.u8(static_cast<std::uint8_t>(m.value.size()));
-  if (!m.value.empty()) w.bytes(m.value.data(), m.value.size());
-  return Error::none;
-}
-
-Error decode_body(Reader& r, ModData& m) {
-  m = ModData{};
-  std::uint8_t length = 0;
-  COOP_READ(r.u8(m.player_number));
-  COOP_TRY(r.str(m.mod_id, kMaxModIdChars));
-  COOP_TRY(r.str(m.key, kMaxModDataKeyChars));
-  COOP_READ(r.u8(length));
-  if (length > kMaxModDataValueBytes) return Error::bad_value;
-  std::span<const std::uint8_t> bytes;
-  COOP_READ(r.take(length, bytes));
-  m.value.assign(bytes.begin(), bytes.end());
-  return check_mod_data(m);
+  return check_mod_setting_values(m.settings);
 }
 
 // Split screen (docs/protocol.md, "Local players").
@@ -2422,6 +3324,39 @@ Error decode_body(Reader& r, ModSettings& m) {
     COOP_TRY(r.str(s.value, kMaxModSettingValueChars));
   }
   return check_mod_settings(m);
+}
+
+Error check_mod_data(const ModData& m) {
+  if (!valid_player_or_self(m.player_number) || !valid_mod_id(m.mod_id) || !valid_mod_key(m.key) ||
+      m.value.size() > kMaxModDataBytes) {
+    return Error::bad_value;
+  }
+  return Error::none;
+}
+
+// MOD_DATA: u8 player, str mod id, str key, u8 length (0 to 64), then the value's bytes.
+Error encode_body(const ModData& m, Writer& w) {
+  COOP_TRY(check_mod_data(m));
+  w.u8(m.player_number);
+  w.str(m.mod_id);
+  w.str(m.key);
+  w.u8(static_cast<std::uint8_t>(m.value.size()));
+  w.bytes(m.value.data(), m.value.size());
+  return Error::none;
+}
+
+Error decode_body(Reader& r, ModData& m) {
+  m = ModData{};
+  std::uint8_t size = 0;
+  COOP_READ(r.u8(m.player_number));
+  COOP_TRY(r.str(m.mod_id, kMaxModIdChars));
+  COOP_TRY(r.str(m.key, kMaxModSettingKeyChars));
+  COOP_READ(r.u8(size));
+  if (size > kMaxModDataBytes) return Error::bad_value;
+  std::span<const std::uint8_t> bytes;
+  COOP_READ(r.take(size, bytes));
+  m.value.assign(bytes.begin(), bytes.end());
+  return check_mod_data(m);
 }
 
 // LOCAL_LEAVE: u8 seat.
@@ -2529,6 +3464,26 @@ Error decode_body(Reader& r, BossAlive& m) {
   COOP_READ(r.u16(m.known));
   COOP_READ(r.u16(m.alive));
   return check_boss_alive(m);
+}
+
+// EMOTE: u8 player, u8 id (1 to kMaxEmoteId).
+Error check_emote(const Emote& m) {
+  if (!valid_player_or_self(m.player_number) || m.id == 0 || m.id > kMaxEmoteId) return Error::bad_value;
+  return Error::none;
+}
+
+Error encode_body(const Emote& m, Writer& w) {
+  COOP_TRY(check_emote(m));
+  w.u8(m.player_number);
+  w.u8(m.id);
+  return Error::none;
+}
+
+Error decode_body(Reader& r, Emote& m) {
+  m = Emote{};
+  COOP_READ(r.u8(m.player_number));
+  COOP_READ(r.u8(m.id));
+  return check_emote(m);
 }
 
 // BOSS_HEART: u8 player, u8 boss (0 to 15), u8 given (0, 1), u32 max life (1 to 80).
@@ -2705,6 +3660,24 @@ Error decode_body(Reader& r, PvpMode& m) {
   return Error::none;
 }
 
+// PARTY_WAIT_MODE: u8 set by (0 server, else a player), u8 mode (0 off, 1 on).
+Error encode_body(const PartyWaitMode& m, Writer& w) {
+  if (m.set_by > kMaxPlayers) return Error::bad_value;
+  w.u8(m.set_by);
+  w.u8(m.on ? 1 : 0);
+  return Error::none;
+}
+
+Error decode_body(Reader& r, PartyWaitMode& m) {
+  m = PartyWaitMode{};
+  std::uint8_t mode = 0;
+  COOP_READ(r.u8(m.set_by));
+  COOP_READ(r.u8(mode));
+  if (m.set_by > kMaxPlayers || mode > 1) return Error::bad_value;
+  m.on = mode == 1;
+  return Error::none;
+}
+
 // LOBBY_ACTION: u8 action (1 to kMaxLobbyAction), u8 target (1 to kMaxPlayers).
 Error encode_body(const LobbyAction& m, Writer& w) {
   const auto action = static_cast<std::uint8_t>(m.action);
@@ -2824,13 +3797,15 @@ Error decode_body(Reader& r, BombShare& m) {
   return Error::none;
 }
 
-// LIFT_ASK: u8 player, u8 lifted (1 to 4, not the player).
+// LIFT_ASK: u8 player, u8 lifted (1 to 4, not the player), u16 lift (the lift's number; lift-model: always
+// written; a body without it, from a game before it, reads as 0).
 Error encode_body(const LiftAsk& m, Writer& w) {
   if (!valid_player_or_self(m.player_number) || !valid_player(m.lifted) || m.lifted == m.player_number) {
     return Error::bad_value;
   }
   w.u8(m.player_number);
   w.u8(m.lifted);
+  w.u16(m.lift);
   return Error::none;
 }
 
@@ -2838,13 +3813,14 @@ Error decode_body(Reader& r, LiftAsk& m) {
   m = LiftAsk{};
   COOP_READ(r.u8(m.player_number));
   COOP_READ(r.u8(m.lifted));
+  if (r.left() != 0) COOP_READ(r.u16(m.lift));
   if (!valid_player_or_self(m.player_number) || !valid_player(m.lifted) || m.lifted == m.player_number) {
     return Error::bad_value;
   }
   return Error::none;
 }
 
-// LIFT_ANSWER: u8 player, u8 lifter (1 to 4, not the player), u8 refusal (0 to 6).
+// LIFT_ANSWER: u8 player, u8 lifter (1 to 4, not the player), u8 refusal (0 to 7), u16 lift (as LIFT_ASK's).
 Error encode_body(const LiftAnswer& m, Writer& w) {
   const auto refusal = static_cast<std::uint8_t>(m.refusal);
   if (!valid_player_or_self(m.player_number) || !valid_player(m.lifter) || m.lifter == m.player_number ||
@@ -2854,6 +3830,7 @@ Error encode_body(const LiftAnswer& m, Writer& w) {
   w.u8(m.player_number);
   w.u8(m.lifter);
   w.u8(refusal);
+  w.u16(m.lift);
   return Error::none;
 }
 
@@ -2863,6 +3840,7 @@ Error decode_body(Reader& r, LiftAnswer& m) {
   COOP_READ(r.u8(m.player_number));
   COOP_READ(r.u8(m.lifter));
   COOP_READ(r.u8(refusal));
+  if (r.left() != 0) COOP_READ(r.u16(m.lift));
   if (!valid_player_or_self(m.player_number) || !valid_player(m.lifter) || m.lifter == m.player_number ||
       refusal > kLiftRefusalMax) {
     return Error::bad_value;
@@ -2871,17 +3849,37 @@ Error decode_body(Reader& r, LiftAnswer& m) {
   return Error::none;
 }
 
-// LIFT_PLACE: u8 player, u8 lifted (1 to 4, not the player), u8 phase (1 to 3), 3 x f32 place.
+// LIFT_PLACE: u8 player, u8 lifted (1 to 4, not the player), u8 phase (1 to 3), 3 x f32 place, u16 lift (as
+// LIFT_ASK's), then only on a throw's flying place 3 x f32 velocity (lift-throw-0131-2; a body without it is a plain
+// place, as every game before it sends); or only on a held place (lift-view-0131) 3 x f32 hold offset and 2 x f32
+// hold facing (right, forward; about unit length).
+bool lift_hold_ok(const LiftHold& h) {
+  if (!all_finite(h.offset) || !all_finite(h.facing) || h.facing[1] != 0.0f) return false;
+  const float len2 = h.facing[0] * h.facing[0] + h.facing[2] * h.facing[2];
+  return len2 >= 0.81f && len2 <= 1.21f;  // a unit facing, rounded
+}
+
 Error encode_body(const LiftPlace& m, Writer& w) {
   const auto phase = static_cast<std::uint8_t>(m.phase);
   if (!valid_player_or_self(m.player_number) || !valid_player(m.lifted) || m.lifted == m.player_number ||
-      phase == 0 || phase > kLiftPhaseMax || !all_finite(m.position)) {
+      phase == 0 || phase > kLiftPhaseMax || !all_finite(m.position) ||
+      (m.velocity && (m.phase != LiftPhase::flying || !all_finite(*m.velocity))) ||
+      (m.hold && (m.phase != LiftPhase::held || !lift_hold_ok(*m.hold)))) {
     return Error::bad_value;
   }
   w.u8(m.player_number);
   w.u8(m.lifted);
   w.u8(phase);
   for (float f : m.position) w.f32(f);
+  w.u16(m.lift);
+  if (m.velocity) {
+    for (float f : *m.velocity) w.f32(f);
+  }
+  if (m.hold) {
+    for (float f : m.hold->offset) w.f32(f);
+    w.f32(m.hold->facing[0]);
+    w.f32(m.hold->facing[2]);
+  }
   return Error::none;
 }
 
@@ -2892,8 +3890,23 @@ Error decode_body(Reader& r, LiftPlace& m) {
   COOP_READ(r.u8(m.lifted));
   COOP_READ(r.u8(phase));
   for (float& f : m.position) COOP_READ(r.f32(f));
+  if (r.left() != 0) COOP_READ(r.u16(m.lift));
+  if (r.left() != 0 && phase == static_cast<std::uint8_t>(LiftPhase::held)) {
+    LiftHold h{};
+    for (float& f : h.offset) COOP_READ(r.f32(f));
+    COOP_READ(r.f32(h.facing[0]));
+    COOP_READ(r.f32(h.facing[2]));
+    h.facing[1] = 0.0f;
+    m.hold = h;
+  } else if (r.left() != 0) {
+    Vec3 v{};
+    for (float& f : v) COOP_READ(r.f32(f));
+    m.velocity = v;
+  }
   if (!valid_player_or_self(m.player_number) || !valid_player(m.lifted) || m.lifted == m.player_number ||
-      phase == 0 || phase > kLiftPhaseMax || !all_finite(m.position)) {
+      phase == 0 || phase > kLiftPhaseMax || !all_finite(m.position) ||
+      (m.velocity && (phase != static_cast<std::uint8_t>(LiftPhase::flying) || !all_finite(*m.velocity))) ||
+      (m.hold && !lift_hold_ok(*m.hold))) {
     return Error::bad_value;
   }
   m.phase = static_cast<LiftPhase>(phase);
@@ -3016,6 +4029,39 @@ Error decode_body(Reader& r, PvpResult& m) {
 }
 
 // PVP_NATIVE: u8 player, u8 on (0 or 1).
+// HORSE_HIT: u8 player, u8 owner (1 to 16, not the player), u32 seq, s32 amount (0 or more), 38 x u32 record,
+// 3 x f32 at, 3 x f32 from (finite).
+bool valid_horse_hit(const HorseHit& m) {
+  return valid_player_or_self(m.player_number) && valid_player(m.owner) && m.owner != m.player_number &&
+         m.amount >= 0 && all_finite(m.at) && all_finite(m.from);
+}
+
+Error encode_body(const HorseHit& m, Writer& w) {
+  if (!valid_horse_hit(m)) return Error::bad_value;
+  w.u8(m.player_number);
+  w.u8(m.owner);
+  w.u32(m.seq);
+  w.u32(static_cast<std::uint32_t>(m.amount));
+  for (std::uint32_t v : m.record) w.u32(v);
+  for (float f : m.at) w.f32(f);
+  for (float f : m.from) w.f32(f);
+  return Error::none;
+}
+
+Error decode_body(Reader& r, HorseHit& m) {
+  m = HorseHit{};
+  std::uint32_t amount = 0;
+  COOP_READ(r.u8(m.player_number));
+  COOP_READ(r.u8(m.owner));
+  COOP_READ(r.u32(m.seq));
+  COOP_READ(r.u32(amount));
+  for (std::uint32_t& v : m.record) COOP_READ(r.u32(v));
+  for (float& f : m.at) COOP_READ(r.f32(f));
+  for (float& f : m.from) COOP_READ(r.f32(f));
+  m.amount = static_cast<std::int32_t>(amount);
+  return valid_horse_hit(m) ? Error::none : Error::bad_value;
+}
+
 Error encode_body(const PvpNative& m, Writer& w) {
   if (!valid_player_or_self(m.player_number)) return Error::bad_value;
   w.u8(m.player_number);
@@ -3031,6 +4077,359 @@ Error decode_body(Reader& r, PvpNative& m) {
   if (!valid_player_or_self(m.player_number) || on > 1) return Error::bad_value;
   m.on = on != 0;
   return Error::none;
+}
+
+// PLAYER_FORM: u8 player, u32 epoch (not 0), u8 on (0 or 1), kind, scene (strings). On: both 1 to 64 characters;
+// off: kind empty, scene empty or 1 to 64.
+Error check_player_form(const PlayerForm& m) {
+  if (!valid_player_or_self(m.player_number) || m.epoch == 0) return Error::bad_value;
+  if (m.on ? (m.kind.empty() || m.scene.empty()) : !m.kind.empty()) return Error::bad_value;
+  COOP_TRY(check_string(m.kind, kMaxActorNameChars));
+  return check_string(m.scene, kMaxSceneChars);
+}
+
+Error encode_body(const PlayerForm& m, Writer& w) {
+  COOP_TRY(check_player_form(m));
+  w.u8(m.player_number);
+  w.u32(m.epoch);
+  w.u8(m.on ? 1 : 0);
+  w.str(m.kind);
+  w.str(m.scene);
+  return Error::none;
+}
+
+Error decode_body(Reader& r, PlayerForm& m) {
+  m = PlayerForm{};
+  std::uint8_t on = 0;
+  COOP_READ(r.u8(m.player_number));
+  COOP_READ(r.u32(m.epoch));
+  COOP_READ(r.u8(on));
+  if (on > 1) return Error::bad_value;
+  m.on = on != 0;
+  COOP_TRY(r.str(m.kind, kMaxActorNameChars));
+  COOP_TRY(r.str(m.scene, kMaxSceneChars));
+  return check_player_form(m);
+}
+
+// FORM_MOVES: u8 player, u32 epoch (not 0), u32 seq, u8 count (0 to kMaxBossChanges), then per move u32 seq, the
+// action as component 20 writes it (write_boss_action) and its variation (string, empty: the plain command;
+// design-form-actions-all P2). Seqs rising, none 0, none above seq; floats finite; names ValidVariantName.
+Error check_form_moves(const FormMoves& m) {
+  if (!valid_player_or_self(m.player_number) || m.epoch == 0) return Error::bad_value;
+  if (m.recent.size() > kMaxBossChanges) return Error::bad_value;
+  std::uint32_t before = 0;
+  for (const FormMove& move : m.recent) {
+    if (move.seq == 0 || move.seq <= before || move.seq > m.seq) return Error::bad_value;
+    before = move.seq;
+    for (const auto& p : move.action.places) {
+      if (p && !all_finite(*p)) return Error::bad_value;
+    }
+    if (move.action.extra && !all_finite(*move.action.extra)) return Error::bad_value;
+    if (!ValidVariantName(move.variant)) return Error::bad_value;
+  }
+  return Error::none;
+}
+
+Error encode_body(const FormMoves& m, Writer& w) {
+  COOP_TRY(check_form_moves(m));
+  w.u8(m.player_number);
+  w.u32(m.epoch);
+  w.u32(m.seq);
+  w.u8(static_cast<std::uint8_t>(m.recent.size()));
+  for (const FormMove& move : m.recent) {
+    w.u32(move.seq);
+    write_boss_action(move.action, w);
+    w.str(move.variant);
+  }
+  return Error::none;
+}
+
+Error decode_body(Reader& r, FormMoves& m) {
+  m = FormMoves{};
+  std::uint8_t count = 0;
+  COOP_READ(r.u8(m.player_number));
+  COOP_READ(r.u32(m.epoch));
+  COOP_READ(r.u32(m.seq));
+  COOP_READ(r.u8(count));
+  if (count > kMaxBossChanges) return Error::bad_value;
+  m.recent.resize(count);
+  for (FormMove& move : m.recent) {
+    COOP_READ(r.u32(move.seq));
+    COOP_TRY(read_boss_action(r, move.action));
+    COOP_TRY(r.str(move.variant, kMaxBossVariantChars));
+  }
+  return check_form_moves(m);
+}
+
+// KILL_CREDIT: u8 player, u8 killer (1 to kMaxPlayers, not the player when both are known), enemy (string 1 to 64).
+Error check_kill_credit(const KillCredit& m) {
+  if (!valid_player_or_self(m.player_number) || !valid_player(m.killer) || m.killer == m.player_number ||
+      m.enemy.empty()) {
+    return Error::bad_value;
+  }
+  return check_string(m.enemy, kMaxActorNameChars);
+}
+
+Error encode_body(const KillCredit& m, Writer& w) {
+  COOP_TRY(check_kill_credit(m));
+  w.u8(m.player_number);
+  w.u8(m.killer);
+  w.str(m.enemy);
+  return Error::none;
+}
+
+Error decode_body(Reader& r, KillCredit& m) {
+  m = KillCredit{};
+  COOP_READ(r.u8(m.player_number));
+  COOP_READ(r.u8(m.killer));
+  COOP_TRY(r.str(m.enemy, kMaxActorNameChars));
+  return check_kill_credit(m);
+}
+
+// ---------------------------------------------------------------- Heroes vs Villains (580 to 584)
+
+// SIDE_PICK: u8 side (0, 1 or kHvSideOther).
+Error encode_body(const SidePick& m, Writer& w) {
+  if (m.side > kHvSideOther) return Error::bad_value;
+  w.u8(m.side);
+  return Error::none;
+}
+
+Error decode_body(Reader& r, SidePick& m) {
+  m = SidePick{};
+  COOP_READ(r.u8(m.side));
+  return m.side > kHvSideOther ? Error::bad_value : Error::none;
+}
+
+// HV_SCORE: u8 count (0 to kMaxPlayers), then per player u8 player (each once), u8 banished, u8 taken out.
+Error check_hv_score(const HvScore& m) {
+  if (m.players.size() > kMaxPlayers) return Error::bad_value;
+  std::uint32_t seen = 0;
+  for (const ScoreEntry& e : m.players) {
+    if (!valid_player(e.player) || (seen & (1u << e.player)) != 0) return Error::bad_value;
+    seen |= 1u << e.player;
+  }
+  return Error::none;
+}
+
+Error encode_body(const HvScore& m, Writer& w) {
+  COOP_TRY(check_hv_score(m));
+  w.u8(static_cast<std::uint8_t>(m.players.size()));
+  for (const ScoreEntry& e : m.players) {
+    w.u8(e.player);
+    w.u8(e.banished);
+    w.u8(e.taken_out);
+  }
+  return Error::none;
+}
+
+Error decode_body(Reader& r, HvScore& m) {
+  m = HvScore{};
+  std::uint8_t count = 0;
+  COOP_READ(r.u8(count));
+  if (count > kMaxPlayers) return Error::bad_value;
+  m.players.resize(count);
+  for (ScoreEntry& e : m.players) {
+    COOP_READ(r.u8(e.player));
+    COOP_READ(r.u8(e.banished));
+    COOP_READ(r.u8(e.taken_out));
+  }
+  return check_hv_score(m);
+}
+
+// SIDE_SET: u8 player (1 to kMaxPlayers), u8 side (0, 1, kHvSideOther).
+Error encode_body(const SideSet& m, Writer& w) {
+  if (m.player < 1 || m.player > kMaxPlayers || m.side > kHvSideOther) return Error::bad_value;
+  w.u8(m.player);
+  w.u8(m.side);
+  return Error::none;
+}
+
+Error decode_body(Reader& r, SideSet& m) {
+  m = SideSet{};
+  COOP_READ(r.u8(m.player));
+  COOP_READ(r.u8(m.side));
+  return m.player < 1 || m.player > kMaxPlayers || m.side > kHvSideOther ? Error::bad_value : Error::none;
+}
+
+// SIDE_STATE: u8 count (0 to kMaxPlayers), then per player u8 player, u8 side (0, 1), u8 reason (0 to 7); each player
+// once.
+Error check_side_state(const SideState& m) {
+  if (m.players.size() > kMaxPlayers) return Error::bad_value;
+  std::uint32_t seen = 0;
+  for (const SideEntry& e : m.players) {
+    if (!valid_player(e.player) || (seen & (1u << e.player)) != 0 ||
+        static_cast<std::uint8_t>(e.side) > static_cast<std::uint8_t>(HvSide::villain) ||
+        static_cast<std::uint8_t>(e.reason) > static_cast<std::uint8_t>(SideReason::infected)) {
+      return Error::bad_value;
+    }
+    seen |= 1u << e.player;
+  }
+  return Error::none;
+}
+
+Error encode_body(const SideState& m, Writer& w) {
+  COOP_TRY(check_side_state(m));
+  w.u8(static_cast<std::uint8_t>(m.players.size()));
+  for (const SideEntry& e : m.players) {
+    w.u8(e.player);
+    w.u8(static_cast<std::uint8_t>(e.side));
+    w.u8(static_cast<std::uint8_t>(e.reason));
+  }
+  return Error::none;
+}
+
+Error decode_body(Reader& r, SideState& m) {
+  m = SideState{};
+  std::uint8_t count = 0;
+  COOP_READ(r.u8(count));
+  if (count > kMaxPlayers) return Error::bad_value;
+  m.players.resize(count);
+  for (SideEntry& e : m.players) {
+    std::uint8_t side = 0;
+    std::uint8_t reason = 0;
+    COOP_READ(r.u8(e.player));
+    COOP_READ(r.u8(side));
+    COOP_READ(r.u8(reason));
+    e.side = static_cast<HvSide>(side);
+    e.reason = static_cast<SideReason>(reason);
+  }
+  return check_side_state(m);
+}
+
+// POSSESS_ASK: u8 player, object id, kind (string 1 to 64), 3 x f32 place (finite), u16 life.
+Error check_possess_ask(const PossessAsk& m) {
+  if (!valid_player_or_self(m.player_number) || m.kind.empty() || !all_finite(m.at)) return Error::bad_value;
+  COOP_TRY(check_object_id(m.id));
+  return check_string(m.kind, kMaxActorNameChars);
+}
+
+Error encode_body(const PossessAsk& m, Writer& w) {
+  COOP_TRY(check_possess_ask(m));
+  w.u8(m.player_number);
+  write_object_id(m.id, w);
+  w.str(m.kind);
+  for (float f : m.at) w.f32(f);
+  w.u16(m.life);
+  return Error::none;
+}
+
+Error decode_body(Reader& r, PossessAsk& m) {
+  m = PossessAsk{};
+  COOP_READ(r.u8(m.player_number));
+  COOP_TRY(read_object_id(r, m.id));
+  COOP_TRY(r.str(m.kind, kMaxActorNameChars));
+  for (float& f : m.at) COOP_READ(r.f32(f));
+  COOP_READ(r.u16(m.life));
+  return check_possess_ask(m);
+}
+
+// POSSESS_STATE: u8 player, object id, u16 epoch, u8 status (0 to 3), u8 reason (0 to kMaxPossessReason; 0 for
+// possessed), u8 killer (died: 0 or a player not the sender; else 0), u16 cooldown in tenths.
+Error check_possess_state(const PossessState& m) {
+  const auto status = static_cast<std::uint8_t>(m.status);
+  const auto reason = static_cast<std::uint8_t>(m.reason);
+  if (!valid_player_or_self(m.player_number) || status > static_cast<std::uint8_t>(PossessStatus::refused) ||
+      reason > kMaxPossessReason) {
+    return Error::bad_value;
+  }
+  if ((m.status == PossessStatus::possessed && m.reason != PossessReason::none) ||
+      (m.status == PossessStatus::refused && m.reason == PossessReason::none)) {
+    return Error::bad_value;
+  }
+  if (m.killer != 0 && (m.status != PossessStatus::died || !valid_player(m.killer) || m.killer == m.player_number)) {
+    return Error::bad_value;
+  }
+  if (m.revealed && m.status != PossessStatus::possessed) return Error::bad_value;
+  return check_object_id(m.id);
+}
+
+Error encode_body(const PossessState& m, Writer& w) {
+  COOP_TRY(check_possess_state(m));
+  w.u8(m.player_number);
+  write_object_id(m.id, w);
+  w.u16(m.epoch);
+  w.u8(static_cast<std::uint8_t>(m.status));
+  w.u8(static_cast<std::uint8_t>(m.reason));
+  w.u8(m.killer);
+  w.u16(m.cooldown_tenths);
+  w.u8(m.revealed ? 1 : 0);
+  return Error::none;
+}
+
+Error decode_body(Reader& r, PossessState& m) {
+  m = PossessState{};
+  std::uint8_t status = 0;
+  std::uint8_t reason = 0;
+  COOP_READ(r.u8(m.player_number));
+  COOP_TRY(read_object_id(r, m.id));
+  COOP_READ(r.u16(m.epoch));
+  COOP_READ(r.u8(status));
+  COOP_READ(r.u8(reason));
+  COOP_READ(r.u8(m.killer));
+  COOP_READ(r.u16(m.cooldown_tenths));
+  std::uint8_t revealed = 0;
+  COOP_READ(r.u8(revealed));
+  if (revealed > 1) return Error::bad_value;
+  m.revealed = revealed == 1;
+  m.status = static_cast<PossessStatus>(status);
+  m.reason = static_cast<PossessReason>(reason);
+  return check_possess_state(m);
+}
+
+// ROUND_STATE: u8 phase (0 to 2), u8 winner (0 to 2; 0 unless ended), u8 goal (0, 1), u16 seconds left (0 to 3600),
+// u8 count (0 to kMaxPlayers), then per player u8 player, u8 left; each player once.
+Error check_round_state(const RoundState& m) {
+  if (static_cast<std::uint8_t>(m.phase) > static_cast<std::uint8_t>(RoundPhase::ended) ||
+      static_cast<std::uint8_t>(m.winner) > static_cast<std::uint8_t>(RoundWinner::villains) ||
+      static_cast<std::uint8_t>(m.goal) > static_cast<std::uint8_t>(RoundGoal::banish) ||
+      (m.winner != RoundWinner::none && m.phase != RoundPhase::ended) || m.seconds_left > kMaxRoundSeconds ||
+      m.players.size() > kMaxPlayers) {
+    return Error::bad_value;
+  }
+  std::uint32_t seen = 0;
+  for (const RoundEntry& e : m.players) {
+    if (!valid_player(e.player) || (seen & (1u << e.player)) != 0) return Error::bad_value;
+    seen |= 1u << e.player;
+  }
+  return Error::none;
+}
+
+Error encode_body(const RoundState& m, Writer& w) {
+  COOP_TRY(check_round_state(m));
+  w.u8(static_cast<std::uint8_t>(m.phase));
+  w.u8(static_cast<std::uint8_t>(m.winner));
+  w.u8(static_cast<std::uint8_t>(m.goal));
+  w.u16(m.seconds_left);
+  w.u8(static_cast<std::uint8_t>(m.players.size()));
+  for (const RoundEntry& e : m.players) {
+    w.u8(e.player);
+    w.u8(e.left);
+  }
+  return Error::none;
+}
+
+Error decode_body(Reader& r, RoundState& m) {
+  m = RoundState{};
+  std::uint8_t phase = 0;
+  std::uint8_t winner = 0;
+  std::uint8_t goal = 0;
+  std::uint8_t count = 0;
+  COOP_READ(r.u8(phase));
+  COOP_READ(r.u8(winner));
+  COOP_READ(r.u8(goal));
+  COOP_READ(r.u16(m.seconds_left));
+  COOP_READ(r.u8(count));
+  if (count > kMaxPlayers) return Error::bad_value;
+  m.phase = static_cast<RoundPhase>(phase);
+  m.winner = static_cast<RoundWinner>(winner);
+  m.goal = static_cast<RoundGoal>(goal);
+  m.players.resize(count);
+  for (RoundEntry& e : m.players) {
+    COOP_READ(r.u8(e.player));
+    COOP_READ(r.u8(e.left));
+  }
+  return check_round_state(m);
 }
 
 Error encode_body(const BombAnswer& m, Writer& w) {
@@ -3067,12 +4466,37 @@ Error decode_body(Reader& r, JoinAllow& m) {
   return Error::none;
 }
 
-// DIFFICULTY: u8 set by (0 nobody, else a player), u8 automatic (0 or 1),
-// u8 preset, u16 life, u16 damage, u16 count (percent, within the sliders),
-// u16 boss life (25 to 1600), u16 boss damage (25 to 400).
+// BOSS_DIFFICULTY: u8 players counted (0 to 16), u16 boss life (25 to 1600),
+// u16 boss damage (25 to 400), in percent.
+Error check_boss_difficulty(const BossDifficulty& m) {
+  if (m.players > kMaxPlayers || m.boss_hp_pct < kMinHpPct || m.boss_hp_pct > kMaxBossHpPct ||
+      m.boss_damage_pct < kMinDamagePct || m.boss_damage_pct > kMaxBossDamagePct) {
+    return Error::bad_value;
+  }
+  return Error::none;
+}
+Error encode_body(const BossDifficulty& m, Writer& w) {
+  COOP_TRY(check_boss_difficulty(m));
+  w.u8(m.players);
+  w.u16(m.boss_hp_pct);
+  w.u16(m.boss_damage_pct);
+  return Error::none;
+}
+Error decode_body(Reader& r, BossDifficulty& m) {
+  m = BossDifficulty{};
+  COOP_READ(r.u8(m.players));
+  COOP_READ(r.u16(m.boss_hp_pct));
+  COOP_READ(r.u16(m.boss_damage_pct));
+  return check_boss_difficulty(m);
+}
+
+// DIFFICULTY: u8 set by (0 nobody, else a player), u8 scales with players
+// (0 or 1), u8 preset, the values in force (u16 life, u16 damage, u16 count in
+// percent, within the sliders; u16 boss life, 25 to 1600; u16 boss damage,
+// 25 to 400), then the host's Custom level as the same five u16.
 Error encode_body(const Difficulty& m, Writer& w) {
   if (m.set_by > kMaxPlayers || static_cast<std::uint8_t>(m.preset) >= kDifficultyPresets ||
-      !valid_difficulty(m.values)) {
+      !valid_difficulty(m.values) || !valid_difficulty(m.custom)) {
     return Error::bad_value;
   }
   w.u8(m.set_by);
@@ -3083,6 +4507,10 @@ Error encode_body(const Difficulty& m, Writer& w) {
   w.u16(m.values.count_pct);
   w.u16(m.values.boss_hp_pct);
   w.u16(m.values.boss_damage_pct);
+  for (const std::uint16_t v : {m.custom.hp_pct, m.custom.damage_pct, m.custom.count_pct, m.custom.boss_hp_pct,
+                                m.custom.boss_damage_pct}) {
+    w.u16(v);
+  }
   return Error::none;
 }
 
@@ -3098,8 +4526,13 @@ Error decode_body(Reader& r, Difficulty& m) {
   COOP_READ(r.u16(m.values.count_pct));
   COOP_READ(r.u16(m.values.boss_hp_pct));
   COOP_READ(r.u16(m.values.boss_damage_pct));
+  COOP_READ(r.u16(m.custom.hp_pct));
+  COOP_READ(r.u16(m.custom.damage_pct));
+  COOP_READ(r.u16(m.custom.count_pct));
+  COOP_READ(r.u16(m.custom.boss_hp_pct));
+  COOP_READ(r.u16(m.custom.boss_damage_pct));
   if (m.set_by > kMaxPlayers || automatic > 1 || preset >= kDifficultyPresets ||
-      !valid_difficulty(m.values)) {
+      !valid_difficulty(m.values) || !valid_difficulty(m.custom)) {
     return Error::bad_value;
   }
   m.auto_scale = automatic == 1;
@@ -3180,11 +4613,11 @@ Error decode_body(Reader& r, PvpHurt& m) {
 }
 
 // DBNO_MODE: u8 set by (0 server, 1 to 16), u8 mode (0 off, 1 on), u8 bleed-out
-// seconds, u8 revive tenths of a second, u8 revive life (quarter hearts).
+// seconds, u8 revive tenths of a second, u8 revive life (quarter hearts), u8 boss grow percent (protocol 26).
 Error check_dbno_mode(const DbnoMode& m) {
   if (m.set_by > kMaxPlayers || m.bleed_s < kDbnoMinBleedS || m.bleed_s > kDbnoMaxBleedS ||
       m.revive_tenths < kDbnoMinReviveTenths || m.revive_tenths > kDbnoMaxReviveTenths ||
-      m.revive_life < kDbnoMinReviveLife || m.revive_life > kDbnoMaxReviveLife) {
+      m.revive_life < kDbnoMinReviveLife || m.revive_life > kDbnoMaxReviveLife || m.boss_grow > kDbnoMaxBossGrow) {
     return Error::bad_value;
   }
   return Error::none;
@@ -3197,6 +4630,7 @@ Error encode_body(const DbnoMode& m, Writer& w) {
   w.u8(m.bleed_s);
   w.u8(m.revive_tenths);
   w.u8(m.revive_life);
+  w.u8(m.boss_grow);
   return Error::none;
 }
 
@@ -3208,20 +4642,25 @@ Error decode_body(Reader& r, DbnoMode& m) {
   COOP_READ(r.u8(m.bleed_s));
   COOP_READ(r.u8(m.revive_tenths));
   COOP_READ(r.u8(m.revive_life));
+  COOP_READ(r.u8(m.boss_grow));
   if (mode > 1) return Error::bad_value;
   m.on = mode == 1;
   return check_dbno_mode(m);
 }
 
 // DBNO_STATE: u8 player, u8 state (0 up, 1 downed, 2 out, 3 spectating), u16 bleed-out
-// tenths left, u8 reviver (0 nobody; not the player), u8 progress. Only a
-// downed player has time left, and only one with a reviver has progress.
+// tenths left, u8 reviver (0 nobody; not the player), u8 progress, u8 hold tenths (protocol 26). Only a
+// downed player has time left and a hold (5 to 100), and only one with a reviver has progress.
 Error check_dbno_status(const DbnoStatus& m) {
   if (!valid_player_or_self(m.player_number) || m.state > DbnoState::spectating ||
       m.left_tenths > kDbnoMaxLeftTenths || m.reviver > kMaxPlayers) {
     return Error::bad_value;
   }
-  if (m.state != DbnoState::downed && (m.left_tenths != 0 || m.reviver != 0)) return Error::bad_value;
+  if (m.state != DbnoState::downed && (m.left_tenths != 0 || m.reviver != 0 || m.hold_tenths != 0)) return Error::bad_value;
+  if (m.state == DbnoState::downed &&
+      (m.hold_tenths < kDbnoMinReviveTenths || m.hold_tenths > kDbnoMaxReviveTenths)) {
+    return Error::bad_value;
+  }
   if (m.reviver == 0 && m.progress != 0) return Error::bad_value;
   if (m.reviver != 0 && m.reviver == m.player_number) return Error::bad_value;
   return Error::none;
@@ -3234,6 +4673,7 @@ Error encode_body(const DbnoStatus& m, Writer& w) {
   w.u16(m.left_tenths);
   w.u8(m.reviver);
   w.u8(m.progress);
+  w.u8(m.hold_tenths);
   return Error::none;
 }
 
@@ -3245,6 +4685,7 @@ Error decode_body(Reader& r, DbnoStatus& m) {
   COOP_READ(r.u16(m.left_tenths));
   COOP_READ(r.u8(m.reviver));
   COOP_READ(r.u8(m.progress));
+  COOP_READ(r.u8(m.hold_tenths));
   if (state > static_cast<std::uint8_t>(DbnoState::spectating)) return Error::bad_value;
   m.state = static_cast<DbnoState>(state);
   return check_dbno_status(m);
@@ -3345,10 +4786,8 @@ Error decode_body(Reader& r, PlayerPose& m) {  m = PlayerPose{};
       return Error::bad_value;
     }
     if (parts & pose_part::rotation) {
-      COOP_TRY(read_s16s(r, b.rotation.emplace()));
-      for (std::int16_t v : *b.rotation) {
-        if (v == std::numeric_limits<std::int16_t>::min()) return Error::bad_value;
-      }
+      COOP_READ(r.u32(b.rotation.emplace()));
+      if (!valid_pose_rotation(*b.rotation)) return Error::bad_value;
     }
     if (parts & pose_part::translation) COOP_TRY(read_s16s(r, b.translation.emplace()));
     if (parts & pose_part::scale) COOP_TRY(read_s16s(r, b.scale.emplace()));
@@ -3422,6 +4861,7 @@ MessageType type_of(const Message& message) {
       MessageType::pvp_mode,    MessageType::pvp_hit,   MessageType::pvp_hurt,
       MessageType::fish_lure,   MessageType::rejoin_token, MessageType::rejoin_claim,
       MessageType::dungeon_event,
+      MessageType::door_play,
       MessageType::player_ride,
       MessageType::ocarina_note,
       MessageType::platform_clock,
@@ -3429,8 +4869,9 @@ MessageType type_of(const Message& message) {
       MessageType::dbno_mode,   MessageType::dbno_state, MessageType::dbno_revive,
       MessageType::dbno_threat,
       MessageType::difficulty,
+      MessageType::boss_difficulty,
       MessageType::voice_frame,
-      MessageType::mod_list,      MessageType::mod_settings,
+      MessageType::mod_list,      MessageType::mod_settings, MessageType::mod_data,
       MessageType::lobby_action,  MessageType::lobby_mutes, MessageType::lobby_result,
       MessageType::local_join,
       MessageType::local_joined,
@@ -3438,6 +4879,7 @@ MessageType type_of(const Message& message) {
       MessageType::local_sample,
       MessageType::local_message,
       MessageType::link_sound,
+      MessageType::link_effect,
       MessageType::boss_scene,  MessageType::boss_heart,
       MessageType::player_look,
       MessageType::switch_state,
@@ -3447,7 +4889,21 @@ MessageType type_of(const Message& message) {
       MessageType::lift_share,
       MessageType::pvp_strike,  MessageType::pvp_result,  MessageType::pvp_native,
       MessageType::boss_alive,
-      MessageType::mod_data,
+      MessageType::emote,
+      MessageType::party_wait_mode,
+      MessageType::navi_sample, MessageType::navi_state,
+      MessageType::player_input,
+      MessageType::player_form, MessageType::form_moves, MessageType::kill_credit,
+      MessageType::horse_hit,
+      MessageType::player_name,
+      MessageType::ocarina_sound,
+      MessageType::side_pick,   MessageType::side_state,  MessageType::possess_ask,
+      MessageType::possess_state, MessageType::round_state, MessageType::side_set,
+      MessageType::hv_score,
+      MessageType::ocarina_bend,
+      MessageType::story_end, MessageType::whisper,
+      MessageType::flag_digest, MessageType::flag_digest_ask,
+      MessageType::pickup_share,
   };
   static_assert(std::size(kTypes) == std::variant_size_v<Message>);
   return kTypes[message.index()];
@@ -3455,11 +4911,139 @@ MessageType type_of(const Message& message) {
 
 std::uint8_t channel_of(const Message& message) { return channel_of(type_of(message)); }
 
+std::string type_name(std::uint16_t type) {
+  switch (static_cast<MessageType>(type)) {
+    case MessageType::hello: return "HELLO";
+    case MessageType::welcome: return "WELCOME";
+    case MessageType::refused: return "REFUSED";
+    case MessageType::player_joined: return "PLAYER_JOINED";
+    case MessageType::player_left: return "PLAYER_LEFT";
+    case MessageType::ping: return "PING";
+    case MessageType::pong: return "PONG";
+    case MessageType::player_status: return "PLAYER_STATUS";
+    case MessageType::chat: return "CHAT";
+    case MessageType::player_sample: return "PLAYER_SAMPLE";
+    case MessageType::test_payload: return "TEST_PAYLOAD";
+    case MessageType::join_partner: return "JOIN_PARTNER";
+    case MessageType::flag_set: return "FLAG_SET";
+    case MessageType::flag_state: return "FLAG_STATE";
+    case MessageType::flag_snapshot: return "FLAG_SNAPSHOT";
+    case MessageType::host: return "HOST";
+    case MessageType::player_equip: return "PLAYER_EQUIP";
+    case MessageType::object_present: return "OBJECT_PRESENT";
+    case MessageType::object_owner: return "OBJECT_OWNER";
+    case MessageType::handover_ask: return "HANDOVER_ASK";
+    case MessageType::handover_state: return "HANDOVER_STATE";
+    case MessageType::object_spawn: return "OBJECT_SPAWN";
+    case MessageType::object_sample: return "OBJECT_SAMPLE";
+    case MessageType::object_remove: return "OBJECT_REMOVE";
+    case MessageType::damage: return "DAMAGE";
+    case MessageType::player_pose: return "PLAYER_POSE";
+    case MessageType::time_of_day: return "TIME_OF_DAY";
+    case MessageType::grass_cut: return "GRASS_CUT";
+    case MessageType::object_group: return "OBJECT_GROUP";
+    case MessageType::world_break: return "WORLD_BREAK";
+    case MessageType::world_move: return "WORLD_MOVE";
+    case MessageType::world_place: return "WORLD_PLACE";
+    case MessageType::world_hit: return "WORLD_HIT";
+    case MessageType::drop_spawn: return "DROP_SPAWN";
+    case MessageType::drop_take: return "DROP_TAKE";
+    case MessageType::drop_ask: return "DROP_ASK";
+    case MessageType::boss_room: return "BOSS_ROOM";
+    case MessageType::sign_cut: return "SIGN_CUT";
+    case MessageType::flag_reset: return "FLAG_RESET";
+    case MessageType::ocarina_note: return "OCARINA_NOTE";
+    case MessageType::ocarina_sound: return "OCARINA_SOUND";
+    case MessageType::ocarina_bend: return "OCARINA_BEND";
+    case MessageType::flag_origin: return "FLAG_ORIGIN";
+    case MessageType::join_challenge: return "JOIN_CHALLENGE";
+    case MessageType::join_proof: return "JOIN_PROOF";
+    case MessageType::save_ask: return "SAVE_ASK";
+    case MessageType::save_part: return "SAVE_PART";
+    case MessageType::pvp_mode: return "PVP_MODE";
+    case MessageType::pvp_hit: return "PVP_HIT";
+    case MessageType::pvp_hurt: return "PVP_HURT";
+    case MessageType::player_life: return "PLAYER_LIFE";
+    case MessageType::fish_lure: return "FISH_LURE";
+    case MessageType::rejoin_token: return "REJOIN_TOKEN";
+    case MessageType::rejoin_claim: return "REJOIN_CLAIM";
+    case MessageType::switch_state: return "SWITCH_STATE";
+    case MessageType::dungeon_event: return "DUNGEON_EVENT";
+    case MessageType::player_ride: return "PLAYER_RIDE";
+    case MessageType::platform_clock: return "PLATFORM_CLOCK";
+    case MessageType::platform_counter: return "PLATFORM_COUNTER";
+    case MessageType::door_play: return "DOOR_PLAY";
+    case MessageType::dbno_mode: return "DBNO_MODE";
+    case MessageType::dbno_state: return "DBNO_STATE";
+    case MessageType::dbno_revive: return "DBNO_REVIVE";
+    case MessageType::dbno_threat: return "DBNO_THREAT";
+    case MessageType::difficulty: return "DIFFICULTY";
+    case MessageType::boss_difficulty: return "BOSS_DIFFICULTY";
+    case MessageType::voice_frame: return "VOICE_FRAME";
+    case MessageType::mod_list: return "MOD_LIST";
+    case MessageType::mod_settings: return "MOD_SETTINGS";
+    case MessageType::mod_data: return "MOD_DATA";
+    case MessageType::lobby_action: return "LOBBY_ACTION";
+    case MessageType::lobby_mutes: return "LOBBY_MUTES";
+    case MessageType::lobby_result: return "LOBBY_RESULT";
+    case MessageType::local_join: return "LOCAL_JOIN";
+    case MessageType::local_joined: return "LOCAL_JOINED";
+    case MessageType::local_leave: return "LOCAL_LEAVE";
+    case MessageType::local_sample: return "LOCAL_SAMPLE";
+    case MessageType::local_message: return "LOCAL_MESSAGE";
+    case MessageType::player_look: return "PLAYER_LOOK";
+    case MessageType::link_sound: return "LINK_SOUND";
+    case MessageType::link_effect: return "LINK_EFFECT";
+    case MessageType::boss_scene: return "BOSS_SCENE";
+    case MessageType::boss_heart: return "BOSS_HEART";
+    case MessageType::boss_alive: return "BOSS_ALIVE";
+    case MessageType::join_knock: return "JOIN_KNOCK";
+    case MessageType::join_allow: return "JOIN_ALLOW";
+    case MessageType::bomb_take: return "BOMB_TAKE";
+    case MessageType::bomb_answer: return "BOMB_ANSWER";
+    case MessageType::bomb_share: return "BOMB_SHARE";
+    case MessageType::lift_ask: return "LIFT_ASK";
+    case MessageType::lift_answer: return "LIFT_ANSWER";
+    case MessageType::lift_place: return "LIFT_PLACE";
+    case MessageType::lift_share: return "LIFT_SHARE";
+    case MessageType::pvp_strike: return "PVP_STRIKE";
+    case MessageType::pvp_result: return "PVP_RESULT";
+    case MessageType::pvp_native: return "PVP_NATIVE";
+    case MessageType::navi_sample: return "NAVI_SAMPLE";
+    case MessageType::navi_state: return "NAVI_STATE";
+    case MessageType::player_input: return "PLAYER_INPUT";
+    case MessageType::party_wait_mode: return "PARTY_WAIT_MODE";
+    case MessageType::player_form: return "PLAYER_FORM";
+    case MessageType::form_moves: return "FORM_MOVES";
+    case MessageType::kill_credit: return "KILL_CREDIT";
+    case MessageType::horse_hit: return "HORSE_HIT";
+    case MessageType::side_pick: return "SIDE_PICK";
+    case MessageType::side_state: return "SIDE_STATE";
+    case MessageType::possess_ask: return "POSSESS_ASK";
+    case MessageType::possess_state: return "POSSESS_STATE";
+    case MessageType::round_state: return "ROUND_STATE";
+    case MessageType::side_set: return "SIDE_SET";
+    case MessageType::hv_score: return "HV_SCORE";
+    case MessageType::emote: return "EMOTE";
+    case MessageType::flag_digest: return "FLAG_DIGEST";
+    case MessageType::flag_digest_ask: return "FLAG_DIGEST_ASK";
+    case MessageType::player_name: return "PLAYER_NAME";
+    case MessageType::story_end: return "STORY_END";
+    case MessageType::whisper: return "WHISPER";
+    case MessageType::pickup_share: return "PICKUP_SHARE";
+  }
+  return "type " + std::to_string(type);
+}
+
 std::uint8_t channel_of(MessageType type) {
   switch (type) {
     case MessageType::player_sample:
     case MessageType::player_pose:
     case MessageType::player_ride:
+    case MessageType::navi_sample:
+    case MessageType::navi_state:
+    case MessageType::player_input:
+    case MessageType::form_moves:
     case MessageType::test_payload:
     case MessageType::local_sample:
     case MessageType::lift_place:
@@ -3471,6 +5055,8 @@ std::uint8_t channel_of(MessageType type) {
     case MessageType::flag_snapshot:
     case MessageType::host:
     case MessageType::boss_alive:
+    case MessageType::flag_digest:
+    case MessageType::flag_digest_ask:
       return kChannelProgress;
     case MessageType::object_sample:
     case MessageType::world_move:
@@ -3503,6 +5089,7 @@ std::uint8_t channel_of(MessageType type) {
     case MessageType::pvp_strike:
     case MessageType::pvp_result:
     case MessageType::pvp_native:
+    case MessageType::horse_hit:
       return kChannelOwnership;
     default:
       return kChannelSession;
@@ -3519,12 +5106,15 @@ bool allowed_on_channel(MessageType type, std::uint8_t channel) {
     case MessageType::welcome:
     case MessageType::refused:
     case MessageType::player_joined:
+    case MessageType::player_name:
     case MessageType::player_left:
     case MessageType::ping:
     case MessageType::pong:
     case MessageType::player_status:
     case MessageType::player_life:
     case MessageType::chat:
+    case MessageType::whisper:
+    case MessageType::pickup_share:
     case MessageType::join_partner:
     case MessageType::player_equip:
     case MessageType::time_of_day:
@@ -3536,16 +5126,23 @@ bool allowed_on_channel(MessageType type, std::uint8_t channel) {
     case MessageType::sign_cut:
     case MessageType::switch_state:
     case MessageType::dungeon_event:
+    case MessageType::door_play:
+    case MessageType::story_end:
     case MessageType::save_ask:
     case MessageType::save_part:
     case MessageType::pvp_mode:
+    case MessageType::party_wait_mode:
     case MessageType::difficulty:
+    case MessageType::boss_difficulty:
     case MessageType::mod_list:
     case MessageType::mod_settings:
+    case MessageType::mod_data:
     case MessageType::lobby_action:
     case MessageType::lobby_mutes:
     case MessageType::lobby_result:
     case MessageType::ocarina_note:
+    case MessageType::ocarina_sound:
+    case MessageType::ocarina_bend:
     case MessageType::dbno_mode:
     case MessageType::dbno_state:
     case MessageType::dbno_threat:
@@ -3554,12 +5151,22 @@ bool allowed_on_channel(MessageType type, std::uint8_t channel) {
     case MessageType::local_leave:
     case MessageType::local_message:
     case MessageType::player_look:
-    case MessageType::mod_data:
     case MessageType::link_sound:
+    case MessageType::link_effect:
+    case MessageType::emote:
+    case MessageType::player_form:
+    case MessageType::kill_credit:
     case MessageType::boss_scene:
     case MessageType::boss_heart:
     case MessageType::join_knock:
     case MessageType::join_allow:
+    case MessageType::side_pick:
+    case MessageType::side_state:
+    case MessageType::possess_ask:
+    case MessageType::possess_state:
+    case MessageType::round_state:
+    case MessageType::side_set:
+    case MessageType::hv_score:
       return channel == kChannelSession;
     case MessageType::flag_set:
     case MessageType::flag_state:
@@ -3568,10 +5175,16 @@ bool allowed_on_channel(MessageType type, std::uint8_t channel) {
     case MessageType::flag_snapshot:
     case MessageType::host:
     case MessageType::boss_alive:
+    case MessageType::flag_digest:
+    case MessageType::flag_digest_ask:
       return channel == kChannelProgress;
     case MessageType::player_sample:
     case MessageType::player_pose:
     case MessageType::player_ride:
+    case MessageType::navi_sample:
+    case MessageType::navi_state:
+    case MessageType::player_input:
+    case MessageType::form_moves:
     case MessageType::local_sample:
     case MessageType::lift_place:
       return channel == kChannelPlayerSamples;
@@ -3606,6 +5219,7 @@ bool allowed_on_channel(MessageType type, std::uint8_t channel) {
     case MessageType::pvp_strike:
     case MessageType::pvp_result:
     case MessageType::pvp_native:
+    case MessageType::horse_hit:
       return channel == kChannelOwnership;
     case MessageType::test_payload:
       return channel == kChannelSession || channel == kChannelPlayerSamples;
@@ -3629,6 +5243,9 @@ bool may_send(Sender from, MessageType type) {
     case MessageType::bomb_take:
     case MessageType::bomb_share:
     case MessageType::lift_share:
+    case MessageType::side_pick:
+    case MessageType::side_set:
+    case MessageType::possess_ask:
       return from == Sender::client;
     case MessageType::welcome:
     case MessageType::refused:
@@ -3645,21 +5262,30 @@ bool may_send(Sender from, MessageType type) {
     case MessageType::local_joined:
     case MessageType::join_knock:
     case MessageType::bomb_answer:
+    case MessageType::side_state:
+    case MessageType::hv_score:
       return from == Sender::server;
     case MessageType::ping:
     case MessageType::pong:
     case MessageType::player_status:
     case MessageType::player_life:
     case MessageType::chat:
+    case MessageType::whisper:
+    case MessageType::pickup_share:
     case MessageType::player_sample:
     case MessageType::player_pose:
     case MessageType::player_ride:
+    case MessageType::navi_sample:
+    case MessageType::navi_state:
+    case MessageType::player_input:
     case MessageType::test_payload:
     case MessageType::join_partner:
     case MessageType::flag_set:
     case MessageType::flag_state:
     case MessageType::flag_reset:
     case MessageType::flag_snapshot:
+    case MessageType::flag_digest:
+    case MessageType::flag_digest_ask:
     case MessageType::player_equip:
     case MessageType::object_present:
     case MessageType::handover_state:
@@ -3683,31 +5309,46 @@ bool may_send(Sender from, MessageType type) {
     case MessageType::sign_cut:
     case MessageType::switch_state:
     case MessageType::dungeon_event:
+    case MessageType::door_play:
+    case MessageType::story_end:
     case MessageType::save_ask:
     case MessageType::save_part:
     case MessageType::pvp_mode:
+    case MessageType::party_wait_mode:
     case MessageType::difficulty:
+    case MessageType::boss_difficulty:
     case MessageType::mod_list:
     case MessageType::mod_settings:
+    case MessageType::mod_data:
     case MessageType::pvp_hit:
     case MessageType::pvp_hurt:
     case MessageType::ocarina_note:
+    case MessageType::ocarina_sound:
+    case MessageType::ocarina_bend:
     case MessageType::dbno_mode:
     case MessageType::dbno_state:
     case MessageType::dbno_revive:
     case MessageType::dbno_threat:
     case MessageType::player_look:
-    case MessageType::mod_data:
     case MessageType::link_sound:
+    case MessageType::link_effect:
     case MessageType::boss_scene:
     case MessageType::boss_heart:
     case MessageType::boss_alive:
+    case MessageType::emote:
     case MessageType::lift_ask:
     case MessageType::lift_answer:
     case MessageType::lift_place:
     case MessageType::pvp_strike:
     case MessageType::pvp_result:
     case MessageType::pvp_native:
+    case MessageType::player_form:
+    case MessageType::form_moves:
+    case MessageType::kill_credit:
+    case MessageType::horse_hit:
+    case MessageType::possess_state:
+    case MessageType::round_state:
+    case MessageType::player_name:
       return true;
   }
   return false;
@@ -3740,21 +5381,30 @@ auto* player_field(M& message) {
                       std::is_same_v<T, SignCut> || std::is_same_v<T, SaveAsk> ||
                       std::is_same_v<T, SavePart> || std::is_same_v<T, PlayerLife> ||
                       std::is_same_v<T, PvpHit> || std::is_same_v<T, PvpHurt> ||
-                      std::is_same_v<T, DungeonEvent> || std::is_same_v<T, SwitchState> ||
-                      std::is_same_v<T, PlayerRide> ||
-                      std::is_same_v<T, OcarinaNote> ||
+                      std::is_same_v<T, DungeonEvent> || std::is_same_v<T, SwitchState> || std::is_same_v<T, StoryEnd> ||
+                      std::is_same_v<T, DoorPlay> ||
+                      std::is_same_v<T, PlayerRide> || std::is_same_v<T, NaviSample> || std::is_same_v<T, NaviState> ||
+                      std::is_same_v<T, PlayerInput> ||
+                      std::is_same_v<T, OcarinaNote> || std::is_same_v<T, OcarinaSound> || std::is_same_v<T, OcarinaBend> ||
                       std::is_same_v<T, PlatformClock> ||
                       std::is_same_v<T, PlatformCounter> ||
                       std::is_same_v<T, DbnoStatus> || std::is_same_v<T, DbnoRevive> ||
                       std::is_same_v<T, DbnoThreat> ||
                       std::is_same_v<T, VoiceFrame> ||
                       std::is_same_v<T, ModList> || std::is_same_v<T, ModSettings> ||
-                      std::is_same_v<T, LinkSound> ||
+                      std::is_same_v<T, ModData> ||
+                      std::is_same_v<T, LinkSound> || std::is_same_v<T, LinkEffect> ||
                       std::is_same_v<T, BossScene> || std::is_same_v<T, BossHeart> ||
-                      std::is_same_v<T, BossAlive> || std::is_same_v<T, PlayerLook> || std::is_same_v<T, LiftAsk> ||
+                      std::is_same_v<T, BossAlive> || std::is_same_v<T, Emote> || std::is_same_v<T, PlayerLook> || std::is_same_v<T, LiftAsk> ||
                       std::is_same_v<T, LiftAnswer> || std::is_same_v<T, LiftPlace> ||
                       std::is_same_v<T, PvpStrike> || std::is_same_v<T, PvpResult> ||
-                      std::is_same_v<T, PvpNative> || std::is_same_v<T, ModData>) {
+                      std::is_same_v<T, PvpNative> || std::is_same_v<T, PlayerForm> ||
+                      std::is_same_v<T, FormMoves> || std::is_same_v<T, KillCredit> ||
+                      std::is_same_v<T, HorseHit> || std::is_same_v<T, PossessAsk> ||
+                      std::is_same_v<T, PossessState> || std::is_same_v<T, PlayerName> ||
+                      std::is_same_v<T, Whisper> ||
+                      std::is_same_v<T, FlagDigest> || std::is_same_v<T, FlagDigestAsk> ||
+                      std::is_same_v<T, PickupShare>) {
           field = &m.player_number;
         }
       },
@@ -3800,6 +5450,12 @@ bool set_sender(Message& message, std::uint8_t player) {
   // Nor strike itself (PvP on real bodies).
   if (const auto* s = std::get_if<PvpStrike>(&message); s && s->victim == player) return false;
   if (const auto* s = std::get_if<PvpResult>(&message); s && s->attacker == player) return false;
+  // Nor hits its own horse here (its own game does).
+  if (const auto* h = std::get_if<HorseHit>(&message); h && h->owner == player) return false;
+  // Nor whisper to itself (WHISPER).
+  if (const auto* w = std::get_if<Whisper>(&message); w && w->target == player) return false;
+  // Nor kill the enemy it possessed (Heroes vs Villains: the killer is a Hero).
+  if (const auto* p = std::get_if<PossessState>(&message); p && p->killer == player) return false;
   *field = player;
   return true;
 }
@@ -3846,6 +5502,8 @@ Error decode(std::span<const std::uint8_t> bytes, Message& out) {
     case MessageType::pong: return decode_as<Pong>(body, out);
     case MessageType::player_status: return decode_as<PlayerStatus>(body, out);
     case MessageType::chat: return decode_as<Chat>(body, out);
+    case MessageType::whisper: return decode_as<Whisper>(body, out);
+    case MessageType::pickup_share: return decode_as<PickupShare>(body, out);
     case MessageType::player_sample: return decode_as<PlayerSample>(body, out);
     case MessageType::test_payload: return decode_as<TestPayload>(body, out);
     case MessageType::join_partner: return decode_as<JoinPartner>(body, out);
@@ -3854,13 +5512,19 @@ Error decode(std::span<const std::uint8_t> bytes, Message& out) {
     case MessageType::flag_reset: return decode_as<FlagReset>(body, out);
     case MessageType::flag_origin: return decode_as<FlagOrigin>(body, out);
     case MessageType::ocarina_note: return decode_as<OcarinaNote>(body, out);
+    case MessageType::ocarina_sound: return decode_as<OcarinaSound>(body, out);
+    case MessageType::ocarina_bend: return decode_as<OcarinaBend>(body, out);
+    case MessageType::flag_digest: return decode_as<FlagDigest>(body, out);
+    case MessageType::flag_digest_ask: return decode_as<FlagDigestAsk>(body, out);
     case MessageType::link_sound: return decode_as<LinkSound>(body, out);
+    case MessageType::link_effect: return decode_as<LinkEffect>(body, out);
     case MessageType::player_look: return decode_as<PlayerLook>(body, out);
-    case MessageType::mod_data: return decode_as<ModData>(body, out);
     case MessageType::save_ask: return decode_as<SaveAsk>(body, out);
     case MessageType::save_part: return decode_as<SavePart>(body, out);
     case MessageType::pvp_mode: return decode_as<PvpMode>(body, out);
+    case MessageType::party_wait_mode: return decode_as<PartyWaitMode>(body, out);
     case MessageType::difficulty: return decode_as<Difficulty>(body, out);
+    case MessageType::boss_difficulty: return decode_as<BossDifficulty>(body, out);
     case MessageType::pvp_hit: return decode_as<PvpHit>(body, out);
     case MessageType::pvp_hurt: return decode_as<PvpHurt>(body, out);
     case MessageType::dbno_mode: return decode_as<DbnoMode>(body, out);
@@ -3879,6 +5543,9 @@ Error decode(std::span<const std::uint8_t> bytes, Message& out) {
     case MessageType::damage: return decode_as<Damage>(body, out);
     case MessageType::player_pose: return decode_as<PlayerPose>(body, out);
     case MessageType::player_ride: return decode_as<PlayerRide>(body, out);
+    case MessageType::navi_sample: return decode_as<NaviSample>(body, out);
+    case MessageType::navi_state: return decode_as<NaviState>(body, out);
+    case MessageType::player_input: return decode_as<PlayerInput>(body, out);
     case MessageType::time_of_day: return decode_as<TimeOfDay>(body, out);
     case MessageType::object_group: return decode_as<ObjectGroup>(body, out);
     case MessageType::fish_lure: return decode_as<FishLure>(body, out);
@@ -3889,12 +5556,15 @@ Error decode(std::span<const std::uint8_t> bytes, Message& out) {
     case MessageType::world_hit: return decode_as<WorldHit>(body, out);
     case MessageType::sign_cut: return decode_as<SignCut>(body, out);
     case MessageType::dungeon_event: return decode_as<DungeonEvent>(body, out);
+    case MessageType::door_play: return decode_as<DoorPlay>(body, out);
+    case MessageType::story_end: return decode_as<StoryEnd>(body, out);
     case MessageType::switch_state: return decode_as<SwitchState>(body, out);
     case MessageType::platform_clock: return decode_as<PlatformClock>(body, out);
     case MessageType::platform_counter: return decode_as<PlatformCounter>(body, out);
     case MessageType::voice_frame: return decode_as<VoiceFrame>(body, out);
     case MessageType::mod_list: return decode_as<ModList>(body, out);
     case MessageType::mod_settings: return decode_as<ModSettings>(body, out);
+    case MessageType::mod_data: return decode_as<ModData>(body, out);
     case MessageType::lobby_action: return decode_as<LobbyAction>(body, out);
     case MessageType::lobby_mutes: return decode_as<LobbyMutes>(body, out);
     case MessageType::lobby_result: return decode_as<LobbyResult>(body, out);
@@ -3918,6 +5588,19 @@ Error decode(std::span<const std::uint8_t> bytes, Message& out) {
     case MessageType::boss_scene: return decode_as<BossScene>(body, out);
     case MessageType::boss_heart: return decode_as<BossHeart>(body, out);
     case MessageType::boss_alive: return decode_as<BossAlive>(body, out);
+    case MessageType::emote: return decode_as<Emote>(body, out);
+    case MessageType::player_name: return decode_as<PlayerName>(body, out);
+    case MessageType::player_form: return decode_as<PlayerForm>(body, out);
+    case MessageType::form_moves: return decode_as<FormMoves>(body, out);
+    case MessageType::kill_credit: return decode_as<KillCredit>(body, out);
+    case MessageType::horse_hit: return decode_as<HorseHit>(body, out);
+    case MessageType::side_pick: return decode_as<SidePick>(body, out);
+    case MessageType::side_state: return decode_as<SideState>(body, out);
+    case MessageType::possess_ask: return decode_as<PossessAsk>(body, out);
+    case MessageType::possess_state: return decode_as<PossessState>(body, out);
+    case MessageType::round_state: return decode_as<RoundState>(body, out);
+    case MessageType::side_set: return decode_as<SideSet>(body, out);
+    case MessageType::hv_score: return decode_as<HvScore>(body, out);
     case MessageType::drop_spawn: return decode_as<DropSpawn>(body, out);
     case MessageType::drop_take: return decode_as<DropTake>(body, out);
     case MessageType::drop_ask: return decode_as<DropAsk>(body, out);
@@ -3968,6 +5651,9 @@ bool GrassCut::operator==(const GrassCut& o) const {
 }  // namespace coop::protocol
 
 namespace coop::protocol {
+
+bool is_mod_id(std::string_view id) { return valid_mod_id(id); }
+bool is_mod_key(std::string_view key) { return valid_mod_key(key); }
 
 std::uint32_t flag_hash(std::string_view name) {
   // MurmurHash3_x86_32 (Austin Appleby, public domain), seed 0, written out

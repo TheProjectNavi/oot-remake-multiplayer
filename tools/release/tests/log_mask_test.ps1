@@ -130,7 +130,24 @@ try {
     Check ($threw -and -not (Test-Path -LiteralPath $zip)) 'log zip: a file that cannot be read -> an error, no half zip left'
 
     # collect-logs.ps1 itself on a small Longshot kit (no emulator): the zip it writes is standard.
-    $kit = Join-Path $zt 'kit'
+    # fix-log-mask-zip: the run is sealed off from this PC's own game (collect-logs also zips a Longshot 4 install from
+    # the Squadala home, %LOCALAPPDATA%\Squadala, and Nucleus's app.log from %APPDATA%: on a PC that plays, those files
+    # were in the zip and 'every file once, nothing else' failed there and only there, since 97232ad30). Nucleus's
+    # own folders (C:\Nucleus*, fixed paths) cannot be sealed: a debug-log.txt there is expected in the zip.
+    # The kit is in a folder with a space, as many players' are.
+    $kit = Join-Path $zt 'my kit'
+    $pc = Join-Path $zt 'pc'
+    New-Item -ItemType Directory -Force -Path (Join-Path $pc 'Local'), (Join-Path $pc 'Roaming'), (Join-Path $pc 'no-squadala') | Out-Null
+    $envKeep = @{}
+    foreach ($e in 'LOCALAPPDATA', 'APPDATA', 'SQUADALA_HOME', 'OOT_COOP_HS_CACHE', 'CI') { $envKeep[$e] = [Environment]::GetEnvironmentVariable($e) }
+    $env:LOCALAPPDATA = Join-Path $pc 'Local'; $env:APPDATA = Join-Path $pc 'Roaming'; $env:SQUADALA_HOME = Join-Path $pc 'no-squadala'
+    $env:OOT_COOP_HS_CACHE = Join-Path $pc 'no-cache'
+    $pcNucleus = @()
+    foreach ($nr in 'C:\NucleusApp', 'C:\Nucleus', 'C:\Nucleus Coop') {
+        if (Test-Path -LiteralPath (Join-Path $nr 'debug-log.txt') -PathType Leaf) { $pcNucleus += $(if (-not $pcNucleus) { 'nucleus/debug-log.txt' } else { "nucleus/debug-log-$($pcNucleus.Count + 1).txt" }) }
+    }
+    # (the output in a FAIL line is masked too: no user or PC name in a test's output)
+    function Get-CollectOut([string]$Text) { (Protect-LogText $Text.Trim() (New-MaskState)) -replace '\s+', ' ' }
     $src = Join-Path (Split-Path -Parent $PSScriptRoot) 'kit\scripts'
     New-Item -ItemType Directory -Force -Path (Join-Path $kit 'scripts'), (Join-Path $kit 'logs'), (Join-Path $kit 'hookshot\game') | Out-Null
     foreach ($s in 'collect-logs.ps1', 'log-mask.ps1', 'kit-paths.ps1', 'console-mode.ps1') { Copy-Item -LiteralPath (Join-Path $src $s) -Destination (Join-Path $kit 'scripts') }
@@ -141,25 +158,141 @@ try {
     $env:CI = '1'
     $out = & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $kit 'scripts\collect-logs.ps1') 2>&1 | Out-String
     $made = @(Get-ChildItem -LiteralPath $kit -Filter 'coop-logs-*.zip' -File)
-    Check ($LASTEXITCODE -eq 0 -and $made.Count -eq 1) "collect-logs: ran and wrote one zip [$($out.Trim() -replace '\s+', ' ')]"
+    Check ($LASTEXITCODE -eq 0 -and $made.Count -eq 1) "collect-logs: ran and wrote one zip [$(Get-CollectOut $out)]"
     # Issue #67: it says at once that it runs, names each file with its size, and ends with the zip's path.
     $outLines = @($out -split '\r?\n' | Where-Object { $_.Trim() })
     Check ($outLines[0] -eq 'Collecting your logs (this can take a few minutes)...') "collect-logs: the first line says it runs [$($outLines[0])]"
     Check ($out -match '(?m)^  hookshot\\longshot_log\.txt \(\d+ bytes\)\r?$' -and $out -match '(?m)^  server\\coop_server\.log \(') 'collect-logs: one line per file with its size'
-    Check ($made.Count -eq 1 -and $outLines[-1] -eq "Send this zip: $($made[0].FullName)") "collect-logs: the last line is the zip's path [$($outLines[-1])]"
+    Check ($made.Count -eq 1 -and $outLines[-1] -eq "Send this zip: $($made[0].FullName)") "collect-logs: the last line is the zip's path [$(Get-CollectOut $outLines[-1])]"
     Check ($out -match 'type /bugreport' -and $out -match 'discord\.gg/GwtRKAqng5' -and $out -cnotmatch '\bDM\b') 'collect-logs: says to attach the zip to /bugreport on the Discord, no DM'
     if ($made.Count -eq 1) {
         $names = Get-ZipNames $made[0].FullName
-        Test-ZipNames $names @('about-this-pc.txt', 'VERSION.txt', 'coop-options.ini', 'server/coop_server.log', 'hookshot/build/build.log',
-            'hookshot/longshot_log.txt', 'hookshot/coop.ini') 'collect-logs zip'
+        Test-ZipNames $names (@('about-this-pc.txt', 'VERSION.txt', 'coop-options.ini', 'server/coop_server.log', 'hookshot/build/build.log',
+            'hookshot/longshot_log.txt', 'hookshot/coop.ini', 'windows-events.txt') + $pcNucleus) 'collect-logs zip'
         $z = [System.IO.Compression.ZipFile]::OpenRead($made[0].FullName)
         try {
             $r = New-Object System.IO.StreamReader($z.GetEntry('hookshot/longshot_log.txt').Open())
             Check ($r.ReadToEnd() -match '<lan-1>') 'collect-logs zip: text still masked'
             $r.Dispose()
+            # Row 428: each gpu line says whether a monitor is on that adapter.
+            $r = New-Object System.IO.StreamReader($z.GetEntry('about-this-pc.txt').Open())
+            $gpus = @(($r.ReadToEnd() -split "`r?`n") | Where-Object { $_ -like 'gpu: *' })
+            $r.Dispose()
+            Check (@($gpus | Where-Object { $_ -notmatch ', (monitor on it: \d+x\d+ at \d* Hz|no monitor on it)$' }).Count -eq 0) "collect-logs about-this-pc: each gpu line says if a monitor is on it ($($gpus -join ' | '))"
         } finally { $z.Dispose() }
     }
-} finally { Remove-Item -LiteralPath $zt -Recurse -Force -ErrorAction SilentlyContinue }
+
+    # The layout that failed (fix-log-mask-zip): a Longshot 4 install in the Squadala home with local co-op (profile and
+    # profileB, one game folder) beside the kit. Each profile's run logs and inis go in once, the game folder's
+    # rotated logs once (not once per profile), thinned (more statistics lines than the 3000 of the tail); every name
+    # with '/' only.
+    $sq = Join-Path $pc 'Squadala home'
+    $ver = Join-Path $sq 'longshot-4.0.0'
+    $gameDir = Join-Path $sq 'cache\builds\b1'
+    New-Item -ItemType Directory -Force -Path $ver, (Join-Path $gameDir 'logs'), (Join-Path $ver 'squadala') | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $ver 'game.txt'), $gameDir)
+    Add-Type -OutputType ConsoleApplication -OutputAssembly (Join-Path $ver 'Longshot.exe') -TypeDefinition @'
+public static class FakeLongshotInfo {
+    // (never an unhandled exception: it would raise a Windows crash dialog that keeps the process alive; rc-kit-0141-2)
+    public static int Main(string[] a) {
+        try { return Run(a); }
+        catch (System.Exception e) { System.Console.Error.WriteLine("fake Longshot: " + e.GetType().Name + ": " + e.Message); return 97; }
+    }
+    static int Run(string[] a) {
+        if (a.Length < 1 || a[0] != "info") { return 2; }
+        string dir = System.IO.Path.GetDirectoryName(System.Reflection.Assembly.GetExecutingAssembly().Location);
+        string game = System.IO.File.ReadAllText(System.IO.Path.Combine(dir, "game.txt")).Replace("\\", "\\\\");
+        System.Console.WriteLine("{\"build\":{\"folder\":\"" + game + "\",\"present\":true,\"up_to_date\":true}}");
+        return 0;
+    }
+}
+'@
+    [System.IO.File]::WriteAllText((Join-Path $sq 'install.json'), (@{ version_dir = $ver; cache = (Join-Path $sq 'cache'); kit = $kit } | ConvertTo-Json))
+    [System.IO.File]::WriteAllText((Join-Path $ver 'squadala\coop.ini'), "server = 192.168.1.20`r`n")
+    $v4Want = @()
+    foreach ($prof in 'profile', 'profileB') {
+        $pd = Join-Path $sq $prof
+        New-Item -ItemType Directory -Force -Path (Join-Path $pd 'squadala') | Out-Null
+        [System.IO.File]::WriteAllText((Join-Path $pd 'profile.json'), '{}')
+        foreach ($f in 'squadala-run.log', 'squadala-run.1.log', 'squadala\coop.ini', 'squadala\coop-player.ini') {
+            [System.IO.File]::WriteAllText((Join-Path $pd $f), "x $prof $f from 192.168.1.20 in C:\Users\$env:USERNAME\kit")
+        }
+        $v4Want += @("longshot4/$prof/squadala-run.log", "longshot4/$prof/squadala-run.1.log", "longshot4/$prof/coop.ini", "longshot4/$prof/coop-player.ini")
+    }
+    $stats = (1..4000 | ForEach-Object { "[hos host] vk: $($_ * 120) presents, $_.5 fps; a frame: $_ draws at 0x10" }) -join "`n"
+    foreach ($f in 'longshot_log.txt', 'longshot_log.1.txt') {
+        [System.IO.File]::WriteAllText((Join-Path $gameDir "logs\$f"), "[hos host] coop: from 192.168.1.20`n$stats`n")
+        $v4Want += "longshot4/game-b1/$f"
+    }
+    $env:SQUADALA_HOME = $sq
+    Get-ChildItem -LiteralPath $kit -Filter 'coop-logs-*.zip' -File | Remove-Item -Force
+    Start-Sleep -Milliseconds 1100   # (a new stamp for the new zip)
+    $out = & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $kit 'scripts\collect-logs.ps1') 2>&1 | Out-String
+    $made = @(Get-ChildItem -LiteralPath $kit -Filter 'coop-logs-*.zip' -File)
+    Check ($LASTEXITCODE -eq 0 -and $made.Count -eq 1 -and $out -notmatch '(?m)^Missing:') "collect-logs v4: ran, wrote one zip, nothing missing [$(Get-CollectOut $out)]"
+    if ($made.Count -eq 1) {
+        $names = Get-ZipNames $made[0].FullName
+        Test-ZipNames $names (@('about-this-pc.txt', 'VERSION.txt', 'coop-options.ini', 'server/coop_server.log', 'hookshot/build/build.log',
+            'hookshot/longshot_log.txt', 'hookshot/coop.ini', 'windows-events.txt') + $v4Want + $pcNucleus) 'collect-logs v4 zip (2 profiles, kit path with a space)'
+        $z = [System.IO.Compression.ZipFile]::OpenRead($made[0].FullName)
+        try {
+            $r = New-Object System.IO.StreamReader($z.GetEntry('longshot4/profileB/squadala-run.log').Open())
+            $t = $r.ReadToEnd(); $r.Dispose()
+            Check ($t -match '<lan-1>' -and $t -match '\\<user>\\' -and -not $t.Contains($env:USERNAME + '\')) 'collect-logs v4 zip: a profile''s run log masked (address and user name)'
+            $r = New-Object System.IO.StreamReader($z.GetEntry('longshot4/game-b1/longshot_log.txt').Open())
+            $t = $r.ReadToEnd(); $r.Dispose()
+            Check ($t -match '^collect-logs: \d+ lines of the emulator''s repeated statistics' -and $t -match '<lan-1>') 'collect-logs v4 zip: the game folder''s log thinned and masked'
+        } finally { $z.Dispose() }
+    }
+    # fix-collect-logs-budget: each game log's copy takes from the 48 budget what it kept, not its cap. OOT_COOP_LOG_UNIT=1024:
+    # caps 20/6/1 KB, budget 48 KB. The newest (the game folder's log, cut to 20 KB) and five small ones take about 20 KB, so
+    # the oldest (longshot_log.1.txt) still gets its whole 6 KB (charged by cap it got the 1 KB floor).
+    $now = Get-Date
+    (Get-Item -LiteralPath (Join-Path $gameDir 'logs\longshot_log.txt')).LastWriteTime = $now
+    (Get-Item -LiteralPath (Join-Path $gameDir 'logs\longshot_log.1.txt')).LastWriteTime = $now.AddHours(-2)
+    Get-ChildItem -LiteralPath $kit -Filter 'coop-logs-*.zip' -File | Remove-Item -Force
+    Start-Sleep -Milliseconds 1100
+    $env:OOT_COOP_LOG_UNIT = '1024'
+    try { $out = & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $kit 'scripts\collect-logs.ps1') 2>&1 | Out-String } finally { Remove-Item Env:OOT_COOP_LOG_UNIT }
+    $made = @(Get-ChildItem -LiteralPath $kit -Filter 'coop-logs-*.zip' -File)
+    Check ($LASTEXITCODE -eq 0 -and $made.Count -eq 1) "collect-logs budget: ran, wrote one zip [$(Get-CollectOut $out)]"
+    if ($made.Count -eq 1) {
+        $z = [System.IO.Compression.ZipFile]::OpenRead($made[0].FullName)
+        try {
+            foreach ($c in @(@('longshot_log.txt', 20), @('longshot_log.1.txt', 6))) {
+                $r = New-Object System.IO.StreamReader($z.GetEntry("longshot4/game-b1/$($c[0])").Open())
+                $t = $r.ReadToEnd(); $r.Dispose()
+                $l = $t.TrimEnd([char]10).Split([char]10)
+                Check ($t.Length -gt ($c[1] - 0.6) * 1024 -and $t.Length -lt ($c[1] + 0.6) * 1024 -and $l[0] -match '^collect-logs: \d+ lines' -and
+                    $l[-1] -match '^\[hos host\] vk: 480000 presents' -and @($l | Where-Object { $_ -match '^collect-logs: \.\.\. ' }).Count -eq 1) "collect-logs budget: $($c[0]) thinned and cut to its whole $($c[1]) KB cap, end kept ($($t.Length) chars)"
+            }
+        } finally { $z.Dispose() }
+    }
+} finally {
+    if ($envKeep) { foreach ($e in $envKeep.Keys) { [Environment]::SetEnvironmentVariable($e, $envKeep[$e]) } }
+    Remove-Item -LiteralPath $zt -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+# Player report (Discord 2026-12-09, fix-discord-u16): Compress-KitGameLog thins Longshot's repeated statistics and cuts
+# a copy to its cap (its start and its end).
+$st = @(1..100 | ForEach-Object { "[hos host] vk: $($_ * 120) presents, $_.5 fps; a frame: $_ draws at 0x$('{0:x}' -f ($_ * 4096))" })
+$other = @('[hos host] [warn] vk: device lost 1', '[hos host] coop: boss: player 2 says 3', '[hos sead::MainThread] vi: 5 frames presented')
+$tail = @(1..20 | ForEach-Object { "[hos host] vk: $_ presents, $_ fps; a frame: $_ draws at 0x$('{0:x}' -f $_)" })
+$in = (@($st) + $other + $tail) -join "`n"
+$outT = Compress-KitGameLog $in 0 3 30 20
+$outL = @($outT -split "`n")
+Check ($outL[0] -match '^collect-logs: 94 lines of the emulator''s repeated statistics') "thin: the first line says 94 statistics lines left out [$($outL[0])]"
+Check (@($outL | Where-Object { $_ -match '^\[hos host\] vk: \d+ presents' }).Count -eq 26) 'thin: 3 + one in 30 of the 100 kept, and the 20 of the tail'
+Check (($other | Where-Object { $outL -notcontains $_ }).Count -eq 0) 'thin: a [warn] line, a coop: line and a first vi: line kept'
+Check ($outL[-1] -eq $tail[-1]) 'thin: the last line kept'
+$plain = (1..50 | ForEach-Object { "[hos host] coop: line $_" }) -join "`r`n"
+Check ((Compress-KitGameLog $plain 0) -ceq $plain) 'thin: a log with no statistics is unchanged'
+$big = (1..5000 | ForEach-Object { "[hos host] coop: line $_ " + ('x' * 90) }) -join "`r`n"
+$cutT = Compress-KitGameLog $big 102400
+$cutL = @($cutT -split "`r?`n")
+Check ($cutT.Length -le 102400 + 300 -and $cutL[0] -eq ($big -split "`r`n")[0] -and $cutL[-1] -eq ($big -split "`r`n")[-1]) "cap: start and end kept within the cap ($($cutT.Length) chars)"
+Check (@($cutL | Where-Object { $_ -match '^collect-logs: \.\.\. [\d.]+ MB of the middle of this log left out' }).Count -eq 1) 'cap: one line says the middle was left out'
+Check (@($cutL | Where-Object { $_ -notmatch '^(\[hos host\] coop: line \d+ x{90}|collect-logs: .*)$' }).Count -eq 0) 'cap: cut at line ends only'
 
 if ($failed) { Write-Host "$failed failed"; exit 1 }
 Write-Host 'all passed'

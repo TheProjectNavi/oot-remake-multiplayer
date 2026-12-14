@@ -49,6 +49,12 @@ bool ValidPlayer(std::uint8_t n) {
     return n >= 1 && n <= proto::kMaxPlayers;
 }
 
+// A teammate who counts as up: a player, up, and not a Villain (heroes-villains.md: a spirit revives nobody,
+// is nobody to watch or come up beside, and keeps no Hero from the Game Over).
+bool Up(const Teammate& t) {
+    return ValidPlayer(t.number) && t.state == State::up && !t.villain;
+}
+
 // "3", "2.5", "0.5" as a count of `per_one` (tenths: 10, quarter hearts: 4,
 // seconds: 1), when it is a whole count of them; nothing for anything else.
 std::optional<int> Count(std::string_view text, int per_one) {
@@ -90,10 +96,18 @@ std::optional<int> Count(std::string_view text, int per_one) {
 // --- The rules ---
 
 Rules RulesOf(const proto::DbnoMode& mode) {
-    return Rules{mode.on, mode.set_by, mode.bleed_s, mode.revive_tenths, mode.revive_life};
+    return Rules{mode.on, mode.set_by, mode.bleed_s, mode.revive_tenths, mode.revive_life, mode.boss_grow};
 }
 
-proto::DbnoMode Ask(bool on, int bleed_s, int revive_tenths, int revive_life) {
+std::uint8_t Rules::HoldTenths(std::uint8_t earlier) const {
+    const std::uint32_t base = revive_tenths;
+    const std::uint32_t grown = (base * (100u + std::uint32_t{boss_grow} * earlier) + 50u) / 100u;
+    const std::uint32_t cap = std::min<std::uint32_t>(3u * base, proto::kDbnoMaxReviveTenths);
+    return static_cast<std::uint8_t>(std::clamp<std::uint32_t>(std::min(grown, cap), proto::kDbnoMinReviveTenths,
+                                                                proto::kDbnoMaxReviveTenths));
+}
+
+proto::DbnoMode Ask(bool on, int bleed_s, int revive_tenths, int revive_life, int boss_grow) {
     proto::DbnoMode m;
     m.set_by = 0;
     m.on = on;
@@ -103,6 +117,7 @@ proto::DbnoMode Ask(bool on, int bleed_s, int revive_tenths, int revive_life) {
         std::clamp<int>(revive_tenths, proto::kDbnoMinReviveTenths, proto::kDbnoMaxReviveTenths));
     m.revive_life = static_cast<std::uint8_t>(
         std::clamp<int>(revive_life, proto::kDbnoMinReviveLife, proto::kDbnoMaxReviveLife));
+    m.boss_grow = static_cast<std::uint8_t>(std::clamp<int>(boss_grow, 0, proto::kDbnoMaxBossGrow));
     return m;
 }
 
@@ -138,9 +153,12 @@ std::optional<Command> Parse(std::string_view text) {
             c.revive_tenths = Count(value, 10);
         } else if (word == "hearts") {
             c.revive_life = Count(value, 4);
+        } else if (word == "boss") {
+            if (value == "on" || value == "1" || value == "yes") c.boss = true;
+            if (value == "off" || value == "0" || value == "no") c.boss = false;
         }
     }
-    if (!c.bleed_s && !c.revive_tenths && !c.revive_life) {
+    if (!c.bleed_s && !c.revive_tenths && !c.revive_life && !c.boss) {
         c.kind = Command::Kind::bad;
     }
     return c;
@@ -149,7 +167,8 @@ std::optional<Command> Parse(std::string_view text) {
 proto::DbnoMode Applied(const Rules& now, const Command& change) {
     return Ask(change.on.value_or(now.on), change.bleed_s.value_or(now.bleed_s),
                change.revive_tenths.value_or(now.revive_tenths),
-               change.revive_life.value_or(now.revive_life));
+               change.revive_life.value_or(now.revive_life),
+               change.boss ? (*change.boss ? proto::kDbnoBossGrowDefault : 0) : now.boss_grow);
 }
 
 // --- The life guard ---
@@ -195,13 +214,61 @@ void Machine::Enter(State state, std::uint64_t now_us) {
     move_to_ = 0;
     move_since_us_ = 0;
     dying_since_us_ = 0;
+    alone_retry_us_ = 0;
+    give_up_us_ = 0;
+    give_up_armed_ = false;
+    out_alone_ = false;
+}
+
+bool Standing(const Teammate& t) {  // (the public name of Up: PR 424 and issue 423 made the same rule)
+    return Up(t);
+}
+
+void Machine::Notice(const Input& in) {
+    // No Link of ours to read (our own load, a hitch): nobody is judged
+    // gone; who was nearby stays so until we can see again.
+    const bool blind = !in.life;
+    for (const Teammate& t : in.team) {
+        if (!Up(t)) {
+            continue;
+        }
+        std::uint64_t& at = near_us_[t.number];
+        // Here now; or loading (a door, a loading zone) after being here: a
+        // load counts as still here, however long it takes.
+        if (t.here || ((t.loading || blind) && at != 0 && in.now_us <= at + kNearbyGraceUs)) {
+            at = std::max<std::uint64_t>(in.now_us, 1);
+        }
+    }
+}
+
+bool Machine::Nearby(const Teammate& t, std::uint64_t now_us) const {
+    if (!Up(t)) {
+        return false;
+    }
+    const std::uint64_t at = near_us_[t.number];
+    return at != 0 && now_us <= at + kNearbyGraceUs;
+}
+
+bool Machine::AnyNearby(const Input& in) const {
+    return std::any_of(in.team.begin(), in.team.end(),
+                       [&](const Teammate& t) { return Nearby(t, in.now_us); });
+}
+
+void Machine::ToEntranceAlone(Output& out, std::uint64_t now_us) {
+    watch_ = 0;
+    move_ = Move::entrance;
+    move_to_ = 0;
+    move_since_us_ = now_us;
+    out.move_entrance = true;
+    out.events.push_back(Event::alone);
 }
 
 std::uint8_t Machine::PickWatch(const Input& in) const {
-    // Who may be watched: up and in the game, in the order of their numbers.
+    // Who may be watched: up and nearby (rows 318 + 334: the camera can show
+    // them; one taking a door stays watched through its load), by number.
     std::vector<const Teammate*> up;
     for (const Teammate& t : in.team) {
-        if (ValidPlayer(t.number) && t.state == State::up && t.in_game) {
+        if (Up(t) && (t.in_game || t.loading) && Nearby(t, in.now_us)) {
             up.push_back(&t);
         }
     }
@@ -217,8 +284,8 @@ std::uint8_t Machine::PickWatch(const Input& in) const {
         }
         return std::next(at) == up.end() ? up.front()->number : (*std::next(at))->number;
     }
-    // A first pick (or the one watched is no longer up): the nearest in our
-    // scene, else the lowest number elsewhere.
+    // A first pick (or the one watched is no longer up or nearby): the
+    // nearest in our scene, else the lowest number (a nearby one loading).
     const Teammate* best = nullptr;
     float best_m = 0.0f;
     for (const Teammate* t : up) {
@@ -235,6 +302,30 @@ std::uint8_t Machine::PickWatch(const Input& in) const {
     return (best != nullptr ? best : up.front())->number;
 }
 
+std::uint8_t Machine::PickBeside(const Input& in) const {
+    const Teammate* best = nullptr;
+    float best_m = 0.0f;
+    const Teammate* lowest = nullptr;
+    for (const Teammate& t : in.team) {
+        if (!Up(t) || !t.in_game) {
+            continue;
+        }
+        if (lowest == nullptr || t.number < lowest->number) {
+            lowest = &t;
+        }
+        if (!t.scene || !in.scene || !coop::protocol::same_place(*t.scene, *in.scene) || !t.position ||
+            !Finite(*t.position)) {
+            continue;
+        }
+        const float m = Level(in.position, *t.position);
+        if (best == nullptr || m < best_m) {
+            best = &t;
+            best_m = m;
+        }
+    }
+    return best != nullptr ? best->number : lowest != nullptr ? lowest->number : 0;
+}
+
 bool Machine::Quiet(const Input& in) const {
     // The one watched, and everyone up in its scene: no enemy near any of them.
     const Teammate* watched = nullptr;
@@ -243,11 +334,11 @@ bool Machine::Quiet(const Input& in) const {
             watched = &t;
         }
     }
-    if (watched == nullptr || watched->state != State::up || !watched->in_game) {
+    if (watched == nullptr || !Up(*watched) || !watched->in_game) {
         return false;
     }
     for (const Teammate& t : in.team) {
-        if (t.state != State::up || !t.in_game) {
+        if (!Up(t) || !t.in_game) {
             continue;
         }
         const bool with_them =
@@ -262,9 +353,9 @@ bool Machine::Quiet(const Input& in) const {
 std::uint8_t Machine::PickReviver(const Input& in) const {
     std::uint8_t best = 0;
     for (const Teammate& t : in.team) {
-        if (!ValidPlayer(t.number) || t.state != State::up || !t.in_game || !t.scene || !in.scene ||
+        if (!Up(t) || !t.in_game || !t.scene || !in.scene ||
             !coop::protocol::same_place(*t.scene, *in.scene) || !t.position ||
-            !InReach(in.position, *t.position, kReviveSlack)) {
+            !InReach(in.position, *t.position, t.number == reviver_ ? kReviveKeepSlack : kReviveSlack)) {
             continue;
         }
         const std::uint64_t at = hold_us_[t.number];
@@ -295,12 +386,21 @@ Output Machine::Frame(const Input& in) {
     // title screen (no scene, not loading) is not up.
     const bool someone_up =
         in.connected && std::any_of(in.team.begin(), in.team.end(), [](const Teammate& t) {
-            return ValidPlayer(t.number) && t.state == State::up && (t.in_game || t.loading);
+            return Up(t) && (t.in_game || t.loading);
         });
     const std::int32_t revive_life =
         std::max<std::int32_t>(kDownedLife, in.max_life && *in.max_life > 0
                                                 ? std::min<std::int32_t>(in.rules.revive_life, *in.max_life)
                                                 : in.rules.revive_life);
+
+    Notice(in);
+
+    // design-dbno-boss-revive-grow-0142: our downs in this boss fight, forgotten kBossDownsKeepUs after it.
+    if (in.boss_fight) {
+        boss_fight_us_ = std::max<std::uint64_t>(in.now_us, 1);
+    } else if (boss_downs_ != 0 && (boss_fight_us_ == 0 || in.now_us >= boss_fight_us_ + kBossDownsKeepUs)) {
+        boss_downs_ = 0;
+    }
 
     if (in.life) {
         gone_since_us_ = 0;
@@ -308,19 +408,36 @@ Output Machine::Frame(const Input& in) {
         gone_since_us_ = std::max<std::uint64_t>(in.now_us, 1);
     }
 
+    if (in.villain && (state_ == State::downed || state_ == State::spectating)) {
+        Enter(State::up, in.now_us);
+        out.write_life = revive_life;
+    }
+
     switch (state_) {
     case State::up:
-        if (active && in.lethal) {
+        if (active && in.lethal && someone_up && !AnyNearby(in)) {
+            // Row 334: nobody nearby could revive us: no downed wait, the
+            // row 318 respawn at once (our entrance, then up). Nobody up
+            // anywhere is the downed path below, so the wipe check stands.
+            Enter(State::spectating, in.now_us);
+            ToEntranceAlone(out, in.now_us);
+        } else if (active && in.lethal) {
             Enter(State::downed, in.now_us);
             left_us_ = in.rules.BleedUs();
+            // The hold grows with the downs before this one in a boss fight (frozen for this down).
+            earlier_downs_ = in.boss_fight ? boss_downs_ : 0;
+            if (in.boss_fight && boss_downs_ < 255) ++boss_downs_;
             out.events.push_back(Event::went_down);
         } else if (active && dying_since_us_ != 0 &&
-                   (!in.life || (*in.life <= 0 && in.now_us >= dying_since_us_ + kDyingUs))) {
+                   (in.game_over || (in.life && *in.life <= 0 && in.now_us >= dying_since_us_ + kDyingUs) ||
+                    (!in.life && gone_since_us_ != 0 && in.now_us >= gone_since_us_ + kGoneDeadUs))) {
             // The last one standing (the guard was off) or a pit: the game's
-            // own death ran and no fairy saved him (the Game Over took the
-            // Link, or the life stayed 0). Out, so the others know nobody is up.
+            // own death ran and no fairy saved him (its Game Over, or the life
+            // stayed 0). Out, so the others know nobody is up. Row 350: a
+            // moment with no life (the fairy's revive is an event) is not it.
             Enter(State::out, in.now_us);
             out_seen_dead_ = true;
+            out_alone_ = someone_up;  // row 330: the others play on; back beside one of them
             out.events.push_back(Event::died);
         } else if (active && in.life && *in.life <= 0) {
             if (dying_since_us_ == 0) {
@@ -335,6 +452,7 @@ Output Machine::Frame(const Input& in) {
             // The game took the life anyway: its death runs.
             Enter(State::out, in.now_us);
             out_seen_dead_ = true;
+            out_alone_ = someone_up;  // row 330
             out.events.push_back(Event::died);
             break;
         }
@@ -351,14 +469,55 @@ Output Machine::Frame(const Input& in) {
         // Offline (a blip, or the rules not yet heard) nobody is counted:
         // the wipe waits, the bleed-out runs on.
         alone_us_ = someone_up || !in.connected ? 0 : alone_us_ + step;
-        reviver_ = PickReviver(in);
+        // A frame with no Link read (no life, no place: a hitch, a load) takes no time and keeps the reviver as it
+        // is: judged with no position, it dropped the reviver and emptied the ring (row 389).
+        if (in.life) {
+            reviver_ = PickReviver(in);
+        }
+        if (reviver_ == 0 && someone_up && !AnyNearby(in)) {
+            // Rows 318 + 334: downed only with someone nearby. The last one
+            // nearby left (past kNearbyGraceUs; a door's load from beside us
+            // still counts): the entrance at once, as when the one watched leaves.
+            Enter(State::spectating, in.now_us);
+            ToEntranceAlone(out, in.now_us);
+            break;
+        }
+        // Row 330: give up (hold A kGiveUpUs, a fresh press; not while a
+        // teammate revives us, and only with one up: alone, the wipe stands).
+        if (!in.give_up) {
+            give_up_armed_ = true;
+        }
+        give_up_us_ = give_up_armed_ && in.give_up && reviver_ == 0 && someone_up ? give_up_us_ + step : 0;
+        if (give_up_us_ >= kGiveUpUs) {
+            // The bleed-out's co-op death, now: watch the one nearby, back
+            // beside them once no enemy is near (never the Game Over's last save).
+            Enter(State::spectating, in.now_us);
+            watch_ = PickWatch(in);
+            if (watch_ == 0) {
+                // Nobody nearby to watch (a moment's gap): beside whoever is up.
+                move_to_ = PickBeside(in);
+                if (move_to_ != 0) {
+                    move_ = Move::beside;
+                    move_since_us_ = in.now_us;
+                    out.move_beside = move_to_;
+                } else {
+                    ToEntranceAlone(out, in.now_us);
+                }
+            }
+            out.by = watch_ != 0 ? watch_ : move_to_;
+            out.events.push_back(Event::gave_up);
+            if (in.life && *in.life != kDownedLife) {
+                out.write_life = kDownedLife;
+            }
+            break;
+        }
         if (reviver_ != 0) {
             held_us_ += step;  // the bleed-out stands still meanwhile
         } else {
             held_us_ = 0;
             left_us_ -= std::min(left_us_, step);
         }
-        if (reviver_ != 0 && held_us_ >= in.rules.ReviveUs()) {
+        if (reviver_ != 0 && held_us_ >= HoldUs(in.rules)) {
             out.by = reviver_;
             Enter(State::up, in.now_us);
             mercy_until_us_ = in.now_us + kMercyUs;
@@ -372,8 +531,12 @@ Output Machine::Frame(const Input& in) {
             // Not revived in time: watch the others until the fight is over.
             Enter(State::spectating, in.now_us);
             watch_ = PickWatch(in);
-            out.by = watch_;
-            out.events.push_back(Event::bled_out);
+            if (watch_ == 0 && someone_up) {
+                ToEntranceAlone(out, in.now_us);  // row 318: nobody nearby to watch
+            } else {
+                out.by = watch_;
+                out.events.push_back(Event::bled_out);
+            }
             if (in.life && *in.life != kDownedLife) {
                 out.write_life = kDownedLife;
             }
@@ -385,6 +548,7 @@ Output Machine::Frame(const Input& in) {
         if (in.life && *in.life <= 0) {
             Enter(State::out, in.now_us);
             out_seen_dead_ = true;
+            out_alone_ = someone_up;  // row 330
             out.events.push_back(Event::died);
             break;
         }
@@ -426,8 +590,13 @@ Output Machine::Frame(const Input& in) {
                     } else {
                         move_ = Move::none;  // try again once it is quiet again
                         quiet_us_ = 0;
+                        alone_retry_us_ = in.now_us + kQuietUs;
                     }
                 }
+            } else if (watch_ == 0 && someone_up && in.connected && in.now_us >= alone_retry_us_) {
+                // Row 318: nobody nearby to watch (the one watched left by a
+                // door or a warp, kNearbyGraceUs past): the entrance at once.
+                ToEntranceAlone(out, in.now_us);
             } else if (quiet_us_ >= kQuietUs && in.now_us >= spectate_since_us_ + kSpectateMinUs) {
                 move_ = Move::beside;
                 move_to_ = watch_;
@@ -454,7 +623,14 @@ Output Machine::Frame(const Input& in) {
         if (!in.life || *in.life <= 0) {
             out_seen_dead_ = true;  // dead, or no Link (the game over screen, a reload)
         } else if (out_seen_dead_) {
+            // Row 330: died while the others played on (not the wipe): the
+            // Game Over's Try Again put us at our last save, maybe far away.
+            const bool rejoin = out_alone_ && in.connected && in.rules.on && someone_up;
             Enter(State::up, in.now_us);
+            if (rejoin) {
+                out.move_beside = PickBeside(in);
+                out.by = out.move_beside;
+            }
             out.events.push_back(Event::back);
         } else if (in.now_us >= out_written_us_ + kOutAgainUs) {
             out.write_life = 0;  // the first write did not hold
@@ -476,10 +652,9 @@ Output Machine::Frame(const Input& in) {
         out.guard = Guard::shielded;
         out.left_us = left_us_;
         out.reviver = reviver_;
-        out.progress = in.rules.ReviveUs() == 0
-                           ? 0.0f
-                           : std::min(1.0f, static_cast<float>(held_us_) /
-                                                static_cast<float>(in.rules.ReviveUs()));
+        out.can_give_up = reviver_ == 0 && someone_up;
+        out.give_up = std::min(1.0f, static_cast<float>(give_up_us_) / static_cast<float>(kGiveUpUs));
+        out.progress = std::min(1.0f, static_cast<float>(held_us_) / static_cast<float>(HoldUs(in.rules)));
         break;
     case State::spectating:
         out.guard = Guard::shielded;
@@ -503,6 +678,7 @@ Output Machine::Frame(const Input& in) {
             std::min<std::uint64_t>((left_us_ + 99'999) / 100'000, proto::kDbnoMaxLeftTenths));
         status.reviver = reviver_;
         status.progress = reviver_ == 0 ? 0 : static_cast<std::uint8_t>(out.progress * 255.0f);
+        status.hold_tenths = in.rules.HoldTenths(earlier_downs_);
     }
     bool due = false;
     if (!sent_) {
@@ -562,6 +738,13 @@ std::uint64_t Roster::LeftUs(const Entry& entry, std::uint64_t now_us) {
         return said;
     }
     return said - std::min(said, now_us - entry.at_us);
+}
+
+std::uint64_t Roster::HoldUs(const std::optional<Entry>& entry, const Rules& rules) {
+    if (entry && entry->status.hold_tenths != 0) {
+        return std::uint64_t{entry->status.hold_tenths} * 100'000;
+    }
+    return rules.ReviveUs();
 }
 
 // --- Enemies near our Link ---
@@ -644,13 +827,82 @@ Reviver::Out Reviver::Frame(std::uint64_t now_us, bool able, bool button, const 
     return out;
 }
 
+// --- The ring on the reviver's screen (design-interactions-smooth P4) ---
+
+void ReviveRing::Reset() {
+    *this = ReviveRing{};
+}
+
+float ReviveRing::Frame(std::uint64_t now_us, std::uint8_t target, bool holding, std::uint64_t revive_us, float told,
+                        std::uint64_t told_at_us) {
+    told = std::clamp(told, 0.0f, 1.0f);
+    if (!holding || target == 0 || revive_us == 0) {
+        Reset();
+        return told;  // let go: the downed value
+    }
+    if (!holding_ || target != target_) {
+        // The first held frame (our first DBNO_REVIVE): count on from what the downed game last told.
+        Reset();
+        holding_ = true;
+        target_ = target;
+        shown_ = told;
+        last_us_ = now_us;
+        told_at_us_ = told_at_us;
+        return shown_;
+    }
+    const std::uint64_t step = std::min(now_us > last_us_ ? now_us - last_us_ : 0, kMaxStepUs);
+    last_us_ = now_us;
+    const bool pulled = told_at_us != told_at_us_;
+    if (pulled) {
+        // A new DBNO_STATE: pull to it (no own step this frame: its value is the fresher one).
+        told_at_us_ = told_at_us;
+        if (told > shown_) {
+            shown_ = told;  // also: the downed game counts us again after a stall
+            easing_ = false;
+            stalled_ = false;
+        } else if (shown_ - told > kRingLeadMax) {
+            // It does not count our hold (another reviver, out of its reach): ease down to its value and count no
+            // further on our own until it rises again (the fallback: the downed value only).
+            easing_ = true;
+            stalled_ = true;
+            ease_from_ = shown_;
+            ease_to_ = told;
+            ease_start_us_ = now_us;
+        }
+    }
+    if (easing_) {
+        const float t = std::min(1.0f, static_cast<float>(now_us - ease_start_us_) / static_cast<float>(kRingEaseUs));
+        shown_ = ease_from_ + (ease_to_ - ease_from_) * t;
+        easing_ = t < 1.0f;
+    } else if (!stalled_ && !pulled) {
+        shown_ += static_cast<float>(step) / static_cast<float>(revive_us);  // the downed game's pace
+        // Never past the downed value by more than kRingLeadMax: a hold it does not count (no DBNO_STATE comes when
+        // its status stays the same) stalls the ring there instead of filling it to the end for nothing.
+        shown_ = std::min(shown_, told + kRingLeadMax);
+    }
+    shown_ = std::clamp(shown_, 0.0f, 1.0f);
+    return shown_;
+}
+
 // --- The pad ---
 
-Pad DownedPad(const Pad& in) {
+Pad DownedPad(const Pad& in, bool game_crawl) {
     Pad out = in;
     out.buttons &= pad::plus | pad::minus | pad::stick_l_dirs | pad::stick_r_dirs;
+    if (game_crawl) {
+        return out;
+    }
     out.stick[0] = in.stick[0] * kCrawlStickPercent / 100;
     out.stick[1] = in.stick[1] * kCrawlStickPercent / 100;
+    return out;
+}
+
+Pad DownedOcarinaPad(const Pad& in, std::uint32_t read) {
+    Pad out = DownedPad(in);
+    out.buttons &= ~pad::b;
+    if (read % kOcarinaPutAwayPeriod < kOcarinaPutAwayHeld) {
+        out.buttons |= pad::b;
+    }
     return out;
 }
 
@@ -664,7 +916,7 @@ Pad SpectatorPad(const Pad& in) {
 
 Pad ReviverPad(const Pad& in) {
     Pad out = in;
-    out.buttons &= ~pad::a;
+    out.buttons &= ~pad::revive;
     return out;
 }
 
@@ -682,9 +934,10 @@ std::string RulesLine(const Rules& rules, std::uint8_t self, std::string_view by
         line = "Down but not out is off: at no hearts you die";
     } else {
         const int tenths = rules.revive_tenths;
-        line = "Down but not out is on: " + Clock(rules.BleedUs()) + " to be revived, hold A " +
+        line = "Down but not out is on: " + Clock(rules.BleedUs()) + " to be revived, hold " + std::string(pad::kReviveButtonName) + " " +
                std::to_string(tenths / 10) + (tenths % 10 != 0 ? "." + std::to_string(tenths % 10) : "") +
-               " s, back with " + CoopPvp::Hearts(rules.revive_life);
+               " s, back with " + CoopPvp::Hearts(rules.revive_life) +
+               (rules.boss_grow != 0 ? ", longer in boss fights" : "");
     }
     if (rules.set_by != 0) {
         line += rules.set_by == self ? " (you changed it)"
@@ -703,13 +956,26 @@ std::optional<std::string> OwnLine(Event event, std::string_view by_name) {
         return "Nobody reached you in time: you watch " + std::string(by_name.empty() ? "a teammate" : by_name) +
                " and come back once no enemy is near (A: watch the next player)";
     case Event::respawned:
-        return "No enemy is near: you are back beside " + std::string(by_name.empty() ? "a teammate" : by_name);
+        if (by_name.empty()) {
+            return std::string("No teammate is near: you are back at the entrance");
+        }
+        return "No enemy is near: you are back beside " + std::string(by_name);
     case Event::wiped:
         return "Nobody is left standing";
     case Event::got_up:
         return "Down but not out was turned off: you are up again";
-    case Event::died:
+    case Event::gave_up:
+        if (by_name.empty()) {
+            return std::string("You gave up");
+        }
+        return "You gave up: you watch " + std::string(by_name) + " and come back beside them once no enemy is near";
     case Event::back:
+        if (!by_name.empty()) {
+            return "You are back: you go to " + std::string(by_name);  // row 330: not left at the last save
+        }
+        break;
+    case Event::died:
+    case Event::alone:  // the respawned line that follows says it
         break;
     }
     return std::nullopt;
@@ -725,7 +991,7 @@ std::optional<std::string> TheirLine(const std::optional<proto::DbnoStatus>& bef
     const std::string who(name.empty() ? "P" + std::to_string(now.player_number) : std::string(name));
     switch (now.state) {
     case State::downed:
-        return who + " is down: hold A beside them to revive";
+        return who + " is down: hold " + std::string(pad::kReviveButtonName) + " beside them to revive";
     case State::out:
         return who + " is out";
     case State::spectating:

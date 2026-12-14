@@ -7,15 +7,22 @@
 // This file turns that table into CoopVoice's Backend.
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <optional>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <span>
 #include <string>
 #include <vector>
 
 #include "coop_hookshot.h"
+#include "coop_local_start.h"
+#include "coop_longshot_settings.h"
+#include "coop_runtime.h"
 #include "coop_voice.h"
+#include "coop_voice_table.h"
 #include "hos_coop_voice.h"
 #include "coop_export_guard.h"
 
@@ -102,11 +109,49 @@ bool KeyDown(std::uint32_t vk) {
     }
     return (GetAsyncKeyState(static_cast<int>(vk)) & 0x8000) != 0;
 #else
-    return false;
+    // Linux: the game's own key state through the table (patches-v4 0044's key_held: its window focused); a game
+    // without it: no key (open mic still works).
+    return CoopVoiceTable::KeyHeldByGame(g_voice, vk, false);
 #endif
 }
 
+// Row 229: one of Longshot's rows by its key, its index kept (the rows do not move within a run; checked by its key).
+std::optional<CoopLongshotSettings::Setting> RowByKey(const char* key, int* at) {
+    if (*at >= 0) {
+        if (auto r = CoopLongshotSettings::At(*at); r && r->key == key) return r;
+    }
+    for (int i = 0; i < CoopLongshotSettings::kMaxRows; ++i) {
+        auto r = CoopLongshotSettings::At(i);
+        if (!r) break;
+        if (r->key == key) {
+            *at = i;
+            return r;
+        }
+    }
+    *at = -1;
+    return std::nullopt;
+}
+
 } // namespace
+
+namespace CoopVoiceGameMic {
+// The game frame, no lock of ours held (each read takes Longshot's menu lock a moment): Longshot's Insert-menu
+// Microphone ("microphone": 0 Off, 1 the default, 2.. one by name) and its gain ("microphone_gain", 0 to 400 %), for
+// the voice's Default, at most every 3 s while voice is on. Rows not there (an older Longshot): not known.
+void Poll() {
+    static std::chrono::steady_clock::time_point next{};
+    static int mic_at = -1, gain_at = -1;
+    const auto now = std::chrono::steady_clock::now();
+    if (now < next || g_voice == nullptr || !CoopVoice::Available() || !CoopLongshotSettings::Available() ||
+        CoopVoice::Get().mode == coop::voice::Mode::off) {
+        return;
+    }
+    next = now + std::chrono::seconds(3);
+    const auto mic = RowByKey("microphone", &mic_at);
+    const auto gain = RowByKey("microphone_gain", &gain_at);
+    CoopVoice::SetGameMic(!mic ? -1 : (mic->value == 0 || (gain && gain->value == 0)) ? 0 : 1);
+}
+}  // namespace CoopVoiceGameMic
 
 extern "C" {
 // hos_coop_voice.h: once, from Hookshot's mixer thread, maybe before
@@ -129,7 +174,22 @@ COOP_HOOKSHOT_EXPORT int hos_coop_voice_attach(const HosCoopVoiceApi* api) {
         b.codecs.decoder = [] { return std::make_unique<VoiceDecoder>(); };
         b.now_us = [] { return g_voice->now_us(); };
         b.key_down = KeyDown;
-        if (api->size >= sizeof(HosCoopVoiceApi) && api->mic_list != nullptr && api->mic_choose != nullptr) {
+        // design-voice-linux P3 (LICHII_COOP_VOICE_PAD): player 1's buttons as the game gets them (HosCoopApi's
+        // pad_buttons, the same word the Ocarina's notes and the map page read; any platform, any pad, the Steam Deck's
+        // own too); a Hookshot without it: nullopt, push to talk is the key only (coop_voice.cpp says so once).
+        b.pad_buttons = []() -> std::optional<std::uint64_t> {
+            std::uint64_t buttons = 0;
+            if (!CoopRuntime::PadButtons(buttons)) {
+                return std::nullopt;
+            }
+            return buttons;
+        };
+        // design-voice-linux P2: player 2..9 of this PC's local co-op (its v4 profile, as coop_pause.cpp ThisLocalSeat
+        // and the restart rule read it): voice off for the run, game 1 has the microphone and plays the voices.
+        if (const char* profile = std::getenv(CoopLocalStart::kProfileEnv); CoopLocalStart::LocalSeat(profile)) {
+            CoopVoice::SetLocalSeat(CoopLocalStart::PlayerOfProfile(profile));
+        }
+        if (CoopVoiceTable::HasMicChoose(api)) {   // (by its own end: a later field never hides it)
             b.mic_list = MicList;
             b.mic_choose = [](const std::string& name) { g_voice->mic_choose(name.c_str()); };
         }

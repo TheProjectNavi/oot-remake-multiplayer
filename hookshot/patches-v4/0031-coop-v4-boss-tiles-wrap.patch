@@ -1,0 +1,73 @@
+coop: v4 Ganondorf's floor tiles wrap (v3 0081): coop.wrap.bossTile, wrap 11, hos_coop_wrap_11 phase 0/1 as 0014's
+
+Base: Longshot v4.1.0 + patches-v4 0001-0030. Apply with: git apply hookshot/patches-v4/0031-coop-v4-boss-tiles-wrap.patch
+
+design-boss-sync-adult2 P3 (oot-remake-multiplayer lichii/hook/coop_boss_orders.h): the message handler of the AI node
+ExecuteInsideGanonCastleBrokenFloorAI (f_82738ee0, main+0x2718ee0, vtable main+0x49a6db8 slot 39), where a floor tile of
+Ganondorf's room takes his MetaAI's mark (0x57ce0001) and fall (0x57ce0000), runs inside hos_coop_wrap_11: the owner's game
+sends its fallen tiles, the others' copies drop them through the same function and skip their own MetaAI's falls (phase 0
+answers 1). Self-contained: one site at the end of sites.toml and site_owners.txt, one COOP_WRAPPER line after 0014's, bit
+11 in hos_coop_wrap_mask. Signature at +0x10 (the type test of the mark), unique in build e0f3ccfa. Rebuilds the game.
+
+diff --git a/builder/crates/sites/tests/site_owners.txt b/builder/crates/sites/tests/site_owners.txt
+index c3cb9ca4d..b3b3c598c 100644
+--- a/builder/crates/sites/tests/site_owners.txt
++++ b/builder/crates/sites/tests/site_owners.txt
+@@ -409,3 +409,4 @@ coop.title.setup	core
+ coop.title.step	core
+ coop.title.gone	core
+ coop.areaOwnLink	core
++coop.wrap.bossTile	core
+diff --git a/game/sites/sites.toml b/game/sites/sites.toml
+index 8321f1ebc..425c890cd 100644
+--- a/game/sites/sites.toml
++++ b/game/sites/sites.toml
+@@ -5210,3 +5210,17 @@ signature_offset = 0x1b8
+ offset = 0x1c8
+ at = "replace"
+ builds.e0f3ccfa = { fn = "f_808507c0" }
++
++# Co-op Ganondorf's floor tiles (oot-remake-multiplayer patches-v4 0031 = v3 patch 0081, nx2/coop_world_wraps.py WRAPS
++# id 11): the game function runs inside hos_coop_wrap_11 (host/coop_bridge.c), as patches-v4 0014's wraps.
++
++[[site]]
++name = "coop.wrap.bossTile"
++doc = "v3 0081, wrap 11 (main+0x2718ee0): the message handler of the AI node ExecuteInsideGanonCastleBrokenFloorAI (vtable main+0x49a6db8 slot 39, called through the node's receiver): a floor tile of Ganondorf's room takes his MetaAI's mark (0x57ce0001) and fall (0x57ce0000). x0 the tile's node, x1 the message. The owner's game sends its fallen tiles; the others' copies drop them through this same function, whose own MetaAI's falls it skips there (phase 0 answers 1; the function returns 1)"
++at = "wrap"
++wrapper = "hos_coop_wrap_11"
++shape = "event"
++thread = "worker"
++signature_offset = 0x10
++signature = "b9400428 52800029 72aaf9c9 6b09011f"   # (ldr w8, [x1, #4]; mov w9, #1; movk w9, #0x57ce, lsl #16; cmp w8, w9)
++builds.e0f3ccfa = { fn = "f_82738ee0" }
+diff --git a/host/coop_bridge.c b/host/coop_bridge.c
+index 22e839bed..e1dccfb90 100644
+--- a/host/coop_bridge.c
++++ b/host/coop_bridge.c
+@@ -922,6 +922,8 @@ COOP_WRAPPER(8) COOP_WRAPPER(9) COOP_WRAPPER(10) COOP_WRAPPER(24) COOP_WRAPPER(2
+ COOP_WRAPPER(28) COOP_WRAPPER(29) COOP_WRAPPER(30) COOP_WRAPPER(31) COOP_WRAPPER(33) COOP_WRAPPER(34) COOP_WRAPPER(35)
+ COOP_WRAPPER(36) COOP_WRAPPER(37) COOP_WRAPPER(39) COOP_WRAPPER(41) COOP_WRAPPER(42) COOP_WRAPPER(43) COOP_WRAPPER(44)
+ COOP_WRAPPER(45) COOP_WRAPPER(46) COOP_WRAPPER(47)
++/* coop.wrap.bossTile (patches-v4 0031 = v3 0081): Ganondorf's floor tiles' message handler. */
++COOP_WRAPPER(11)
+ 
+ /* Co-op world sync, part 2 (patches-v4 0015 = v3 0003 0007 0029 0074 0060 0062 0063 0079: the lift's C hooks, the same
+    C on v4 sites). Each v3 `Lifter.after` text is an `after` site's handler; a v3 goto out of one is a `jump` site (1 =
+diff --git a/host/coop_world.c b/host/coop_world.c
+index fdad9a13a..01d2bb6a7 100644
+--- a/host/coop_world.c
++++ b/host/coop_world.c
+@@ -31,11 +31,11 @@
+ /* Bits 32, 38, 40 = v3 patches 0049, 0057, 0059 (the pose plays): the coop.pose* entry sites, placed in every build. */
+ /* Bits 1-10, 24-31, 33-37, 39, 41-47 = the coop.wrap.* sites (patches-v4 0014: v3 0005 0013 0014 0024 0036 0041 0042 0045
+    0046 0051 0052 0054 0055 0056 0058 0064 0066 0067 0069 0070 0075), each placed in every build (host/coop_bridge.c
+-   hos_coop_wrap_<id>). */
++   hos_coop_wrap_<id>). Bit 11 = patches-v4 0031 (v3 0081): coop.wrap.bossTile, Ganondorf's floor tiles. */
+ #define COOP_BITS(lo, hi) ((((1ull << ((hi) - (lo) + 1)) - 1)) << (lo))
+ const uint64_t hos_coop_wrap_mask = (1ull << 16) | (1ull << 17) | (1ull << 18) | (1ull << 19) | (1ull << 32) | (1ull << 38) |
+                                     (1ull << 40) | COOP_BITS(1, 10) | COOP_BITS(24, 31) | COOP_BITS(33, 37) |
+-                                    (1ull << 39) | COOP_BITS(41, 47);
++                                    (1ull << 39) | COOP_BITS(41, 47) | (1ull << 11);
+ 
+ static hos_coop_world_fn world;   /* (atomic) the module's exports, once it said it is on */
+ static hos_coop_wrap_fn wrap;

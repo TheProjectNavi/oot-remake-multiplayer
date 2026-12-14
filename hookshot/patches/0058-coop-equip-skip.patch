@@ -1,0 +1,73 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: coop-fetch <coop-fetch@localhost>
+Date: Mon, 30 Nov 2026 13:00:00 +0000
+Subject: [PATCH] Co-op equip skip: the game's equip from the save to the
+ module
+
+One more wrapped game function in patch 0005's table
+(nx2/coop_world_wraps.py WRAPS; its id in host/hos_coop_equip_skip.h),
+for oot-remake-multiplayer's gear-refused-0130 (another player's sword
+and shield keep their own colours):
+- 39: main+0x2df6c80, the game's equip from the save (x0 an
+  EquipmentUser, w1 the slot kind; it wears PlayerStatus.Equip<slot>).
+  An EquipmentUser's own setup (main+0x2df6290) calls it once ready,
+  0..N frames after the actor is made; on a co-op copy of Link it came
+  after the module's first equip in about 1 create in 14, and the
+  player's own sword and shield replaced the other player's copies.
+The module skips the call (return 1) for the actors it dresses itself
+(puppets, donors, another player's real Player); never for the player's
+own Link or a local co-op player's. Every other call runs the game's
+equip. Nothing else changes: the wrap machinery, the checks (build id,
+first words) and the hello's bits are 0005's.
+---
+ host/hos_coop_equip_skip.h | 23 +++++++++++++++++++++
+ nx2/coop_world_wraps.py    |  4 ++++
+ 2 files changed, 27 insertions(+)
+ create mode 100644 host/hos_coop_equip_skip.h
+
+diff --git a/host/hos_coop_equip_skip.h b/host/hos_coop_equip_skip.h
+new file mode 100644
+index 0000000..0000000
+--- /dev/null
++++ b/host/hos_coop_equip_skip.h
+@@ -0,0 +1,23 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later
++   The game's equip from the save, on Hookshot (oot-remake-multiplayer, gear-refused-0130: another player's sword and
++   shield keep their own colours).
++
++   One wrapped game function more in the one wrap table (patch 0005's nx2/coop_world_wraps.py WRAPS; the id is in the
++   one wrap space of hos_coop_world.h). Patch 0058 adds its row and this file (Hookshot's host/hos_coop_equip_skip.h
++   is the same file). The module's hos_coop_wrap gets it; Hookshot announces it in HOS_COOP_WORLD_HELLO's bits. The row:
++     (39, 0x2df6c80, (0xd503237f, 0xd10503ff, 0xa90e7bfd, 0xa90f6ffc, 0xa91067fa, 0xa9115ff8)),
++   Plain C. */
++#ifndef HOS_COOP_EQUIP_SKIP_H
++#define HOS_COOP_EQUIP_SKIP_H
++
++/* main+0x2df6c80: the game's equip from the save (x0 an EquipmentUser: +0x18 its actor; w1 the slot kind). It reads
++   PlayerStatus.Equip<slot> and wears that piece (main+0x2df7b20). An EquipmentUser's own setup (vtable 0x84b69698
++   slot 10, main+0x2df6290) calls it for slots 0, 6..10 and 13..16 once the setup is ready, which is 0..N frames
++   after the actor is made: on a co-op copy of Link that came after the module's first equip in about 1 create in 14
++   (rc17 logs), and OUR save's sword and shield replaced the other player's coloured copies. The module skips the call
++   (return 1, x0 0; its callers do not read it) for the actors it dresses itself (CoopPuppet::Director::DressedByUs: a
++   puppet, a donor, another player's real Player); never for our own Link or a local co-op player's. Every other call:
++   one read and a compare per published actor, and the game's equip runs. */
++#define HOS_COOP_WRAP_EQUIP_SKIP 39u
++
++#endif
+diff --git a/nx2/coop_world_wraps.py b/nx2/coop_world_wraps.py
+index 0000000..0000000 100644
+--- a/nx2/coop_world_wraps.py
++++ b/nx2/coop_world_wraps.py
+@@ -105,4 +105,8 @@ WRAPS = (
+     # bool). The module answers 1 (as played) for its own downed Link held in a lying pose, slot 0, any command but
+     # the pose, as for 0049: the Player's own Move / DamageS play here
+     (38, 0xace1b0, (0xd503237f, 0xd10203ff, 0xa9047bfd, 0xa9055ff8, 0xa90657f6, 0xa9074ff4)),  # pacibsp; sub sp, sp, #0x80; stp x29, x30, [sp, #0x40]; stp x24, x23, [sp, #0x50]; stp x22, x21, [sp, #0x60]; stp x20, x19, [sp, #0x70]
++    # HOS_COOP_WRAP_EQUIP_SKIP (patch 0058): the game's equip from the save (x0 an EquipmentUser, w1 the slot kind).
++    # Skipped at phase 0 (return 1) for the actors the module dresses itself (its puppets, donors, another player's
++    # real Player), so their setup cannot wear our save's gear over theirs; every other call runs the game's equip
++    (39, 0x2df6c80, (0xd503237f, 0xd10503ff, 0xa90e7bfd, 0xa90f6ffc, 0xa91067fa, 0xa9115ff8)),  # pacibsp; sub sp, sp, #0x140; stp x29, x30, [sp, #0xe0]; stp x28, x27, [sp, #0xf0]; stp x26, x25, [sp, #0x100]; stp x24, x23, [sp, #0x110]
+ )
+
+
+--
+2.56.0.windows.4

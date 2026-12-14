@@ -2,6 +2,7 @@
 # tests can drive them without a network; the program is a thin ENet loop.
 add_library(coop_server_lib STATIC
   session.cpp
+  heroes_villains.cpp
   world.cpp
   enet_server.cpp
   options.cpp
@@ -24,7 +25,7 @@ find_package(Threads REQUIRED)
 target_link_libraries(coop_server_lib PUBLIC coop_protocol coop_net enet Threads::Threads PRIVATE coop_warnings)
 
 add_executable(coop_server main.cpp)
-target_link_libraries(coop_server PRIVATE coop_server_lib coop_warnings)
+target_link_libraries(coop_server PRIVATE coop_server_lib coop_version coop_warnings)   # coop_version: --version
 # local_net.cpp: the network cards' addresses and routers (GetAdaptersAddresses).
 if(WIN32)
   target_link_libraries(coop_server_lib PUBLIC iphlpapi)

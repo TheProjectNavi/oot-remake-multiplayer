@@ -63,4 +63,15 @@ constexpr bool IsPreBattle(std::string_view name) noexcept {
     return name == "Sleep" || name.starts_with("Pre_Battle_");
 }
 
+// Row 361: a boss's roll (King Dodongo's `Rolling_Start`, `Rolling_Loop_Start`, `Rolling_Loop`, `Rolling_Impact`,
+// `Rolling_End`, `Rolling_End_Turn`, `Rolling_Sub`; pack Enemy_DungeonBoss_Dodongo,
+// AI/DungeonBossDodongo.action.spinattack.module.ainb): a move that rolls straight to a place its own game's AI set at
+// the roll's start (OneShotTargetSetFromPosAndRot) and ends only where its body hits a wall
+// (QueryPhysicsCctCheckWallHit). Another game's AI made his owner mid-roll does not have that place: it chooses again
+// from wherever he is, and a roll begun there toward its own Link can go across the lava pit, where no wall ends it.
+constexpr bool IsRoll(std::string_view name) noexcept {
+    constexpr std::string_view word = "Rolling";
+    return name.starts_with(word) && (name.size() == word.size() || name[word.size()] == '_');
+}
+
 } // namespace coop::protocol::anim

@@ -2,8 +2,8 @@
 
 The kit can put the co-op problems it finds in a player's game logs into a small zip, masked as collect-logs masks its
 zip, for the player to send with the `/bugreport` bot command. From 0.11.9 the kit can also **send** that report itself,
-after a game that had a problem closes, to our own report bot (below, "Sending"): opt-in, asked at a start with No as the
-default. Nothing ever goes to Longshot (no telemetry, crash reports or statistics to them; owner rule 2026-11-17).
+after a game that had a problem closes, to our own report bot (below, "Sending"): asked once at the first launch with
+Yes as the default (owner, 2026-12-08); N, or `problem-report.cmd off` at any time, says no. Nothing ever goes to Longshot (no telemetry, crash reports or statistics to them; owner rule 2026-11-17).
 
 Windows: `scripts\problem-report.ps1` (the reports) and `scripts\problem-send.ps1` (sending). Linux:
 `scripts/problem_report.py` (both, the same rules; `start.sh` runs it). Tests: `tools/release/tests/problem_report_test.ps1`,
@@ -14,29 +14,77 @@ side: a few lines a session, and only problems not reported before.
 
 ## How a player meets it
 
-- **Asked once.** A start (`start.ps1`, step 5b) asks `Send automatic problem reports to the Squadala team? (y/n)`
-  (below, "Sending") when the kit has the bot's address; a kit without it asks the older `Make problem reports? [y/N]`
-  (local zips only). No is the default either way. The answers are kept in `logs\problem-reports.json` and
+- **Asked once.** A start (`start.ps1`, step 5b) asks `Send automatic problem reports to the Squadala team? (Y/n)`
+  (below, "Sending"; Yes is the default) when the kit has the bot's address; a kit without it asks the older
+  `Make problem reports? [y/N]` (local zips only; No is its default). The answers are kept in `logs\problem-reports.json` and
   `logs\problem-send.json`.
 - **With yes:** each start looks at the game's logs of the sessions since the last report. When they hold a problem never
   reported before, it writes `logs\coop-report-<date>.zip` and says: send it with `/bugreport` in the Discord. Nothing is
   written when there is nothing new; the newest 10 zips are kept. Nothing here can stop the start (any error skips this
   step).
-- **At any time:** `scripts\problem-report.cmd` makes a report at once, whatever the answer.
+- **At any time:** `scripts\problem-report.cmd` (in the 0.14.0 kit, `scripts\` and `logs\` are inside `Squadala files\`) makes a report at once, whatever the answer.
 - **Changing the answer:** `scripts\problem-report.cmd on` or `scripts\problem-report.cmd off` (off turns sending off
   too), `scripts\problem-report.cmd send` or `nosend` (the kit's README says so too). Linux:
   `bash start-squadala.sh --problem-reports on|off|send|nosend`.
+- **What happened?** After a sent report with a crash or a stuck load (one with problem lines only: once a day), a small
+  kit window asks what happened (optional; "Sending", "The note"). `scripts\problem-report.cmd note off` (or the
+  window's "Don't ask again") stops it; `note on` asks again.
 
 ## What is in the zip
 
-`problem-report.txt`: the kit's version, then one line per new problem with how many times it came
-(`2x [hos Presentation Thread] coop: boss: could not move into the boss room ... giving up`).
+`problem-report.txt`: `Kit at send:` (the kit's version when the report was made, which is not the version that played the
+game), then one `Session N: module vX (protocol P)` line for each session read (the module's own start line, `coop: build vX,
+protocol P`; `module version not in the log` when a log has none), then one line per new problem with how many times it came
+(`2x [hos Presentation Thread] coop: boss: could not move into the boss room ... giving up`). When a session ended in a crash (a
+`CRASH:` line in its log), a last part under the one heading `Before the crash (the last 30 coop: lines of each crashed run,
+not counted):` gives, as `Session N:`, the last 30 `coop:` lines written before the first `CRASH:` line, in their order, so the
+report says what led up to it (scene loads, menus, events). They are masked as every line is (a line that still holds an
+address is replaced by a note), cut at 300 characters, not counted as problems, and given for the newest 3 crashed sessions.
+A crash seen before makes no report by itself; when its new crash record is sent, the same lines go in that zip's
+`problem-report.txt`. The bot's Version column shows
+the modules' releases when the report names them, else the kit's. `VERSION.txt`'s write time (the filter-10 install time)
+is the update's own (`update.ps1` Copy-KitFile stamps it now; before 0.14.2 it kept the release zip's pack time, hours
+before the install, so games of the old kit played in between were read as the new kit's). The report also takes the time of
+the newest `previous\<version>\` folder when that is later: every updater stamps it at the update.
 
 The problems are the module's own warnings and errors, lines saying something failed, could not be done, was refused,
 gave up, timed out or was lost, faults the guard caught, and crashes. The words are matched as whole words and as the
 module writes them (lower case), so a scene's name (`Lost Woods`) or a note that only mentions a crash is not a problem.
 Routine status lines that only contain such words (the pose and actor counters, `camera lost, markers off`, the invite
-note) are left out.
+note) are left out. Since 0.14.1 also left out: the flag traffic, relay and boss-shot summaries, the normal ends of a
+session (`server full`, `the host ended the session`), the copy and PvP notes, a load window while a player sits on the
+title menu, a crash's register and stack dump lines (the `CRASH: exception` and backtrace lines stay), a UPnP forward the router drops by itself, the router refusing to forward the UDP port (its own answer; the Host page tells the player), a break of ours not sent because the other player's break of the same object came first, a teleport ask this game refused as busy, declined, off or a place nobody may warp into (reasons 1, 2, 3 and (off); any other reason number stays), a launcher answer with 0 not started and nothing lost, a lift copy left to our Link's lift (asked already), a drop lost with its actor deleted, the repeat `create refused N times` line, the heart save check refusing for a randomizer seed or a mod's saved values list (`refused: no one-time list with heart lines` stays), a pasted answer code not taken (the page's note tells the player), and a lift our Link's lift would take that the game is known to refuse (placed again) (the first `create refused (most often ...)` line per player stays), a puppet taken out from under our thrown Link (by design, once a throw), a drop lost to another game's roll with the actor kept, the Ocarina module look-up description (other Ocarina lines stay), gear worn again (`gear-refused-0130`), and a sign word not written because it holds a pointer or two floats (every other sign reason stays), and the two frame-time lines (`coop: frame: N of M calls of our frame work took over ...` and `<boss kill|event start> frame: ... ours=... top=...`), whose part name can hold a problem word such as `stuck`. The
+multiplayer tab's lock lines make one line, the largest wait or hold, and only from 500 ms. Crash records are sent only
+when made by the installed game (their `version:` is in the kit's version, or they were made after the install); older
+ones are counted in one line of the zip's report and never read again. Session logs follow the same rule: a log last
+written before the kit's install time (`VERSION.txt`'s last write; none known: all are read) is an earlier kit's game, not
+read for problems, known from now on, and counted in the report's header (`N older session(s) of an earlier kit not sent`); a
+report of only older sessions is not made. Also left out since filter-10: a pickup or reward another player had taken put back
+(`not sent`), a scrub hit echo not sent back, a boss's `Dm_*_BossOut` asked again once its death cutscene played here
+(`one per game`), a boss that left its pre-battle phase, a copy's PreAbyss left to its player's game (`its player's game judges
+its fall`), a host refusing flag changes just after its save load, a seed-gate refusal, a wrong join password (reason 6), a
+duplicate drop deleted. Left out since filter-12: the client's bare `coop: refused` state line (the reason is in `server refused: ...`), a story cutscene our game started (`not sent`), a Resync pressed outside a session, the host's `refused a connection, reason 4` with no text (a joiner's name-taken retries), and a hearts save check whose two MaxLife numbers are equal (`no one-time list`). Carried since filter-10: `boss end: ...: missing` and a `boss watch: ... end ...: drifts` line with a drift,
+and `coop: seen:` lines as a tally (the first line of each kind with its count, 40 kinds a session).
+
+Filter-14 (0142) quiets five more by-design lines: the lift probe's `the manager refused our Link's request` dump, a boss copy key line with `0 refused` (above 0 stays a problem), `another game's life 0 not written: our Link moves it`, the autosave gate's cooldown refusal info line (the two save warnings stay), and `server refused: the host restarted its server` (a turn-away with its advice).
+
+Filter-19 (0142) quiets the three lines of a join turned away for `wrong protocol version` (the host runs another
+release; the Multiplayer page says to update), the same three lines for a join turned away because the host plays another
+randomizer seed (`docs/seed-gate.md`), and fixes the quiet autosave-cooldown line, which the game writes with
+`step 3, ` in it. A start merge that failed or timed out now brings the last 5 `coop: merge: ` lines before it (the
+merge tool's own reason) into the report's text, not counted.
+
+Filter-17 (0142) quiets `server refused: the host took you out of the game` (the host removed this player with the menu's row; the player saw the same words in chat). Any other `server refused: <reason>` (version) stays a problem (the wrong password is context since filter-22) (`host: player N left: ... (timed out: ...)` is context since filter-20).
+
+Filter-20 (0143) quiets a replayed ocarina sound not sent (`a replay (its cell is in a puppet block)`; `not sent (limiter)` stays), `the mover put it down whole: ours not sent`, `pvp: our Link's life N -> M (the game's hit was not taken)` and the autosave gate taking the ask after any number of refusals. It makes these context: `memory: low`, the network thread running late, `no packets from the server`, `connection lost; reconnecting` and `host: player N left: ... (timed out`.
+
+Filter-22 (0143) makes these context (the text of a report sent for other lines keeps them; alone they make none): a join turned away for a wrong join password (the client's `server refused`, `join was turned away` and Multiplayer page lines, also the same-network password ask), the host's `refused a connection, reason 6` and `too many wrong join passwords from one address` (the relay variant stays a problem), and the router not removing a UPnP forward at exit (`remove it in the router's page`).
+
+Filter-24 (0143) makes two more UPnP router answers context: `could not forward UDP port <n>: the router already forwards it to another device` (the Host page already says so) and `could not renew the forward; trying again in 60 seconds` (one missed renew, asked again).
+
+Filter-23 (0143) makes the two map change events the module refuses on purpose context: `pause world: the map change event ... is refused while the world runs under a menu` (asked again once the menu shuts) and `scene flow: the map change event ... is refused: the way back to the title has pressed Title Screen`. So is `cutscene: our game started <name>: not sent (<reason>)` for the four reasons a story scene is never shared by rule (a part of a gift scene, no event setting of that name, it changes the player's own things, it turns a room of each game's own); any other reason still counts.
+
+Since filter-13 there is a third class beside the problem and routine patterns, **context** (`PROBLEM_CONTEXT` in `problem_report.py`, `$ProblemContext` in `problem-report.ps1`): the notice `the game was not started with Start Squadala` (the title and the chat already tell the player). It never makes a report by itself and is not counted as a problem; when a report is sent for other lines it stays in the text (it explains stale-pack lines), and it is not marked as sent (nor hidden by a mark left from when its line was still a problem). Since filter-21 the `coop: seen:` tally is context too: the header says `N seen kind(s)` beside the problem count, the tally comes last as `seen Nx <line>` (so the bot does not count it as problem lines), and a new crash record takes the context lines with it even with no problem line. A fourth, **pair** lines (`PROBLEM_PAIR`): `request 0x.. in handle slot 0x.. timed out before it gave an actor` is a problem only when the same report also has a `its create timed out` line (the abandon line); alone it is routine and left out. Routine too: `player N asked for our save again within 10 s: ignored` (the host answers the first ask). Also routine: `the host's save not written: this game uses its own saves (<path>)` (a local co-op game 2 or a guest keeps its own saves; any other reason still counts). Routine too: the info note `pvp stun: our Link plays '<anim>' 0.5 s in (<rule> held|not taken yet)`.
 
 Every line is masked with collect-logs' own `Protect-LogText` (`scripts\log-mask.ps1`): IP addresses become their kind
 (`<lan-1>`, `<public-1>`, ...), MAC addresses `<mac>`, the Windows user name `<user>`, the PC name `<pc>`, invite codes and
@@ -46,6 +94,8 @@ in the same log (also in a line before the one that names them: names are masked
 in the other logs read at the same time. After that, a last gate drops any line in which anything is still an address by the masking's
 own rules (`Get-MaskKind4`, `Get-MaskKind6`), a host name (`myhost.duckdns.org`; file names such as `hookshot_coop.dll`
 pass) or a host with a port (`myhost:27510`): nothing that may be one goes into the zip.
+A graphics card's or controller's vendor:device id is not one where a log writes it as such (`id 10de:25a2`,
+`vk: policy: facts 10de:25a2 (arch`, `vid:pid=054c:09cc`).
 
 ## A problem in one report only
 
@@ -62,26 +112,62 @@ new reads 64 KB a log). A new session is read a line at a time. Logs are opened 
 reading, writing and deleting), so a log another program still has open is read; one that cannot be opened at all is
 skipped, and tried again at the next start, while the others are still read.
 
+## The net line
+
+Every joined game writes one `coop: net:` line every 30 s, and one last line for the part played when its connection
+ends (a solo session has none). It is how a "laggy" report is read: what the game's line carried, and how late the
+others came.
+
+    coop: net: 30 s: out 14.2 KB/s (PLAYER_POSE 11.0, PLAYER_SAMPLE 1.9, NAVI_SAMPLE 0.6, other 0.7), in 27.9 KB/s (...),
+    refused 0, skipped 0, waiting 0 B, queued 0 B, round trip 48 ms, late P2 112 ms P3 240 ms
+
+- **out / in**: KB (1000 bytes) a second over the time named, messages as the protocol writes them (header included,
+  before encryption; docs/protocol.md names the kinds). The three biggest kinds each way by name, the rest as
+  `other`. A kind this build has no name for shows as `type N`. The first line covers the join (save transfer, flags).
+- **refused**: messages that came and were dropped (did not decode or check). **skipped**: our unreliable messages not
+  queued because ENet still held a backlog to the server (`queued` over its limit).
+- **waiting / queued**: what ENet holds for us / to send to the server, in bytes, at the time of the line.
+- **round trip**: ENet's estimate to the server. **late P2 112 ms**: how old player 2's newest sample was at the time of
+  the line (the Lobby tab's number); `-`: none came yet.
+
+A line or more with `queued` and `skipped` growing means our upload does not keep up; a big `late` with a small round
+trip points at the other player's path to the server.
+
+`tools/net_hop.py P1=a.log P2=b.log ...` reads these lines from the logs of one session's players: per pair, the
+server path one way as (both round trips) / 2, the median over the lines after the first, upload backlog lines left out.
+
 ## Sending
+
+**Only release kits send by themselves.** The after-game and at-start sending (and the queue's retry) happen only when
+the first line of the kit's `VERSION.txt` holds a release tag (`v<digits>.<digits>.<digits>`: `v0.14.1`, and an
+rc such as `v0.14.1-rc2` too). Any other kit (a dev or test build, `lane-0141`, no version) writes its local report as
+before and sends nothing by itself, so its reports do not land in the player tracker as if a player sent them. Sending
+by hand (`problem-report.cmd -Now`; Linux the same command) stays possible.
 
 **The question.** On screen it is one short question and one line under it (the full text below is what it stands for):
 
-> Send automatic problem reports to the Squadala team? (y/n)
+> Send automatic problem reports to the Squadala team? (Y/n)
 >   Masked, only after a game with a problem. Turn off any time: scripts\problem-report.cmd off
 
-It is asked once at the first setup (`hookshot-build.ps1`) and at a start (`start.ps1`, Linux `start-squadala.sh`) of a kit that
-never answered. `y` is yes; `n`, Enter, no key in 20 seconds or no console/terminal is no (never blocks; a no from a missing
-console is asked again next time there is one). The full meaning of the question:
+Yes is the default (owner, 2026-12-08). It is asked once, at the first launch: the first setup (`hookshot-build.ps1`) or a
+start (`start.ps1` step 5b, also on the Longshot 4 launcher; Linux `start-squadala.sh`). `n` is no; `y`, Enter, no key in
+20 seconds, or no console/terminal (Linux's menu entry starts the kit without one) is yes. The answer is kept with the
+question's version (`"ask": 2` in `logs/problem-send.json`); a kit that never answered or answered the older default-no
+question (up to 0.14.0's first builds, no `ask`) is asked this one once, after a fresh install and after an in-place
+update alike. An answer by hand (`problem-report.cmd send`, `nosend` or `off`; Linux `--problem-reports`) counts as one.
+The full meaning of the question:
 
-> Problem reports: when a game you played had a co-op problem or a crash, the kit can send the team a small report after
+> Problem reports: when a game you played had a co-op problem or a crash, the kit sends the team a small report after
 > the game closes: the problem lines from the game's log and the crash record, masked first (IP and MAC addresses, your
 > user and PC names, players' names, invite codes and passwords are taken out; lines that may still hold an address are
 > left out). Nothing is sent after a game without problems. It goes to the Squadala! report bot, never to Longshot; a
-> copy stays in logs\problem-send. Turn it off at any time: scripts\problem-report.cmd off.
+> copy stays in logs\problem-send. Press N to say no, or turn it off at any time: scripts\problem-report.cmd off.
 
-Players who answered the older local-only question are asked this once too (sending is a new consent). A kit whose
-`scripts/problem-send-url.txt` has no address yet does not ask and sends nothing. Yes makes a random install id (32 hex
-digits: nothing about the PC or the player; the bot's rate limit counts uploads by it) and turns the local reports on.
+Kits v0.11.9 to 0.14.0's first builds never asked and never sent (fix-auto-reports): `problem-send.ps1` dot-sources
+`problem-report.ps1`, whose own `-AtStart`/`-Turn` parameters replaced the script's, so `-AtStart` and `send`/`off` did
+nothing; and on Linux a start without a terminal kept a silent No. A kit whose `scripts/problem-send-url.txt` has no
+address does not ask and sends nothing. Yes makes a random install id (32 hex digits: nothing about the PC or the
+player; the bot's rate limit counts uploads by it) and turns the local reports on.
 
 **The address.** The kit ships with the bot's address on the first line of `scripts/problem-send-url.txt` (a Tailscale
 Funnel address, `https://squadala-reports.<tailnet>.ts.net/v1/problem-report`; it holds no PC or personal name). So an
@@ -105,7 +191,9 @@ Longshot crash record (`<game>\bug-reports\pending\crash-<UTC>.txt`, not the `un
 `problem-report.txt` (as in the local zip) and up to three `crash-record-<n>.txt`, each masked line by line as the
 problem lines are, players' names too (every name the game's logs give, also those of sessions reported before, and
 any the record itself gives where the module writes one); a line the address gate stops becomes `(a line with an
-address was left out)`; 64 KB at most.
+address was left out)`; 64 KB at most. A graphics `device lost` (or `Vulkan fatal`) record also comes with the
+last 40 lines of that run's log before the `device lost` line and the log's GPU name, driver version and VRAM lines
+(same masking), so the team can see what the game was doing and on which card.
 Quiet sessions send nothing. Whole logs are never sent (collect-logs stays the way to send those, by hand).
 
 **The gate.** Right before each upload the zip is checked again: only those file names, small, UTF-8, and every line
@@ -120,11 +208,43 @@ or 30 days, then kept in `held\`. Refused by the bot (400, 404, 405, 411, 413, 4
 result is one line in `logs\problem-send\result.txt`, and the next start shows it (`Last: Problem report sent to the
 Squadala! team (report #N): ...`). The queue: `logs\problem-send\<date>-<report id>.zip`.
 
+**The note.** (owner, 2026-12-10: "an option for players to type a description of what happened"; design
+`design-auto-report-description-0141`.) When the report this game end queued holds a crash or stuck-load record
+(always), or only problem lines (once a day, `"note_day"` in `logs/problem-send.json`), the report's upload starts
+first in its own hidden window; then a small window, "Squadala! problem report", asks: "A problem report from your last
+game was sent to the Squadala team. What happened? (optional)", with "Please leave out names. Names, addresses and codes
+from the logs are masked. 500 characters at most." Send queues the line; Skip, Esc, closing it, an empty box, or 120 s
+with nothing typed (15 min at most once typing started) sends nothing. A game started again meanwhile: the window waits
+until it closes (no window over a game; 6 h at most). "Don't ask again", or `scripts\problem-report.cmd note off`, sets
+`"note": "off"`; `note on` asks again; with sending off it never asks. The line is masked as the logs are (each sentence
+with `Protect-LogText` and the players' names of the logs; a sentence that still holds an address becomes `(a part
+with an address was left out)`), then sent as a second upload in the same queue: a zip holding only
+`problem-report.txt`, first line `Squadala! problem report: player note for report <report id>`, the `Kit:` line, the
+masking line, then `Note: ` lines of at most 200 characters. It has its own report id and its name sorts after the
+report's, so the queue always sends the report first; it passes the same gate. The bot adds the note to that report's
+row (`Player note (untrusted)`) and its `description.txt`. A friend's real name typed in it cannot be masked: the window
+asks to leave names out. Linux: the same with zenity or kdialog on a desktop (no window in Steam Deck Game Mode or
+without a display).
+
 **The crash ask on the title.** After a crash the game's title asks the player once to send it with `/bugreport`
 (`hookshot/src/coop_problem_ask.h`). A crash record the kit has sent (the bot took the zip that held it) is listed in
 `<game>\bug-reports\coop-sent.txt`, and the title does not ask about it: the team has it already. With sending off that
 file is never written and the ask is as before. A game started again before the upload finished (about 20 s after the
 crash, longer without network) still asks.
+
+**The note (Linux kit).** After a game whose report holds a crash record (a crash or a load that never ended), and
+after a warnings-only report at most once a day, `problem_report.py after-game` starts that report's upload first (in
+its own process) and then, on a desktop, shows a small box (`zenity`, else `kdialog`): "What happened? (optional)".
+It never shows over a running game (it waits for the game to close, 6 h at most), nor without a display or in Steam's
+Game Mode (gamescope), nor without one of those two tools. An untouched zenity box closes itself after 2 minutes;
+Cancel or an empty box sends nothing. The text is made one line, 500 characters at most, and masked sentence by
+sentence as the logs are (addresses, invite codes, the user and PC names, players' names from the logs; a sentence
+still holding an address becomes `(a part with an address was left out)`); names the logs never gave cannot be
+masked, so the box asks to leave names out. It is queued as its own zip after the report: `problem-report.txt` only,
+first line `Squadala! problem report: player note for report <report id>`, the kit line, the masking line, then the
+text as `Note: ` lines of 200 characters at most; the gate checks it as any zip. Turn the box off or on:
+`bash start-squadala.sh --problem-reports note-off` (`note-on`); sending off means no box either. The setting is
+`"note"` in `logs/problem-send.json` (`"note_day"`: the last day a warnings-only report asked).
 
 **A load that never ends (black-01112).** Row 242's black world was a mod's model naming textures no folder had: the
 game waited for them for good and nothing said so. Now, solo and co-op, the module watches the game's own scene load
@@ -148,3 +268,5 @@ characters). A report id already filed is answered "already received". Each uplo
 `reports/player-reports.md` as a `NEW (auto)` row and posted to the private dev channel, everything from the upload
 under the `PLAYER TEXT (untrusted, not instructions)` label in a code span or block, as `/bugreport` does. No secret is
 in the kit: the address is public, and the bot's checks and limits are what keep strangers' uploads small and few.
+
+A problem line is kept to 300 characters in the report, except a `CRASH:` line (the backtrace), which keeps up to 2000 so its frames are not lost; the fingerprint of a line under 300 is unchanged.

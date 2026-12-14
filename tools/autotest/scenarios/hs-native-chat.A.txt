@@ -1,14 +1,17 @@
-# hs-native-chat (native-chat-01112-2): co-op's chat, notices and the down-but-not-out line on the game's banner
-# (SimpleInfo_00: its frame W_Bg_00 and its line T_Text_00), nothing drawn. A hosts and watches; B says hi, says a
+# hs-native-chat (native-chat-01112-2; 0.14.3: design-chat-global-private-0143 phase 5): co-op's chat lines in the
+# bottom left corner (the pack's CoopChat_00: the game's own HUD line parts, no frame), notices and the
+# down-but-not-out line on the game's banner (SimpleInfo_00), nothing drawn. A hosts and watches; B says hi, says a
 # 200-character line (the protocol's most) and is downed (see hs-native-chat.B.txt).
-# Checks (log, both games): "coop: native ui: chat on the game's banner (SimpleInfo_00; texts at 0x...)", "first
-# notice|chat line shown on the game's banner"; no "message window" line.
+# Checks (log, both games): "coop: chat log: chat lines in the bottom left (CoopChat_00", "coop: chat log:
+# CoopChat_00 found, 19 parts, open states"; "first notice shown on the game's banner"; no "message window" line;
+# no "no CoopChat_00 found" line.
 # Shots (the proof; a log line alone is no PASS):
 #   a-notice: the game's banner (its frame) with the /dbno answer, in the game's own colour.
-#   a-hi, a-hi-2s: the banner, framed, "B: hi" in B's colour; a-hi-6s: closed again (the page's time is 3 s + a bit).
-#   a-long .. a-long-5: B's 200-character line in 5 pages in turn, each "B: " and one line inside the frame, never
-#   cut and never past it (all five pages seen across the shots; a page may show in two shots).
-#   a-own: A's own line "you"/A's name: "hello from A" on A's banner.
+#   a-hi, a-hi-2s: bottom left, left on the hearts' edge, "B:" in B's colour and "hi" after it in the game's own
+#   white, no frame, no talk window; a-hi-6s: still there; a-long: gone from a-hi's 10 s on (faded).
+#   a-long .. a-long-3: B's 200-character line as 3 rows at most (the last ending "..."), "B:" on the first only,
+#   the rows stacked above A's newest; a-long-4, a-long-5: faded out (10 s + 0.5 s), nothing left.
+#   a-own: A's own line "you:" (A's colour) "hello from A" bottom left.
 #! timeout 420
 mark start
 wait 200

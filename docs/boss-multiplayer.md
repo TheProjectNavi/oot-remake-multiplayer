@@ -21,21 +21,55 @@ the plan; [dungeons-boss.md](dungeons-boss.md) says how the sync works today.
   attack in its owner's game (4 s at least with one player, `boss_turn_us`, so a quick combo is not split), so its
   AI fights each player in turn. A player who is down, dead or paused is skipped, and is in the round again at the
   next attack's end once up (their puppet is seen by enemies again then too).
+- **Turn length per boss** (design-boss-part-targets S2/S3, `server/boss_turns.hpp` `turn_rule`): a turn waits for
+  the boss's row: Queen Gohma and Ganon (both halves) 2 attack ends and 6 s with one player (she reaches the player
+  she crawls at; his tail gets time behind him), Twinrova (the sisters' manager and the fused Twinrova, her own root
+  in stage 2) 4 attack ends and 12 s (the Mirror Shield charges on three shots of one player); every other boss the
+  rule above. Counted again from each change of owner. Bongo Bongo: an attack end of either hand (his hands' phase
+  has no attack on the body) turns his whole group, never while a hand attacks or was hit lately. Log: the turn
+  line adds ` (attack N of M)` for a row of more than one, and says `a part's attack ended` for a hand's. The way
+  back: `SessionConfig::boss_turn_table = false` (every boss on the default row). Tests: `boss_parts_test.cpp`
+  (rows), `session_test.cpp` (`bpt S2`, `bpt S3`). The rows are reasoned, not measured.
 - **Never stuck on a player who cannot fight** (2026-11-21, every enemy): a boss, or any enemy in its fight, leaves
   an owner who goes down or dies at once and one paused after 2 s (`fight_owner_dead_us`, `fight_owner_paused_us`;
   out of a fight the old 10 s and 6 s), for a player up and playing. With nobody up it stays where it is.
+- **Never mid-roll from an owner whose game still runs the roll** (row 361, meeshmouse, 3 players: King Dodongo rolled on in the lava pit for good and all three had to reload). His roll (`Rolling_Start` to `Rolling_End_Turn`, `coop::protocol::anim::IsRoll`) goes straight to a place his own game's AI set at its start and ends only where his body hits a wall (`DungeonBossDodongo.action.spinattack.module.ainb`: `OneShotTargetSetFromPosAndRot`, `QueryPhysicsCctCheckWallHit`). The roll downs Links, and a downed (or dead) owner gave him up at once: the new owner's AI chose again mid-roll from where he was (row 325's re-choice; it does not have the old owner's target) and its roll toward its own Link could cross the pit, where no wall ends a roll; nothing gets him out of there. With three players a roll downs an owner far more often than with two. Now a boss whose owner's samples show a roll stays with an owner that is downed or dead, whose game still rolls him to his wall, until the roll ends (the next move is a hand-over between moves, as a turn's), at most `boss_roll_hold_max_us` (15 s; 0 off) from the roll's start. An owner that is loading (its boss is gone), paused (its boss stands still), held in a cutscene of its own (its boss stands in the event: `owner_in_own_cutscene` needs his samples unchanged for 3 s, so a hold would freeze him on every screen) or gone hands him over at once. Log, once a roll: `boss roll: <actor> of player N rolls on in its owner's game (<why>): no hand-over until the roll ends (row 361)`; stat `boss_kept_mid_roll`. Tests: `session_test.cpp` (row 361, 2 and 3 players). A game made his owner mid-roll (that hand-over, or a hold's end at 15 s) no longer chooses again: his roll goes on to the place the old owner's was heading for, carried with his move state ([dungeons-boss.md](dungeons-boss.md), row 361).
 - **Nor on a player held in a cutscene of their own** (row 164 follow-up): an item get, Navi's talk or a late intro of their own game holds the owner's Link, and the boss's AI (which fights that Link alone) stood with it on every screen. A boss whose owner has been `in_cutscene` for 3 s (`fight_owner_cutscene_us`; 0 off) goes to a player up, playing and in no cutscene. Never while the boss itself plays an event or its death or is at life 0 (its own intro, phase change or death: every game is in that one, the owner's AI is in it on purpose), and never to a game in a cutscene too. Only a boss whose AI stands in that event: never in its attack (`attack_hold_max_us`), never while a piece of it holds its owner's Link (row 232), and only once its owner's samples show one move (animation, action verb, life) unchanged for those 3 s, so a boss that grabs or throws its owner's Link (Morpha's tentacle: an event of about 6 s in its owner's game) keeps it. Stat `boss_from_cutscene`. Tests: `session_test.cpp` (row 164 follow-up).
-- **Plain enemies can take turns too, OFF by default** (`enemy_turns`): the same rule as a boss's, between its
-  attacks, among the players within 12 m of it (`enemy_turn_m`). It stays off: a plain enemy's AI chases only its
-  owner's Link, so every turn walks it over to the other player and back (the shuttle of report 138, docs/objects.md
-  "Sticky target"), where solo a mob keeps the Link it fights; the chase, near and sticky rules already give it to
-  the player fighting it. On, the server's `enemies:` line counts them as `enemy turns`. (Also: only a boss or part
-  is listed with `object_presence::takes_turns` by the hook, so plain enemies would need that flag first.)
+- **Plain enemies take turns too, for the big melee kinds only** (`enemy_turns`, on; the kinds are the hook's list
+  `TurnsAsEnemy`: Moblin, Lizalfos, Dinolfos, Stalfos, Like Like, Iron Knuckle, each with its variants; the hook sets
+  `object_presence::takes_turns` for them, so a kind not listed never turns, and an older build never does). The
+  rule is a boss's, with caps: only at the end of the owner's own attack (never mid-attack), at most one move per
+  enemy per 15 s (`enemy_turn_gap_us`), and only while the owner and the next player are both up (not downed,
+  loading or paused) and within 12 m of it (`enemy_turn_m`). Why the caps: a plain enemy's AI chases only its owner's
+  Link, so a turn walks it over to the other player and back (the shuttle of report 138, docs/objects.md "Sticky
+  target"); at 15 s a swing from one player to the next is a change of target, not a shuttle. Balance: a turn goes
+  only to a near player who owns fewer fighting enemies than the owner does, the one with the fewest (ties by player
+  number after the owner), so a player holding two Moblins hands the next free turn to the one with none, and two
+  players with one each keep theirs. A pack (Lizalfos, Dinolfos, Stalfos) moves with its root, so only the root
+  turns. Solo, or with one fit player near: nothing changes. No setting (the switch is `enemy_turns` in the server
+  config), no message change. The server's `enemies:` line counts them as `enemy turns`. Tests: `session_test.cpp`
+  (`ai-turns:` cases, among them 3 players round with no back and forth), `objects_test.cpp` (`TurnsAsEnemy`).
 - **A stun hands the boss to the stunner, also right after a turn:** a stun in another player's game (Gohma's eye,
   a ball sent back into a copy Phantom Ganon or Ganondorf) asks the boss over at most every 8 s
   (`boss_hitter_cooldown_us`), counted from the last change that was no turn (`Object::hitter_changed_at`): with a
   turn at every attack, a count from every change refused nearly every stun.
-- The difficulty scales by the number of players (2 players: boss life 200%, damage 120%).
+- The difficulty scales by the number of players (2 players: boss life 160%, damage 105%), fixed at the boss's first hit
+  for the players then in the boss room ([protocol.md](protocol.md), `BOSS_DIFFICULTY`). The server knows who is in
+  the room from each game's `BOSS_ROOM`. A load straight into the room (a warp, a teleport, a move in from another
+  scene) sends it before the first sample of the new scene; the server keeps that room through the scene change
+  (issue 402: two players in Gohma's room counted as 1). Test: `tests/server/session_test.cpp`, "a boss room said
+  before the scene's first sample is kept". Not yet proven in game.
+- **A life refill (a phase change) is everyone's at once** (fix-boss-refill-hits, #150 tail): the owner's game alone
+  judges the boss's life; every other game holds its copy at life 1 or more and sends its hits to the owner. When the
+  owner's boss refills, each copy that has less takes the refilled life through its own Life step (never a write).
+  A hit that lands on a copy before it has (its own Life step cuts it at the old life: held at 1, or a stop of its
+  stale state) goes whole to the owner, at once when held at 1, else after the step's 300 ms wait; before, only the
+  fall the copy showed went, so the guest's first hits after a refill were lost. A copy level with its owner keeps
+  its own game's cut as before. The server raises the base of its hand-over cap with the life
+  (`session.cpp`, the hit window), so a hand-over right after a refill no longer gives the new owner the life from
+  before it. Log: `boss: life raise <actor> old=N new=N by=P` (server) and `boss: hit on a copy below its owner's
+  life counted whole` (client); `boss: hit dropped <name> life=N shared=N` should never show. Tests:
+  `objects_test.cpp` and `session_test.cpp` ("refill").
 
 What that does not give yet: **an attack aimed at more than one player at once**. The game's AI picks one target,
 and a shot or a grab is real only in the owner's game (a copy's own shots are refused, the owner's come as copies),
@@ -46,10 +80,10 @@ except the split shots below.
 | Tool | What it does | State |
 |---|---|---|
 | Turns | the boss fights each player in turn, between attacks | in (proof runs) |
-| Turn length | per boss: every attack, every second attack, every N s | to build (a server table by boss) |
-| Split shot | an attack's shot made in **every** game, aimed at that game's own Link: each player gets the ball / the rock / the beam at the same moment | in for Phantom Ganon's bolt, shockwaves and balls and Ganondorf's `DungeonBossGanondrof_Bullet_*` (#308, `CoopEnemyShots::IsSplitShot`); the rest to build |
+| Turn length | per boss: every attack, every second attack, every N s | in (server table `boss_turns.hpp`; not seen in a game) |
+| Split shot | an attack's shot made in **every** game, aimed at that game's own Link: each player gets the ball / the rock / the beam at the same moment | in for every name in `kSplit` (`coop_enemy_shots.cpp`: Phantom Ganon, Twinrova, Ganondorf, Ganon, King Dodongo's fire and more; #308, `CoopEnemyShots::IsSplitShot`); see "Who each boss attack goes at" |
 | Half split | a split shot in half the games, the other half the next time (every other attack) | to build on split shot |
-| Part targets | a boss of several bodies (Bongo Bongo's hands, Twinrova's sisters, Morpha's tentacles) gives each body its own target player | to build (owner per group member) |
+| Part targets | a boss of several bodies (Bongo Bongo's hands, Twinrova's sisters, Morpha's tentacles) gives each body its own target player | in for Morpha's tentacles and Twinrova's sisters (own_owner parts, server `boss_parts.hpp` `pick_part_owner`; not seen in a game); Bongo Bongo's hands to build |
 | Stun for all | a stun in one game stuns the boss for everyone (the stun hand-over already moves him to the stunner) | in |
 
 ## Boss by boss
@@ -58,6 +92,7 @@ except the split shots below.
 - **Ceiling / wander:** she crawls toward her target and drops eggs. With turns she goes after each player; the
   eggs hatch in every game. Fun: yes, one player stuns the eye with the slingshot, the others slash.
 - **Change:** none needed. Later: more eggs with more players (the enemies scale says 125%).
+- **No split shot (from the game's files):** Queen Gohma has no spit or other shot. Her pack's `ActorHolderParam` holds one made actor, `Enemy_DungeonBoss_Gohma_Egg` (her eggs, made by `DungeonBossGohma.action.spawn` through `OneShotActorHolderTryRequestCreateActor`, from the boss owner only, #178), and no `*_Bullet_*` actor of the game is hers. Her attacks are the claw (`action.basicattack`) and the jump off the ceiling, both on her own body.
 
 ### King Dodongo (Dodongo's Cavern, child)
 - **Inhale / fire breath:** aimed at one player; any player can throw the bomb in. **Roll:** chases one player.
@@ -106,8 +141,13 @@ except the split shots below.
 
 ### Twinrova (Spirit Temple, adult)
 - **Stage 1, Koume and Kotake:** fire and ice shots, three of one kind charge the Mirror Shield.
-- **Change:** part targets: each sister has her own target player (two players each duel one sister). With more
-  players the sisters swap targets every attack.
+- **Part targets (0.14.1, issue #150, design-boss-part-targets phase 4; not seen in a game):** Koume and Kotake are
+  own_owner parts of the battle manager, so each sister runs in, aims at and shoots from her own player's game
+  (two players each duel one sister). With 3-4 players a sister moves on to the player holding none at the end of
+  her attack, after 4 of her attack ends and 12 s with one player (her root's `turn_rule`, so the Mirror Shield can
+  charge). A sister at life 0 or in her death never moves. The manager keeps its owner and row 222's rule below and
+  still decides both sisters' battle state (S4). Log: `boss part: Enemy_KotakeKoumeBattleManager part
+  Enemy_DungeonBoss_Koume -> player N (why)`.
 - **Stage 2, Twinrova:** one body, one target: turns every attack. Later: a charged Mirror Shield blast from any
   player stuns her for all (stun for all).
 - **Row 222 (sisters held in an attack, the fight never ends; reports/twinrova-222-2.md):** each game's
@@ -140,6 +180,46 @@ except the split shots below.
 - **Stage 1:** he faces one player; the tail is the weak spot. With turns the player he faces is the bait and the
   others go for the tail: the most Four-Swords fight in the game as it is.
 - **Stage 2 (sword lost):** same; turns every swing.
+
+## Who each boss attack goes at (read-150-boss-aim-0141, issue #150, code read of dev 60c7d44af; sisters row after build-bpt-4, 6b9ec6c9f)
+
+Static reading of dev, no game run. "Owner" = the game that runs the boss (or the part). Two rules pick the target
+for every row unless the row says otherwise:
+- **Our turn rule** (`server/session.cpp` `Session::next_turn`, rows in `server/boss_turns.hpp`): at the end of an
+  attack (Gohma and Ganon: 2 ends and 6 s; Twinrova: 4 ends and 12 s; Bongo Bongo: either hand's end turns his group)
+  the boss goes to the next player by number who is in the boss's area, has played the intro, is up and playing.
+  The host is only player 1 in that order: the code has no host or guest case. A late joiner is in the round from
+  the attack end after their own intro played; a hand-over (turn, stun, owner down or paused) gives the boss to the
+  new owner's game, whose own AI chooses again.
+- **The game's own perception** in the owner's game (dungeons-boss.md "Every player is a target"): the boss sees the
+  owner's Link and every puppet of a player who can be fought; first seen, kept while seen, the last attacker drawn.
+  So the owner's AI may aim at a puppet; that player's own game then shows the attack at them.
+
+| Boss | Attack | Who picks the target | Proof | 2 players: what each screen shows | Left open |
+|---|---|---|---|---|---|
+| Queen Gohma | crawl, claw, ceiling drop | turn rule (2 ends, 6 s) + perception | boss_turns.hpp:36-38; dungeons-boss.md:268 | she goes at the turn's player on both screens | - |
+| King Dodongo | fire breath | turn rule + perception; every game makes its own fire (split), aimed at the owner's Target slot 1 place | coop_enemy_shots.cpp:66-71; coop_brain_state.h kAimSlots (fix-boss-sync-sh2-aim) | the same sweep on both screens, at the player the owner's AI faces | the SH2 "aim slot 1" log line was never read from a run |
+| King Dodongo | inhale, roll | turn rule + perception; a roll keeps its owner to its wall | "Never mid-roll" above; session.cpp row 361 | the roll goes where the owner's AI set it at its start | - |
+| Barinade | beam | each game's own beam (a lasting beam, never shared), aimed at a place, never an actor id: the verb's TargetPos, which the asking node copies from the actor in Target slot 0. A copy's own fight AI asks the move on every frame with its own slot 0 (its own brain's pick), and its game runs that ask; the owner's place (where the owner's target stood) goes in only at the move's start, or while the copy's own AI has not asked the move for 30 frames | AINB: `Enemy_DungeonBoss_Barinade_LandBattle_*Form.actionseq.root` [0] `ExecuteBSAInvokeActionVerbWithArgs` (verb 112, TargetSlot 0, TargetPos and AttackPos from [1] `QueryTargetGetTargetInfoActor`); `Enemy_DungeonBoss_Barinade.action.BasicAttack` [2] `QueryBSAGetActionVerbArgs` TargetPos -> [1] key TargetPos, every frame; coop_boss_native.cpp:1039-1074, 2239-2248; protocol.md component 20 (places only) | each screen's beam goes at the player its own game picked: its own Link or a puppet, so the two screens may point at different players | read-150-barinade-beam: not seen in a game; no stale id and no empty aim |
+| Barinade | tentacles, jellyfish ring | turn rule + perception (plain parts of his group) | coop_objects_sync.cpp:425-428 | the ring spins at the turn's player | - |
+| Phantom Ganon | painting charge | turn rule + perception; the painting's own tree runs per game from its game's messages | coop_objects_sync.cpp:431-435; bsc-leftover-read (PG painting P1) | the rider comes at the owner's target on both screens | - |
+| Phantom Ganon | leap bolt + 4 shockwaves | no target: the room's middle; split, every game its own | coop_enemy_shots.cpp:50-53, 66 | each player dodges the same cross in their own game | - |
+| Phantom Ganon | light balls (stage 2) | split: every game's copy fires its own ball, at that game's own Link | coop_enemy_shots.cpp:53-56, 66; "Split shot" above | each player rallies their own ball at the same moment | **not seen in a game** (the #150 report: "light orbs go at player 1" was before 0.11.9) |
+| Volvagia | flight + fire breath | turn rule + perception; the breath is a lasting beam that follows the body | coop_enemy_shots.cpp:15-19 | the breath points where the owner's body points | - |
+| Volvagia | falling rocks | each game's arena, at its own Link | "Volvagia's falling rocks" below (row 234) | rocks fall on every player | whether a copy's Volvagia switches its arena on: not checked in a game |
+| Morpha | tentacle grab | each tentacle has its own player (own_owner); its search and grab run in that game | coop_objects_sync.cpp:438-444 | each player can be grabbed by their own tentacle | - |
+| Bongo Bongo | slam, clap, punch (both hands) | both hands follow the body's owner; the turn rule turns the group at either hand's end | coop_objects_sync.cpp:444-446; boss_turns.hpp:42-44 | both hands go at players picked in one game | own hands per player: design-boss-part-targets phase 6 (to build); clap aim not known (read-bpt-5) |
+| Twinrova (sisters) | fire and ice beams | each sister has her own player (own_owner, server `pick_part_owner`) and aims in that player's game; every game makes the bullet (split) at the owner's prepared place (shooter table) | coop_objects_sync.cpp:451-462; coop_boss_shooter_table.h:12-16, 37 | each sister goes at her own player on both screens | not seen in a game |
+| Twinrova (fused) | fire, ice, mixed shots | turn rule (4 ends, 12 s) + perception; split, at the owner's place | boss_turns.hpp:33-34; coop_boss_shots.cpp:37 | she shoots at the turn's player on both screens | - |
+| Ganondorf | energy balls, multi-ball | split: every game's copy fires its own, at its own Link | coop_enemy_shots.cpp:46, 66-68 | each player rallies their own | **not seen in a game**; his volley (Parry) on a copy: NoteOwnRally, not seen |
+| Ganondorf | dash, slam, shockwaves | turn rule + perception; shocks split | coop_enemy_shots.cpp:58-61 | at the turn's player | - |
+| Ganon | sword swings, tail | turn rule (2 ends, 6 s) + perception | boss_turns.hpp:39-41 | he faces the turn's player | - |
+| Dead Hand | grab (hands), bite | the hands are plain enemies (the nearer player owns each); his body: turn rule + perception | "Mini-bosses" below (row 232) | a hand grabs the player near it | - |
+| Dark Link | every move | **owner's Link only**: his Player* keys read his own game's Link and are never carried | "Mini-bosses" below (Dark Link row) | he answers the owner's moves on both screens; with turns, each player's in turn | proposed fix-150-darklink-aim |
+| Big Octo | facing, spin, Shabom | turn rule + perception; Shaboms are owner-made minions | coop_objects_sync.cpp:465-466; "Mini-bosses" below | he turns to the turn's player | - |
+
+No row keeps "always player 1". What is left of #150: attacks aimed at one player while others wait (Bongo Bongo's
+hands) and Dark Link's mirroring of the owner. Barinade's beam is each game's own aim (row above).
 
 ## Findings of the every-stage runs (2026-11-21, two games, the boss rush stages)
 
@@ -202,11 +282,12 @@ a game run (unit tests only), for players to check:
 | What | Where it went | Check in a game |
 | --- | --- | --- |
 | Never mid-attack: no enemy changes owner by a chase, the near rule or a nearer player while its owner's attack runs (a grab or hold stays on its victim), at most 8 s | server `attack_hold_max_us`, `mid_attack` | B hits a Like Like holding A: A freed, A moves after |
-| Not applied (geno-fix-0119): boss-style turns for one-on-one fighters (Iron Knuckles, Poe sisters Amy/Beth/Joelle, Stalfos, Lizalfos, Dinolfos, white Wolfos, the club Moblin). Their AI is a plain enemy's (it chases only its owner's Link), so boss rules would pass them between players: the mob shuttle the owner settled off (enemy_turns off) | none: they are plain enemies | no "boss turns:" lines for them |
+| Not applied (geno-fix-0119): boss-style turns for one-on-one fighters (Iron Knuckles, Poe sisters Amy/Beth/Joelle, Stalfos, Lizalfos, Dinolfos, white Wolfos, the club Moblin). Their AI is a plain enemy's (it chases only its owner's Link), so boss rules would pass them between players: the mob shuttle the owner settled off. They are not bosses: the kinds in the list above take the plain-enemy turns, with caps | none: they are plain enemies | no "boss turns:" lines for them; "enemy turns" for the listed kinds |
 | Packs under one owner: Lizalfos/Dinolfos, Stalfos and Wolfos of one family within 25 m are one group (root: the lowest id), so their teamwork (messages between their AIs: `IsRequestingCoop`, `IsDisableMeleeBattle`...) runs whole in one game (never the boss bit: plain enemies, no turns; geno-fix-0119) | `PackFamily` in `GroupsOf` | one owner for both of a pair; one attacks at a time |
 | Anubis keeps its target (it mirrors the player moving it) | `KeepsTarget` in `Sync::StateOf` | the mirror follows one player |
 | Ganon bound for the last blow (`InsideGanonCastle_Dungeon_BossBind0`) shared like the other stage changes | `coop_boss_scenes` entry 12 | both games' Ganon bound |
 | The Flare Dancer's fireballs split | `kSplit` | each player gets their own fire |
+| The Poe's fireball (`PoeHyrule_Bullet_*`) split | `kSplit` | each player gets their own fireball; Gohma's eggs and Volvagia's rocks are not shots (minions / each game's own), so not on the list |
 | The Goron City statue's moves shared | `IsMovable` | both see it pushed |
 | Capstans' turns shared (Spirit Temple mirrors, Shadow Temple room 1 statue) | `IsCapstan` shifters | the turn shows; the beam and the "correct" check in the game that follows |
 | Per-player room flags no longer shared: the Dark Link rooms' passage flags, the Shadow lifts' crush flag | `coop_dungeon.cpp` | B in room 22/23 while A passes a Dark Link door; B on the boat while A is crushed |
@@ -306,3 +387,138 @@ its own Life step (direct), and the game runs its own death. When that happens:
   times in run 20261122-092813. Doubled effects are guarded elsewhere: one death cutscene per game
   (`refuse_deaths`, in the director's area), and an event-result kill trigger waits only while its event has not
   played.
+
+## Mini-bosses (bsc-miniboss-read, phase 3 read gate, 2026-12-10)
+
+Read from the romfs (Pack/Actor + AINB dump; tools and raw dumps: coord-multiplayer reports/bsc-miniboss-read-tools/:
+an.txt = writers, refs.txt = every module naming a key). A "W" is an ExecuteBlackboardSet node (module[node], /Once =
+ExecuteOnce=True). "Row?" says what phase 4 may add; an empty cell = nothing proven. All of these are bosses by name
+(`IsBossOrPart`), so held life, one death, hits whole and boss turns already apply.
+
+| Mini-boss | Parts (ActorHolder / Shooter) | Shots | Keys with a writer read by another module (row candidates) | Events / flags | Row? |
+|---|---|---|---|---|---|
+| Big Octo (Jabu) | Shabom_BigOctoChild (max 24, kSummoned), _Attention (in PartRules) | Shabom made by ExecuteBigOcto*ShabomShoot (minions, not Shooter) | RotateFrontCount s32 (interruptboomerang[35], action.root[7]); IsSpinAttackStun (interruptboomerang[6]/[36], action.root[11], spin[8]); IsWarpRequest (interruptboomerang[47], LandBattle actionseq[16]); IsLogicRotate / IsLogicReverseRotate (run[18]-[22], read utility.root: the way round) | death event in its own event.root; flags InsideJabuJabuBelly_MiddleBoss_BigOcto_NormalRotation, Get_StoneOfWater_BigOctoDefeat (coop_dungeon) | no kKeys row: RotateFrontCount NOT proven (only constant Sets, no AI reader; node check below). IsLogicRotate / IsLogicReverseRotate dropped (node check below) |
+| Dark Link (Water) | EffectLocater (Shooter, max 1, in PartRules) | InterruptSmash ExecuteShooterPrepare[2]/OneShotShooterShoot[3]; appearpreberserk sleep[52] | IsPlayedBerserkStartAnim /Once (action.root[76], utility.root[7]); IsEnabledArmor (action.root[108], brain.root[53]); IsAllowRideJump /Once (ridejump[12], utility.root[34]/[39]/[40]); CurrentAttackStickInputType (Charge[9], action.root[103], brain.root[12]). Player* keys mirror ITS game's Link (per game, never carried) | WaterTemple_DarkLink_* flags + kill trigger IsDeathEventPlay (coop_event_result) | kKeys: IsPlayedBerserkStartAnim (IsEnabledArmor dropped, node check below); shooter-table row for the EffectLocater shot NOT proven (no copy log) |
+| Flare Dancer (Fire) | FireBody (in PartRules) | FireBody's ExecuteFlareDancerShootFireBall: FlareDancer_Bullet_ (kShots + kSplit already) | RideOffLife s32 /Once (utility.root[25], read interruptsmallhit, Escape actionseq: life the phase began at, as Gohma GroundModeEnterLife); IsAfterRideOffSetUp (action.root[31], utility.root[32]/Once, fall[16], interruptstruggle[8]/Once); IsBeganRun (RideFireBody run[7]/Once, LandBattle actionseq[12]). FireBody ColorType / CurrentBattlePhase: no writer in its AI | FireTemple_Room03/24_FlareDancerisDead | kKeys: RideOffLife, IsAfterRideOffSetUp |
+| Gerudo thief (Fortress, 4 packs, same AI) | none | none | IsRequestSpinAttack /Once (utility.root[5], LandBattle actionseq[28]); IsRequestArrestEvent /Once (LargeAttack[3], read brain.root) | EventStartParameters: Arrest = GerudoFortress_MiddleBossLose, Death = GerudoFortress_MiddleBossDefeat_01 (_Dream); InterruptDie OneShotSetNonStructGameDataBool[1] writes the placement's BoolGameDataRecordingDeath. Neither event name is in our code | kKeys: IsRequestSpinAttack. Arrest (a loss event of ONE Link) = per player: no row, needs its own design |
+| Iron Knuckle (Nabooru) | none | none | HasArmor (Enemy_IronKnuckle InterruptSmallHit[10], read LandBattle actionseq) | Die = SageOfSpirit_MiddleBossEnd (coop_quest, coop_dungeon know it) | kKeys: HasArmor |
+| Lizalfos (Dodongo, a pair) | none | none | BasicAttackNotHitCount s32 /Once (BasicAttack[14]/[25], Jump[18], read InterruptRepelled). Pair: Lizalfos.action.CoopSwitch sends OneShotSendEnemyCoopWriteBlackboardBoolMessage ([4],[7],[38],[53]) that writes the PARTNER's IsReceivedCoopAttackMessage / IsReceivedCoopStandbyMessage (no writer in its own AI) | kill triggers DodongoCavern_Gimmick_DefeatLizalfos01/02 | kKeys: BasicAttackNotHitCount + the pair's 2 keys copied (IsReceivedCoopAttackMessage, IsReceivedCoopStandbyMessage, owner -> copy): one owner for both (`MiddleBossPair`, one group at any distance), so the call is written in the one game that runs both halves; a call not yet taken when the whole pair turns goes on in the new owner's game (design-boss-sync-complete "Lizalfos pair"; test brain_state_test "the Lizalfos pair's partner call pending at a whole-pair turn"). Not seen in a game yet |
+| Meg (Forest) | Poe_Meg_Dummy (in PartRules, MinionMaker) | none | PoeSisters_ComboAttackNum s32 /Once (action.root[78], read InterruptRepelled); PoeMeg_IsCried /Once (action.root[38], read ReturnFromEventAI); PoeMeg_IsBattleDisabledUntilAppear (LandBattle actionseq[70], ReturnFromEventAI[0]/Once) | EventStartParameters empty; EventMiddleBossMegDummyRequestDeath; ForestTemple_SageOfForest_Appearance_Enemy_MiddleBoss_Poe_Meg | kKeys: PoeSisters_ComboAttackNum, PoeMeg_IsCried |
+| Dead Hand (Shadow, Well) | none in his ActorHolder of parts; hands are plain enemies (row 232) | none | DeadHand_LandBattleBeginningLife s32 /Once (brain.landbattle[5], read interruptsmallhit); IsForceCancelSleepHoldActor /Once (escape[10], brain.hide[9]/[13]) | appear[18] OneShotSetGameDataBool; ShadowTemple_Level_Room_B1F_D_Defeat_DeadHand; BottomOfTheWell_08_Enemy_WipedOut (kill trigger) | kKeys: DeadHand_LandBattleBeginningLife |
+
+Node-level check of the row candidates (COMMAND trees of the dump; the dump shows linked inputs but not constant
+values, so "true/false" of a Set is not read, only where and when it runs):
+- Kept (state a new owner cannot rebuild from place or anim): DarkLink IsPlayedBerserkStartAnim (/Once in GetAngry
+  Update[76] and utility Root[7], beside IsBerserk); FlareDancer RideOffLife (/Once := QueryActorLife[26], snapshot) and
+  IsAfterRideOffSetUp (InterruptDownDamage[31], fall[16], interruptstruggle Enter[8], utility[32]: phase flag); GerudoThief
+  IsRequestSpinAttack (utility Root[5] /Once at start; LandBattle[28] /Once deep under SelectorGameBalanceAttackPermission:
+  an attack choice); IronKnuckle HasArmor (InterruptSmallHit[10] on a hit: armor state); Lizalfos BasicAttackNotHitCount
+  (BasicAttack Leave[14]/[25] hit or miss, Jump Enter[18]: counter) and the
+  pair's IsReceivedCoopAttackMessage / IsReceivedCoopStandbyMessage (written by the partner's CoopSwitch one-shot: a call pending); Meg PoeMeg_IsCried (/Once in Cower[38]) and
+  PoeSisters_ComboAttackNum (/Once := QueryMathAddS32[79] in BasicAttack:ComboAttack); DeadHand
+  DeadHand_LandBattleBeginningLife (/Once on landbattle Enter := QueryGetLife[6], snapshot, as Gohma GroundModeEnterLife).
+- Dropped: BigOcto IsLogicRotate / IsLogicReverseRotate (set on Enter/Leave of the Bigger/Smaller branch of
+  SelectorMathCompareFloat[14] over QueryBigOctoCalcCircle[16]: the way round follows from place and target, set again on
+  every Run by the new owner); DarkLink IsEnabledArmor (brain Root Update[53] sets it EVERY frame from
+  QueryLogicalConjunction[55]; the Wait:Chance Enter[108] write is per action: a new owner's brain sets it on its first frame).
+- NOT proven (no row): BigOcto RotateFrontCount (s32, InitVal 0). Its only writers are two Sets with no linked input (constants):
+  interruptboomerang Update[35] under the if_true of SelectorMathLessOrEqualS32[32], and action.root InterruptWeakPointHit[7].
+  QueryMathAddS32[38] feeds local SumLife[39], not this key. No AINB node reads it (refs.txt: only the writers name it), and no
+  incrementer is in the dumps (a C++ ExecuteBigOcto* node may use it; not shown). A key the AI sets only to constants and
+  never reads is not shown to be state a new owner cannot rebuild.
+
+Not carried anywhere: F32 / Vec3 keys (MoveRadius, StartJumpPos, CorePos, MoveCenterPos ...: from place, or no
+carried kind), one-module triggers (WasQuickGuarded, IsWeakPointOpen, IsEscape), keys with no writer.
+
+## Boss target steer, phase 0 proof (design-boss-target-steer-0142, 2026-12-12)
+
+Read only; nothing is set. The boss owner's game logs `coop: boss aim:` lines (`CoopBoss::AimFrame`,
+`CoopBossWatch::AimWatch`, tests `tests/lichii/boss_watch_test.cpp`): once a second per boss it owns while another
+player's body is in its scene, who Target slot 0 names (`ours`, `copy Pn` = player n's real-Player copy,
+`puppet Pn` = their pack puppet or _Pvp donor, `other`, `none`) with the slot's raw words and that second's
+changes / re-sets / hits; each hit of the boss on another player's body (`hit Pn's real-Player copy (sum s; ...)
+(N2)`, from the game's Life step, patch 0007); at the fight's end one `end:` line with the totals.
+
+| Not proven | Answer | How it was read |
+|---|---|---|
+| N1 where a slot holds its actor; which call sets one | **Found.** Slot n = `[[actor+0x270]+0x418] + 0x28 + n*0x130`. Kind u8 `+0x12a` (2 = an actor target), the game's ActorLink at `+0x08` (record `+0x10`, u32 generation `+0x18`, -1 none; the record names the actor at `+0x40` while its `+0x48` equals the generation), affiliation u8 `+0xdf`, FrameTimeSinceTargetSet f32 `+0x124`. Set calls: main+0x9dfe50 (slot, const slot* src; for a src of kind 2 it tail-calls main+0x9df6c0, the ActorLink copy) is what `OneShotTargetSetTargetInfoByPtr` runs; main+0x88eb10 (slot, perceive data, options) is what `OneShotTargetSetFromPerceptionID` runs (the AI's own pick of a seen emitter) | `dump/main.plain` with capstone: `QueryTargetGetTargetInfoActor` run main+0x2aee610 and its output binding main+0x59ce20; `OneShotTargetSetTargetInfoByPtr` run main+0x2953cf0; `OneShotTargetSetFromPerceptionID` run main+0x2952ca0. Constants: `CoopBossWatch::aim_addr`. The live check is the `kind= link=` words of the owner's line |
+| N2 a boss attack's contact on a real-Player copy outside PvP | **Open: needs the owner's run.** The line `boss aim: <boss> hit Pn's real-Player copy` counts each hit record whose attacker is a boss we own on their copy's Life; none in a fight where slot 0 named `copy Pn` while the boss attacked = no contact | `AimContacts` (Life step) |
+| N3 how often the game re-writes slot 0 | **Open: needs the owner's run.** `changes=` (its actor changed) and `sets=` (FrameTimeSinceTargetSet went back: a set, same actor or not) per second and in the end line | `AimWatch` |
+| N4 attacks that read the target's Player state | Table below (node names; a C++ node may read more: the `coop: null read` line in the same fight shows it) | the bosses' AI dumps, coord `reports/build-boss-event-flag-0142-p0-tools/out` and `reports/bsc-miniboss-read-tools/out` |
+
+N4 per boss (the AI nodes of the boss's own files that read a Player-only state of the target; "clean" = none by
+name):
+
+| Boss | Nodes | N4 |
+|---|---|---|
+| Gohma | none (only her event's `OneShotSetOwnAsInstrumentPlayer`) | clean |
+| King Dodongo | `QueryPerceptionFilterConditionIsPlayerInteracted` in `PerceptionSetTargetBomb` (his bomb pick, not his target) | clean |
+| Barinade | none | clean |
+| Phantom Ganon | none by name; `PlayerOnlyBoss` today (held his phase 2 with a puppet, coop_dbno_game.cpp) | open |
+| Volvagia | none (event only) | clean |
+| Morpha | `QueryTargetIsSwim` (actionseq.root) | open |
+| Bongo Bongo | body: `QueryGetPlayerStatusIsActiveGlassTruth`; hands: `OneShotEnemyRequestPredationEatDamageToPlayer`, `QueryBongoBongoCatchPosition` (the grab), `QueryTargetIsAfterRevivalFairyInvincible` | open |
+| Twinrova (Kotake, Koume) | `QueryTargetGetTargetEquipedMirrorShieldAbsorbElement` (the manager's actionseq and utility) | open |
+| Ganondorf | none by name; `PlayerOnlyBoss` today | open |
+| Ganon | none by name | clean |
+| Dead Hand (mini-boss) | hand: `OneShotEnemyRequestPredationEatDamageToPlayer`, `OneShotEnemyRequestRestraintSuperArmorEndToPlayer`, `QueryIsPlayerChild` | open |
+
+A boss with an open N4 keeps its turn row and is not steered (design section 2).
+
+## Who asks which scene (design-boss-event-flag-0142 phase 0, 2026-12-12)
+
+Every boss below starts its scenes through the shared AI module `BossCommon.StartEvent` (one instance per scene, its
+`EventParamKey` picks a row of the pack's `DungeonBossCommonParam` `EventStartParameters`). Read from the romfs packs
+with the design's dump tool (dump.py over every `Enemy_DungeonBoss_*` and `Enemy_MiddleBoss_*` pack) and the
+blackboard binding of the module's inputs.
+
+How the module asks (the same file for every boss; `AI/BossCommon.StartEvent.module.ainb`, global):
+- Enter: `EventStartConditionType` and `EventName` from `QueryBossCommonGetEventStartParam`, `IsRequestEvent` set false.
+- Update: `EventRequestCommon.module`. While its event is not triggered, the start condition (`EventStartCondition` =
+  `EventStartConditionType`) sets `IsRequestEvent` true (met) or false (not met), each `ExecuteOnce`.
+- **The reader (N1):** `EventRequestCommon`'s input `EventRequestTrigger` is bound to the module's blackboard bool 0
+  (flags 0x80000000), and `IsRequestEvent` is that blackboard's only bool. Inside `EventRequestCommon`, a true
+  `EventRequestTrigger` enters `SimpleRequestEvent.module` (the request itself); false sets the request state and
+  reports `EventNotTriggered`. No other AI file of the 30 packs names `IsRequestEvent`.
+- So the flag up IS the boss's ask, read by its own request node every frame the module runs. A write from outside
+  can only start a request while the boss's brain runs that `StartEvent` instance (its parent picks it, below), and
+  the condition node writes the flag again only when its branch is entered anew (`ExecuteOnce`). Whether an outside
+  write then starts the request in game is phase 1's proof (design N1 fallback: gate only, no forcing).
+- After the request: `EventFinished` sets the flag false and outputs `IsRequestedEvent` to the parent; while the event
+  plays, `QueryIsPlayingMainEvent` true also outputs `IsRequestedEvent`.
+
+| Actor | EventParamKey (parent) | EventSettingParam (Work/Event/EventSetting/...) | Start condition type |
+|---|---|---|---|
+| Enemy_DungeonBoss_Gohma | Appear (brain.root [10], when brain verb attribute off; met = `IsMetConditinEventOne` from brain.wander) | InsideTheDekuTree_BossAppear | 541910881 |
+| Enemy_DungeonBoss_Gohma | Die (brain.root [17], brain verb attribute on) | InsideTheDekuTree_BossDie (dream: ..._BossDie_DreamWorld) | 2204074072 |
+| Enemy_DungeonBoss_Dodongo | Die (brain.root [6]) | Get_StoneOfFire_DefeatBoss | 2204074072 |
+| Enemy_DungeonBoss_Barinade | Die (brain.root [1]) | Get_StoneOfWater_DestroyBoss | 2204074072 |
+| Enemy_DungeonBoss_PhantomGanon | Die (brain.root [7]) | ForestTemple_SageOfForest_PhantomGanonDefeat | 2204074072 |
+| Enemy_DungeonBoss_Volvagia | Die (brain.root [1]) | SageOfFire_DefeatBoss | 2204074072 |
+| Enemy_DungeonBoss_Morpha | Die (brain.root [4]) | Demo_SageOfWater_BossDefeat | 2204074072 |
+| Enemy_DungeonBoss_BongoBongo | Die (brain.root [4]) | ShadowTemple_BossWin | 2204074072 |
+| Enemy_DungeonBoss_Kotake / _Koume | MiddleDemo (Kotake.utility.root [8]; its `IsRequestedEvent` asks the die step rate) | SageOfSpirit_BossChange (the sisters' merge) | 541910881 |
+| Enemy_DungeonBoss_Twinrova | Die (brain.root [7]) | SageOfSpirit_BossEnd | 2204074072 |
+| Enemy_DungeonBoss_Ganondorf | Die (brain.root [7]) | InsideGanonCastle_Dungeon_BossDie_1 | 2204074072 |
+| Enemy_DungeonBoss_Ganon | Die (brain.root [12]) | InsideGanonCastle_Dungeon_Boss_GetMasterSword (life 1 %); Ganon_SecondHalfBattle pack: InsideGanonCastle_Dungeon_BossDie_2 | 2204074072 |
+| Enemy_DungeonBoss_Ganon | MiddleDemo (brain.root [33]; its Leave sets `DungeonBossGanon_IsRequestedMiddleDemo`) | InsideGanonCastle_Dungeon_BossBind0 (only in the Ganon_SecondHalfBattle pack's param) | 541910881 |
+| Enemy_MiddleBoss_GerudoThief (_02, _03, _04) | Arrest (brain.root [6]) | GerudoFortress_MiddleBossLose (_02, _03) | 541910881 |
+| Enemy_MiddleBoss_GerudoThief (_02, _03, _04) | Death (brain.root [9]) | GerudoFortress_MiddleBossDefeat_01 (_02, _03; dream: _Dream) | 2204074072 |
+| Enemy_MiddleBoss_IronKnuckle_Nabooru | Die (brain.root [2]) | SageOfSpirit_MiddleBossEnd | 2204074072 |
+
+What the table settles for the later phases:
+- N2: every dungeon boss asks its **death** here (phase 1's scope). **Phase changes** through the module are only the
+  sisters' merge (Kotake/Koume MiddleDemo) and Ganon's MiddleDemo; Bongo Bongo's and Ganondorf's packs have no
+  phase-change `StartEvent` (their only row is Die), so phase 2's Bongo Bongo and Ganondorf rows need another source
+  or drop. **Appear** asked by the boss itself: Gohma only. Volvagia's pack has an Appear row
+  (Dm_FireTemple_BossIn) but no `StartEvent` instance uses it (her appear is the door's event).
+- N4: of the mini-bosses only the Gerudo thieves and Nabooru's Iron Knuckle use the module; BigOcto, Dark Link,
+  Flare Dancer, Lizalfos and the Poe sisters have no `EventStartParameters` and no `StartEvent`.
+- N3 (a refused request asked again every frame, the flag up until taken) is read from the "boss ask:" lines below.
+
+The log (always on in a session, owner and copy alike; nothing in Solo): `coop: boss ask: <actor> IsRequestEvent 0->1
+owner|copy p<owner>: wrap saw '<request>' (<EventParamKey>) asked Nx, refused Mx, taken after T ms|not taken; flag up
+until taken|still up|fell after T ms; rises R, other requests K (first '<name>')`, or "the wrap saw no request of its
+scenes in 10 s". One line per rise, at the take or 10 s after the rise. The flag is read each frame by the brain-state
+table (`CoopBrainState::kAskKeys`), the requests are the wrap's (`CoopLiveEvents::GameRequests`), the pairing is
+`CoopBossWatch::Asks` (tests/lichii/boss_watch_test.cpp).

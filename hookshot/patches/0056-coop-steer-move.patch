@@ -1,0 +1,70 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: coop-fetch <coop-fetch@localhost>
+Date: Sun, 29 Nov 2026 12:00:00 +0000
+Subject: [PATCH] Co-op steer move: the game's mover to the module
+
+One more wrapped game function in patch 0005's table
+(nx2/coop_world_wraps.py WRAPS; its id in host/hos_coop_steer_move.h),
+for oot-remake-multiplayer's rows 44 and 337 (a downed Link held lying
+moves where the player steers):
+- 37: main+0x9352f0, a character's wanted move (x0 the Player work, x1
+  the direction, s0 the speed). Held lying, a downed Link's ground move
+  followed the held pose's root motion (none), so he could not move.
+  The module moves him with the game's own move + body turn
+  (main+0x2e78250, which calls this first); the game's own nodes write
+  the same mover, a stop among them, in any order in the frame.
+The module, while it steers its own Link only, skips every other call
+for that Link's work at phase 0 (its own call passes its own direction
+block and runs). Every other call is untouched. Nothing else changes:
+the wrap machinery, the checks (build id, first words) and the hello's
+bits are 0005's.
+---
+ host/hos_coop_steer_move.h | 21 ++++++++++++++++++++++
+ nx2/coop_world_wraps.py    |  4 ++++
+ 2 files changed, 25 insertions(+)
+ create mode 100644 host/hos_coop_steer_move.h
+
+diff --git a/host/hos_coop_steer_move.h b/host/hos_coop_steer_move.h
+new file mode 100644
+index 0000000..0000000
+--- /dev/null
++++ b/host/hos_coop_steer_move.h
+@@ -0,0 +1,21 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later
++   The game's mover, on Hookshot (oot-remake-multiplayer, docs/play-online.md "Down but not out", rows 44 and 337: a
++   downed Link held lying moves where the player steers).
++
++   One wrapped game function more in the one wrap table (patch 0005's nx2/coop_world_wraps.py WRAPS; the id is in the
++   one wrap space of hos_coop_world.h). Patch 0056 adds its row and this file (Hookshot's host/hos_coop_steer_move.h
++   is the same file). The module's hos_coop_wrap gets it; Hookshot announces it in HOS_COOP_WORLD_HELLO's bits. The row:
++     (37, 0x9352f0, (0xd503237f, 0xd100c3ff, 0xa9027bfd, 0x910083fd, 0x39794408, 0x2d400823)),
++   Plain C. */
++#ifndef HOS_COOP_STEER_MOVE_H
++#define HOS_COOP_STEER_MOVE_H
++
++/* main+0x9352f0: a character's wanted move (x0 the Player work, x1 the direction f32 x3, s0 the speed a frame). It
++   stores the direction normalised (mover +448) and the speed x 60 (mover +472, capped at main+0x3e41004); the
++   character moves by them. main+0x2e78250 (the crawl's move + body turn) calls it first; the game's own nodes call it
++   too, also to stop (speed 0). Phase 0 only: while the module steers its own downed Link held lying (main+0x2e78250
++   with its own direction block), every other call for that Link's work is skipped (return 1), so the game's stops,
++   in any order in the frame, do not cancel the steer. Every other call: one compare, and the game's function runs. */
++#define HOS_COOP_WRAP_STEER_MOVE 37u
++
++#endif
+diff --git a/nx2/coop_world_wraps.py b/nx2/coop_world_wraps.py
+index 0000000..0000000 100644
+--- a/nx2/coop_world_wraps.py
++++ b/nx2/coop_world_wraps.py
+@@ -97,4 +97,8 @@ WRAPS = (
+     # downed child's node in state 4, the module turns the crawl's axis (x0 + 0x6c) toward the stick at phase 0; the
+     # game's step always runs and moves and turns Link along it
+     (36, 0x27d3640, (0xd503237f, 0xd10183ff, 0xfd001be8, 0xa903fbfd, 0xf90027f5, 0xa9054ff4)),  # pacibsp; sub sp, sp, #0x60; str d8, [sp, #0x30]; stp x29, x30, [sp, #0x38]; str x21, [sp, #0x48]; stp x20, x19, [sp, #0x50]
++    # HOS_COOP_WRAP_STEER_MOVE (patch 0056): a character's wanted move (x0 the Player work, x1 the direction, s0 the
++    # speed). While the module steers its own downed Link held lying, every call for that Link's work but the
++    # module's own is skipped at phase 0 (return 1); every other call runs the game's function
++    (37, 0x9352f0, (0xd503237f, 0xd100c3ff, 0xa9027bfd, 0x910083fd, 0x39794408, 0x2d400823)),  # pacibsp; sub sp, sp, #0x30; stp x29, x30, [sp, #0x20]; add x29, sp, #0x20; ldrb w8, [x0, #0xe51]; ldp s3, s2, [x1]
+ )
+
+
+--
+2.56.0.windows.4

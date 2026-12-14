@@ -1,0 +1,20 @@
+runtime=Longshot
+repo=https://git.magicbean.dev/MagicBeanDev/Longshot
+commit=73526462ec8e38f7a9a5abdb7300331e9cf8d5dc
+tag=v4.1.0
+patches=hookshot/patches-v4
+builder=longshot-builder-v4.1.0-windows-x64.exe sha256 f49aeff15e1ec2feb23d250b3c569fd6c87f2f1b522bdb8bb9b7320764c4cea1
+# The Longshot releases a Squadala builder is made from (design-longshot4-install I2; read by tools/release/squadala_builder.py,
+# the one source of squadala-builders.json): <platform>/<tag>/<SHA-256 of that release's full file as released>, space-separated.
+# A player's program whose released SHA-256 is listed gets a zstd delta; any other gets the full file. The first of a
+# platform is also the base the CI build reuses unchanged pack members from (its tag must be tag= above). v4.0.0 stays
+# listed so a player still on Longshot 4.0.0 gets a delta too (SHA256SUMS of v4.1.0 and v4.0.0, both signatures checked).
+bases=windows-x64/v4.1.0/f49aeff15e1ec2feb23d250b3c569fd6c87f2f1b522bdb8bb9b7320764c4cea1 linux-x64/v4.1.0/081fc1a2992cad8ccbb45534335713b385d7015c6672481832bf24ca1c1e523f windows-x64/v4.0.0/24645e9f4042b2c970f933a55752fd1adc5db5710a0fe7b1a602d991777f23ac linux-x64/v4.0.0/71a5acf3ea699ad13ba95f805b5793211a6d16a3bcd61275ac0992786b867861
+# The zstd the Windows kit applies the delta with (scripts\zstd.exe; BSD, THIRD_PARTY_NOTICES.md) and CI checks the
+# delta with: <url> sha256 <zip SHA-256> <the program's path in the zip>.
+zstd-windows-x64=https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-v1.5.7-win64.zip sha256 acb4e8111511749dc7a3ebedca9b04190e37a17afeb73f55d4425dbf0b90fad9 zstd-v1.5.7-win64/zstd.exe
+# The zstd CI packs with (its -V is in every pack member's reuse key; Longshot v4.1.0's members were made with 1.5.5, as v4.0.0's):
+# built from this source by the squadala-builder workflow. <url> sha256 <hex>.
+zstd-pack=https://github.com/facebook/zstd/releases/download/v1.5.5/zstd-1.5.5.tar.gz sha256 9c4396cc829cfae319a6e2615202e82aad41372073482fce286fac78646d3ee4
+# Longshot v4.1.0's Linux members were made with 1.4.8, as v4.0.0's (Ubuntu 22.04's), so linux-x64 packs with that one.
+zstd-pack-linux-x64=https://github.com/facebook/zstd/releases/download/v1.4.8/zstd-1.4.8.tar.gz sha256 32478297ca1500211008d596276f5367c54198495cf677e9439f4791a4c69f24

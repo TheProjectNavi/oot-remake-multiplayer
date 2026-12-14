@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "coop_ocarina.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -497,6 +498,226 @@ std::string HandBind::Step(const ReadWord& read, const WriteWord& write, std::ui
         write(block_ + kBindMatrix + 8 * i, kIdentity[i]);
     }
     return just ? "ocarina to the hand" : "";
+}
+
+BoneGroups GroupBones(const std::vector<std::string>& names, const std::vector<int>& parents) {
+    BoneGroups g;
+    const std::size_t n = std::min(names.size(), parents.size());
+    g.kind.assign(n, 0);
+    const auto parent_of = [&](std::size_t k) -> int {
+        const int p = parents[k];
+        return p >= 0 && static_cast<std::size_t>(p) < k ? p : -1;  // a parent comes first; anything else: none
+    };
+    int weapon = -1;
+    for (std::size_t k = 0; k < n && weapon < 0; ++k) {
+        if (names[k] == "Weapon_R") weapon = static_cast<int>(k);
+    }
+    if (weapon >= 0) {
+        for (int k = weapon; k >= 0; k = parent_of(static_cast<std::size_t>(k))) {
+            g.kind[static_cast<std::size_t>(k)] |= kGroupHand;
+        }
+    }
+    const int hand = weapon >= 0 ? parent_of(static_cast<std::size_t>(weapon)) : -1;
+    std::vector<bool> weapon_branch(n, false);
+    for (std::size_t k = 0; k < n; ++k) {
+        const int p = parent_of(k);
+        const std::string& name = names[k];
+        if (static_cast<int>(k) == weapon || (p >= 0 && weapon_branch[static_cast<std::size_t>(p)])) {
+            weapon_branch[k] = true;
+        } else if (hand >= 0 && (p == hand || (p >= 0 && (g.kind[static_cast<std::size_t>(p)] & kGroupFinger) != 0))) {
+            g.kind[k] |= kGroupFinger;
+        }
+        if (name.starts_with("Face_") || name.starts_with("Mouth_") || name.starts_with("Eyelid_") ||
+            name.starts_with("Eyeball_") || (p >= 0 && (g.kind[static_cast<std::size_t>(p)] & kGroupFace) != 0)) {
+            g.kind[k] |= kGroupFace;
+        }
+    }
+    for (const std::uint8_t k : g.kind) {
+        g.hand += (k & kGroupHand) != 0;
+        g.finger += (k & kGroupFinger) != 0;
+        g.face += (k & kGroupFace) != 0;
+    }
+    return g;
+}
+
+std::string LookText(std::uint8_t number, const LookFacts& f) {
+    std::string out = "P" + std::to_string(number) + " ocarina look: hand " + f.hand + ", armor8 '" + f.armor8 +
+                      "', slot4 '" + f.slot4 + "' slot5 '" + f.slot5 + "', pose bones this second " +
+                      std::to_string(f.bones);
+    if (!f.named) {
+        return out + " (the skeleton's bone names were not read: no groups)";
+    }
+    out += " (hand chain " + std::to_string(f.hand_chain) + ", finger " + std::to_string(f.finger) + ", face " +
+           std::to_string(f.face) + "); the skeleton has hand chain " + std::to_string(f.hand_total) + ", finger " +
+           std::to_string(f.finger_total) + ", face " + std::to_string(f.face_total);
+    return f.hand_bone.empty() ? out : out + "; hand bone " + f.hand_bone;
+}
+
+std::optional<std::uint16_t> BindBone(const HoldProbe::ReadWord& read, std::uint64_t block) {
+    const auto word = block != 0 ? read(block + HandBind::kBindBone) : std::nullopt;
+    if (!word) return std::nullopt;
+    return static_cast<std::uint16_t>((*word >> 16) & 0xffff);
+}
+
+std::string BindText(const HoldProbe::ReadWord& read, std::uint64_t block) {
+    const auto bone = BindBone(read, block);
+    if (!bone) return "";
+    static constexpr std::uint64_t kIdentity[HandBind::kMatrixWords] = {
+        0x3f800000ull, 0, 0x3f800000ull << 32, 0, 0, 0x3f800000ull};
+    std::uint64_t words[HandBind::kMatrixWords] = {};
+    bool identity = true;
+    for (std::uint32_t i = 0; i < HandBind::kMatrixWords; ++i) {
+        const auto w = read(block + HandBind::kBindMatrix + 8 * i);
+        if (!w) return "";
+        words[i] = *w;
+        identity = identity && *w == kIdentity[i];
+    }
+    char buf[48];
+    std::snprintf(buf, sizeof buf, "bind bone 0x%x, offset ", static_cast<unsigned>(*bone));
+    std::string out = buf;
+    if (identity) return out + "identity";
+    for (std::uint32_t i = 0; i < 2 * HandBind::kMatrixWords; ++i) {
+        const auto bits = static_cast<std::uint32_t>(words[i / 2] >> (32 * (i % 2)));
+        float v = 0.0f;
+        std::memcpy(&v, &bits, sizeof v);
+        std::snprintf(buf, sizeof buf, "%s%.3f", i == 0 ? "(" : " ", static_cast<double>(v));
+        out += buf;
+    }
+    return out + ")";
+}
+
+float TurnDegrees(const std::array<float, 4>& a, const std::array<float, 4>& b) {
+    const float na = std::sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2] + a[3] * a[3]);
+    const float nb = std::sqrt(b[0] * b[0] + b[1] * b[1] + b[2] * b[2] + b[3] * b[3]);
+    if (!(na > 1e-6f) || !(nb > 1e-6f)) return 0.0f;
+    const float dot = std::fabs(a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3]) / (na * nb);
+    return 2.0f * std::acos(std::min(1.0f, dot)) * 57.29578f;
+}
+
+std::string HandBoneText(const std::string& name, const std::optional<std::array<float, 4>>& shown,
+                         const std::optional<std::array<float, 4>>& heard) {
+    const auto quat = [](const std::optional<std::array<float, 4>>& q) {
+        if (!q) return std::string("not read");
+        char buf[64];
+        std::snprintf(buf, sizeof buf, "(%.3f, %.3f, %.3f, %.3f)", static_cast<double>((*q)[0]),
+                      static_cast<double>((*q)[1]), static_cast<double>((*q)[2]), static_cast<double>((*q)[3]));
+        return std::string(buf);
+    };
+    std::string out = "'" + name + "' shown " + quat(shown) + ", heard " + quat(heard);
+    if (shown && heard) {
+        char buf[32];
+        std::snprintf(buf, sizeof buf, ", apart %.1f deg", static_cast<double>(TurnDegrees(*shown, *heard)));
+        out += buf;
+    }
+    return out;
+}
+
+std::optional<bool> OwnHand::InHand(const HoldProbe::ReadWord& read, std::uint64_t block) {
+    const auto name = block != 0 ? read(block + HandBind::kBindName) : std::nullopt;
+    if (!name) return std::nullopt;
+    return *name != HandBind::kBeltName;
+}
+
+bool OwnHand::Due(bool in_hand, std::uint64_t now_ms) {
+    if (!in_hand) {
+        in_hand_ = false;
+        said_ = false;
+        return false;
+    }
+    if (!in_hand_) {
+        in_hand_ = true;
+        since_ms_ = now_ms;
+    }
+    if (said_ || now_ms < since_ms_ || now_ms - since_ms_ < kAfterMs) return false;
+    said_ = true;
+    return true;
+}
+
+std::string ArmorLinkName(const HoldProbe::ReadWord& read, std::uint64_t actor, std::uint32_t link) {
+    using H = HoldProbe;
+    if (actor == 0 || link >= H::kArmorLinkCount) {
+        return "";
+    }
+    const auto parts = read(actor + H::kParts);
+    const auto eu = parts && *parts ? read(*parts + H::kPartsEquipment) : std::nullopt;
+    if (!eu || *eu == 0) {
+        return "";
+    }
+    const std::uint64_t at = *eu + H::kArmorLinks + H::kLinkStride * link;
+    const auto id = read(at + H::kLinkId);
+    const auto holder = read(at + H::kLinkHolder);
+    if (!id || (*id & 0xffffffffu) == 0xffffffffu || !holder || *holder == 0) {
+        return "";
+    }
+    const auto piece = read(*holder + H::kHolderActor);
+    const auto name_ptr = piece && *piece ? read(*piece + H::kActorName) : std::nullopt;
+    return name_ptr ? ReadText(read, *name_ptr).value_or("") : "";
+}
+
+std::vector<std::string> AsSlotCommands(const HoldProbe::ReadWord& read, std::uint64_t actor) {
+    using P = OcarinaProbe;
+    std::vector<std::string> out;
+    if (actor == 0) {
+        return out;
+    }
+    std::uint64_t at = actor + P::kAsComponent;
+    for (const std::uint64_t step : {std::uint64_t{0}, P::kAsStep1, P::kAsStep2, P::kAsStep3}) {
+        const auto next = read(at + step);
+        if (!next || *next == 0) {
+            return out;
+        }
+        at = *next;
+    }
+    const auto count_word = read(at + P::kSlotCount);
+    const auto array = read(at + P::kSlotArray);
+    if (!count_word || !array || *array == 0) {
+        return out;
+    }
+    const auto count = static_cast<std::int32_t>(*count_word & 0xffffffff);
+    for (std::int32_t i = 0; i < count && out.size() < P::kMaxSlots; ++i) {
+        const auto slot = read(*array + P::kSlotStride * static_cast<std::uint64_t>(i));
+        if (!slot || *slot == 0) {
+            break;
+        }
+        const auto name_ptr = read(*slot + P::kSlotCommand);
+        out.push_back(name_ptr ? ReadText(read, *name_ptr).value_or("?") : "?");
+    }
+    return out;
+}
+
+bool LookLine::Due(bool playing, std::uint64_t now_ms) {
+    if (!playing) {
+        if (said_ && last_play_ms_ != 0 && now_ms >= last_play_ms_ && now_ms - last_play_ms_ >= kQuietMs) {
+            said_ = false;  // the session is over: the next play says it again
+            refused_.clear();
+        }
+        playing_ = false;
+        return false;
+    }
+    if (!playing_) {
+        playing_ = true;
+        since_ms_ = now_ms;
+    }
+    last_play_ms_ = now_ms;
+    if (said_ || now_ms < since_ms_ || now_ms - since_ms_ < kAfterMs) {
+        return false;
+    }
+    said_ = true;
+    return true;
+}
+
+void LookLine::Hand(const std::string& line) {
+    constexpr std::string_view kNotMoved = "ocarina not moved: ";
+    if (line.starts_with(kNotMoved)) {
+        refused_ = line.substr(std::string_view("ocarina ").size());
+    }
+}
+
+std::string LookLine::HandText(bool held) const {
+    if (held) {
+        return "to the hand";
+    }
+    return refused_.empty() ? std::string("not moved: no Ocarina bind found on the puppet") : refused_;
 }
 
 } // namespace CoopOcarina

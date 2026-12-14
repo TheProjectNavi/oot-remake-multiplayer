@@ -101,6 +101,13 @@ std::string PagedName(CoopLook::Part part);
 inline constexpr const char* kNoColourOptions = "This character has no colour options";
 // npc-customize: the index of the Character group (a character's own parts) in Groups().
 inline constexpr std::size_t kCharacterGroup = 4;
+inline constexpr std::size_t kLinkModGroup = 5;   // (look-link-cs: Character Select's options on Link)
+inline constexpr std::size_t kNaviGroup = 6;      // (row 316: your Navi's colours, on every character)
+inline constexpr std::size_t kHorseGroup = 7;     // (your Epona's colours, on every character)
+
+// The whole list's first line (fix-menu-help-fit-0141-2): how its colour rows work, said once on the page (a row's own
+// help says only what it colours, so it fits the - page's caption). Within a list line (46 letters).
+inline constexpr const char* kListHowTo = "Left and Right try colours. A: mix your own.";
 
 // The preset colours, after the game's own (unset): CoopColors' names.
 const std::vector<std::string>& Presets();
@@ -119,9 +126,14 @@ public:
     void SetCharacter(std::uint16_t character, bool gear_shows);
     // npc-customize: the rows the character's model has (CoopCharColours::Rows' bits; 0 not known: every row).
     void SetRows(std::uint8_t rows);
+    // Lines of the page's own under kListHowTo on the whole list (fix-menu-help-fit-0141-2: a state said once on the
+    // page, not after every row's help; each within a list line). The row picked stays picked.
+    void SetNotes(std::vector<std::string> notes);
     // The page of groups shown (0..Groups().size()-1) and how many are offered.
     std::size_t GroupShown() const;
     std::size_t GroupsOffered() const;
+    // The page shown among those offered (0 first), as its heading counts it ("page N of M": N - 1).
+    std::size_t PageIndex() const;
     // One press; false for a Back on the list (the tab goes back to its first page).
     bool Press(Input input);
     // The mouse over a row, and a click on its name (0) or the left (-1) or right (1) half of its value.
@@ -144,6 +156,7 @@ private:
     struct Line;
     std::vector<Line> Lines() const;
     bool Selectable(std::size_t row) const;
+    std::size_t First() const;   // the first row to pick: the first part (under the note and its heading)
     void Move(int step);
     void Change(std::size_t row, int step);
     void Decide(std::size_t row);
@@ -162,6 +175,7 @@ private:
     std::uint16_t character_ = 0;
     bool gear_shows_ = false;
     std::uint8_t rows_ = 0;
+    std::vector<std::string> notes_;   // SetNotes
     std::size_t group_ = 0;   // index into Offered()
     std::optional<CoopLook::Part> editing_;   // the colour mixer's part; none: the list
     Hsv hsv_;                                 // the mixer's colour (kept as it is moved: no rounding drift)

@@ -215,7 +215,7 @@ std::optional<std::string> Knocks::Take(const proto::JoinKnock& knock) {
     // With more than one waiting, the commands name the player.
     const std::string who = open_.size() > 1 ? " " + knock.nickname : std::string();
     return knock.nickname + " wants to join" + (known ? " (you let this player in before)" : "") + ": /allow" +
-           who + " or /deny" + who + " (" + std::to_string(knock.wait_s) + " s)";
+           who + " or /deny" + who;   // (design-host-approval-unanswered: no clock here; the banner holds the knock)
 }
 
 std::optional<proto::JoinKnock> Knocks::Find(std::string_view who) const {
@@ -255,6 +255,19 @@ std::string AnswerLine(std::string_view name, bool allow, bool always) {
     return "you turned " + n + " away" + (always ? "; they are kept out until you stop hosting" : "");
 }
 
+std::string HostChangedLine(std::uint8_t before, std::uint8_t after, std::string_view name, bool self) {
+    // (this game: the host_changed event's own line says it, "you host now: ...", in the player's language)
+    if (before == 0 || after == 0 || before == after || self) return {};
+    return std::string(name) + " is now the host: their save is the one played";
+}
+
+std::string TitleHostLine(bool connected, bool self_hosts, std::string_view host_name) {
+    if (!connected) return {};
+    if (self_hosts) return "Co-op: you host. Continue loads your save.";
+    return "Co-op: " + (host_name.empty() ? std::string("another player") : std::string(host_name)) +
+           " hosts. Continue loads their save.";
+}
+
 std::string NoKnockLine(std::string_view word, std::string_view who) {
     const std::string w(word);
     if (who.empty()) {
@@ -263,8 +276,8 @@ std::string NoKnockLine(std::string_view word, std::string_view who) {
     return w + ": nobody called " + std::string(who) + " is asking to join";
 }
 
-std::string WaitingLine(std::uint16_t wait_s) {
-    return "the host is asked to let you in: waiting up to " + std::to_string(wait_s) + " s";
+std::string WaitingLine() {
+    return "the host is asked to let you in: waiting for their answer (the Lobby tab shows how long)";
 }
 
 }  // namespace CoopLobby

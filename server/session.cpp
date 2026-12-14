@@ -1,11 +1,15 @@
 #include "session.hpp"
 
 #include "coop/protocol/animation_words.hpp"
+#include "coop/protocol/mod_world.hpp"
+#include "coop/protocol/race.hpp"
+#include "coop/protocol/heroes_villains.hpp"
 #include "coop/protocol/scene_place.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <set>
 #include <utility>
 
@@ -90,8 +94,10 @@ std::uint64_t Stats::dropped() const {
   return total;
 }
 
-Session::Session(SessionConfig config) : config_(std::move(config)), pvp_(config_.pvp), dbno_(config_.dbno) {
+Session::Session(SessionConfig config)
+    : config_(std::move(config)), pvp_(config_.pvp), party_wait_(config_.party_wait), dbno_(config_.dbno) {
   dbno_.set_by = 0;
+  difficulty_ = lobby_difficulty();
   for (const std::string& id : config_.kept_bans) {
     if (id.rfind("k:", 0) == 0) banned_ids_.insert(id);   // (SessionConfig::kept_bans: keys only)
   }
@@ -204,8 +210,8 @@ void Session::received(ConnectionId id, std::uint8_t channel,
     }
     return;
   }
-  if (c.state == State::held) {
-    ++stats_.before_welcome;  // not a player until the host lets it in
+  if (c.state == State::held || c.state == State::world_wait) {
+    ++stats_.before_welcome;  // not a player until the host lets it in (or its seed is checked)
     return;
   }
   if (std::holds_alternative<JoinProof>(message)) {
@@ -395,13 +401,53 @@ void Session::admit(ConnectionId id, Connection& c, const Hello& hello,
     refuse(id, c, RefuseReason::banned, now_us, "banned by the host");
     return;
   }
+  // Seed gate (docs/seed-gate.md): only the host's randomizer seed, exactly, or none when the host plays none. Before
+  // a rejoin takes an old place and before the host is asked: the host is never asked about a game it can't play with.
+  if (const JoinCheck check = world_check(hello); check.gate == JoinGate::refuse) {
+    ++stats_.world_refused;
+    const char* what = check.mismatch == WorldMismatch::missing       ? " lacks the host's randomizer seed "
+                       : check.mismatch == WorldMismatch::other_files ? " has the host's randomizer seed built unlike it: "
+                                                                      : " plays a randomizer seed the host does not: ";
+    refuse(id, c, RefuseReason::wrong_world, now_us, hello.nickname + what + check.seed,
+           host_world(check.mismatch));
+    return;
+  } else if (check.gate == JoinGate::wait) {
+    const bool first = c.world_wait_at == 0;
+    c.state = State::world_wait;
+    c.pending_hello = hello;
+    c.player_key = player_key;
+    c.world_approved = approved;
+    if (first) {
+      c.world_wait_at = now_us;
+      ++stats_.world_waited;
+      // Its game waits that long for WELCOME (as for the host's answer), with a line of its own (join_knock::world).
+      const std::uint16_t wait_s = static_cast<std::uint16_t>(
+          std::clamp<std::uint64_t>((config_.world_wait_us + 999'999) / 1'000'000, 1, kMaxKnockWaitSeconds));
+      std::uint32_t knock = next_knock_++;
+      if (next_knock_ == 0) next_knock_ = 1;
+      if (knock == 0) knock = next_knock_++;
+      send(id, kChannelSession, JoinKnock{knock, wait_s, join_knock::world, hello.nickname});
+      log(hello.nickname + " waits for the host's randomizer seed to be checked (up to " + std::to_string(wait_s) +
+          " s)");
+    }
+    return;
+  }
   // A build that lost its connection finds its old self still in until the
   // silence timeout. It takes that place when the old one is quiet, from the
   // same address, and the new connection showed the old one's rejoin token
-  // (REJOIN_CLAIM); a live player's name, one from another address, or one
-  // without the token stays refused, so nobody can push a player out by name
-  // (two players behind one router share an address).
+  // (REJOIN_CLAIM), or (a restarted game: the token was lost with it) the same
+  // player key as the old one and the old one quiet for rejoin_key_stale_us; a
+  // live player's name, one from another address, or one without the token or
+  // its key stays refused, so nobody can push a player out by name (two
+  // players behind one router share an address, not a key).
   std::uint8_t preferred = 0;
+  // A rejoin with its token: when its old connection was last heard (resync_rejoiner, after the snapshot).
+  std::optional<std::uint64_t> away_since;
+  if (c.rejoin_claim) {
+    const auto gone = std::find_if(departed_.begin(), departed_.end(),
+                                   [&](const Departed& d) { return same_proof(d.token, *c.rejoin_claim); });
+    if (gone != departed_.end()) away_since = gone->last_heard;   // (forgotten once in: resync_rejoiner)
+  }
   if (auto holder = holder_of(hello.nickname)) {
     const Connection& old = connections_.at(*holder);
     if (old.parent) {  // an extra local player's name: never taken over by a rejoin
@@ -411,13 +457,19 @@ void Session::admit(ConnectionId id, Connection& c, const Hello& hello,
     const bool quiet = config_.rejoin_stale_us != 0 && c.address && old.address == c.address &&
                        now_us - old.last_heard >= config_.rejoin_stale_us;
     const bool token = c.rejoin_claim && same_proof(*c.rejoin_claim, old.rejoin_token);
-    if (quiet && !token) ++stats_.rejoin_no_token;
-    if (!quiet || !token) {
+    // A copied kit on another PC has the key too, so the address test stays; the same-PC twin (a second game with
+    // the same coop.ini) shares key and address but is never quiet that long, while a restart takes far longer.
+    const bool own_key = quiet && player_key && old.player_key == player_key && config_.rejoin_key_stale_us != 0 &&
+                         now_us - old.last_heard >= config_.rejoin_key_stale_us;
+    if (quiet && !token && !own_key) ++stats_.rejoin_no_token;
+    if (!quiet || (!token && !own_key)) {
       refuse(id, c, RefuseReason::name_taken, now_us);
       return;
     }
     preferred = old.number;
+    if (token) away_since = old.last_heard;
     ++stats_.rejoined;
+    if (!token) ++stats_.rejoined_by_key;
     log("player " + std::to_string(old.number) + " rejoins: " + old.nickname);
     actions_.push_back(DisconnectAction{*holder});
     remove_player(*holder, LeaveReason::timed_out, now_us,
@@ -429,17 +481,24 @@ void Session::admit(ConnectionId id, Connection& c, const Hello& hello,
   }
   // Host approval (docs/protocol.md "Host approval"): the host is asked
   // first. Never for the first player in (it hosts: there is nobody to ask),
-  // a rejoin that showed its token (preferred is set: that player was let in
-  // already), or a player key the host said to remember while no player in
-  // has that key too (a copied kit).
+  // a rejoin that took its old place (preferred is set: that player was let
+  // in already), or a player key the host let in before in this hosting
+  // (allowed_ids_; remembered_ids_ is the same that also survives a kick)
+  // while no player in has that key too (a copied kit).
   if (config_.approve_joins && !approved && preferred == 0 && host_) {
-    if (!player_key || key_in_use(player_key) ||
-        !remembered_ids_.contains(lobby_id(hello.nickname, player_key, std::nullopt, 0))) {
+    const std::string who = player_key ? lobby_id(hello.nickname, player_key, std::nullopt, 0) : std::string();
+    const bool remembered = player_key && remembered_ids_.contains(who);
+    if (!player_key || key_in_use(player_key) || (!remembered && !allowed_ids_.contains(who))) {
       hold(id, c, hello, player_key, now_us);
       return;
     }
-    ++stats_.joins_remembered;
-    log(hello.nickname + " joins without asking the host: the host said to remember this player");
+    if (remembered) {
+      ++stats_.joins_remembered;
+      log(hello.nickname + " joins without asking the host: the host said to remember this player");
+    } else {
+      ++stats_.joins_let_in_before;
+      log(hello.nickname + " joins without asking the host: the host let this player in before");
+    }
   }
   // A game coming back to a restarted server (protocol 10): its old number
   // when free, so the numbers (colours, objects' owners) do not swap with
@@ -487,7 +546,9 @@ void Session::admit(ConnectionId id, Connection& c, const Hello& hello,
   c.last_ping = now_us;
   c.reliable_budget = 2.0 * config_.reliable_per_second;
   c.unreliable_budget = 2.0 * config_.unreliable_per_second;
+  c.object_budget = 2.0 * config_.object_samples_per_second;
   c.voice_budget = 2.0 * config_.voice_per_second;
+  c.cosmetic_budget = 2.0 * config_.cosmetic_per_second;
   c.byte_budget = 2.0 * config_.bytes_per_second;
   c.budget_time = now_us;
   if (player_count() == 1) {
@@ -496,6 +557,9 @@ void Session::admit(ConnectionId id, Connection& c, const Hello& hello,
   }
 
   send(id, kChannelSession, welcome);
+  if (c.rejoin_claim) {   // (in: its old place's token is spent, the new one below)
+    std::erase_if(departed_, [&](const Departed& d) { return same_proof(d.token, *c.rejoin_claim); });
+  }
   c.rejoin_claim.reset();
   c.rejoin_token = random_nonce();
   send(id, kChannelSession, RejoinToken{c.rejoin_token});
@@ -508,8 +572,12 @@ void Session::admit(ConnectionId id, Connection& c, const Hello& hello,
   // PvP on: told at join, after HOST. Off is not told: every
   // game starts each connection with PvP off (docs/protocol.md, "PvP").
   if (pvp_) send(id, kChannelSession, PvpMode{pvp_set_by_, pvp_});
+  // Wait for the party on: the same (docs/party-wait.md); off is every game's start.
+  if (party_wait_) send(id, kChannelSession, PartyWaitMode{party_wait_set_by_, party_wait_});
   // Down but not out: told at join, on or off (a game starts with it off).
   send(id, kChannelSession, dbno_);
+  // Heroes vs Villains: a Hero; the sides and the round, with the mode on.
+  hv_send(hv_.join(c.number, now_us));
   // The difficulty in force, always: with this player in, and the others
   // are told when one more player moved the automatic scaler.
   send(id, kChannelSession, difficulty());
@@ -521,11 +589,14 @@ void Session::admit(ConnectionId id, Connection& c, const Hello& hello,
     }
   }
   if (mod_settings_) send(id, kChannelSession, *mod_settings_);
-  // Mod data: everyone else's values (issue 250 (1)).
+  // The mods' values of everyone else (MOD_DATA, protocol 18).
   for (const auto& entry : connections_) {
     if (entry.first == id || entry.second.state != State::joined) continue;
-    for (const ModData& value : entry.second.mod_data) {
-      send(id, kChannelSession, value);
+    // What the others have of it; a value that still waits for the budget goes to the joiner with them.
+    for (const auto& [mod_id, keys] : entry.second.mod_data_shown) {
+      for (const auto& [key, value] : keys) {
+        send(id, kChannelSession, ModData{entry.second.number, mod_id, key, value});
+      }
     }
   }
   // The Lobby: who the host muted (the joiner too, when it was muted before
@@ -539,7 +610,18 @@ void Session::admit(ConnectionId id, Connection& c, const Hello& hello,
   if (const std::uint8_t flags = lobby_mutes_of(c); flags != 0) {
     send_to_others(id, kChannelSession, LobbyMutes{c.number, flags});
   }
+  // What each player in is doing now (paused, loading, in a cutscene, typing, dead): a game sends PLAYER_STATUS only
+  // when its bits change, so a joiner (or a game back after a drop, or after a server restart) saw everyone as
+  // "here" until each changed. Split-screen players too (their status comes through their game's envelope). The
+  // bits as last relayed; 0 is every game's start for a player and is not sent.
+  for (const auto& [other, oc] : connections_) {
+    if (other == id || oc.state != State::joined || oc.status == 0) continue;
+    send(id, kChannelSession, PlayerStatus{oc.number, oc.status});
+  }
   send_snapshot(id);
+  // A host's load this rejoiner missed first (fix-rejoin-stale-save-0143 round 2): its FLAG_RESET comes before the
+  // deaths below, so its game keeps them through that reset's clear (CoopBossBeaten::Record::MarkReset).
+  if (away_since) resync_rejoiner(id, c, *away_since);
   // G2: the dungeon bosses the group beat this session (after the snapshot: the joiner's flags first).
   for (const auto& [room, beaten] : boss_beaten_) {
     send(id, kChannelSession, beaten);
@@ -562,6 +644,24 @@ std::uint16_t Session::knock_wait_s() const {
 // counted), with its connection already encrypted; the host is asked.
 void Session::hold(ConnectionId id, Connection& c, const Hello& hello,
                    const std::optional<PlayerKey>& player_key, std::uint64_t now_us) {
+  // One knock waits per address: a new one from there replaces the old (a joiner that restarted while it waited, or
+  // one stranger filling the queue for the whole wait). Players behind one router knock one at a time. Through a
+  // relay every guest is this PC (127.0.0.1, relay_link.hpp): there only the same player key replaces, so relayed
+  // strangers do not push out each other's knocks.
+  if (c.address) {
+    const bool relayed = *c.address == 0x7F000001u;
+    const auto old = std::find_if(connections_.begin(), connections_.end(), [&](const auto& e) {
+      return e.first != id && e.second.state == State::held && e.second.address == c.address &&
+             (!relayed || (player_key && e.second.player_key == player_key));
+    });
+    if (old != connections_.end()) {
+      Connection& o = old->second;
+      knock_over(o);
+      ++stats_.joins_replaced;
+      refuse(old->first, o, RefuseReason::not_let_in, now_us,
+             o.pending_hello->nickname + "'s knock was replaced by a new one from the same address");
+    }
+  }
   const auto held = static_cast<std::size_t>(std::count_if(
       connections_.begin(), connections_.end(), [](const auto& e) { return e.second.state == State::held; }));
   if (config_.max_held_joins != 0 && held >= config_.max_held_joins) {
@@ -669,38 +769,45 @@ void Session::on_player_message(ConnectionId id, Connection& c, std::uint8_t cha
       (std::holds_alternative<LocalSample>(message) &&
        local_player(id, std::get<LocalSample>(message).seat)) ||
       (std::holds_alternative<LocalMessage>(message) && local_player(id, std::get<LocalMessage>(message).seat));
+  // fix-scene-relay-order-0143: a Link's sounds, effects and emotes have a budget of their own (cosmetic_per_second)
+  // and never wait: a flood of them never holds back a flag, a kill or a hand-over answer behind it.
+  const bool cosmetic = std::holds_alternative<LinkSound>(message) || std::holds_alternative<LinkEffect>(message) ||
+                        std::holds_alternative<Emote>(message);
+  // A scene relay is judged by its sender's scenes as it came, not as it leaves the queue (it may wait past a scene
+  // change).
+  const bool scene_ok = arrival_scene_ok(c, message);
   // Reliable messages wait in order behind any already waiting, and over the rate they wait instead of being dropped
   // (reliable_queue_max). PING is answered at once or not at all (a late PONG would skew the clock), unreliable ones
   // are dropped as before.
   const bool waits = channel <= kChannelOwnership && !std::holds_alternative<Ping>(message) && !host_save &&
-                     !seat_envelope;
+                     !seat_envelope && !cosmetic;
   const auto defer = [&] {
     // Bounded by count and by bytes: a message may be up to 64 KiB, so 4096 of them alone would let one player
     // make the server hold 256 MiB.
     if (c.deferred.size() >= config_.reliable_queue_max ||
         c.deferred_bytes + raw_bytes > config_.reliable_queue_bytes_max) {
-      ++stats_.rate_limited;
+      count_rate_limited(c, message);
       return;
     }
     ++stats_.rate_deferred;
     c.deferred_bytes += raw_bytes;
     // Its arrival time goes with it: a FLAG_SET that came before the host's save load is the guest's old value
     // even when it is handled after it (on_flag_set's reset fence).
-    c.deferred.push_back({channel, std::move(message), bytes, raw_bytes, now_us});
+    c.deferred.push_back({channel, std::move(message), bytes, raw_bytes, now_us, scene_ok});
   };
   if (waits && !c.deferred.empty()) {
     defer();
     return;
   }
-  if (!host_save && !seat_envelope && !within_rate(c, channel, bytes, now_us)) {
+  if (!host_save && !seat_envelope && !within_rate(c, channel, bytes, now_us, cosmetic)) {
     if (waits) {
       defer();
     } else {
-      ++stats_.rate_limited;
+      count_rate_limited(c, message);
     }
     return;
   }
-  dispatch_player_message(id, c, channel, message, now_us, now_us);
+  dispatch_player_message(id, c, channel, message, now_us, now_us, scene_ok);
 }
 
 void Session::run_deferred(std::uint64_t now_us) {
@@ -724,13 +831,13 @@ void Session::run_deferred(std::uint64_t now_us) {
       Connection::Deferred next = std::move(d);
       c.deferred.pop_front();
       c.deferred_bytes -= std::min(c.deferred_bytes, next.raw_bytes);
-      dispatch_player_message(id, c, next.channel, next.message, now_us, next.received_us);
+      dispatch_player_message(id, c, next.channel, next.message, now_us, next.received_us, next.scene_ok);
     }
   }
 }
 
 void Session::dispatch_player_message(ConnectionId id, Connection& c, std::uint8_t channel, Message& message,
-                                      std::uint64_t now_us, std::uint64_t received_us) {
+                                      std::uint64_t now_us, std::uint64_t received_us, bool scene_ok) {
   if (const auto* ping = std::get_if<Ping>(&message)) {
     send(id, kChannelSession, Pong{ping->sender_time_us, now_us});
     return;
@@ -738,6 +845,21 @@ void Session::dispatch_player_message(ConnectionId id, Connection& c, std::uint8
   if (std::holds_alternative<Hello>(message)) {
     ++stats_.repeated_hello;
     return;
+  }
+  if (race_ && race_private(message)) {  // race mode: the world stays in each game, neither kept nor relayed
+    ++stats_.race_dropped;
+    return;
+  }
+  if (const auto* ride = std::get_if<PlayerRide>(&message)) {
+    // anim-sync-all P3: whose horse is out (HORSE_HIT); relayed as before below.
+    c.ride_us = now_us;
+    c.ride_flags = ride->flags;
+  }
+  if (const auto* room = std::get_if<BossRoom>(&message)) {
+    // Heroes vs Villains: whether this player is in a boss room; relayed as before below.
+    const bool in = room->state != BossState::left && room->state != BossState::defeated;
+    c.boss_room_scene = in ? room->scene : std::string();
+    c.boss_room_us = now_us;
   }
   if (std::holds_alternative<LocalJoin>(message) || std::holds_alternative<LocalLeave>(message) ||
       std::holds_alternative<LocalSample>(message) || std::holds_alternative<LocalMessage>(message)) {
@@ -761,7 +883,7 @@ void Session::dispatch_player_message(ConnectionId id, Connection& c, std::uint8
     return;
   }
   if (std::holds_alternative<SaveAsk>(message) || std::holds_alternative<SavePart>(message)) {
-    on_save(id, c, message);
+    on_save(id, c, message, now_us);
     return;
   }
   if (const auto* part = std::get_if<FlagSnapshot>(&message)) {
@@ -780,20 +902,63 @@ void Session::dispatch_player_message(ConnectionId id, Connection& c, std::uint8
     on_pvp_mode(id, c, *mode);
     return;
   }
+  if (const auto* mode = std::get_if<PartyWaitMode>(&message)) {
+    on_party_wait_mode(id, c, *mode);
+    return;
+  }
   if (const auto* wish = std::get_if<Difficulty>(&message)) {
     on_difficulty(id, c, *wish);
     return;
   }
-  if (std::holds_alternative<ModList>(message) || std::holds_alternative<ModSettings>(message)) {
-    on_mods(id, c, message);
+  if (std::holds_alternative<BossDifficulty>(message)) {
+    on_boss_hit(c);
     return;
   }
-  if (std::holds_alternative<ModData>(message)) {
-    on_mod_data(id, c, message);
+  if (const auto* room = std::get_if<BossRoom>(&message)) {
+    // Noted for the boss fight's player count, then relayed (below).
+    if (room->state != BossState::left) {
+      c.boss_room = room->room;
+      c.boss_room_of = room->scene;
+    } else if (c.boss_room == room->room) {
+      c.boss_room.reset();
+    }
+    tell_boss_difficulty();
+  }
+  if (std::holds_alternative<ModList>(message) || std::holds_alternative<ModSettings>(message)) {
+    on_mods(id, c, message, now_us);
+    return;
+  }
+  if (auto* data = std::get_if<ModData>(&message)) {
+    on_mod_data(id, c, *data, now_us);
     return;
   }
   if (std::holds_alternative<PvpHit>(message)) {
-    on_pvp_hit(id, c, message);
+    on_pvp_hit(id, c, message, now_us);
+    return;
+  }
+  // Heroes vs Villains: none of these is relayed as sent; the server answers.
+  if (const auto* pick = std::get_if<SidePick>(&message)) {
+    hv_send(hv_.pick(c.number, pick->side, now_us));
+    return;
+  }
+  if (const auto* set = std::get_if<SideSet>(&message)) {
+    if (host_ && *host_ == id) hv_send(hv_.assign(set->player, set->side, now_us));
+    return;
+  }
+  if (const auto* ask = std::get_if<PossessAsk>(&message)) {
+    on_possess_ask(id, c, *ask, now_us);
+    return;
+  }
+  if (const auto* st = std::get_if<PossessState>(&message)) {
+    HvResult r;
+    if (!hv_.from_owner(c.number, *st, now_us, r)) ++stats_.hv_dropped;
+    hv_send(r);
+    return;
+  }
+  if (const auto* round = std::get_if<RoundState>(&message)) {
+    HvResult r;
+    if (!hv_.round_from(host_ && *host_ == id, static_cast<std::uint8_t>(round->phase), now_us, r, c.scene)) ++stats_.hv_dropped;
+    hv_send(r);
     return;
   }
   // Down but not out (docs/protocol.md): the host's rules, a revive to its
@@ -819,12 +984,40 @@ void Session::dispatch_player_message(ConnectionId id, Connection& c, std::uint8
     }
     set_sender(message, c.number);
     send_to_others(id, kChannelProgress, message);
+    last_boss_alive_ = std::get<BossAlive>(message);   // only for a rejoiner that missed this load (resync_rejoiner)
     ++stats_.boss_alive_relayed;
+    ++stats_.relayed;
+    return;
+  }
+  // design-flag-heal-0142: the host's flag digest goes to everyone else, a guest's ask to the host only, each with its
+  // sender's number; any other sender's is dropped, and so is one within kFlagDigestEveryUs of that player's last
+  // relayed one. Never kept: the server knows neither the lists nor the rules (docs/protocol.md, "Flag heal").
+  if (std::holds_alternative<FlagDigest>(message) || std::holds_alternative<FlagDigestAsk>(message)) {
+    const bool digest = std::holds_alternative<FlagDigest>(message);
+    const bool from_host = host_ && *host_ == id;
+    if (digest != from_host) {
+      ++stats_.flag_digests_refused;
+      return;
+    }
+    std::uint64_t& last = digest ? c.flag_digest_us : c.flag_digest_ask_us;
+    if (last != 0 && now_us - last < kFlagDigestEveryUs) {
+      ++stats_.flag_digests_limited;
+      return;
+    }
+    last = now_us;
+    set_sender(message, c.number);
+    if (digest) {
+      send_to_others(id, kChannelProgress, message);
+    } else {
+      send(*host_, kChannelProgress, message);
+    }
+    ++stats_.flag_digests_relayed;
     ++stats_.relayed;
     return;
   }
   if (const auto* st = std::get_if<DbnoStatus>(&message)) {
     c.dbno = st->state;  // then relayed to everyone, below
+    hv_send(hv_.dbno(c.number, st->state, now_us));  // Heroes vs Villains: respawns spent, a round's end
   }
   // A PVP_HURT naming its own sender as the attacker is nobody's.
   if (std::holds_alternative<PvpHurt>(message) && !set_sender(message, c.number)) {
@@ -867,6 +1060,10 @@ void Session::dispatch_player_message(ConnectionId id, Connection& c, std::uint8
     on_pvp_strike(id, c, message, now_us);
     return;
   }
+  if (std::holds_alternative<HorseHit>(message)) {
+    on_horse_hit(id, c, message, now_us);
+    return;
+  }
   if (std::holds_alternative<PvpResult>(message)) {
     on_pvp_result(id, c, message, now_us);
     return;
@@ -875,14 +1072,37 @@ void Session::dispatch_player_message(ConnectionId id, Connection& c, std::uint8
     on_grass_cut(id, c, *cut, now_us);
     return;
   }
+  if (auto* door = std::get_if<DoorPlay>(&message)) {
+    // design-door-open-seen-0142: relayed to the others in the scene the server has for the sender, never kept.
+    if (c.scene.empty()) return;
+    door->player_number = c.number;
+    send_to_scene(c.scene, id, channel, message);
+    ++stats_.relayed;
+    return;
+  }
   if (std::holds_alternative<DungeonEvent>(message) || std::holds_alternative<SwitchState>(message)) {
     // deku-dungeon-2, room-objects: relayed to the others in the sender's scene, never kept.
     set_sender(message, c.number);
     const std::string& scene = std::holds_alternative<DungeonEvent>(message) ? std::get<DungeonEvent>(message).scene
                                                                              : std::get<SwitchState>(message).scene;
-    if (scene != c.scene) return;  // late, from the scene it left
-    send_to_scene(scene, id, channel, message);
+    if (!scene_ok) {  // late, from the scene it left (fix-scene-relay-order-0143: as it came, not as it left the queue)
+      ++stats_.scene_relay_late;
+      return;
+    }
+    relay_to_scene(scene, id, channel, message, now_us);
     ++stats_.relayed;
+    return;
+  }
+  if (std::holds_alternative<StoryEnd>(message)) {
+    // story-skip-together: relayed to the others in the sender's scene now (the start went there), never kept.
+    set_sender(message, c.number);
+    if (c.scene.empty()) return;
+    send_to_scene(c.scene, id, channel, message);
+    ++stats_.relayed;
+    return;
+  }
+  if (const auto* name = std::get_if<PlayerName>(&message)) {
+    on_player_name(id, c, name->nickname);
     return;
   }
   if (const auto* lobby = std::get_if<LobbyAction>(&message)) {
@@ -893,9 +1113,26 @@ void Session::dispatch_player_message(ConnectionId id, Connection& c, std::uint8
     on_join_allow(id, *answer, now_us);
     return;
   }
-  // The Lobby: the host muted this player's chat or voice; nothing relayed.
-  if (std::holds_alternative<Chat>(message) && (lobby_mutes_of(c) & lobby_mute::chat) != 0) {
+  // The Lobby: the host muted this player's chat or voice; nothing relayed. One drop for both chat types (CHAT,
+  // WHISPER), then one rate for both: at most kChatLines lines in any kChatWindowUs per player (the games refuse
+  // the next with a notice first; one that comes anyway is dropped here).
+  const bool chat_line = std::holds_alternative<Chat>(message) || std::holds_alternative<Whisper>(message);
+  if (chat_line && (lobby_mutes_of(c) & lobby_mute::chat) != 0) {
     ++stats_.chat_muted;
+    if (std::holds_alternative<Whisper>(message)) ++stats_.whisper_dropped;
+    return;
+  }
+  if (chat_line) {
+    auto& times = c.chat_times;
+    while (!times.empty() && now_us - times.front() >= kChatWindowUs) times.pop_front();
+    if (times.size() >= kChatLines) {
+      ++stats_.chat_limited;
+      return;
+    }
+    times.push_back(now_us);
+  }
+  if (std::holds_alternative<Whisper>(message)) {
+    on_whisper(id, c, message);
     return;
   }
   if (auto* voice = std::get_if<VoiceFrame>(&message)) {
@@ -913,7 +1150,10 @@ void Session::dispatch_player_message(ConnectionId id, Connection& c, std::uint8
     const std::string& scene = std::holds_alternative<PlatformClock>(message)
                                    ? std::get<PlatformClock>(message).scene
                                    : std::get<PlatformCounter>(message).scene;
-    if (scene != c.scene) return;
+    if (!scene_ok) {
+      ++stats_.scene_relay_late;
+      return;
+    }
     send_to_scene(scene, id, channel, message);
     ++stats_.relayed;
     return;
@@ -958,11 +1198,28 @@ void Session::dispatch_player_message(ConnectionId id, Connection& c, std::uint8
           "'s game took its death): kept for players who join");
     }
   }
+  ledger_take(c, message, now_us);  // bsc-scenes-ledger
   if (std::holds_alternative<PlayerSample>(message) || std::holds_alternative<PlayerPose>(message)) {
     send_streamed(id, c, channel, message, now_us);
   } else {
     send_to_others(id, channel, message);
   }
+  ++stats_.relayed;
+}
+
+// WHISPER (protocol 26, design-chat-global-private-0143): to the named player's game only, never kept, its text
+// never logged. A split-screen seat has no transport of its own (take_actions drops sends to its id), so its game's
+// connection (the parent) gets it, the target kept so that game knows whom it is for. Dropped: the target gone, the
+// sender itself, or a seat of the sender's own game (they share one screen).
+void Session::on_whisper(ConnectionId id, Connection& c, Message& message) {
+  const auto target = connection_of(std::get<Whisper>(message).target);
+  if (!target || *target == id || same_game(id, *target) || !set_sender(message, c.number)) {
+    ++stats_.whisper_dropped;
+    return;
+  }
+  const Connection& t = connections_.at(*target);
+  send(t.parent.value_or(*target), kChannelSession, message);
+  ++stats_.whispers_relayed;
   ++stats_.relayed;
 }
 
@@ -989,12 +1246,34 @@ void Session::on_pvp_mode(ConnectionId id, Connection& c, const PvpMode& m) {
       std::to_string(c.number));
 }
 
+// The host turns wait for the party on or off for everyone (docs/party-wait.md), as PvP above: anyone else's ask
+// is answered with the session's value and changes nothing.
+void Session::on_party_wait_mode(ConnectionId id, Connection& c, const PartyWaitMode& m) {
+  if (!hosts_rules(id)) {
+    ++stats_.party_wait_mode_refused;
+    send(id, kChannelSession, PartyWaitMode{party_wait_set_by_, party_wait_});
+    return;
+  }
+  if (m.on == party_wait_) {
+    send(id, kChannelSession, PartyWaitMode{party_wait_set_by_, party_wait_});
+    return;
+  }
+  party_wait_ = m.on;
+  party_wait_set_by_ = c.number;
+  const PartyWaitMode now{party_wait_set_by_, party_wait_};
+  send(id, kChannelSession, now);
+  send_to_others(id, kChannelSession, now);
+  log(std::string("Wait for the party turned ") + (party_wait_ ? "on" : "off") + " by player " +
+      std::to_string(c.number));
+}
+
 Difficulty Session::difficulty() const {
   Difficulty d;
   d.set_by = difficulty_set_by_;
   d.auto_scale = difficulty_.auto_scale;
-  d.preset = difficulty_.auto_scale ? DifficultyPreset::normal : difficulty_.preset;
-  d.values = ngplus_difficulty(difficulty_in_force(difficulty_, player_count()), ngplus_);
+  d.preset = difficulty_.preset;
+  d.custom = difficulty_.custom;
+  d.values = ngplus_difficulty(difficulty_in_force(difficulty_, scaled_players()), ngplus_);
   return d;
 }
 
@@ -1020,9 +1299,15 @@ void Session::set_ngplus(std::uint8_t level) {
   if (level > kMaxNgPlus) level = kMaxNgPlus;
   if (level == ngplus_) return;
   ngplus_ = level;
+  tell_boss_difficulty();
   const Difficulty now = difficulty();
   log("New Game+ " + std::to_string(level) + ": life " + std::to_string(now.values.hp_pct) + "%, damage " +
       std::to_string(now.values.damage_pct) + "%, bosses life " + std::to_string(now.values.boss_hp_pct) + "%");
+  tell_difficulty_all();
+}
+
+void Session::tell_difficulty_all() {
+  const Difficulty now = difficulty();
   if (now.values == difficulty_told_) return;
   difficulty_told_ = now.values;
   std::vector<std::uint8_t> bytes;
@@ -1034,16 +1319,14 @@ void Session::set_ngplus(std::uint8_t level) {
 
 // The host chooses the difficulty for everyone. Anyone else's is ignored
 // and answered with what is in force, as is a choice that changes nothing.
-// The host's sliders are kept through a preset or the automatic scaler, so
-// custom comes back as it was left.
+// The host's sliders are kept through another level, so Custom comes back as
+// it was left.
 void Session::on_difficulty(ConnectionId id, Connection& c, const Difficulty& m) {
   const bool hosts = hosts_rules(id);
   DifficultyChoice wish = difficulty_;
   wish.auto_scale = m.auto_scale;
-  if (!m.auto_scale) {
-    wish.preset = m.preset;
-    if (m.preset == DifficultyPreset::custom) wish.custom = clamp_difficulty(m.values);
-  }
+  wish.preset = m.preset;
+  if (m.preset == DifficultyPreset::custom) wish.custom = clamp_difficulty(m.custom);
   if (!hosts || wish == difficulty_) {
     if (!hosts) ++stats_.difficulty_refused;
     send(id, kChannelSession, difficulty());
@@ -1055,10 +1338,75 @@ void Session::on_difficulty(ConnectionId id, Connection& c, const Difficulty& m)
   difficulty_told_ = now.values;
   send(id, kChannelSession, now);
   send_to_others(id, kChannelSession, now);
+  tell_boss_difficulty();
   log("difficulty set by player " + std::to_string(c.number) + ": " +
-      (now.auto_scale ? "automatic" : "fixed") + ", life " + std::to_string(now.values.hp_pct) +
+      std::string(now.preset == DifficultyPreset::easy     ? "easy"
+                  : now.preset == DifficultyPreset::normal ? "normal"
+                  : now.preset == DifficultyPreset::hard   ? "hard"
+                                                           : "custom") +
+      (now.auto_scale ? ", scaled with players" : ", not scaled") + ", life " + std::to_string(now.values.hp_pct) +
       "%, damage " + std::to_string(now.values.damage_pct) + "%, enemies " +
       std::to_string(now.values.count_pct) + "%");
+}
+
+// In that boss room: its own game says so (a game's extra local players with it).
+bool Session::in_boss_room(const Connection& c, std::uint8_t boss_room) const {
+  if (c.state != State::joined) return false;
+  if (c.boss_room == boss_room) return true;
+  if (!c.parent) return false;
+  const auto game = connections_.find(*c.parent);
+  return game != connections_.end() && game->second.boss_room == boss_room;
+}
+
+// The players a boss fight is scaled for: those whose game is in that boss
+// room (a game's extra local players with it). The one place that says who
+// counts (Heroes vs Villains: the Heroes only, as scaled_players()).
+std::size_t Session::counted_players(std::uint8_t boss_room) const {
+  return static_cast<std::size_t>(std::count_if(connections_.begin(), connections_.end(), [&](const auto& entry) {
+    const Connection& c = entry.second;
+    // Paused, dead or downed: no sword in this fight. A Villain fights against it.
+    return in_boss_room(c, boss_room) && (c.status & (status::paused | status::dead)) == 0 &&
+           c.dbno == DbnoState::up && hv_.side(c.number) != protocol::HvSide::villain;
+  }));
+}
+
+// A boss took a hit in `c`'s game: in a boss room with no fight yet, the fight
+// starts and its count is fixed. Joining and leaving change nothing after that.
+void Session::on_boss_hit(const Connection& c) {
+  if (!c.boss_room || boss_fights_.contains(*c.boss_room)) return;
+  const std::size_t players = std::max<std::size_t>(counted_players(*c.boss_room), 1);
+  boss_fights_[*c.boss_room] = players;
+  log("boss fight in room " + std::to_string(*c.boss_room) + ": fixed for " + std::to_string(players) + " player(s)");
+  tell_boss_difficulty();
+}
+
+// A fight with nobody left in its room is over. Each game whose answer changed
+// is told: its fight's values, or none.
+void Session::tell_boss_difficulty() {
+  std::erase_if(boss_fights_, [&](const auto& fight) {
+    return std::none_of(connections_.begin(), connections_.end(),
+                        [&](const auto& entry) { return in_boss_room(entry.second, fight.first); });
+  });
+  for (auto& [id, c] : connections_) {
+    if (c.state != State::joined || c.parent) continue;
+    BossDifficulty now;
+    if (c.boss_room) {
+      if (const auto fight = boss_fights_.find(*c.boss_room); fight != boss_fights_.end()) {
+        const DifficultyValues v = ngplus_difficulty(difficulty_in_force(difficulty_, fight->second), ngplus_);
+        now = {static_cast<std::uint8_t>(fight->second), v.boss_hp_pct, v.boss_damage_pct};
+      }
+    }
+    if (now == c.boss_told) continue;
+    c.boss_told = now;
+    send(id, kChannelSession, now);
+  }
+}
+
+DifficultyChoice Session::lobby_difficulty() const {
+  DifficultyChoice c = config_.difficulty;
+  if (static_cast<std::uint8_t>(c.preset) >= kDifficultyPresets) c.preset = DifficultyPreset::normal;
+  c.custom = clamp_difficulty(c.custom);
+  return c;
 }
 
 void Session::tell_difficulty_change(ConnectionId except) {
@@ -1070,7 +1418,7 @@ void Session::tell_difficulty_change(ConnectionId except) {
 
 // Mods (docs/protocol.md, "Mods"). A MOD_LIST is kept per player and passed
 // on; MOD_SETTINGS only from the host, kept for the joiners.
-void Session::on_mods(ConnectionId id, Connection& c, Message& message) {
+void Session::on_mods(ConnectionId id, Connection& c, Message& message, std::uint64_t now_us) {
   if (std::holds_alternative<ModSettings>(message) && (!host_ || *host_ != id)) {
     ++stats_.mod_settings_refused;
     return;
@@ -1081,55 +1429,193 @@ void Session::on_mods(ConnectionId id, Connection& c, Message& message) {
     log("player " + std::to_string(c.number) + " runs " + std::to_string(list->mods.size()) + " shared mods");
   } else {
     mod_settings_ = std::get<ModSettings>(message);
+    // Race mode: on from the host's first "on" until the session empties. An "off" later does not bring
+    // sharing back: what each game did alone is never pushed or pulled (docs/world.md, "Race mode").
+    if (race_of(mod_settings_->settings).value_or(false) && !race_) {
+      race_ = true;
+      log("race mode on: the world stays in each game");
+    }
   }
   send_to_others(id, kChannelSession, message);
   ++stats_.relayed;
+  // Heroes vs Villains: the host's settings, after the relay (each game reads them first).
+  if (const auto* settings = std::get_if<ModSettings>(&message)) {
+    HvSettings hv = hv_settings_of(settings->settings);
+    if (race_) hv.on = false;  // a race keeps no objects, so nothing could be taken
+    hv_send(hv_.set_settings(hv, now_us));
+  }
+  // Seed gate: the host's list (or settings) came: the joiners who wait for its seed check are let in or refused now.
+  if (host_ && *host_ == id) recheck_world_waits(now_us);
 }
 
-// Mod data (docs/protocol.md, "Mod data"; issue 250 (1)): the sender's own value, kept as the newest per
-// mod and key, passed on to the others; an empty value clears the key. Limits per player: kMaxModDataKeys
-// keys per mod, kMaxModDataMods mods, kModDataPerSecond sends a second. The bytes are never read.
-void Session::on_mod_data(ConnectionId id, Connection& c, Message& message) {
-  if (c.mod_data_in_window >= kModDataPerSecond) {
-    ++stats_.mod_data_refused;
+// Seed gate (SessionConfig::seed_gate, docs/seed-gate.md). The first player in hosts and is never checked.
+JoinCheck Session::world_check(const Hello& hello) const {
+  if (!config_.seed_gate || !host_) return {};
+  const Connection& host = connections_.at(*host_);
+  return join_check(host.mods ? &*host.mods : nullptr, hello.seeds);
+}
+
+JoinWorld Session::host_world(WorldMismatch mismatch) const {
+  JoinWorld w;
+  w.mismatch = mismatch;
+  w.host_release = session_release_;
+  if (w.host_release.size() > kMaxBuildIdChars) w.host_release.clear();
+  if (host_) {
+    const Connection& host = connections_.at(*host_);
+    w.host_name = host.nickname;
+    if (host.mods) w.host_seeds = seed_entries(*host.mods);
+  }
+  if (w.host_name.empty()) w.host_name = "host";
+  if (mod_settings_) {
+    for (const ModSetting& s : mod_settings_->settings) {
+      if (s.mod_id == kRandoModId && w.rando.size() < kMaxModSettingEntries) w.rando.push_back(s);
+    }
+  }
+  return w;
+}
+
+void Session::recheck_world_waits(std::uint64_t now_us) {
+  std::vector<ConnectionId> waiting;
+  for (const auto& [id, c] : connections_) {
+    if (c.state == State::world_wait) waiting.push_back(id);
+  }
+  for (const ConnectionId id : waiting) {
+    const auto it = connections_.find(id);
+    if (it == connections_.end() || it->second.state != State::world_wait) continue;  // (gone meanwhile)
+    Connection& c = it->second;
+    const JoinCheck check = world_check(*c.pending_hello);
+    if (check.gate == JoinGate::wait) continue;
+    const Hello hello = *c.pending_hello;
+    c.pending_hello.reset();
+    // Its wait was not silence (as a held joiner's): heard now, so the silence timeout counts from its admission.
+    c.last_heard = now_us;
+    c.state = State::awaiting_hello;  // admit() moves it on to joined, held or closing (and checks again)
+    admit(id, c, hello, now_us, c.player_key, c.world_approved);
+  }
+}
+
+namespace {
+const std::vector<std::uint8_t>* mod_data_value(const ModDataValues& values, const std::string& mod_id,
+                                                const std::string& key) {
+  const auto mod = values.find(mod_id);
+  if (mod == values.end()) return nullptr;
+  const auto value = mod->second.find(key);
+  return value == mod->second.end() ? nullptr : &value->second;
+}
+}  // namespace
+
+// MOD_DATA (protocol 18, issue 250; docs/protocol.md "Mods"): a player's own values, by mod id and key. Kept per
+// player (forgotten when it leaves), relayed when they change, given to joiners; the bytes are never read.
+//
+// The send budget never loses a value: a game marks what it sent as the server's and does not send it again, so a
+// change over the budget (sends bunched by a stall, a relay hiccup or ENet resends) is kept like any other and its
+// key waits until the budget lets one go (run_held_mod_data); the others then get the key's value of that moment.
+// Only the count limits refuse, and a game keeps those itself (coop_mod_data.h Store::Set), so no answer is needed.
+//
+// Only a key whose kept value is not what the others have (mod_data_shown) waits: one set and cleared, or changed and
+// changed back, before its turn has nothing left to tell and stops waiting. Waiting clears go first, so a new key goes
+// out only when every shown key is a kept one: the others never hold more of a player than the limits either, and at
+// most kMaxModDataHeld keys wait whatever a game sends.
+void Session::on_mod_data(ConnectionId id, Connection& c, ModData& data, std::uint64_t now_us) {
+  auto mod = c.mod_data.find(data.mod_id);
+  if (data.value.empty()) {  // clears the key
+    if (mod == c.mod_data.end() || mod->second.erase(data.key) == 0) return;
+    if (mod->second.empty()) c.mod_data.erase(mod);
+  } else {
+    if (mod == c.mod_data.end()) {
+      if (c.mod_data.size() >= kMaxModDataMods) {
+        ++stats_.mod_data_refused;
+        return;
+      }
+      mod = c.mod_data.emplace(data.mod_id, std::map<std::string, std::vector<std::uint8_t>>{}).first;
+    }
+    auto key = mod->second.find(data.key);
+    if (key == mod->second.end()) {
+      if (mod->second.size() >= kMaxModDataKeysPerMod) {
+        ++stats_.mod_data_refused;
+        return;
+      }
+      mod->second.emplace(data.key, data.value);
+    } else if (key->second == data.value) {
+      return;  // no change
+    } else {
+      key->second = data.value;
+    }
+  }
+  std::pair<std::string, std::string> held{data.mod_id, data.key};
+  const auto waiting = std::find(c.mod_data_held.begin(), c.mod_data_held.end(), held);
+  const auto* kept = mod_data_value(c.mod_data, data.mod_id, data.key);
+  const auto* shown = mod_data_value(c.mod_data_shown, data.mod_id, data.key);
+  if (kept == nullptr ? shown == nullptr : shown != nullptr && *kept == *shown) {  // the others have it so
+    if (waiting != c.mod_data_held.end()) c.mod_data_held.erase(waiting);
     return;
   }
-  set_sender(message, c.number);
-  const ModData& data = std::get<ModData>(message);
-  auto it = std::find_if(c.mod_data.begin(), c.mod_data.end(), [&](const ModData& d) {
-    return d.mod_id == data.mod_id && d.key == data.key;
-  });
-  if (data.value.empty()) {
-    if (it != c.mod_data.end()) c.mod_data.erase(it);
-  } else if (it != c.mod_data.end()) {
-    *it = data;
-  } else {
-    std::size_t keys = 0;
-    std::set<std::string> mods;
-    for (const ModData& d : c.mod_data) {
-      mods.insert(d.mod_id);
-      if (d.mod_id == data.mod_id) ++keys;
-    }
-    if (keys >= kMaxModDataKeys || (mods.count(data.mod_id) == 0 && mods.size() >= kMaxModDataMods)) {
-      ++stats_.mod_data_refused;
-      return;
-    }
-    c.mod_data.push_back(data);
+  if (waiting != c.mod_data_held.end()) return;  // it goes when its turn comes, with its value then
+  if (!c.mod_data_held.empty() || !take_mod_data_slot(c, now_us)) {  // others already wait, or over the budget
+    c.mod_data_held.push_back(std::move(held));
+    ++stats_.mod_data_held;
+    stats_.mod_data_held_most = std::max<std::uint64_t>(stats_.mod_data_held_most, c.mod_data_held.size());
+    return;
   }
-  ++c.mod_data_in_window;
-  send_to_others(id, kChannelSession, message);
-  ++stats_.relayed;
+  relay_mod_data(id, c, data.mod_id, data.key);
+}
+
+// The budget: a burst of kModDataSendsPerSecond, then one each gap (a game sends at most one each gap anyway).
+bool Session::take_mod_data_slot(Connection& c, std::uint64_t now_us) {
+  constexpr std::uint64_t kGapUs = 1'000'000 / kModDataSendsPerSecond;
+  const std::uint64_t due = std::max(c.mod_data_due_us, now_us);
+  if (due - now_us > kGapUs * (kModDataSendsPerSecond - 1)) return false;
+  c.mod_data_due_us = due + kGapUs;
+  return true;
+}
+
+// The key's value as the server keeps it now (none: the key was cleared), with the player's number.
+void Session::relay_mod_data(ConnectionId id, Connection& c, const std::string& mod_id, const std::string& key) {
+  ModData out{c.number, mod_id, key, {}};
+  if (const auto* value = mod_data_value(c.mod_data, mod_id, key)) {
+    out.value = *value;
+    c.mod_data_shown[mod_id][key] = *value;
+  } else if (const auto mod = c.mod_data_shown.find(mod_id); mod != c.mod_data_shown.end()) {
+    mod->second.erase(key);
+    if (mod->second.empty()) c.mod_data_shown.erase(mod);
+  }
+  send_to_others(id, kChannelSession, out);
+  ++stats_.mod_data_relayed;
+}
+
+void Session::run_held_mod_data(std::uint64_t now_us) {
+  for (auto& [id, c] : connections_) {
+    if (c.state != State::joined) continue;
+    while (!c.mod_data_held.empty() && take_mod_data_slot(c, now_us)) {
+      auto next = std::find_if(c.mod_data_held.begin(), c.mod_data_held.end(), [&kept = c.mod_data](const auto& key) {
+        return mod_data_value(kept, key.first, key.second) == nullptr;  // a clear first
+      });
+      if (next == c.mod_data_held.end()) next = c.mod_data_held.begin();
+      const auto held = *next;
+      c.mod_data_held.erase(next);
+      relay_mod_data(id, c, held.first, held.second);
+    }
+  }
 }
 
 // To the victim only, and only while PvP is on: a game with PvP off never
 // gets a hit, whatever an attacker's game believes.
-void Session::on_pvp_hit(ConnectionId id, Connection& c, Message& message) {
+void Session::on_pvp_hit(ConnectionId id, Connection& c, Message& message, std::uint64_t now_us) {
   const std::uint8_t victim = std::get<PvpHit>(message).victim;
-  const auto target = pvp_ ? connection_of(victim) : std::nullopt;
+  const auto target = connection_of(victim);
+  if (target && *target != id && !pvp_between(c.number, victim, now_us)) {
+    if (hv_.on()) ++stats_.hv_hits_dropped;
+    ++stats_.pvp_hits_dropped;
+    return;
+  }
   if (!target || *target == id || !set_sender(message, c.number)) {
     ++stats_.pvp_hits_dropped;
     return;
   }
+  hv_.hit(victim, now_us);
+  hv_.hurt(c.number, victim, now_us);
+  hv_send(hv_.reveal(victim));
+  hv_send(hv_.reveal(c.number));
   send(*target, kChannelOwnership, message);
   ++stats_.pvp_hits_relayed;
   ++stats_.relayed;
@@ -1146,8 +1632,10 @@ void Session::on_pvp_hit(ConnectionId id, Connection& c, Message& message) {
 void Session::on_lift(ConnectionId id, Connection& c, Message& message,
                       std::uint64_t now_us) {
   std::uint8_t to_number = 0;
+  std::uint16_t lift = 0;  // lift-model: an answer of ours names the ask's lift
   if (const auto* a = std::get_if<LiftAsk>(&message)) {
     to_number = a->lifted;
+    lift = a->lift;
   } else if (const auto* b = std::get_if<LiftAnswer>(&message)) {
     to_number = b->lifter;
   } else if (const auto* p = std::get_if<LiftPlace>(&message)) {
@@ -1164,6 +1652,7 @@ void Session::on_lift(ConnectionId id, Connection& c, Message& message,
       LiftAnswer no;
       no.player_number = to_number;
       no.lifter = c.number;
+      no.lift = lift;
       no.refusal = LiftRefusal::not_sharing;
       send(id, kChannelOwnership, no);
       ++stats_.lifts_not_sharing;
@@ -1176,6 +1665,7 @@ void Session::on_lift(ConnectionId id, Connection& c, Message& message,
     LiftAnswer no;
     no.player_number = to_number;
     no.lifter = c.number;
+    no.lift = lift;
     no.refusal = LiftRefusal::too_far;
     send(id, kChannelOwnership, no);
     ++stats_.lifts_unplaced;
@@ -1188,6 +1678,7 @@ void Session::on_lift(ConnectionId id, Connection& c, Message& message,
       LiftAnswer no;
       no.player_number = to_number;
       no.lifter = c.number;
+      no.lift = lift;
       no.refusal = LiftRefusal::not_young;
       send(id, kChannelOwnership, no);
     }
@@ -1197,6 +1688,18 @@ void Session::on_lift(ConnectionId id, Connection& c, Message& message,
   send(*target, channel_of(message), message);
   ++stats_.lifts_relayed;
   ++stats_.relayed;
+  // lift-model-b (third games): a lift's places and its end (an answer) also go to every other sharing game in
+  // the sender's scene (either era), so a third game can show the carry with the game's own hold
+  // (CoopLiftPlayer::Watcher). An ask stays the named player's only: it takes nothing on a third game.
+  if (std::holds_alternative<LiftAsk>(message)) return;
+  for (auto& [other, o] : connections_) {
+    if (other == id || other == *target || o.state != State::joined || !o.lift_share ||
+        !same_place(o.scene, c.scene)) {
+      continue;
+    }
+    send(other, channel_of(message), message);
+    ++stats_.lifts_watched;
+  }
 }
 
 namespace {
@@ -1216,7 +1719,13 @@ void Session::on_pvp_strike(ConnectionId id, Connection& c, Message& message,
                             std::uint64_t now_us) {
   const auto target = connection_of(std::get<PvpStrike>(message).victim);
   const auto it = target ? connections_.find(*target) : connections_.end();
-  if (!pvp_ || !c.pvp_native || it == connections_.end() || *target == id ||
+  if (it != connections_.end() && *target != id && hv_.on() && !hv_.hit_allowed(c.number, it->second.number, now_us)) {
+    ++stats_.hv_hits_dropped;
+    ++stats_.pvp_strikes_dropped;
+    return;
+  }
+  if (!pvp_between(c.number, std::get<PvpStrike>(message).victim, now_us) || !c.pvp_native || it == connections_.end() ||
+      *target == id ||
       !it->second.pvp_native || it->second.scene.empty() ||
       !place_known_near(c, it->second.scene, now_us) || !set_sender(message, c.number)) {
     ++stats_.pvp_strikes_dropped;
@@ -1241,8 +1750,44 @@ void Session::on_pvp_strike(ConnectionId id, Connection& c, Message& message,
     pending.pop_front();
   }
   pending.push_back({c.number, m.seq, now_us});
+  hv_send(hv_.reveal(c.number));
+  hv_send(hv_.reveal(it->second.number));
   send(*target, kChannelOwnership, message);
   ++stats_.pvp_strikes_relayed;
+  ++stats_.relayed;
+}
+
+namespace {
+// anim-sync-all P3: at most this many horse hits a second from one hitter, and a PLAYER_RIDE older than this is no
+// horse out (the rider's game sends one at least every 150 ms while she is out; CoopRide::Rides::kStaleUs).
+constexpr std::size_t kHorseHitsPerSecond = 10;
+constexpr std::uint64_t kHorseRideFreshUs = 1'000'000;
+}  // namespace
+
+// A horse hit goes to the horse's player only, in the hitter's scene, while that player's PLAYER_RIDE is fresh
+// (its horse is out). A ridden horse can throw its rider, so a hit on one passes only while PvP is on (Q1); a free
+// horse always. The owner's game decides what the hit does.
+void Session::on_horse_hit(ConnectionId id, Connection& c, Message& message, std::uint64_t now_us) {
+  const auto target = connection_of(std::get<HorseHit>(message).owner);
+  const auto it = target ? connections_.find(*target) : connections_.end();
+  const bool out = it != connections_.end() && it->second.ride_us != 0 &&
+                   now_us - it->second.ride_us < kHorseRideFreshUs &&
+                   (it->second.ride_flags & (kRideRiding | kRideFree)) != 0;
+  const bool ridden = out && (it->second.ride_flags & kRideRiding) != 0;
+  if (!out || *target == id || c.scene.empty() || it->second.scene != c.scene || (ridden && !pvp_between(c.number, it->second.number, now_us)) ||
+      !set_sender(message, c.number)) {
+    ++stats_.horse_hits_dropped;
+    return;
+  }
+  auto& times = c.horse_hit_times;
+  while (!times.empty() && now_us - times.front() >= kPvpSecondUs) times.pop_front();
+  if (times.size() >= kHorseHitsPerSecond) {
+    ++stats_.horse_hits_flood;
+    return;
+  }
+  times.push_back(now_us);
+  send(*target, kChannelOwnership, message);
+  ++stats_.horse_hits_relayed;
   ++stats_.relayed;
 }
 
@@ -1259,6 +1804,7 @@ void Session::on_pvp_result(ConnectionId id, Connection& c, Message& message,
     return;
   }
   pending.erase(match);
+  if (m.outcome == PvpOutcome::taken || m.outcome == PvpOutcome::guard_broken) hv_.hurt(m.attacker, c.number, now_us);
   send_to_place(c.scene, id, kChannelOwnership, message);  // the attacker may be in the other era's scene
   ++stats_.pvp_results_relayed;
   ++stats_.relayed;
@@ -1283,7 +1829,8 @@ void Session::on_dbno_mode(ConnectionId id, Connection& c, const DbnoMode& m) {
   send_to_others(id, kChannelSession, dbno_);
   log(std::string("down but not out ") + (dbno_.on ? "on" : "off") + " (bleed " +
       std::to_string(dbno_.bleed_s) + " s, hold " + std::to_string(dbno_.revive_tenths) +
-      " tenths, " + std::to_string(dbno_.revive_life) + " quarter hearts) by player " +
+      " tenths, " + std::to_string(dbno_.revive_life) + " quarter hearts, boss grow " +
+      std::to_string(dbno_.boss_grow) + " %) by player " +
       std::to_string(c.number));
 }
 
@@ -1368,15 +1915,30 @@ void Session::on_flag_set(ConnectionId id, Connection& c, Message& message, std:
   if (!from_host_game && received_us < reset_fence_until_ && !reset_fence_.empty()) {
     auto& entries = std::get<FlagSet>(message).flags;
     const std::size_t before = entries.size();
+    // Each refused entry is answered with the group's value (the table's, which a host FLAG_STATE after the reset
+    // may have changed; else the reset's), as a plain FLAG_STATE to the sender only: its watcher writes it back and
+    // drops the change from its pending list. Unanswered, the sender's game kept its value and the games stayed
+    // apart until the host next changed that flag. A change the sender's game still holds (a one-way flag it keeps,
+    // a room setting it again) comes back and goes through once the fence is over.
+    std::vector<FlagEntry> answer;
     std::erase_if(entries, [&](const FlagEntry& e) {
       if (e.kind == FlagKind::count_delta) return false;
       const auto it = reset_fence_.find(e.key);
-      return it != reset_fence_.end() && it->second != e.value;
+      if (it == reset_fence_.end() || it->second == e.value) return false;
+      const auto kept = flags_.find(e.key);
+      answer.push_back(kept != flags_.end() ? kept->second : FlagEntry{e.key, e.kind, it->second});
+      return true;
     });
-    if (entries.size() != before) {
-      stats_.reset_fenced += before - entries.size();
-      log("player " + std::to_string(c.number) + ": " + std::to_string(before - entries.size()) +
-          " flag change(s) refused just after the host's save load (sent before its game had the reset; report 138)");
+    if (!answer.empty()) {
+      stats_.reset_fenced += answer.size();
+      stats_.reset_fence_answered += answer.size();
+      send(id, kChannelProgress, FlagState{connections_.at(*host_).number, std::move(answer)});
+      // Once per player and reset: a change its game holds comes back every round trip until the fence is over.
+      if (reset_fence_logged_.insert(c.number).second) {
+        log("player " + std::to_string(c.number) + ": " + std::to_string(before - entries.size()) +
+            " flag change(s) refused just after the host's save load (sent before its game had the reset; report "
+            "138), answered with the group's value");
+      }
     }
     if (entries.empty()) return;
   }
@@ -1416,7 +1978,7 @@ void Session::on_flag_state(ConnectionId id, Connection& c, Message& message, st
 // The host's save (docs/protocol.md, "Save transfer"). SAVE_ASK goes to the
 // host only; SAVE_PART comes from the host only and goes to the player it
 // names, or to every other player.
-void Session::on_save(ConnectionId id, Connection& c, Message& message) {
+void Session::on_save(ConnectionId id, Connection& c, Message& message, std::uint64_t now_us) {
   if (std::holds_alternative<SaveAsk>(message)) {
     if (!host_ || id == *host_) {
       ++stats_.save_refused;
@@ -1433,6 +1995,11 @@ void Session::on_save(ConnectionId id, Connection& c, Message& message) {
     return;
   }
   const std::uint8_t to = std::get<SavePart>(message).to_player;
+  // The host's save load sent to every guest, also a kept load (row 360: no FLAG_RESET, the group's progress in
+  // that save): a rejoiner away then asks for it (resync_rejoiner).
+  if (const auto& part = std::get<SavePart>(message); to == 0 && part.reason == SaveReason::host_load && part.index == 0) {
+    last_host_save_us_ = now_us;
+  }
   set_sender(message, c.number);
   if (to == 0) {
     send_to_others(id, kChannelSession, message);
@@ -1450,7 +2017,10 @@ void Session::on_save(ConnectionId id, Connection& c, Message& message) {
 
 void Session::on_host_reset(const std::vector<FlagEntry>& flags, std::uint64_t now_us) {
   ++stats_.host_resets;
+  last_host_load_us_ = now_us;   // (a rejoiner away since then is given it: resync_rejoiner)
+  last_boss_alive_.reset();      // (the BOSS_ALIVE of this load comes after it)
   reset_fence_.clear();
+  reset_fence_logged_.clear();
   if (config_.reset_fence_us != 0) {
     for (const FlagEntry& e : flags) reset_fence_[e.key] = e.value;
     reset_fence_until_ = now_us + config_.reset_fence_us;
@@ -1458,6 +2028,7 @@ void Session::on_host_reset(const std::vector<FlagEntry>& flags, std::uint64_t n
   // Owners of session-wide kept state add their clear here (docs/flags.md, "Saves").
   world_.forget_kept();  // locked doors' kept breaks (docs/dungeon.md, "Locked doors")
   dead_.clear();         // kills-late: the save's enemies are alive again
+  scene_relays_.clear();  // a switch hit before the load is not sent to a player coming in after it
   // Bosses beaten after the save the host loaded are alive again, their heart containers back in the
   // game: an old claim would answer the refight's pickup from the fight before (player report #52).
   if (!boss_hearts_.empty()) {
@@ -1466,6 +2037,52 @@ void Session::on_host_reset(const std::vector<FlagEntry>& flags, std::uint64_t n
   }
   boss_hearts_.clear();
   boss_beaten_.clear();  // G2: as the claims, those bosses are alive again in the save
+  ledger_forget();       // bsc-scenes-ledger: as the deaths, those fights are new again
+}
+
+// fix-rejoin-stale-save-0143: a game back in with its rejoin token after the host loaded a save while it was away.
+// Its join was a stay (its game plays on, coop_auto_rejoin.h AfterJoined), so it asks for no save, and the load's
+// FLAG_RESET, BOSS_ALIVE and save went to the players in then. It is given what they got, from the host as theirs
+// came: the table (the host's save load as it is now) as FLAG_RESET, after the snapshot on the same channel (its
+// game drops the bosses, locked doors and key counts kept since that save, as theirs did), the load's BOSS_ALIVE,
+// and a SAVE_ASK in its name, as Resync from host asks: the save waits for its title, where the next load is the
+// host's. Not in race mode (each game its own save), not to the host, not without a load since it was last heard.
+// Round 2: the BOSS_ALIVE has the bosses the group beat since that load (boss_beaten_, told right after) as beaten:
+// the players in then took those deaths after it, so no rewind. A kept load (row 360: no FLAG_RESET, only the
+// host's save to every guest) is made up by the SAVE_ASK alone: the table is the group's anyway.
+void Session::resync_rejoiner(ConnectionId id, const Connection& c, std::uint64_t away_since) {
+  if (race_ || !host_ || *host_ == id || c.parent) return;
+  const auto missed = [&](std::uint64_t at) { return at != 0 && at + kLoadMissedMarginUs >= away_since; };
+  const bool reset = missed(last_host_load_us_);
+  if (!reset && !missed(last_host_save_us_)) return;
+  ++stats_.rejoin_load_resyncs;
+  if (!reset) {
+    send(*host_, kChannelSession, SaveAsk{c.number});
+    ++stats_.save_asks;
+    log("player " + std::to_string(c.number) + " rejoins after the host loaded a save behind the group (kept): the "
+        "host's save asked for it");
+    return;
+  }
+  const std::uint8_t host = connections_.at(*host_).number;
+  std::vector<FlagEntry> table;
+  table.reserve(flags_.size());
+  for (const auto& entry : flags_) table.push_back(entry.second);
+  for (std::size_t at = 0; at < table.size(); at += kMaxFlagEntries) {
+    const auto end = table.begin() + static_cast<std::ptrdiff_t>(std::min(table.size(), at + kMaxFlagEntries));
+    send(id, kChannelProgress, FlagReset{host, {table.begin() + static_cast<std::ptrdiff_t>(at), end}});
+  }
+  if (last_boss_alive_) {
+    BossAlive alive = *last_boss_alive_;
+    for (const auto& [key, beaten] : boss_beaten_) {
+      if (key.first < 16) alive.alive = static_cast<std::uint16_t>(alive.alive & ~(1u << key.first));
+    }
+    send(id, kChannelProgress, alive);
+  }
+  send(*host_, kChannelSession, SaveAsk{c.number});
+  ++stats_.save_asks;
+  log("player " + std::to_string(c.number) + " rejoins after the host loaded a save: given that load (" +
+      std::to_string(table.size()) + " flags as FLAG_RESET" + (last_boss_alive_ ? ", BOSS_ALIVE" : "") +
+      ") and the host's save asked for it");
 }
 
 // A host's table, merged in part by part. A flag the server lacks is kept and
@@ -1538,6 +2155,10 @@ namespace {
 // Bits of PLAYER_STATUS that keep a player from being given an object.
 constexpr std::uint8_t kBusy = status::loading | status::paused | status::dead;
 
+// Heroes vs Villains: a take's reach (4 m, for lag), and how long a BOSS_ROOM holds (in_room is resent every 2 s).
+constexpr double kHvReachM = 4.0;
+constexpr std::uint64_t kBossRoomFreshUs = 5'000'000;
+
 constexpr std::uint8_t kFighting = object_presence::in_fight | object_presence::targeting;
 
 double metres(const Vec3& a, const Vec3& b) {
@@ -1572,6 +2193,7 @@ void Session::on_status(Connection& c, std::uint8_t flags, std::uint64_t now_us)
   since(status::dead, c.dead_since);
   since(status::in_cutscene, c.cutscene_since);
   c.status = flags;
+  hv_.status(c.number, flags, now_us);
 }
 
 // PLAYER_SAMPLE and OBJECT_PRESENT each say the scene, from different threads
@@ -1591,16 +2213,27 @@ bool Session::set_scene(ConnectionId id, Connection& c, const std::string& scene
   if (c.scene == scene) return true;
   const std::set<ObjectId> present = std::exchange(c.present, {});
   const std::string left = std::exchange(c.scene, scene);
+  // The player's own stream moved it: the newest scene it named (a scene relay may have named it first), and the one
+  // its samples left before it.
+  c.named_scene = scene;
+  c.named_before = left;
+  hv_.place(c.number, scene);
   c.position.reset();  // the old scene's place means nothing here
+  // A load straight into a boss room (a warp, a teleport, a move in from another scene) sends BOSS_ROOM on the
+  // reliable channel before the first PLAYER_SAMPLE of the new scene: a room in the scene entered is kept, else
+  // that player was not counted for the fight (issue 402).
+  if (c.boss_room_of != scene) c.boss_room.reset();
+  tell_boss_difficulty();
   c.replay_due = true;
   c.owners_told_at = now_us;
   drop_all_objects(id, c.number, present, now_us);
-  // Its game unloads the scene: none of its dying copies is listed there
-  // any more, so coming back with the enemy on its list is a respawn.
+  // Its game unloads the scene and loads it anew if it comes back, so on
+  // return it is no witness: while another player stays there the kill
+  // holds, and its fresh enemy is told dead like a newcomer's (lane run
+  // NEXT2-70: an Octorok alive again only for the player who came back).
+  // Once nobody is left, forget_empty_dead drops the kills.
   if (auto ds = dead_.find(left); ds != dead_.end()) {
-    for (auto& [oid, d] : ds->second) {
-      if (auto w = d.witnesses.find(id); w != d.witnesses.end()) w->second = false;
-    }
+    for (auto& [oid, d] : ds->second) d.witnesses.erase(id);
   }
   forget_empty_grass(left);
   forget_empty_world(left);
@@ -1617,7 +2250,60 @@ bool Session::set_scene(ConnectionId id, Connection& c, const std::string& scene
       ++stats_.grass_replayed;
     }
   }
+  // The switches and gimmicks the others set off here while this game was still loading the scene.
+  replay_scene_relays(id, scene, now_us);
   return true;
+}
+
+bool Session::name_scene(Connection& c, const std::string& scene) {
+  if (scene.empty()) return false;
+  if (scene == c.named_scene) return true;
+  // The scene its own samples place it in is never late (as before this fix): a reliable relay held up past two scene
+  // loads names a scene older than named_before and is taken as the newest, and must not shut out the scene it is in.
+  if (scene == c.scene) return true;
+  if (scene == c.named_before) return false;  // late, from the scene it left
+  c.named_before = std::exchange(c.named_scene, scene);  // a scene it has not named yet: newer than its samples
+  return true;
+}
+
+bool Session::arrival_scene_ok(Connection& c, const Message& message) {
+  if (const auto* e = std::get_if<DungeonEvent>(&message)) return name_scene(c, e->scene);
+  if (const auto* s = std::get_if<SwitchState>(&message)) return name_scene(c, s->scene);
+  if (const auto* p = std::get_if<PlatformClock>(&message)) return name_scene(c, p->scene);
+  if (const auto* k = std::get_if<PlatformCounter>(&message)) return name_scene(c, k->scene);
+  return true;
+}
+
+void Session::relay_to_scene(const std::string& scene, ConnectionId from, std::uint8_t channel, const Message& m,
+                             std::uint64_t now_us) {
+  if (race_held(m)) return;
+  std::vector<std::uint8_t> bytes;
+  if (encode(m, bytes) != Error::none) return;
+  SceneRelay kept{scene, from, channel, {}, now_us, {}};
+  for (const auto& [id, c] : connections_) {
+    if (same_game(id, from) || c.state != State::joined || c.scene != scene) continue;
+    actions_.push_back(SendAction{id, channel, bytes});
+    kept.had.push_back(id);
+  }
+  if (config_.scene_relay_late_us == 0 || config_.scene_relay_kept_max == 0) return;
+  kept.bytes = std::move(bytes);
+  scene_relays_.push_back(std::move(kept));
+  while (scene_relays_.size() > config_.scene_relay_kept_max) scene_relays_.pop_front();
+}
+
+void Session::replay_scene_relays(ConnectionId id, const std::string& scene, std::uint64_t now_us) {
+  while (!scene_relays_.empty() && now_us - scene_relays_.front().at > config_.scene_relay_late_us) {
+    scene_relays_.pop_front();
+  }
+  for (SceneRelay& r : scene_relays_) {
+    if (r.scene != scene || same_game(id, r.from) ||
+        std::find(r.had.begin(), r.had.end(), id) != r.had.end()) {
+      continue;
+    }
+    actions_.push_back(SendAction{id, r.channel, r.bytes});
+    r.had.push_back(id);
+    ++stats_.scene_relay_replayed;
+  }
 }
 
 // A made enemy is announced once, when it is made, and a placed one that
@@ -1632,7 +2318,9 @@ void Session::replay_spawns(ConnectionId id, const Connection& c) {
     if (owner == connections_.end()) continue;
     const std::uint8_t number = owner->second.number;
     send(id, kChannelOwnership,
-         ObjectSpawn{number, oid, o.actor, o.spawn_flags, o.last_state.value_or(ObjectState{})});
+         ObjectSpawn{number, oid, o.actor,
+                     static_cast<std::uint8_t>(o.spawn_flags | object_spawn::settled),  // not new for them
+                     o.last_state.value_or(ObjectState{})});
     // A spawn implies the maker (or the sender) at epoch 0; say so when it
     // is otherwise.
     if (o.epoch != 0 || (o.made && number != oid.maker)) {
@@ -1707,7 +2395,10 @@ void Session::on_object_present(ConnectionId id, Connection& c, const ObjectPres
       o.first_at = stamp(now_us);
       o.present.insert(id);
       c.present.insert(oid);
-      if (e.flags & object_presence::own_logic) o.own_logic.insert(id);  // row 212, as below
+      if (e.flags & object_presence::own_logic) {
+        o.own_logic.insert(id);  // row 212, as below
+        o.logic_made = true;
+      }
       if (e.flags & object_presence::battle_manager) o.battle_manager = true;  // row 222, as below
       if (e.flags & object_presence::grabbed_here) o.grabbed.insert(id);       // row 232, as below
       if (holding) {
@@ -1726,13 +2417,22 @@ void Session::on_object_present(ConnectionId id, Connection& c, const ObjectPres
     c.present.insert(oid);
     const bool fresh = o.present.insert(id).second;
     if (o.held) continue;  // its owner is decided when the hold ends
+    const bool targets = (e.flags & object_presence::targeting) != 0;
+    const bool hero = hv_.side(c.number) == protocol::HvSide::hero;
     if (o.owner == id) {
       o.orphan_since = 0;
       if (e.flags & kFighting) mark_fight(o, now_us);
-    } else if (e.flags & object_presence::targeting) {
+      if (hero && (targets || o.owner_targets == id)) o.hero_chase_at = now_us;
+      if (targets) {
+        o.owner_targets = id;
+      } else if (o.owner_targets == id) {
+        o.owner_targets.reset();
+      }
+    } else if (targets) {
       o.chased_by.try_emplace(id, now_us);  // its copy chases this player
-    } else {
-      o.chased_by.erase(id);
+      if (hero) o.hero_chase_at = now_us;
+    } else if (o.chased_by.erase(id) != 0 && hero) {
+      o.hero_chase_at = now_us;
     }
     if (e.flags & object_presence::unready) {
       o.unready.insert(id);
@@ -1746,6 +2446,7 @@ void Session::on_object_present(ConnectionId id, Connection& c, const ObjectPres
     }
     if (e.flags & object_presence::own_logic) {
       o.own_logic.insert(id);
+      o.logic_made = true;
     } else {
       o.own_logic.erase(id);
     }
@@ -1755,6 +2456,8 @@ void Session::on_object_present(ConnectionId id, Connection& c, const ObjectPres
     } else {
       o.grabbed.erase(id);
     }
+    // Owned by nobody (its owner let go and row 212 kept it from a copy): a game whose logic made it takes it now.
+    if (adopt_ownerless(oid, o, now_us)) continue;  // (change_owner told the scene, this game too)
     // Tell a newcomer who owns it and the epoch to send with; its own made
     // enemy it knows.
     if (refresh || (fresh && !(o.made && o.owner == id))) {
@@ -1786,6 +2489,14 @@ void Session::on_object_message(ConnectionId id, Connection& c, std::uint8_t cha
     // Relayed to the scene, and kept for players who enter later.
     oid = spawn->id;
     auto it = objects_.find(oid);
+    if (it != objects_.end() && it->second.held && it->second.scene == c.scene &&
+        it->second.present.count(id) != 0) {
+      // Sent in the owner hold (no owner yet): its game will not send it again. Kept; the sender owns it when the
+      // hold ends, and it is taken then (end_owner_hold).
+      it->second.held_spawn.emplace(id, *spawn);
+      ++stats_.spawn_held;
+      return;
+    }
     if (it == objects_.end() || it->second.owner != id || it->second.scene != c.scene) {
       ++stats_.object_refused;
       return;
@@ -1793,7 +2504,17 @@ void Session::on_object_message(ConnectionId id, Connection& c, std::uint8_t cha
     Object& o = it->second;
     o.actor = spawn->actor;
     o.spawn_flags = spawn->flags;
-    if (!o.last_state) o.last_state = spawn->state;
+    // Protocol 18: its keyed values (25-28) are merged into what is kept (a room's, sync plan S4) either way.
+    ObjectState next = spawn->state;
+    stats_.keyed_dropped += KeepKeyed(o.last_state ? &*o.last_state : nullptr, next);
+    if (!o.last_state) {
+      o.last_state = std::move(next);
+    } else {
+      o.last_state->brain = std::move(next.brain);
+      o.last_state->plugs = std::move(next.plugs);
+      o.last_state->clocks = std::move(next.clocks);
+      o.last_state->events = std::move(next.events);
+    }
   } else if (spawn) {
     oid = spawn->id;
     if (spawn->id.maker != c.number || objects_.count(oid)) {
@@ -1814,6 +2535,7 @@ void Session::on_object_message(ConnectionId id, Connection& c, std::uint8_t cha
     o.actor = spawn->actor;
     o.spawn_flags = spawn->flags;
     o.last_state = spawn->state;
+    stats_.keyed_dropped += KeepKeyed(nullptr, *o.last_state);  // protocol 18: 25-28 kept as full lists
   } else if (const auto* sample = std::get_if<ObjectSample>(&message)) {
     oid = sample->id;
     auto it = objects_.find(oid);
@@ -1829,13 +2551,36 @@ void Session::on_object_message(ConnectionId id, Connection& c, std::uint8_t cha
     note_hold(o, sample->state, now_us);
     note_attack(o, sample->epoch, sample->state, now_us);
     if (life_changed || says_fight) mark_fight(o, now_us);
+    if (o.possessed_by == id && life_changed && sample->state.life->life < o.last_state->life->life) {
+      hv_.hit(c.number, now_us);
+      // Named only for a Hero's hit: not for fire, a fall, a trap or another enemy.
+      if (o.hero_hit_at != 0 && now_us - o.hero_hit_at <= config_.hit_window_us) hv_send(hv_.reveal(c.number));
+    }
     // The owner's own hit: its life fell with no DAMAGE from another player
     // just before (issue 150, boss_owner_hit_hold_us).
     if (life_changed && sample->state.life->life < o.last_state->life->life &&
         (o.hit_at == 0 || now_us - o.hit_at > config_.hit_window_us)) {
       o.owner_hit_at = stamp(now_us);
     }
-    o.last_state = sample->state;
+    if (life_changed && sample->state.life->life > o.last_state->life->life) {
+      // fix-boss-refill-hits: the owner's life went back up (a boss's refill for its next phase). A hit window open
+      // across it keeps its base below the refilled life, and a hand-over in it capped the new owner's life there:
+      // the refill lost. The base rises with the life; the hits passed on since stay off it.
+      const std::int32_t old_life = o.last_state->life->life;
+      const std::int32_t new_life = sample->state.life->life;
+      if (o.hit_base) *o.hit_base += new_life - old_life;
+      const auto root = o.root ? objects_.find(*o.root) : objects_.end();
+      if (o.boss || (root != objects_.end() && root->second.boss)) {
+        log("boss: life raise " + (o.actor.empty() ? std::string("an object") : o.actor) +
+            " old=" + std::to_string(old_life) + " new=" + std::to_string(new_life) +
+            " by=" + std::to_string(c.number));
+      }
+    }
+    // Protocol 18: keyed values (25-28) are kept merged (a delta changes the keys it names, a list the sample
+    // lacks stays), so the last state holds all of them; the sample is relayed as it came.
+    ObjectState next = sample->state;
+    stats_.keyed_dropped += KeepKeyed(o.last_state ? &*o.last_state : nullptr, next);
+    o.last_state = std::move(next);
   } else {
     auto& remove = std::get<ObjectRemove>(message);
     oid = remove.id;
@@ -1846,21 +2591,46 @@ void Session::on_object_message(ConnectionId id, Connection& c, std::uint8_t cha
     }
     Object& o = it->second;
     const bool owner_now = o.owner == id && o.epoch == remove.epoch;
+    const auto root_it = o.root ? objects_.find(*o.root) : objects_.end();
+    const bool boss = o.boss || (root_it != objects_.end() && root_it->second.boss);
+    const auto within = [&](const std::map<ConnectionId, std::uint64_t>& at, std::uint64_t window) {
+      const auto f = at.find(id);
+      return f != at.end() && now_us >= f->second && now_us - f->second <= window;
+    };
     // A kill that crossed a hand-over: the old owner's enemy died before it
     // heard it was no longer the owner. It dies for everyone.
-    const bool late = !owner_now && o.owner && o.previous_owner == id &&
-                      remove.reason == RemoveReason::dead &&
-                      static_cast<std::uint16_t>(remove.epoch + 1) == o.epoch &&
-                      now_us - o.changed_at <= config_.late_remove_us;
-    if (!owner_now && !late) {
+    // fix-lost-kill-split-0143: from any player who gave it up within
+    // late_remove_us, whatever the epoch gap (two changes in one round trip)
+    // and with no owner set (the owner left), or its owner now that had not
+    // heard of the last change yet, unless removed already. A boss
+    // keeps the one-change rule (boss_finishing has its own death rules).
+    const bool dead = remove.reason == RemoveReason::dead && !o.removed && !owner_now;
+    const bool late =
+        dead && (boss ? o.owner && o.previous_owner == id &&
+                            static_cast<std::uint16_t>(remove.epoch + 1) == o.epoch &&
+                            now_us - o.changed_at <= config_.late_remove_us
+                      : o.owner == id || within(o.gave_up, config_.late_remove_us));
+    // The hitter's copy died by its hit and the owner's game still showed
+    // life after the resends: the death goes to everyone (never a boss, nor
+    // an enemy a Villain holds: its game judges its body's hits).
+    const bool claim = dead && !late && !boss && !o.possessed_by && o.owner != id &&
+                       within(o.hit_by, config_.kill_claim_us);
+    if (!owner_now && !late && !claim) {
       ++stats_.object_refused;
       return;
     }
-    if (late) {
-      ++stats_.late_removes;
+    if (late || claim) {
+      if (late) {
+        ++stats_.late_removes;
+      } else {
+        ++stats_.kill_claims;
+        log("kill claim: " + (o.actor.empty() ? std::string("an object") : o.actor) + " killed in player " +
+            std::to_string(c.number) + "'s game, its owner's still alive after the resends: dead for everyone");
+      }
       remove.epoch = o.epoch;  // receivers drop older epochs
     }
     const std::string scene = o.scene;
+    if (remove.reason == RemoveReason::dead) hv_send(hv_.removed(oid, now_us));  // an enemy a Villain just left
     if (o.made) {
       forget(it);
     } else {
@@ -1941,6 +2711,7 @@ void Session::on_damage(ConnectionId id, Connection& c, Damage& d, std::uint64_t
   ++stats_.relayed;
   ++stats_.damage_relayed;
   mark_fight(o, now_us);
+  if (d.amount > 0) o.hit_by[id] = stamp(now_us);  // fix-lost-kill-split-0143 (kill_claim_us)
   if (o.ask) o.ask->hits += d.amount;
   if (o.hit_at == 0 || now_us - o.hit_at > config_.hit_window_us) {
     o.hit_base.reset();
@@ -1949,6 +2720,7 @@ void Session::on_damage(ConnectionId id, Connection& c, Damage& d, std::uint64_t
   }
   o.hit_sum += d.amount;
   o.hit_at = stamp(now_us);
+  if (o.possessed_by && hv_.side(c.number) == HvSide::hero) o.hero_hit_at = stamp(now_us);
 
   // A boss goes to the player who hurt it (issue 150), the whole group with
   // its root: the hit's effect is in that game, the others follow its pose.
@@ -1961,14 +2733,51 @@ void Session::on_damage(ConnectionId id, Connection& c, Damage& d, std::uint64_t
     }
   }
   if ((o.boss || root->boss) && config_.boss_hitter_cooldown_us != 0) {
-    // A hit that takes life stays with the owner (gohma-sync): only a stun.
-    if ((d.amount == 0 || config_.boss_hit_handover) && root->owner && *root->owner != id && !orders_root(*root) &&
+    // fix-528 phase 2 (G1): a stun by a copy is not held by the two life-hit holds (boss_hitter_cooldown_us,
+    // owner_hit_lately): those were made against LIFE hits bouncing her between two hitters, and since gohma-sync
+    // only a stun hands her over, so they ate every stun by the second player within 6-8 s of the owner's sword
+    // hit (her eye stun is the only time she can be hurt). In their place the plain enemy's stun rule: at least
+    // stun_handover_cooldown_us since her last change of owner (changed_at; a turn sets it). It cannot bounce: a copy
+    // takes no stun of its own while its owner's boss is in a stun, the client says a stun at most once per 2 s, and
+    // next_turn gives no turn in a stun. Stunner up, loaded and ready, orders_root and her finish: as before.
+    if (d.amount == 0 && root->owner && *root->owner != id && !orders_root(*root)) {
+      Object::FightLog& f = root->fight_log;
+      ++f.stuns_asked;
+      f.changed = true;
+      if (busy(c) || !has_loaded(id, *root) || root->unready.contains(id)) {
+        ++f.refused_unfit;
+      } else if (keeps_finish(*root, id)) {  // (its row 215 count and line, as ask_handover's)
+        root->candidate.reset();
+        ++f.refused_finish;
+      } else if (root->ask) {
+        if (root->ask->turn && !root->ask->bomb) {
+          // fix-528 phase 2 step 2: a turn's ask still waiting for the owner's answer is re-aimed at the stunner.
+          // The owner's client answers a HANDOVER_ASK with its state and never reads the ask's target, and
+          // finish_handover reads ask->to only when the answer comes: one change of owner, straight to the stunner,
+          // inside the turn's own answer wait. (The 1 s term is not asked: the turn's own terms held when it was.)
+          root->ask->to = id;
+          root->ask->turn = false;
+          root->ask->why = "a stun by a copy over a turn";
+          ++f.stuns_given;
+          ++stats_.boss_to_hitter;
+        } else {
+          ++f.refused_pending;  // another stun, an unready owner, a finder: kept as it is
+        }
+      } else if (root->changed_at != 0 && now_us - root->changed_at < config_.stun_handover_cooldown_us) {
+        ++f.refused_cooldown;
+      } else if (ask_handover(root_id, *root, id, now_us, "a stun by a copy (issue 150)")) {
+        ++f.stuns_given;
+        ++stats_.boss_to_hitter;
+      }
+      return;  // a boss is not moved by the distance rule below
+    }
+    // A hit that takes life stays with the owner (gohma-sync): only a stun (above). With boss_hit_handover: both holds.
+    if (d.amount != 0 && config_.boss_hit_handover && root->owner && *root->owner != id && !orders_root(*root) &&
         !root->ask && !busy(c) &&
         has_loaded(id, *root) && !root->unready.contains(id) &&
         (root->hitter_changed_at == 0 || now_us - root->hitter_changed_at >= config_.boss_hitter_cooldown_us) &&
         !owner_hit_lately(*root, now_us) && !owner_hit_lately(o, now_us)) {
-      if (ask_handover(root_id, *root, id, now_us,
-                       d.amount == 0 ? "a stun by a copy (issue 150)" : "the hitter takes it")) {
+      if (ask_handover(root_id, *root, id, now_us, "the hitter takes it")) {
         ++stats_.boss_to_hitter;
       }
     }
@@ -1976,7 +2785,8 @@ void Session::on_damage(ConnectionId id, Connection& c, Damage& d, std::uint64_t
   }
 
   if (o.ask || o.root || o.projectile || o.fish || busy(c) || !has_loaded(id, o)) return;
-  if (o.changed_at != 0 && now_us - o.changed_at < config_.handover_cooldown_us) return;
+  const std::uint64_t cooldown_us = d.amount == 0 ? config_.stun_handover_cooldown_us : config_.handover_cooldown_us;
+  if (o.changed_at != 0 && now_us - o.changed_at < cooldown_us) return;
   auto owner = connections_.find(*o.owner);
   if (owner == connections_.end()) return;
   auto mine = distance_to(c, o, now_us);
@@ -1989,6 +2799,17 @@ void Session::on_damage(ConnectionId id, Connection& c, Damage& d, std::uint64_t
       !(now_us > c.position_at && now_us - c.position_at > config_.position_stale_us)) {
     const double at = metres(*c.position, d.position);
     if (!mine || at < *mine) mine = at;
+  }
+  // ai-stuns: a stun on a copy (a nut, boomerang or hookshot: a DAMAGE of 0) is in the stunner's game only, and
+  // the owner's enemy goes on attacking. The stunner within handover_near_m takes it, whatever the margin, the
+  // hand-back or the sticky-target rule (the stun is a player's own act, sent at most every 2 s; only the
+  // 1 s stun_handover_cooldown_us above holds, not the 5 s one), and every game then follows its stunned enemy.
+  if (d.amount == 0) {
+    if (mine && *mine <= config_.handover_near_m &&
+        ask_handover(d.id, o, id, now_us, "a stun by a copy (ai-stuns)")) {
+      ++stats_.stun_to_stunner;
+    }
+    return;
   }
   const auto theirs = distance_to(owner->second, o, now_us);
   if (mine && theirs && *mine <= config_.handover_near_m &&
@@ -2084,15 +2905,49 @@ bool Session::scene_has_player(const std::string& scene) const {
 }
 
 void Session::forget_empty_world(const std::string& scene) {
-  if (!scene_has_player(scene)) world_.forget(scene);
+  if (!scene_kept(scene)) world_.forget(scene);
 }
 
 void Session::forget_empty_grass(const std::string& scene) {
-  if (!scene_has_player(scene)) grass_.erase(scene);
+  if (!scene_kept(scene)) grass_.erase(scene);
 }
 
 void Session::forget_empty_dead(const std::string& scene) {
-  if (!scene_has_player(scene)) dead_.erase(scene);  // the games load it anew
+  if (!scene_kept(scene)) dead_.erase(scene);  // the games load it anew
+}
+
+// A player in it, or its last player dropped a moment ago: an auto-rejoin keeps that game in the room
+// (AfterJoin::stay), nothing loaded anew, so its breaks and kills still stand there and must for a later entrant.
+bool Session::scene_kept(const std::string& scene) const {
+  return scene_has_player(scene) || drop_kept_.count(scene) != 0;
+}
+
+void Session::keep_dropped_scene(const std::string& scene, std::uint64_t now_us) {
+  // Marked even while others are still there: they may walk out before the rejoin, and the dropped game still shows
+  // the room as it was (a walk out alone must not forget it then).
+  if (config_.drop_keep_us == 0 || scene.empty()) return;
+  if (!drop_kept_.count(scene) && drop_kept_.size() >= kMaxDropKept) {
+    auto first = drop_kept_.begin();
+    for (auto it = drop_kept_.begin(); it != drop_kept_.end(); ++it) {
+      if (it->second < first->second) first = it;
+    }
+    forget_dropped_scene(std::string(first->first));
+  }
+  drop_kept_[scene] = now_us + config_.drop_keep_us;
+  ++stats_.drop_kept;
+  log("kept scene " + scene + " for a rejoin (" + std::to_string(config_.drop_keep_us / 1'000'000) +
+      " s): a player in it dropped");
+}
+
+// Its window over: forgotten as on a leave, unless a player is in it again (then it goes with the last one out).
+void Session::forget_dropped_scene(const std::string& scene) {
+  if (drop_kept_.erase(scene) == 0) return;
+  if (scene_has_player(scene)) return;
+  forget_empty_grass(scene);
+  forget_empty_world(scene);
+  forget_empty_dead(scene);
+  ++stats_.drop_kept_forgotten;
+  log("forgot scene " + scene + ": nobody came back in time");
 }
 
 // Issue 133: a kill that a game entering later must get. A game that did not
@@ -2117,6 +2972,12 @@ bool Session::dead_for(ConnectionId id, Connection& c, const std::string& scene,
   if (w->second) return true;
   ds->second.erase(d);
   ++stats_.dead_respawned;
+  // The killed object is still kept (removed, owned by nobody) while a slower game lists its dying copy: this
+  // listing would join it and never own it. Forgotten, so this listing makes a fresh one and owns it.
+  if (auto it = objects_.find(oid); it != objects_.end() && it->second.removed) {
+    ++stats_.dead_reset;
+    forget(it);
+  }
   return false;
 }
 
@@ -2143,6 +3004,8 @@ void Session::on_object_group(ConnectionId id, Connection& c, const ObjectGroup&
     }
     ++stats_.group_links;
     member.boss = (e.flags & object_group::boss) != 0;
+    // (set from every entry: a re-link without the bit clears it; a root of its own has no part owner)
+    member.own_owner = top != e.member && (e.flags & object_group::own_owner) != 0;
     const std::uint32_t before = group_of(member);
     if (top == e.member) {
       unlink(e.member, member);
@@ -2165,8 +3028,11 @@ void Session::on_object_group(ConnectionId id, Connection& c, const ObjectGroup&
       // Row 149: a member first listed a moment ago (a boss part each game
       // makes as its boss moves) takes its root's owner now, with no ask:
       // its root's owner runs it from its first frame (CoopObjects'
-      // BossPartRoot), and that game has its own of it.
-      if (config_.part_fresh_us != 0 && member.first_at != 0 && now_us - member.first_at <= config_.part_fresh_us &&
+      // BossPartRoot), and that game has its own of it. SH5: never an
+      // own_owner part (its game is part_owner's pick, and BossPartRoot
+      // gives it no root): a fresh tentacle is not moved to the root's
+      // owner and back again.
+      if (config_.part_fresh_us != 0 && !member.own_owner && member.first_at != 0 && now_us - member.first_at <= config_.part_fresh_us &&
           root.owner && member.owner && *member.owner != *root.owner && !member.ask && !member.removed &&
           !member.projectile && has_loaded(*root.owner, member)) {
         std::uint8_t old_owner = 0;
@@ -2194,6 +3060,10 @@ void Session::drop_presence(ConnectionId id, std::uint8_t number, const ObjectId
   auto it = objects_.find(oid);
   if (it == objects_.end()) return;
   Object& o = it->second;
+  if (o.possessed_by == id) {  // Heroes vs Villains: the Villain's game let go of the enemy it took
+    o.possessed_by.reset();
+    hv_send(hv_.gone(number, now_us));
+  }
   o.present.erase(id);
   o.chased_by.erase(id);
   o.unready.erase(id);  // its next presence says again whether it is ready
@@ -2249,6 +3119,22 @@ std::optional<ConnectionId> Session::next_owner(const Object& o, ConnectionId ex
   return best_other(o, except, false, now_us);
 }
 
+bool Session::adopt_ownerless(const ObjectId& oid, Object& o, std::uint64_t now_us) {
+  if (o.owner || o.removed || o.held || o.made || o.projectile || o.present.empty()) return false;
+  std::optional<ConnectionId> next = logic_owner(o, std::nullopt, now_us);
+  if (!next && !o.logic_made) {
+    next = best_other(o, std::nullopt, true, now_us);
+    if (!next) next = best_other(o, std::nullopt, false, now_us);
+  }
+  if (!next) return false;
+  ++stats_.ownerless_taken;
+  log("no owner: " + (o.actor.empty() ? std::string("an object") : o.actor) + " taken by player " +
+      std::to_string(connections_.at(*next).number) +
+      (o.own_logic.contains(*next) ? " (its logic made it)" : " (it lists it)"));
+  change_owner(oid, o, next, o.last_owner, now_us, "it had no owner and this game lists it");
+  return true;
+}
+
 std::optional<ConnectionId> Session::logic_owner(const Object& o, std::optional<ConnectionId> except,
                                                  std::uint64_t now_us) const {
   std::optional<ConnectionId> best;
@@ -2299,6 +3185,17 @@ bool Session::orders_root(const Object& o) const {
   return o.boss && !o.root && o.battle_manager;
 }
 
+std::optional<ConnectionId> Session::carry_owner(const Object& o, ConnectionId owner) const {
+  if (o.boss || o.root || o.fish || o.grabbed.empty() || o.grabbed.contains(owner)) return std::nullopt;
+  for (ConnectionId other : o.grabbed) {  // (lowest connection first: one answer while two hold it)
+    if (other == owner || !o.present.contains(other) || !has_loaded(other, o)) continue;
+    const auto it = connections_.find(other);
+    if (it == connections_.end() || busy(it->second)) continue;
+    return other;
+  }
+  return std::nullopt;
+}
+
 std::optional<ConnectionId> Session::grab_owner(const Object& o, ConnectionId owner, std::uint64_t now_us) const {
   if (!o.boss || o.root || o.grabbed.empty() || o.grabbed.contains(owner) || orders_root(o)) return std::nullopt;
   for (ConnectionId other : o.grabbed) {  // (lowest connection first: one answer while two are held)
@@ -2308,6 +3205,73 @@ std::optional<ConnectionId> Session::grab_owner(const Object& o, ConnectionId ow
     return other;
   }
   return std::nullopt;
+}
+
+boss_parts::Pick Session::part_owner(const Object& o, ConnectionId owner, std::uint64_t now_us) const {
+  if (!o.root) return {};
+  const auto r = objects_.find(*o.root);
+  if (r == objects_.end()) return {};
+  const Object& root = r->second;
+  // This root's own parts per player; a part already asked counts for the player it goes to, so one pass does not
+  // send two parts to the same empty-handed player.
+  std::map<ConnectionId, std::size_t> held;
+  for (const ObjectId& id : root.members) {
+    const auto m = objects_.find(id);
+    if (m == objects_.end() || !m->second.own_owner || m->second.removed) continue;
+    if (m->second.ask) {
+      ++held[m->second.ask->to];
+    } else if (m->second.owner) {
+      ++held[*m->second.owner];
+    }
+  }
+  boss_parts::PartView v;
+  v.owner = owner;
+  v.root_owner = root.owner;
+  v.rule = turn_rule(root.actor, config_.boss_turn_us, config_.boss_turn_table);
+  v.reach_m = config_.boss_turn_m;
+  v.join = root.parts_join;  // 6a
+  v.hold = root.join_hold;
+  for (ConnectionId id : o.present) {
+    const auto it = connections_.find(id);
+    if (it == connections_.end()) continue;
+    const Connection& c = it->second;
+    boss_parts::PartPlayer p;
+    p.id = id;
+    p.number = c.number;
+    p.fit = !unfit_owner(c, now_us) && !unfit_fight_owner(c, now_us) && has_loaded(id, o) && !root.unready.contains(id);
+    p.busy = busy(c);
+    p.takes_turns = o.takes_turns.contains(id);
+    if (const auto h = held.find(id); h != held.end()) p.held = h->second;
+    p.distance = distance_to(c, o, now_us);
+    v.players.push_back(p);
+  }
+  // The rotation's edge: as a boss turn reads it (next_turn), on the part's own samples. Boss turns off
+  // (boss_turn_us 0): no rotation either.
+  boss_parts::PartState& part = v.part;
+  part.attack_edge = config_.boss_turn_us != 0 && o.attack_read && !o.attacking && o.attack_ended_at != 0 &&
+                     o.attack_ended_at >= o.changed_at && now_us - o.attack_ended_at <= config_.boss_turn_edge_us;
+  part.attack_ends = o.attack_ends;
+  const std::uint64_t since = o.changed_at != 0 ? o.changed_at : o.first_at;
+  part.held_us = since != 0 && now_us >= since ? now_us - since : std::numeric_limits<std::uint64_t>::max();
+  if (o.last_state) {
+    if (o.last_state->life && o.last_state->life->life <= 0) part.dying = true;
+    if (const auto& a = o.last_state->animation;
+        a && (coop::protocol::anim::IsDeath(a->name) || coop::protocol::anim::IsEvent(a->name))) {
+      part.dying = true;
+    }
+  }
+  return boss_parts::pick_part_owner(v);
+}
+
+void Session::log_part_move(const Object& o, ConnectionId to, const std::string& why) {
+  std::string root_name = "a boss";
+  if (o.root) {
+    if (const auto r = objects_.find(*o.root); r != objects_.end() && !r->second.actor.empty()) root_name = r->second.actor;
+  }
+  std::string number = "?";
+  if (const auto it = connections_.find(to); it != connections_.end()) number = std::to_string(it->second.number);
+  log("boss part: " + root_name + " part " + (o.actor.empty() ? std::string("a part") : o.actor) + " -> player " +
+      number + " (" + why + ")");
 }
 
 bool Session::unfit_fight_owner(const Connection& c, std::uint64_t now_us) const {
@@ -2346,6 +3310,25 @@ bool Session::owner_in_own_cutscene(ConnectionId owner, const Connection& c, con
         a && (coop::protocol::anim::IsDeath(a->name) || coop::protocol::anim::IsEvent(a->name))) {
       return false;
     }
+  }
+  return true;
+}
+
+bool Session::keeps_roll(Object& o, const Connection& owner, bool owner_cut, std::uint64_t now_us) {
+  if (!o.boss || o.root || config_.boss_roll_hold_max_us == 0 || o.roll_since == 0 ||
+      now_us - o.roll_since >= config_.boss_roll_hold_max_us) {
+    return false;
+  }
+  // Only a game that still runs the roll to its wall: not one loading (its boss is gone), not a paused one (its
+  // boss stands still), not one held in a cutscene of its own (owner_in_own_cutscene: its boss's samples have
+  // stood still, its AI stands in the event), never one that left (drop_presence gives it on: nobody else runs it
+  // then). Those hand it over at once; the new owner's roll goes on to the carried target place (row 361, hook).
+  if ((owner.status & status::loading) != 0 || owner.paused_since != 0 || owner_cut) return false;
+  if (!o.roll_hold_said) {
+    o.roll_hold_said = true;
+    log("boss roll: " + (o.actor.empty() ? std::string("a boss") : o.actor) + " of player " +
+        std::to_string(owner.number) + " rolls on in its owner's game (" + unfit_why(owner, now_us) +
+        "): no hand-over until the roll ends (row 361)");
   }
   return true;
 }
@@ -2409,23 +3392,30 @@ void Session::note_attack(Object& o, std::uint16_t epoch, const ObjectState& sam
   const std::uint8_t bits = sample.state.value_or(0);
   const bool read = (bits & object_state::attack_read) != 0;
   const bool attacking = read && (bits & object_state::attacking) != 0;
+  // 6a: read on every sample, whatever its attack bits (an older game never sets it: no join).
+  o.parts_join = (bits & object_state::parts_join) != 0;
+  if (o.parts_join) o.join_hold = true;
   if (epoch != o.attack_epoch) {
     // A new owner (or its epoch): what the old one said is not this game's attack; no edge across the change.
     o.attack_epoch = epoch;
     o.attacking = attacking;
     o.attack_read = read;
     o.attack_ended_at = 0;
+    o.attack_ends = 0;
     o.attack_began_at = attacking ? stamp(now_us) : 0;
     return;
   }
-  if (read && o.attack_read && o.attacking && !attacking) o.attack_ended_at = stamp(now_us);
+  if (read && o.attack_read && o.attacking && !attacking) {
+    o.attack_ended_at = stamp(now_us);
+    ++o.attack_ends;
+  }
   if (attacking && !(o.attack_read && o.attacking)) o.attack_began_at = stamp(now_us);
   if (!attacking) o.attack_began_at = 0;
   o.attacking = attacking;
   o.attack_read = read;
 }
 
-std::optional<ConnectionId> Session::next_turn(Object& o, ConnectionId owner, std::uint64_t now_us) {
+std::optional<ConnectionId> Session::next_turn(Object& o, ConnectionId owner, std::uint64_t now_us, TurnNote* note) {
   if (config_.boss_turn_us == 0 || o.root) return std::nullopt;
   if (!in_fight(o, now_us)) {
     o.fight_began = 0;
@@ -2433,14 +3423,44 @@ std::optional<ConnectionId> Session::next_turn(Object& o, ConnectionId owner, st
   }
   if (o.fight_began == 0) o.fight_began = stamp(now_us);
   const std::uint64_t turn_began = std::max(o.fight_began, o.changed_at);
-  if (now_us - turn_began < config_.boss_turn_us) return std::nullopt;
+  // design-boss-part-targets S2: a boss's row (boss_turns.hpp): attack ends and least time with one owner. Every boss
+  // not listed, and a plain enemy, keep today's rule (1 attack end, boss_turn_us).
+  const TurnRule rule = o.boss ? turn_rule(o.actor, config_.boss_turn_us, config_.boss_turn_table)
+                               : TurnRule{1, config_.boss_turn_us, false};
+  if (now_us - turn_began < rule.min_us) return std::nullopt;
+  // A plain enemy (ai-turns): only a kind its owner's game lists (takes_turns: the hook's big melee kinds), and at
+  // most one move per enemy_turn_gap_us (report 138's shuttle).
+  if (!o.boss && (!o.takes_turns.contains(owner) || now_us - turn_began < config_.enemy_turn_gap_us)) {
+    return std::nullopt;
+  }
   // Only right where its own attack ended in its owner's game (boss_turn_edge_us): never in an attack or in a
   // reaction's tail (Phantom Ganon's SmallDamage into 'Run'), never in a phase with no attack, and never for an
   // owner that reads no attacks. An edge older than the turn (the old owner's) does not count.
-  if (!o.attack_read || o.attacking || o.attack_ended_at == 0 || o.attack_ended_at < turn_began ||
-      now_us - o.attack_ended_at > config_.boss_turn_edge_us) {
-    return std::nullopt;
+  const auto edge = [&](const Object& x) {
+    return x.attack_read && !x.attacking && x.attack_ended_at != 0 && x.attack_ended_at >= turn_began &&
+           now_us - x.attack_ended_at <= config_.boss_turn_edge_us;
+  };
+  bool part_edge = false;
+  std::uint32_t ends = o.attack_ends;
+  if (o.boss && rule.part_edges) {
+    // S3 (Bongo Bongo): an attack end of a plain part (one that follows the root's owner) is the group's, read against
+    // the ROOT's turn start; never while any plain part is mid-attack or was hit lately (the calm test of the part).
+    for (const ObjectId& id : o.members) {
+      const auto m = objects_.find(id);
+      if (m == objects_.end() || m->second.own_owner || m->second.removed) continue;
+      const Object& p = m->second;
+      if (p.attack_read && p.attacking) return std::nullopt;
+      if (p.hit_at != 0 && now_us - p.hit_at < config_.boss_turn_quiet_us) return std::nullopt;
+      if (!p.owner || *p.owner != owner) continue;  // not handed on with the root yet: another game's samples
+      ends += p.attack_ends;
+      if (edge(p)) part_edge = true;
+    }
   }
+  const bool own_edge = edge(o);
+  if (!own_edge && !part_edge) return std::nullopt;
+  if (o.attack_read && o.attacking) return std::nullopt;  // (a part's edge in the body's own attack)
+  if (ends < rule.attack_ends_per_turn) return std::nullopt;  // S2: the row's count (counted since the owner changed)
+  if (note != nullptr) *note = TurnNote{!own_edge, ends, rule.attack_ends_per_turn};
   // A calm moment: nobody hit it lately, and it is not dying or in a cutscene.
   if (owner_hit_lately(o, now_us)) return std::nullopt;
   if (o.hit_at != 0 && now_us - o.hit_at < config_.boss_turn_quiet_us) return std::nullopt;
@@ -2463,8 +3483,18 @@ std::optional<ConnectionId> Session::next_turn(Object& o, ConnectionId owner, st
   const auto own = connections_.find(owner);
   if (own == connections_.end()) return std::nullopt;
   const std::uint8_t from = own->second.number;
+  if (!o.boss) {
+    // Two fit players near it: its owner too must be up and within enemy_turn_m of it, else the chase, near and
+    // unfit rules decide as before.
+    const auto od = distance_to(own->second, o, now_us);
+    if (busy(own->second) || !od || *od > config_.enemy_turn_m) return std::nullopt;
+  }
   std::optional<ConnectionId> after;  // the lowest number above the owner's
   std::optional<ConnectionId> first;  // the lowest number of all (round)
+  std::size_t owner_load = 0;
+  std::optional<ConnectionId> lightest;  // a plain enemy: the near player with the fewest fighting enemies
+  std::size_t lightest_load = 0;
+  if (!o.boss) owner_load = fighting_enemies(owner, now_us);
   for (ConnectionId other : o.present) {
     if (other == owner || !has_loaded(other, o) || o.unready.contains(other)) continue;
     // An older build (no takes_turns) would keep it for the rest of the fight: it sends no attack end.
@@ -2476,10 +3506,36 @@ std::optional<ConnectionId> Session::next_turn(Object& o, ConnectionId owner, st
     const auto lower = [&](const std::optional<ConnectionId>& than) {
       return !than || pc.number < connections_.at(*than).number;
     };
+    if (!o.boss) {
+      // Balance: the fewest fighting enemies, the next number after the owner's (round) among equals.
+      const std::size_t load = fighting_enemies(other, now_us);
+      const auto rank = [&](const Connection& c) { return c.number > from ? c.number : c.number + 256; };
+      if (!lightest || load < lightest_load ||
+          (load == lightest_load && rank(pc) < rank(connections_.at(*lightest)))) {
+        lightest = other;
+        lightest_load = load;
+      }
+      continue;
+    }
     if (pc.number > from && lower(after)) after = other;
     if (lower(first)) first = other;
   }
+  if (!o.boss) {
+    // Only to a player with fewer fighting enemies than the owner keeps: two players with one each keep theirs.
+    if (lightest && lightest_load + 1 <= owner_load) return lightest;
+    return std::nullopt;
+  }
   return after ? after : first;
+}
+
+std::size_t Session::fighting_enemies(ConnectionId owner, std::uint64_t now_us) const {
+  std::size_t n = 0;
+  for (const auto& entry : objects_) {
+    const Object& e = entry.second;
+    if (e.removed || e.boss || e.fish || e.projectile || !e.owner || *e.owner != owner) continue;
+    if (in_fight(e, now_us)) ++n;
+  }
+  return n;
 }
 
 bool Session::hands_back_soon(const Object& o, ConnectionId to, std::uint64_t now_us) {
@@ -2515,6 +3571,15 @@ void Session::note_hold(Object& o, const ObjectState& sample, std::uint64_t now_
   const auto& animation = sample.animation ? sample.animation : last ? last->animation : std::nullopt;
   const auto& life = sample.life ? sample.life : last ? last->life : std::nullopt;
   const auto& bsa = sample.bsa ? sample.bsa : last ? last->bsa : std::nullopt;
+  // Row 361: the roll, as its owner's samples show it (boss_roll_hold_max_us).
+  if (animation && coop::protocol::anim::IsRoll(animation->name)) {
+    if (o.roll_since == 0) {
+      o.roll_since = stamp(now_us);
+      o.roll_hold_said = false;
+    }
+  } else {
+    o.roll_since = 0;
+  }
   std::string key = animation ? animation->name : std::string{};
   key += '|';
   if (bsa && bsa->action) key += std::to_string(bsa->action->verb);
@@ -2523,11 +3588,17 @@ void Session::note_hold(Object& o, const ObjectState& sample, std::uint64_t now_
   // A death (its death animation, or life 0) and a cutscene's animation are never a held move: freeing the fight
   // lock there could hand a dying boss over mid-death (boss-die-0116; the game's own stall check has the same rule,
   // CoopBossNative::StallJudged).
+  const std::uint8_t state = sample.state ? *sample.state : last && last->state ? *last->state : 0;
+  const bool waits = (state & object_state::attack_read) != 0 && (state & object_state::attacking) == 0;
   const bool judged = animation && life && life->life > 0 && !coop::protocol::anim::IsDeath(animation->name) &&
                       !coop::protocol::anim::IsEvent(animation->name) &&
                       // Row 189: nor its wait before the fight, as the hook's check (StallJudged's 'Sleep', and
                       // Table::SetNotBegun: its owner's game has not begun the fight).
-                      animation->name != "Sleep" && !(o.owner && o.unready.contains(*o.owner));
+                      animation->name != "Sleep" && !(o.owner && o.unready.contains(*o.owner)) &&
+                      // Nor a wait its AI chose (fix-deadhand-wait-stall-0141): its owner's game reads its move as
+                      // neither an attack nor a reaction's tail (object_state::attack_read without attacking), as
+                      // StallJudged's `attacking`. Not read: judged.
+                      !waits;
   if (key != o.hold_key || !judged) {
     o.hold_key = std::move(key);
     o.hold_since = now_us;
@@ -2552,6 +3623,7 @@ void Session::mark_fight(Object& o, std::uint64_t now_us) {
   const std::uint64_t until =
       now_us + (boss ? config_.boss_fight_lock_us : config_.fight_lock_us);
   target->fight_until = std::max(target->fight_until, until);
+  target->fought_at = now_us;
 }
 
 bool Session::in_fight(const Object& o, std::uint64_t now_us) const {
@@ -2567,6 +3639,18 @@ bool Session::boss_finishing(const Object& o) {
   if (o.last_state->life && o.last_state->life->life <= 0) return true;
   const auto& a = o.last_state->animation;
   return a && coop::protocol::anim::IsDeath(a->name);
+}
+
+bool Session::pre_battle(const Object& o) {
+  if (!o.last_state || !o.last_state->animation) return false;
+  if (o.last_state->life && o.last_state->life->life <= 0) return false;
+  return coop::protocol::anim::IsPreBattle(o.last_state->animation->name);
+}
+
+bool Session::plays_event(const Object& o) {
+  if (!o.last_state || !o.last_state->animation) return false;
+  if (o.last_state->life && o.last_state->life->life <= 0) return false;
+  return coop::protocol::anim::IsEvent(o.last_state->animation->name);
 }
 
 // Row 215 (owner's playtest, 0.11.8): Ganon at life 0 went P2 -> P1 -> P4 -> P2 -> P1 in his finish (each hit on a
@@ -2607,10 +3691,125 @@ bool Session::keeps_finish(Object& o, ConnectionId to) {
   return true;
 }
 
+void Session::log_boss_fight(Object& o, std::uint64_t now_us, bool end) {
+  Object::FightLog& f = o.fight_log;
+  if (!f.changed && !(end && f.said_at != 0)) return;
+  if (!end && f.said_at != 0 && now_us - f.said_at < kBossFightLineUs) return;
+  if (!end && f.said_at == 0) {
+    f.said_at = stamp(now_us);  // the fight's first count: its first line 30 s from here
+    return;
+  }
+  const std::uint32_t changes = f.turn + f.stun + f.finder + f.unready + f.other;
+  log("boss fight: " + (o.actor.empty() ? std::string("a boss") : o.actor) + " in " + o.scene + ": owner changes " +
+      std::to_string(changes) + " (turn " + std::to_string(f.turn) + ", stun " + std::to_string(f.stun) +
+      ", finder " + std::to_string(f.finder) + ", unready " + std::to_string(f.unready) + ", other " +
+      std::to_string(f.other) + "); stuns asked " + std::to_string(f.stuns_asked) + " given " +
+      std::to_string(f.stuns_given) + ", refused: cooldown " + std::to_string(f.refused_cooldown) + ", owner hit " +
+      std::to_string(f.refused_owner_hit) + ", ask pending " + std::to_string(f.refused_pending) +
+      ", stunner unfit " + std::to_string(f.refused_unfit) + ", finish " + std::to_string(f.refused_finish) +
+      (end ? " (its end)" : ""));
+  if (end) {
+    f = Object::FightLog{};
+    f.ended = true;  // no more lines in this finish
+  } else {
+    f.said_at = stamp(now_us);
+    f.changed = false;
+  }
+}
+
+// bsc-scenes-ledger (session.hpp BossLedger): what this message says of its sender's boss fight.
+void Session::ledger_take(const Connection& c, const Message& message, std::uint64_t now_us) {
+  if (c.number == 0) return;
+  std::uint8_t boss = 0;
+  const BossRoom* room = std::get_if<BossRoom>(&message);
+  const BossScene* scene = std::get_if<BossScene>(&message);
+  if (room != nullptr) {
+    if (room->room >= kLedgerRooms) return;  // the eight dungeon bosses: BOSS_SCENE's index too
+    boss = room->room;
+  } else if (scene != nullptr) {
+    boss = scene->boss;
+  } else {
+    return;
+  }
+  if (boss_ledger_closed_.count(boss) != 0) return;
+  auto it = boss_ledger_.find(boss);
+  if (it == boss_ledger_.end()) {
+    if (room != nullptr && room->state == BossState::left) return;  // leaving starts no fight
+    if (boss_ledger_.size() >= kMaxLedgers) return;
+    it = boss_ledger_.emplace(boss, BossLedger{}).first;
+  }
+  BossLedger& l = it->second;
+  BossLedger::Mark& mark = l.players[c.number];
+  if (room != nullptr) {
+    if (!l.room) l.scene = room->scene;  // the dungeon's name, over a BOSS_SCENE's
+    l.room = true;
+    if (room->state == BossState::intro_start || room->state == BossState::intro_end) mark.intro = true;
+    if (room->state == BossState::defeated) mark.beaten = true;
+    return;
+  }
+  if (l.scene.empty()) l.scene = scene->scene;
+  switch (scene->kind) {
+    case BossSceneKind::intro_start:
+    case BossSceneKind::intro_end:
+      mark.intro = true;
+      break;
+    case BossSceneKind::outro_start:
+    case BossSceneKind::outro_end:
+      mark.outro = true;
+      if (l.close_at == 0) {
+        l.close_at = stamp(now_us) + kLedgerOutroMaxUs;
+      }
+      if (scene->kind == BossSceneKind::outro_end) l.close_at = std::min(l.close_at, now_us + kLedgerAfterEndUs);
+      break;
+  }
+}
+
+void Session::ledger_close(std::uint64_t now_us) {
+  for (auto it = boss_ledger_.begin(); it != boss_ledger_.end();) {
+    const BossLedger& l = it->second;
+    if (l.close_at == 0 || now_us < l.close_at) {
+      ++it;
+      continue;
+    }
+    if (l.players.size() >= 2) {
+      std::size_t intro = 0, outro = 0, beaten = 0;
+      for (const auto& [number, m] : l.players) {
+        intro += m.intro ? 1 : 0;
+        outro += m.outro ? 1 : 0;
+        beaten += m.beaten ? 1 : 0;
+      }
+      const std::string head =
+          "boss end: " + (l.scene.empty() ? std::string("a boss") : l.scene) + " (boss " + std::to_string(it->first) + ")";
+      log(head + ": players " + std::to_string(l.players.size()) + " intro " + std::to_string(intro) + " outro " +
+          std::to_string(outro) + " beaten " + std::to_string(beaten) + (l.room ? "" : " (no boss room: outro only)"));
+      for (const auto& [number, m] : l.players) {
+        std::string missing;
+        const auto add = [&missing](const char* what) { missing += (missing.empty() ? "" : ", ") + std::string(what); };
+        if (l.room && !m.intro) add("intro");
+        if (!m.outro) add("outro");
+        if (l.room && !m.beaten) add("beaten");
+        if (!missing.empty()) log(head + ": missing " + missing + " from player " + std::to_string(number));
+      }
+    }
+    boss_ledger_closed_.insert(it->first);
+    it = boss_ledger_.erase(it);
+  }
+}
+
+void Session::ledger_forget() {
+  boss_ledger_.clear();
+  boss_ledger_closed_.clear();
+}
+
 bool Session::ask_handover(const ObjectId& oid, Object& o, ConnectionId to,
                            std::uint64_t now_us, std::string why) {
   auto target = connections_.find(to);
   if (!o.owner || target == connections_.end()) return false;
+  if (o.possessed_by && *o.possessed_by != to) {  // Heroes vs Villains: the Villain keeps it until released
+    o.candidate.reset();
+    ++stats_.kept_by_possession;
+    return false;
+  }
   if (keeps_finish(o, to)) {
     o.candidate.reset();
     return false;
@@ -2675,6 +3874,7 @@ void Session::finish_handover(const ObjectId& oid, Object& o, const ObjectState*
       if (!s.life) s.life = old.life;
       if (!s.fuse) s.fuse = old.fuse;  // a bomb's (BOMB_TAKE); enemies have none
     }
+    stats_.keyed_dropped += KeepKeyed(o.last_state ? &*o.last_state : nullptr, s);  // protocol 18: 25-28
     // The answer's life is the owner's with every DAMAGE it had when it read
     // the ask (its pending replays included). What was passed on after the
     // ask it read later, and as a copy: taken off here, or the new owner
@@ -2719,6 +3919,22 @@ void Session::change_owner(const ObjectId& oid, Object& o, std::optional<Connect
         (o.serial != 0 ? " (group " + std::to_string(o.serial) + ")" : std::string()) + " player " +
         std::to_string(old_owner) + " -> " + to + ": " + (why.empty() ? std::string("no reason given") : why));
   }
+  if (o.boss && !o.root && o.owner && next && *o.owner != *next) {
+    // fix-528 phase 1: the boss fight line's owner changes, by the rule that asked (ask_handover's why).
+    Object::FightLog& f = o.fight_log;
+    if (why.rfind("a turn", 0) == 0) {
+      ++f.turn;
+    } else if (why.rfind("a stun by a copy", 0) == 0) {
+      ++f.stun;
+    } else if (why.find("another player found it") != std::string::npos) {
+      ++f.finder;
+    } else if (why.find("unready") != std::string::npos) {
+      ++f.unready;
+    } else {
+      ++f.other;
+    }
+    f.changed = true;
+  }
   o.previous_owner = o.owner;
   if (o.owner) o.gave_up[*o.owner] = stamp(now_us);
   if (next) o.gave_up.erase(*next);
@@ -2726,8 +3942,11 @@ void Session::change_owner(const ObjectId& oid, Object& o, std::optional<Connect
   o.last_owner = old_owner;
   ++o.epoch;
   o.changed_at = stamp(now_us);
+  o.attack_ends = 0;  // design-boss-part-targets S1: counted per owner
+  o.parts_join = false;  // 6a: the old owner's joined order; the new owner's samples say their own (join_hold stays)
   o.hitter_changed_at = o.changed_at;  // (finish_handover keeps the old one for a boss turn)
   o.owner_hit_at = 0;  // the new owner has not hit it yet
+  o.event_hold_until = 0;  // issue 150: the after-event hold is the game's whose event began the fight, not a new owner's
   o.candidate.reset();
   o.ask.reset();
   o.orphan_since = 0;
@@ -2906,7 +4125,19 @@ void Session::run_ownership(std::uint64_t now_us) {
     auto it = objects_.find(oid);
     if (it == objects_.end()) continue;
     Object& o = it->second;
-    if (o.removed || !o.owner) continue;
+    if (o.boss && !o.root) {
+      // fix-528 phase 1: its fight's line every 30 s while it changes, and once at its finish.
+      const bool finishing = boss_finishing(o);
+      if (!finishing) o.fight_log.ended = false;  // (alive again: a refill for its next phase)
+      if (!o.fight_log.ended && (o.fight_log.changed || (finishing && o.fight_log.said_at != 0))) {
+        log_boss_fight(o, now_us, finishing);
+      }
+    }
+    if (!o.owner) {
+      adopt_ownerless(oid, o, now_us);  // (a game that lists it now may own it)
+      continue;
+    }
+    if (o.removed) continue;
     const ConnectionId owner = *o.owner;
     auto owner_it = connections_.find(owner);
     if (owner_it == connections_.end()) continue;
@@ -2938,6 +4169,66 @@ void Session::run_ownership(std::uint64_t now_us) {
       continue;
     }
 
+    // Row 306 (owner 0.12.0: "cuccos a player holds may still fall through that player on other screens"): the
+    // game whose own Link holds it (grabbed_here on a non-boss: the hook's carry claim) takes it at once, fight or
+    // not. Its game alone keeps it in that Link's hands; every other game shows its owner's. Its claim was a chase,
+    // heard only out of a fight and past the hand-over cooldown: up to 12 s after the owner's own carry (its fight
+    // lock), the other screens showed the owner's Cucco falling to the ground under the holder.
+    if (auto holder = carry_owner(o, owner)) {
+      if (ask_handover(oid, o, *holder, now_us, "its holder's Link carries it (row 306)")) ++stats_.carried_to_holder;
+      continue;
+    }
+
+    // SH5 (design-boss-sync-adult1): a boss part with a player of its own (Morpha's tentacles). In its dying boss's
+    // finish it goes to that boss's game, as the follow rule below sends every part (keeps_finish lets exactly this
+    // ask through); a grab or slam in progress stays on its player; else part_owner. It never reaches the rules
+    // below (follow, unfit, unready, pre-battle, orders, turns, grab, near, chase): a root's turn, stun or hit moves
+    // the root only, never its parts.
+    if (o.root && o.own_owner) {
+      if (auto r = objects_.find(*o.root); r != objects_.end() && boss_finishing(r->second)) {
+        if (r->second.owner && r->second.owner != o.owner && !r->second.ask && has_loaded(*r->second.owner, o)) {
+          if (ask_handover(oid, o, *r->second.owner, now_us, "a part goes to its dying boss's game (row 215)")) {
+            log_part_move(o, *r->second.owner, "dying boss");
+          }
+        }
+        continue;
+      }
+      if (mid_attack(o, now_us)) {
+        o.candidate.reset();
+        continue;
+      }
+      // 6a: a join's hold ends once the root's bit is gone and no own part of it is mid-attack.
+      if (auto r = objects_.find(*o.root); r != objects_.end() && r->second.join_hold && !r->second.parts_join) {
+        bool busy_part = false;
+        for (const ObjectId& id : r->second.members) {
+          const auto m = objects_.find(id);
+          if (m != objects_.end() && m->second.own_owner && !m->second.removed && mid_attack(m->second, now_us)) {
+            busy_part = true;
+          }
+        }
+        if (!busy_part) r->second.join_hold = false;
+      }
+      if (const auto pick = part_owner(o, owner, now_us); pick.to && *pick.to != owner) {
+        std::string why = boss_parts::why_text(pick.why);
+        if (pick.why == boss_parts::Why::owner_unfit) {
+          const auto oc_it = connections_.find(owner);
+          const auto r = objects_.find(*o.root);
+          std::string unfit = "gone";
+          if (oc_it != connections_.end()) {
+            unfit = !has_loaded(owner, o)                                           ? "not loaded"
+                    : r != objects_.end() && r->second.unready.contains(owner) ? "unready"
+                                                                                 : unfit_why(oc_it->second, now_us);
+          }
+          why += " (" + unfit + ")";
+        }
+        if (ask_handover(oid, o, *pick.to, now_us, "a boss part to its own player (SH5)")) {
+          ++stats_.boss_part_moves;
+          log_part_move(o, *pick.to, why);
+        }
+      }
+      continue;
+    }
+
     // A group member goes where its root is, fight or not.
     if (o.root) {
       auto r = objects_.find(*o.root);
@@ -2952,6 +4243,11 @@ void Session::run_ownership(std::uint64_t now_us) {
     // A boss also leaves an owner held in a cutscene of its own game (row 164 follow-up), for a game in none.
     const bool owner_cut = owner_in_own_cutscene(owner, oc, o, now_us);
     if (unfit_owner(oc, now_us) || ((o.boss || in_fight(o, now_us)) && unfit_fight_owner(oc, now_us)) || owner_cut) {
+      if (keeps_roll(o, oc, owner_cut, now_us)) {
+        ++stats_.boss_kept_mid_roll;
+        o.candidate.reset();
+        continue;
+      }
       std::optional<ConnectionId> next = o.fish ? std::nullopt : best_other(o, owner, true, now_us);
       if (owner_cut && next && connections_.at(*next).cutscene_since != 0) next.reset();  // its event: no better
       if (o.fish) {
@@ -2994,6 +4290,22 @@ void Session::run_ownership(std::uint64_t now_us) {
       }
     }
 
+    // Row 303 (owner 0.12.0: "gohma getting stuck"): a boss still in its pre-battle wait in its owner's game
+    // (Gohma on the ceiling, 'Pre_Battle_*') starts its fight only for a Link that game's AI perceives: its owner's.
+    // Another player under it looked up at a copy that never dropped, for good (lane1 hs-gohma-downed
+    // 20261120-085401: 'ours held Pre_Battle_Ceiling_Wait' 3 x 25 s), and no rule below moved it: that game's claim
+    // (targeting, the hook's WaitsOnCeilingForLink) marks a fight, and a chase is heard only out of one. The player
+    // whose copy claims it in that wait (held handover_chased_us, chased_by: never a game whose own intro has not
+    // played) gets it, its game's AI finds its own Link and the fight begins there, as for a solo player.
+    if (o.boss && pre_battle(o)) {
+      if (auto finder = chased_by(o, owner, now_us); finder && !hands_back_soon(o, *finder, now_us)) {
+        if (ask_handover(oid, o, *finder, now_us, "its pre-battle wait: another player found it (row 303)")) {
+          ++stats_.boss_to_finder;
+        }
+        continue;
+      }
+    }
+
     // Row 222 (twinrova-222-2, option C): a boss group whose root is a battle manager (object_presence::
     // battle_manager: Twinrova's Enemy_KotakeKoumeBattleManager, no BSA of its own) keeps its owner but for the rules
     // above (a paused, dead, loading or gone owner; an unready one), and takes no turns. Its own game's manager chose
@@ -3009,19 +4321,24 @@ void Session::run_ownership(std::uint64_t now_us) {
     // A boss in a fight takes turns: its AI fights only its owner's Link, so
     // every player gets it for a while (Phantom Ganon's ball, a charge, a
     // breath aimed at each in turn). Every other enemy too, among the players
-    // near it, when enemy_turns is on (off by default: a mob would shuttle between Links, report 138).
+    // near it, of the kinds the hook lists (takes_turns), under next_turn's caps (a mob would shuttle, report 138).
     if (o.boss || (config_.enemy_turns && !o.fish)) {
-      if (auto next = next_turn(o, owner, now_us)) {
+      TurnNote note;
+      if (auto next = next_turn(o, owner, now_us, &note)) {
         ++(o.boss ? stats_.boss_turns : stats_.enemy_turns);
         // One line per turn (proof runs read it: a turn passes only at "its attack ended").
         const auto from = connections_.find(owner);
         const auto to = connections_.find(*next);
         if (o.boss && from != connections_.end() && to != connections_.end()) {  // (plain enemies: counted only)
           log("boss turns: " + (o.actor.empty() ? std::string("a boss") : o.actor) + " of player " +
-              std::to_string(from->second.number) + ": its attack ended: to player " +
-              std::to_string(to->second.number) + " (turn " + std::to_string(stats_.boss_turns) + ")");
+              std::to_string(from->second.number) + ": " +
+              (note.part_edge ? "a part's attack ended" : "its attack ended") + ": to player " +
+              std::to_string(to->second.number) + " (turn " + std::to_string(stats_.boss_turns) + ")" +
+              (note.per_turn > 1 ? " (attack " + std::to_string(note.attack_ends) + " of " +
+                                       std::to_string(note.per_turn) + ")"
+                                 : std::string()));
         }
-        ask_handover(oid, o, *next, now_us, "a turn: its attack ended");
+        ask_handover(oid, o, *next, now_us, note.part_edge ? "a turn: a part's attack ended" : "a turn: its attack ended");
         if (o.ask) o.ask->turn = true;  // no hitter cooldown from a turn (hitter_changed_at)
         continue;
       }
@@ -3044,6 +4361,25 @@ void Session::run_ownership(std::uint64_t now_us) {
             std::to_string(oc.number) + ": player " +
             std::to_string(to != connections_.end() ? to->second.number : 0) + " is held by its summoned piece");
       }
+      continue;
+    }
+
+    // Issue 150 (lane-2 NEXT2-47): a boss in its owner's event (its intro: Gohma's 'C01'..'C03' after the owner's Link
+    // found her on the ceiling, Dm_Deku_BossIn) stays there. Her fight starts in that game's event; a near player or
+    // a chase took her mid-intro (another game's copy had found its own Link and claimed her), and the new owner's AI
+    // chose again from her ceiling wait: every game, the owner's too once its event ended, went back to that wait,
+    // and nobody's intro ever dropped her. Only the rules above (an unfit, unready, loading or gone owner; a turn,
+    // which an event never ends) move it then.
+    if (o.boss && plays_event(o)) {
+      ++stats_.boss_kept_in_event;
+      o.event_hold_until = now_us + config_.boss_after_event_hold_us;
+      o.candidate.reset();
+      continue;
+    }
+    // NEXT2-54: just out of that event (her fight's first moves, no hit yet) she stays too (boss_after_event_hold_us).
+    if (o.boss && now_us < o.event_hold_until) {
+      ++stats_.boss_kept_after_event;
+      o.candidate.reset();
       continue;
     }
 
@@ -3205,6 +4541,10 @@ void Session::unlink(const ObjectId& oid, Object& o) {
 
 void Session::forget(Objects::iterator it) {
   const ObjectId oid = it->first;
+  if (const Object::FightLog& f = it->second.fight_log;
+      it->second.boss && !it->second.root && !f.ended && (f.changed || f.said_at != 0)) {
+    log_boss_fight(it->second, 0, true);  // fix-528 phase 1: its end (now_us is not read for an end line)
+  }
   unlink(oid, it->second);
   const std::set<ObjectId> members = std::move(it->second.members);
   const std::uint64_t group_fight_until = it->second.fight_until;
@@ -3269,6 +4609,7 @@ void Session::on_voice(ConnectionId id, const Connection& c, VoiceFrame& m,
 
 void Session::send_to_place(const std::string& scene, std::optional<ConnectionId> except,
                             std::uint8_t channel, const Message& m) {
+  if (race_held(m)) return;
   std::vector<std::uint8_t> bytes;
   if (encode(m, bytes) != Error::none) return;
   for (const auto& [id, c] : connections_) {
@@ -3280,6 +4621,7 @@ void Session::send_to_place(const std::string& scene, std::optional<ConnectionId
 
 void Session::send_to_scene(const std::string& scene, std::optional<ConnectionId> except,
                             std::uint8_t channel, const Message& m) {
+  if (race_held(m)) return;
   std::vector<std::uint8_t> bytes;
   if (encode(m, bytes) != Error::none) return;
   for (const auto& [id, c] : connections_) {
@@ -3334,6 +4676,8 @@ std::optional<LobbyResultCode> Session::apply_lobby(const LobbyAction& a, std::o
   const std::string who = "player " + std::to_string(t.number) + " (" + t.nickname + ")";
   if (a.action == LobbyActionKind::kick || a.action == LobbyActionKind::ban) {
     const bool ban = a.action == LobbyActionKind::ban;
+    // A kicked player is asked about again (a let-in holds for the hosting, not past a kick); "always" stays.
+    allowed_ids_.erase(key);
     if (ban) {
       banned_ids_.insert(key);
       // Without a key (and so by name): the address too, as a last resort.
@@ -3495,8 +4839,27 @@ std::optional<ConnectionId> Session::connection_of(std::uint8_t number) const {
   return std::nullopt;
 }
 
+std::string rate_limited_text(const Stats& stats, std::size_t most) {
+  std::vector<std::pair<std::uint64_t, std::pair<std::uint8_t, std::uint16_t>>> all;
+  for (const auto& [key, n] : stats.rate_limited_by) all.push_back({n, key});
+  std::stable_sort(all.begin(), all.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+
+  std::string out;
+  for (std::size_t i = 0; i < all.size() && i < most; ++i) {
+    if (!out.empty()) out += ", ";
+    out += "player " + std::to_string(all[i].second.first) + " " + type_name(all[i].second.second) + " " +
+           std::to_string(static_cast<unsigned long long>(all[i].first));
+  }
+  return out;
+}
+
+void Session::count_rate_limited(const Connection& c, const Message& message) {
+  ++stats_.rate_limited;
+  ++stats_.rate_limited_by[{c.number, static_cast<std::uint16_t>(type_of(message))}];
+}
+
 bool Session::within_rate(Connection& c, std::uint8_t channel, std::size_t bytes,
-                          std::uint64_t now_us) {
+                          std::uint64_t now_us, bool cosmetic) {
   double seconds = static_cast<double>(now_us - c.budget_time) / 1e6;
   c.budget_time = now_us;
   auto refill = [seconds](double& budget, std::uint32_t per_second) {
@@ -3504,16 +4867,21 @@ bool Session::within_rate(Connection& c, std::uint8_t channel, std::size_t bytes
   };
   refill(c.reliable_budget, config_.reliable_per_second);
   refill(c.unreliable_budget, config_.unreliable_per_second);
+  refill(c.object_budget, config_.object_samples_per_second);
   refill(c.voice_budget, config_.voice_per_second);
+  refill(c.cosmetic_budget, config_.cosmetic_per_second);
   refill(c.byte_budget, config_.bytes_per_second);
-  double& budget = channel <= kChannelOwnership ? c.reliable_budget
+  double& budget = cosmetic                     ? c.cosmetic_budget
+                   : channel <= kChannelOwnership ? c.reliable_budget
                    : channel == kChannelVoice   ? c.voice_budget
-                                                : c.unreliable_budget;
+                   : channel == kChannelObjectSamples ? c.object_budget
+                                                      : c.unreliable_budget;
   const double size = static_cast<double>(bytes);
   // The unreliable channels (poses, samples) may not use the last quarter
   // second of bytes: it stays for the reliable ones (flags, items, chat), so
   // a pose flood near the limit never drops a player's progress.
-  const bool reliable = channel <= kChannelOwnership;
+  // fix-scene-relay-order-0143: a Link's sounds, effects and emotes neither.
+  const bool reliable = channel <= kChannelOwnership && !cosmetic;
   const double reserve = reliable ? 0.0 : config_.bytes_per_second / 4.0;
   if (budget < 1.0 || (bytes != 0 && c.byte_budget - size < reserve)) return false;
   budget -= 1.0;
@@ -3584,8 +4952,8 @@ bool is_same_network_ipv6(const std::array<std::uint8_t, 16>& address) {
 }
 
 void Session::refuse(ConnectionId id, Connection& c, RefuseReason reason,
-                     std::uint64_t now_us, const std::string& why) {
-  send(id, kChannelSession, Refused{reason});
+                     std::uint64_t now_us, const std::string& why, std::optional<JoinWorld> world) {
+  send(id, kChannelSession, Refused{reason, std::move(world)});
   actions_.push_back(DisconnectAction{id});
   c.state = State::closing;
   c.refused_at = now_us;
@@ -3614,6 +4982,8 @@ void Session::remove_player(ConnectionId id, LeaveReason reason, std::uint64_t n
   const ConnectionId game = it->second.parent.value_or(id);
   Connection c = std::move(it->second);
   connections_.erase(it);
+  // bsc-scenes-ledger: a player who left gets no "missing" line (its number may come back as someone else's).
+  for (auto& [boss, ledger] : boss_ledger_) ledger.players.erase(c.number);
   // Left or kicked: no way back with an old password (the host may have changed
   // it to keep that player out). A lost connection keeps it, for its rejoin.
   if (c.state == State::joined && !c.parent && reason != LeaveReason::timed_out) forget_old_password(c.rejoin_token);
@@ -3624,9 +4994,17 @@ void Session::remove_player(ConnectionId id, LeaveReason reason, std::uint64_t n
     return;
   }
   if (c.state != State::joined) return;
+  // A lost connection may come back with its token: when it was last heard, for a host's load it may miss meanwhile.
+  if (!c.parent && reason == LeaveReason::timed_out) {
+    std::erase_if(departed_, [&](const Departed& d) { return same_proof(d.token, c.rejoin_token); });
+    if (departed_.size() >= kMaxDeparted) departed_.erase(departed_.begin());
+    departed_.push_back(Departed{c.rejoin_token, c.last_heard});
+  }
   const bool was_host = host_ == id;
   // A local player's own game knows it left (it asked, or it left itself).
   send_to_others(game, kChannelSession, PlayerLeft{c.number, reason});
+  // Heroes vs Villains: its possession released (the owner lock goes before its objects are handed on).
+  hv_send(hv_.leave(c.number, now_us));
   // After PLAYER_LEFT, so the others learn the owner left before the new
   // owner is announced; the leaver is out of connections_ by now.
   drop_all_objects(id, c.number, c.present, now_us);
@@ -3638,6 +5016,12 @@ void Session::remove_player(ConnectionId id, LeaveReason reason, std::uint64_t n
                                  [&](const Connection::PvpPending& p) { return p.attacker == c.number; }),
                   pending.end());
   }
+  // As on a walk out: a rejoined game is a new connection, never this one's witness.
+  if (auto ds = dead_.find(c.scene); ds != dead_.end()) {
+    for (auto& [oid, d] : ds->second) d.witnesses.erase(id);
+  }
+  // A drop (timed out, or replaced by its own rejoin): its game stays in the room, so the room's state is kept for it.
+  if (reason == LeaveReason::timed_out) keep_dropped_scene(c.scene, now_us);
   forget_empty_grass(c.scene);
   forget_empty_world(c.scene);
   forget_empty_dead(c.scene);
@@ -3649,12 +5033,17 @@ void Session::remove_player(ConnectionId id, LeaveReason reason, std::uint64_t n
     host_.reset();
     pvp_ = config_.pvp;
     pvp_set_by_ = 0;
+    party_wait_ = config_.party_wait;
+    party_wait_set_by_ = 0;
     dbno_ = config_.dbno;
     dbno_.set_by = 0;
-    difficulty_ = {};
+    difficulty_ = lobby_difficulty();
     difficulty_set_by_ = 0;
     difficulty_told_ = {};
+    boss_fights_.clear();
     mod_settings_.reset();
+    race_ = false;
+    hv_.reset();
     lobby_mutes_.clear();
     banned_ids_.clear();
     for (const std::string& id : config_.kept_bans) {   // (the host's kept bans stay: SessionConfig::kept_bans)
@@ -3668,10 +5057,17 @@ void Session::remove_player(ConnectionId id, LeaveReason reason, std::uint64_t n
     grass_.clear();
     world_.clear();
     dead_.clear();
+    drop_kept_.clear();
+    scene_relays_.clear();
     boss_hearts_.clear();  // as the flags: a new group (a new save) has its own containers
     boss_beaten_.clear();
+    ledger_forget();
+    departed_.clear();     // (a new group: no load to make up)
+    last_host_load_us_ = 0;
+    last_host_save_us_ = 0;
+    last_boss_alive_.reset();
   } else if (host_ == id) {
-    // The remaining player with the lowest number takes over. Everyone is
+    // The remaining player in the session longest takes over. Everyone is
     // told on the progress channel, so the new host learns it hosts before
     // any FLAG_SET relayed to it.
     std::optional<ConnectionId> next;
@@ -3689,17 +5085,72 @@ void Session::remove_player(ConnectionId id, LeaveReason reason, std::uint64_t n
   }
   // Host approval: the host who was asked left, so nobody answers them.
   if (was_host) refuse_held(now_us, "the host left before answering");
-  if (player_count() > 0) tell_difficulty_change(id);
+  // Seed gate: the joiners who wait are checked against the new host (none: the first of them hosts), which is asked
+  // about them again (the host who let them in left).
+  if (was_host) {
+    for (auto& [cid, oc] : connections_) {
+      if (oc.state == State::world_wait) oc.world_approved = false;
+    }
+    recheck_world_waits(now_us);
+  }
+  if (player_count() > 0) {
+    tell_difficulty_change(id);
+    tell_boss_difficulty();
+  }
 }
 
-void Session::tick(std::uint64_t now_us) {
-  run_deferred(now_us);  // reliable messages that waited for their sender's rate
-  // MOD_DATA's sends a second: a new count each second.
+std::uint64_t Session::silence_limit(const Connection& c) const {
+  return (c.status & status::loading) != 0 ? std::max(config_.silence_timeout_us, config_.silence_loading_timeout_us)
+                                           : config_.silence_timeout_us;
+}
+
+std::uint64_t Session::silence_limit_us(ConnectionId id) const {
+  const auto it = connections_.find(id);
+  return it == connections_.end() ? config_.silence_timeout_us : silence_limit(it->second);
+}
+
+std::uint64_t Session::transport_timeout_ms(ConnectionId id, std::uint64_t base_ms) const {
+  const auto it = connections_.find(id);
+  if (it == connections_.end() || it->second.state != State::joined || (it->second.status & status::loading) == 0) {
+    return base_ms;
+  }
+  return std::max(base_ms, config_.silence_loading_timeout_us / 1000);
+}
+
+// fix-net-stall-drop-0143: the server's own thread stood still (a long load in the hosting game, a busy PC); the
+// players' packets of that time waited in the socket and were read this round. The time the server stood still is
+// not the players' silence: their silence clocks move on by it (never past now), so a player that was talking before
+// is kept, and one that was already silent still leaves at its limit counted without the wait.
+void Session::forgive_stood_still(std::uint64_t now_us, std::uint64_t stood_still_us, std::size_t transport_kept) {
+  std::size_t kept = 0;
   for (auto& [id, c] : connections_) {
-    if (now_us - c.mod_data_window_us >= 1'000'000) {
-      c.mod_data_window_us = now_us;
-      c.mod_data_in_window = 0;
+    if (c.state != State::joined || c.parent) continue;
+    const std::uint64_t limit = silence_limit(c);
+    const bool was_silent = now_us - c.last_heard >= limit;
+    c.last_heard = std::min(now_us, c.last_heard + stood_still_us);
+    if (was_silent && now_us - c.last_heard < limit) ++kept;
+  }
+  log("the server's round came " + std::to_string(stood_still_us / 1000) +
+      " ms late (its thread stood still: a long load or a busy PC); every player's waiting packets were read before "
+      "any time-out: " + std::to_string(transport_kept) + " kept by the transport, " + std::to_string(kept) +
+      " by the silence rule");
+}
+
+void Session::tick(std::uint64_t now_us, std::uint64_t stood_still_us, std::size_t transport_kept) {
+  if (stood_still_us >= kStoodStillUs) forgive_stood_still(now_us, stood_still_us, transport_kept);
+  run_deferred(now_us);  // reliable messages that waited for their sender's rate
+  run_held_mod_data(now_us);  // MOD_DATA changes that waited for their sender's budget
+  hv_send(hv_.tick(now_us));   // Heroes vs Villains: a round's clock
+  ledger_close(now_us);       // bsc-scenes-ledger: fights whose death's wait is over
+  // Scenes kept for a dropped player's rejoin whose window is over.
+  for (auto it = drop_kept_.begin(); it != drop_kept_.end();) {
+    if (now_us < it->second) {
+      ++it;
+      continue;
     }
+    const std::string scene = it->first;
+    ++it;
+    forget_dropped_scene(scene);
   }
   // Wrong-password counts whose window and block are both over.
   for (auto it = wrong_guesses_.begin(); it != wrong_guesses_.end();) {
@@ -3714,18 +5165,21 @@ void Session::tick(std::uint64_t now_us) {
   std::vector<ConnectionId> late_hello;  // not a player: dropped without PLAYER_LEFT
   std::vector<ConnectionId> silent;
   std::vector<ConnectionId> unanswered;  // held, and the host did not answer in time
+  std::vector<ConnectionId> unchecked;   // world_wait, and the host's seed check did not come in time
   for (auto& [id, c] : connections_) {
     if ((c.state == State::awaiting_hello || c.state == State::awaiting_proof) &&
         now_us - c.connected_at >= config_.hello_timeout_us) {
       late_hello.push_back(id);
     } else if (c.state == State::held) {
       if (now_us - c.held_at >= config_.approve_wait_us) unanswered.push_back(id);
+    } else if (c.state == State::world_wait) {
+      if (now_us - c.world_wait_at >= config_.world_wait_us) unchecked.push_back(id);
     } else if (c.state == State::closing &&
                now_us - c.refused_at >= config_.refused_grace_us) {
       late_hello.push_back(id);  // refused, but the transport never closed it
     } else if (c.state == State::joined) {
       if (c.parent) continue;  // (a split-screen seat leaves with its game, never on its own)
-      if (now_us - c.last_heard >= config_.silence_timeout_us) {
+      if (now_us - c.last_heard >= silence_limit(c)) {   // (a loading player: silence_loading_timeout_us)
         silent.push_back(id);
       } else if (now_us - c.last_ping >= config_.ping_interval_us) {
         c.last_ping = now_us;
@@ -3744,6 +5198,13 @@ void Session::tick(std::uint64_t now_us) {
     refuse(id, c, RefuseReason::not_let_in, now_us,
            "the host did not answer " + c.pending_hello->nickname + " in " +
                std::to_string(config_.approve_wait_us / 1'000'000) + " s");
+  }
+  for (ConnectionId id : unchecked) {
+    Connection& c = connections_.at(id);
+    ++stats_.world_not_ready;
+    refuse(id, c, RefuseReason::world_not_ready, now_us,
+           "the host's randomizer seed was not checked in " + std::to_string(config_.world_wait_us / 1'000'000) +
+               " s, so " + c.pending_hello->nickname + " was not let in (try again)");
   }
   for (ConnectionId id : silent) {
     auto it = connections_.find(id);
@@ -3764,13 +5225,25 @@ void Session::end_owner_hold(std::uint64_t now_us) {
   if (owner_hold_done_ || owner_hold_until_ == 0 || now_us < owner_hold_until_) return;
   owner_hold_done_ = true;
   std::vector<ObjectId> gone;
+  std::vector<std::pair<ConnectionId, ObjectSpawn>> spawns;
   for (auto& [oid, o] : objects_) {
     if (!o.held) continue;
     o.held = false;
-    // The lowest player number among the joined games that list it.
+    // The game that announced it in the hold (held_spawn) when it still lists it, else the lowest player number
+    // among the joined games that list it.
     std::optional<ConnectionId> best;
     std::uint8_t best_number = 0;
+    if (o.held_spawn) {
+      const ConnectionId from = o.held_spawn->first;
+      if (auto s = connections_.find(from);
+          s != connections_.end() && s->second.state == State::joined && o.present.count(from) != 0) {
+        best = from;
+      } else {
+        o.held_spawn.reset();
+      }
+    }
     for (const ConnectionId id : o.present) {
+      if (o.held_spawn) break;
       auto it = connections_.find(id);
       if (it == connections_.end() || it->second.state != State::joined) continue;
       if (!best || it->second.number < best_number) {
@@ -3792,9 +5265,17 @@ void Session::end_owner_hold(std::uint64_t now_us) {
       ++stats_.relayed;
       ++stats_.damage_relayed;
     }
+    if (o.held_spawn) spawns.push_back(*std::exchange(o.held_spawn, std::nullopt));
   }
   for (const ObjectId& oid : gone) {
     if (auto it = objects_.find(oid); it != objects_.end()) forget(it);
+  }
+  // The announces sent in the hold, now from their owner: kept and relayed as any owner's.
+  for (auto& [from, spawn] : spawns) {
+    auto s = connections_.find(from);
+    if (s == connections_.end()) continue;
+    Message m = std::move(spawn);
+    on_object_message(from, s->second, kChannelOwnership, m, now_us);
   }
 }
 
@@ -3806,6 +5287,21 @@ std::vector<Action> Session::take_actions() {
     return std::get<EncryptAction>(a).who >= kLocalPlayerIds;
   });
   return std::exchange(actions_, {});
+}
+
+std::string Session::world_tag() const {
+  if (!host_) return {};
+  const auto it = connections_.find(*host_);
+  if (it == connections_.end() || !it->second.mods) return {};
+  return coop::protocol::world_tag(*it->second.mods, mod_settings_ ? &mod_settings_->settings : nullptr);
+}
+
+std::size_t Session::scaled_players() const {
+  std::size_t n = 0;
+  for (const auto& [id, c] : connections_) {
+    if (c.state == State::joined && hv_.side(c.number) != protocol::HvSide::villain) ++n;
+  }
+  return std::max<std::size_t>(n, 1);
 }
 
 std::size_t Session::player_count() const {
@@ -3897,6 +5393,8 @@ void Session::local_join(ConnectionId id, Connection& c, const LocalJoin& j, std
     local.connected_at = local.last_heard = local.last_ping = now_us;
     local.reliable_budget = 2.0 * config_.reliable_per_second;
     local.unreliable_budget = 2.0 * config_.unreliable_per_second;
+    local.object_budget = 2.0 * config_.object_samples_per_second;
+    local.cosmetic_budget = 2.0 * config_.cosmetic_per_second;
     local.byte_budget = 2.0 * config_.bytes_per_second;
     local.budget_time = now_us;
     answer.player_number = local.number;
@@ -3936,6 +5434,40 @@ bool Session::same_game(ConnectionId a, ConnectionId b) const {
   return game(a) == game(b);
 }
 
+// PLAYER_NAME: a new nickname in a running session, held to HELLO's rules (not blank, nothing hidden, nobody
+// else's, not banned). Taken, it goes to everyone; refused, the sender alone hears the name it still has.
+void Session::on_player_name(ConnectionId id, Connection& c, const std::string& nickname) {
+  if (nickname == c.nickname) {
+    send(id, kChannelSession, PlayerName{c.number, c.nickname});
+    return;
+  }
+  const auto holder = holder_of(nickname);
+  if (blank_name(nickname) || hidden_characters(nickname) || (holder && *holder != id) ||
+      lobby_banned(lobby_id(nickname, c.player_key, c.parent, c.seat), nickname, std::nullopt)) {
+    log("player " + std::to_string(c.number) + " (" + c.nickname + ") keeps its name: the new one is not allowed or in use");
+    send(id, kChannelSession, PlayerName{c.number, c.nickname});
+    return;
+  }
+  // The Lobby knows a player without a key by name (and its split-screen players by it too): their mutes go along.
+  std::vector<std::pair<ConnectionId, std::string>> known;
+  for (const auto& [other, oc] : connections_) {
+    if (oc.state == State::joined && same_game(other, id)) known.emplace_back(other, lobby_id(oc));
+  }
+  log("player " + std::to_string(c.number) + " is now " + nickname + " (was " + c.nickname + ")");
+  c.nickname = nickname;
+  for (const auto& [other, before] : known) {
+    const auto mute = lobby_mutes_.find(before);
+    const std::string after = lobby_id(connections_.at(other));
+    if (mute == lobby_mutes_.end() || after == before) continue;
+    const std::uint8_t bits = mute->second;
+    lobby_mutes_.erase(mute);
+    lobby_mutes_[after] |= bits;
+  }
+  const PlayerName changed{c.number, c.nickname};
+  send_to_others(id, kChannelSession, changed);
+  send(id, kChannelSession, changed);
+}
+
 std::optional<ConnectionId> Session::holder_of(const std::string& nickname) const {
   for (const auto& [id, c] : connections_) {
     if (c.state == State::joined && same_name(c.nickname, nickname)) return id;
@@ -3957,13 +5489,21 @@ std::uint8_t Session::free_number(std::uint8_t preferred) const {
   return 0;  // unreachable: on_hello refuses a full session first
 }
 
+bool Session::race_held(const Message& m) {
+  if (!race_ || !race_private(m)) return false;
+  ++stats_.race_dropped;
+  return true;
+}
+
 void Session::send(ConnectionId to, std::uint8_t channel, const Message& m) {
+  if (race_held(m)) return;  // what the server kept or makes of the world (a snapshot, an owner) too
   SendAction action{to, channel, {}};
   if (encode(m, action.bytes) != Error::none) return;  // our own message; cannot happen
   actions_.push_back(std::move(action));
 }
 
 void Session::send_to_others(ConnectionId except, std::uint8_t channel, const Message& m) {
+  if (race_held(m)) return;
   std::vector<std::uint8_t> bytes;
   if (encode(m, bytes) != Error::none) return;
   for (const auto& [id, c] : connections_) {
@@ -3971,6 +5511,89 @@ void Session::send_to_others(ConnectionId except, std::uint8_t channel, const Me
       actions_.push_back(SendAction{id, channel, bytes});
     }
   }
+}
+
+// Heroes vs Villains (docs/heroes-villains.md): what hv_ answers goes on channel 0, to one player or to all; an
+// ended possession frees its enemy for the owner rules.
+void Session::hv_send(const HvResult& r) {
+  for (const ObjectId& oid : r.unlock) {
+    if (auto it = objects_.find(oid); it != objects_.end()) it->second.possessed_by.reset();
+  }
+  for (const HvOut& o : r.out) {
+    if (o.to != 0) {
+      if (auto to = connection_of(o.to)) send(*to, kChannelSession, o.message);
+      continue;
+    }
+    for (const auto& [id, c] : connections_) {
+      if (c.state == State::joined) send(id, kChannelSession, o.message);
+    }
+  }
+  // A side changed: the automatic difficulty counts the Heroes (R7).
+  const auto villains = static_cast<std::size_t>(std::count_if(connections_.begin(), connections_.end(), [this](const auto& e) {
+    return e.second.state == State::joined && hv_.side(e.second.number) == protocol::HvSide::villain;
+  }));
+  if (villains != hv_villains_) {
+    hv_villains_ = villains;
+    tell_difficulty_all();
+  }
+}
+
+bool Session::pvp_between(std::uint8_t attacker, std::uint8_t victim, std::uint64_t now_us) const {
+  return hv_.on() ? hv_.hit_allowed(attacker, victim, now_us) : pvp_;
+}
+
+// POSSESS_ASK: the take rules (hv_) with what the server knows of the enemy; a take gives the Villain's game the
+// owner and locks it there until it is released.
+void Session::on_possess_ask(ConnectionId id, Connection& c, const PossessAsk& m, std::uint64_t now_us) {
+  HvTarget t;
+  auto it = objects_.find(m.id);
+  if (it != objects_.end()) {
+    const Object& o = it->second;
+    t.known = o.present.contains(id);
+    t.dead = o.removed;
+    t.boss_or_group = o.boss || o.own_owner || group_of(o) != 0;
+    const auto d = distance_to(c, o, now_us);  // no fresh place of the Villain or of the enemy: out of reach
+    t.in_reach = o.scene == c.scene && d && *d <= kHvReachM;
+    t.busy = busy(c) || (c.status & status::in_cutscene) != 0;
+    t.outside = !hv_.area().empty() && o.scene != hv_.area();
+    // Its own game's BOSS_ROOM says it is in the room; elsewhere in the dungeon the normal rules hold.
+    t.boss_room = !c.boss_room_scene.empty() && c.boss_room_scene == c.scene &&
+                  now_us - c.boss_room_us < kBossRoomFreshUs;
+    // Ambush protection: engaged by its last fight (or its last chase of a Hero) within the host's seconds, or by
+    // chasing a Hero now.
+    const protocol::HvSettings& rules = hv_.rules();
+    const bool chasing = rules.engaged == protocol::HvEngaged::chasing;
+    const std::uint64_t at = chasing ? o.hero_chase_at : o.fought_at;
+    t.engaged = at != 0 && now_us - at < rules.lock_s * 1'000'000ull;
+    for (const auto& [other_id, other] : connections_) {
+      if (other.number == 0 || other.scene != o.scene || hv_.side(other.number) != protocol::HvSide::hero) continue;
+      if (o.chased_by.contains(other_id)) t.engaged = true;  // it noticed them (a Villain's copy does not count)
+      if (chasing && o.owner == other_id && o.owner_targets == other_id) t.engaged = true;
+      const auto far = distance_to(other, o, now_us);
+      if (far && (!t.hero_m || *far < *t.hero_m)) t.hero_m = *far;
+      if (far && rules.protect && hv_.shielded(other.number, now_us) && (!t.shielded_m || *far < *t.shielded_m)) {
+        t.shielded_m = *far;
+      }
+    }
+    if (!rules.ambush) t.engaged = false;
+  }
+  const PossessReason why = hv_.check_take(c.number, m.id, m.kind, t, now_us);
+  if (why != PossessReason::none) {
+    ++stats_.hv_take_refused;
+    hv_send(hv_.refused(c.number, m.id, why, now_us));
+    return;
+  }
+  Object& o = it->second;
+  if (!o.owner || *o.owner != id) {
+    std::uint8_t old = 0;
+    if (o.owner) {
+      if (auto owner = connections_.find(*o.owner); owner != connections_.end()) old = owner->second.number;
+    }
+    change_owner(m.id, o, id, old, now_us, "a Villain took it (Heroes vs Villains)");
+  }
+  o.possessed_by = id;
+  ++stats_.hv_takes;
+  hv_send(hv_.took(c.number, m.id, o.epoch, now_us));
 }
 
 std::uint8_t Session::max_players() const {

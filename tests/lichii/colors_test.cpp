@@ -7,6 +7,7 @@
 #include <cstring>
 #include <map>
 #include <ostream>
+#include <string>
 #include <vector>
 
 #include "coop/protocol/messages.hpp"
@@ -358,4 +359,413 @@ TEST_CASE("colors (0.11.9): a puppet wears the tunic copy given to its player, e
     CHECK(CoopPuppet::TunicCopyOf(3) == std::optional<std::string>("Pink"));
     CHECK_FALSE(CoopPuppet::TunicCopyOf(4));
     CoopPuppet::SetTunicCopies({});
+}
+
+TEST_CASE("row 344: a copy's stun look is written as the game's setter does, and ended once") {
+    constexpr std::uint64_t kActor = 0x1000, kParts = 0x2000, kModel = 0x3000;
+    Memory m;
+    m.Put(kActor + addr::kActorParts, kParts);
+    m.Put(kParts + addr::kPartsModel, kModel);
+    m.Put(kModel + addr::kModelStun, 0.0f);
+    m.Put(kModel + addr::kModelStunShown, 0.0f);
+    m.Put(kModel + addr::kModelDirty, std::uint32_t{0x1});
+    CHECK(addr::kModelStun == 0x94);
+    CHECK(addr::kModelStunShown == 0x9c);
+    CHECK(addr::kDirtyStun == 0x8000);
+    REQUIRE(CoopColors::ReadStun(m, kActor));
+    CHECK(*CoopColors::ReadStun(m, kActor) == CoopColors::Stun{});
+    CHECK_FALSE(CoopColors::ReadStun(m, 0x9000));  // no model
+
+    CoopColors::StunLooks looks;
+    // Not 0 and not ours yet: nothing written (a copy's own stun in our game stays as it is).
+    CHECK(looks.Show(m, {{kActor, CoopColors::Stun{}}}) == 0);
+    m.Put(kModel + addr::kModelStun, 0.5f);  // its own stun in our game
+    CHECK(looks.Show(m, {{kActor, CoopColors::Stun{}}}) == 0);
+    CHECK(m.Get<float>(kModel + addr::kModelStun) == 0.5f);
+    m.Put(kModel + addr::kModelStun, 0.0f);
+
+    // The owner's stun: both floats and the dirty bit, the other bits kept; the same again writes nothing.
+    CHECK(looks.Show(m, {{kActor, CoopColors::Stun{1.0f, 0.75f}}}) == 1);
+    CHECK(m.Get<float>(kModel + addr::kModelStun) == 1.0f);
+    CHECK(m.Get<float>(kModel + addr::kModelStunShown) == 0.75f);
+    CHECK(m.Get<std::uint32_t>(kModel + addr::kModelDirty) == 0x8001);
+    CHECK(looks.Shown() == 1);
+    CHECK(looks.Show(m, {{kActor, CoopColors::Stun{1.0f, 0.75f}}}) == 0);
+    // Its own AI put its look back: written again.
+    m.Put(kModel + addr::kModelStun, 0.0f);
+    CHECK(looks.Show(m, {{kActor, CoopColors::Stun{0.5f, 0.5f}}}) == 1);
+    // Over (or it became ours): 0 once, then never again.
+    CHECK(looks.Show(m, {{kActor, std::nullopt}}) == 1);
+    CHECK(m.Get<float>(kModel + addr::kModelStun) == 0.0f);
+    CHECK(m.Get<float>(kModel + addr::kModelStunShown) == 0.0f);
+    CHECK(looks.Shown() == 0);
+    m.Put(kModel + addr::kModelStun, 0.25f);  // our own stun of it now
+    CHECK(looks.Show(m, {{kActor, CoopColors::Stun{}}}) == 0);
+    CHECK(m.Get<float>(kModel + addr::kModelStun) == 0.25f);
+
+    // Gone from the walk: forgotten, its memory never touched.
+    CHECK(looks.Show(m, {{kActor, CoopColors::Stun{1.0f, 1.0f}}}) == 1);
+    const int writes = m.writes;
+    CHECK(looks.Show(m, {}) == 0);
+    CHECK(m.writes == writes);
+    CHECK(looks.Shown() == 0);
+}
+
+TEST_CASE("row 344: stun looks are written only on live actors, and all ended when sharing stops") {
+    constexpr std::uint64_t kActor = 0x1000, kParts = 0x2000, kModel = 0x3000;
+    Memory m;
+    m.Put(kActor + addr::kActorParts, kParts);
+    m.Put(kParts + addr::kPartsModel, kModel);
+    m.Put(kModel + addr::kModelStun, 0.0f);
+    m.Put(kModel + addr::kModelStunShown, 0.0f);
+    m.Put(kModel + addr::kModelDirty, std::uint32_t{0});
+    CoopColors::StunLooks looks;
+    bool live = false;
+    const auto alive = [&](std::uint64_t) { return live; };
+    CHECK(looks.Show(m, {{kActor, CoopColors::Stun{1.0f, 1.0f}}}, alive) == 0);  // not alive: untouched
+    CHECK(m.Get<float>(kModel + addr::kModelStun) == 0.0f);
+    live = true;
+    CHECK(looks.Show(m, {{kActor, CoopColors::Stun{1.0f, 1.0f}}}, alive) == 1);
+    CHECK(looks.EndAll(m, alive) == 1);
+    CHECK(m.Get<float>(kModel + addr::kModelStun) == 0.0f);
+    CHECK(m.Get<float>(kModel + addr::kModelStunShown) == 0.0f);
+    CHECK(looks.Shown() == 0);
+    CHECK(looks.Show(m, {{kActor, CoopColors::Stun{1.0f, 1.0f}}}, alive) == 1);
+    live = false;  // gone (a scene change): forgotten, not written
+    const int writes = m.writes;
+    CHECK(looks.EndAll(m, alive) == 0);
+    CHECK(m.writes == writes);
+    CHECK(looks.Shown() == 0);
+}
+
+TEST_CASE("row 349: a copy's hurt look (the red hit flash, the damage look) is written as the game's setters do") {
+    constexpr std::uint64_t kActor = 0x1000, kParts = 0x2000, kModel = 0x3000;
+    Memory m;
+    m.Put(kActor + addr::kActorParts, kParts);
+    m.Put(kParts + addr::kPartsModel, kModel);
+    for (int i = 0; i < 4; ++i) m.Put(kModel + addr::kModelColor + 4 * i, 0.0f);
+    m.Put(kModel + addr::kModelDamage, 0.0f);
+    m.Put(kModel + addr::kModelDamageShown, 0.0f);
+    m.Put(kModel + addr::kModelDirty, std::uint32_t{0x1});
+    CHECK(addr::kModelColor == 0x20);
+    CHECK(addr::kModelDamage == 0x90);
+    CHECK(addr::kModelDamageShown == 0x98);
+    CHECK(addr::kDirtyDamage == 0x4000);
+    REQUIRE(CoopColors::ReadHurt(m, kActor));
+    CHECK(*CoopColors::ReadHurt(m, kActor) == CoopColors::Hurt{});
+    CHECK_FALSE(CoopColors::ReadHurt(m, 0x9000));  // no model
+
+    CoopColors::HurtLooks looks;
+    const CoopColors::Hurt red{{1.0f, 0.0f, 0.0f, 1.0f}, 0.0f, 0.0f};
+    // Its own flash in our game (our hit) is left alone while its owner's shows none.
+    m.Put(kModel + addr::kModelColor + 12, 0.25f);
+    CHECK(looks.Show(m, {{kActor, CoopColors::Hurt{}}}) == 0);
+    CHECK(m.Get<float>(kModel + addr::kModelColor + 12) == 0.25f);
+    m.Put(kModel + addr::kModelColor + 12, 0.0f);
+    // The owner's red flash: the colour and its dirty bit 0x4 only (the damage pair is the same).
+    CHECK(looks.Show(m, {{kActor, red}}) == 1);
+    CHECK(m.Get<float>(kModel + addr::kModelColor) == 1.0f);
+    CHECK(m.Get<float>(kModel + addr::kModelColor + 12) == 1.0f);
+    CHECK(m.Get<std::uint32_t>(kModel + addr::kModelDirty) == 0x5);
+    CHECK(looks.Show(m, {{kActor, red}}) == 0);  // the same: nothing written
+    // The damage look: its pair and bit 0x4000.
+    m.Put(kModel + addr::kModelDirty, std::uint32_t{0});
+    CHECK(looks.Show(m, {{kActor, CoopColors::Hurt{red.colour, 0.5f, 0.25f}}}) == 1);
+    CHECK(m.Get<float>(kModel + addr::kModelDamage) == 0.5f);
+    CHECK(m.Get<float>(kModel + addr::kModelDamageShown) == 0.25f);
+    CHECK(m.Get<std::uint32_t>(kModel + addr::kModelDirty) == 0x4000);
+    // Over: 0 once, then never again.
+    CHECK(looks.Show(m, {{kActor, std::nullopt}}) == 1);
+    CHECK(*CoopColors::ReadHurt(m, kActor) == CoopColors::Hurt{});
+    CHECK(looks.Shown() == 0);
+    CHECK(looks.Show(m, {{kActor, CoopColors::Hurt{}}}) == 0);
+    // Sharing stops: every flash written is ended on a live actor.
+    CHECK(looks.Show(m, {{kActor, red}}) == 1);
+    CHECK(looks.EndAll(m) == 1);
+    CHECK(m.Get<float>(kModel + addr::kModelColor) == 0.0f);
+    CHECK(looks.Shown() == 0);
+}
+
+TEST_CASE("colors (row 387): the colour each puppet's tunic is drawn in, for the name tags") {
+    using CoopColors::AssignTunicCopies;
+    using CoopColors::TunicsShown;
+    constexpr std::uint32_t kPlain = 0x4C8C3C;
+    // Repainted copies: each player's exact colour, custom hues included
+    std::vector<std::pair<std::uint8_t, std::uint32_t>> players{{2, 0xFF3030}, {3, 0x123456}, {4, 0x30D040}};
+    auto copies = AssignTunicCopies(players);
+    auto shown = TunicsShown(players, copies, true, kPlain);
+    CHECK(shown[2] == 0xFF3030u);
+    CHECK(shown[3] == 0x123456u);
+    CHECK(shown[4] == 0x30D040u);
+    // A colour change mid-game: the same copy, repainted in the new colour
+    players[1].second = 0xAB12EF;
+    copies = AssignTunicCopies(players, copies);
+    shown = TunicsShown(players, copies, true, kPlain);
+    CHECK(shown[3] == 0xAB12EFu);
+    // Past nine players the rest share the copy nearest their colour: shown as that copy is painted
+    std::vector<std::pair<std::uint8_t, std::uint32_t>> many;
+    for (std::uint8_t n = 1; n <= 9; ++n) many.emplace_back(n, 0xFF3030);
+    many.emplace_back(10, 0xFF3838);
+    copies = AssignTunicCopies(many);
+    REQUIRE_FALSE(copies[10].exact);
+    shown = TunicsShown(many, copies, true, kPlain);
+    std::uint32_t owner = 0;
+    for (const auto& [n, c] : copies) {
+        if (n != 10 && c.exact && c.suffix == copies[10].suffix) owner = many[n - 1].second;
+    }
+    CHECK(shown[10] == (owner != 0 ? owner : CoopColors::TunicColour(copies[10].suffix).value_or(kPlain)));
+    // A pack without the copies' files: the preset actor of their colour; green is the game's own tunic
+    shown = TunicsShown({{2, 0xFF3838}, {3, 0x30D040}}, {}, false, kPlain);
+    CHECK(shown[2] == 0xFF3030u);
+    CHECK(shown[3] == kPlain);
+}
+
+TEST_CASE("park reason text is never empty (rc0130 log sweep B: 'parked ()')") {
+    CHECK(CoopPuppet::ParkReasonText(true, "their cutscene", "x") == "clear of our thrown Link");
+    CHECK(CoopPuppet::ParkReasonText(false, "their cutscene", "x") == "their cutscene");
+    CHECK(CoopPuppet::ParkReasonText(false, "", "carrying our Link") == "carrying our Link");
+    CHECK(CoopPuppet::ParkReasonText(false, nullptr, nullptr) == "waiting to wear their look");
+    CHECK_FALSE(CoopPuppet::ParkReasonText(false, "", "").empty());
+}
+
+TEST_CASE("design-enemy-sync phase 4: a look written on a copy says one log line, at most one a second") {
+    constexpr std::uint64_t kActor = 0x1000, kParts = 0x2000, kModel = 0x3000;
+    Memory m;
+    m.Put(kActor + addr::kActorParts, kParts);
+    m.Put(kParts + addr::kPartsModel, kModel);
+    m.Put(kModel + addr::kModelStun, 0.0f);
+    m.Put(kModel + addr::kModelStunShown, 0.0f);
+    m.Put(kModel + addr::kModelDirty, std::uint32_t{0});
+    CoopColors::StunLooks looks;
+    CHECK_FALSE(looks.Say(0));  // nothing written: nothing said
+    CHECK(looks.Show(m, {{kActor, CoopColors::Stun{}}}) == 0);
+    CHECK_FALSE(looks.Say(10));
+    CHECK(looks.Show(m, {{kActor, CoopColors::Stun{0.8f, 0.8f}}}) == 1);
+    const auto line = looks.Say(1'000'000);
+    REQUIRE(line);
+    CHECK(*line == "stun look 0.80 put on copy 0x1000 (its owner's, 1 write since the last line)");
+    CHECK_FALSE(looks.Say(1'100'000));  // said already, nothing new
+    m.Put(kModel + addr::kModelStun, 0.0f);  // its own AI put its look back
+    CHECK(looks.Show(m, {{kActor, CoopColors::Stun{0.6f, 0.6f}}}) == 1);
+    CHECK_FALSE(looks.Say(1'500'000));  // within a second of the last line
+    m.Put(kModel + addr::kModelStun, 0.0f);
+    CHECK(looks.Show(m, {{kActor, CoopColors::Stun{0.4f, 0.4f}}}) == 1);
+    const auto next = looks.Say(2'000'000);
+    REQUIRE(next);
+    CHECK(*next == "stun look 0.40 put on copy 0x1000 (its owner's, 2 writes since the last line)");
+    // The 0 that ends it is no look put on a copy.
+    CHECK(looks.Show(m, {{kActor, std::nullopt}}) == 1);
+    CHECK_FALSE(looks.Say(4'000'000));
+    CHECK(CoopColors::Describe(CoopColors::Hurt{{1.0f, 0.0f, 0.0f, 1.0f}, 0.5f, 0.5f}) ==
+          "hurt look: flash 1.00, damage 0.50");
+}
+
+// design-pvp-nut-stun phase 3: the stun look on players (CoopColors::PlayerStuns).
+TEST_CASE("player stuns: ratio 1 on the stunned body for the stun time, the 0 once after") {
+    using CoopColors::PlayerStuns;
+    PlayerStuns p;
+    std::map<std::uint8_t, std::uint64_t> bodies{{0, 0x100}, {2, 0x200}, {3, 0x300}};
+    const auto body_of = [&](std::uint8_t k) -> std::uint64_t {
+        const auto it = bodies.find(k);
+        return it == bodies.end() ? 0 : it->second;
+    };
+    CHECK_FALSE(p.Any());
+    CHECK(p.Wants(0, body_of).empty());
+    p.Start(2, 1000, 2000);
+    CHECK(p.On(2, 1000));
+    for (std::uint64_t t = 1000; t < 3000; t += 250) {
+        const auto w = p.Wants(t, body_of);
+        REQUIRE(w.size() == 1);
+        CHECK(w[0].actor == 0x200);
+        REQUIRE(w[0].look);
+        CHECK(w[0].look->ratio == 1.0f);
+        CHECK(w[0].look->shown == 1.0f);
+    }
+    auto w = p.Wants(3000, body_of);  // its time is over: the 0
+    REQUIRE(w.size() == 1);
+    CHECK(w[0].actor == 0x200);
+    CHECK_FALSE(w[0].look);
+    CHECK_FALSE(p.On(2, 3000));
+    CHECK(p.Wants(3016, body_of).empty());  // once
+    CHECK_FALSE(p.Any());
+}
+
+TEST_CASE("player stuns: our own Link kept until ended, an early end, a body swap and a body gone") {
+    using CoopColors::PlayerStuns;
+    PlayerStuns p;
+    std::map<std::uint8_t, std::uint64_t> bodies{{0, 0x100}, {2, 0x200}};
+    const auto body_of = [&](std::uint8_t k) -> std::uint64_t {
+        const auto it = bodies.find(k);
+        return it == bodies.end() ? 0 : it->second;
+    };
+    p.Keep(0);
+    CHECK(p.Wants(1'000'000'000, body_of).size() == 1);
+    p.End(0);
+    auto w = p.Wants(1'000'000'016, body_of);
+    REQUIRE(w.size() == 1);
+    CHECK(w[0].actor == 0x100);
+    CHECK_FALSE(w[0].look);
+    // a copy's shown body changes (twin <-> donor): the look moves, the old body gets its 0
+    p.Start(2, 0, 2000);
+    CHECK(p.Wants(10, body_of).size() == 1);
+    bodies[2] = 0x222;
+    w = p.Wants(20, body_of);
+    REQUIRE(w.size() == 2);
+    CHECK(w[0].actor == 0x222);
+    CHECK(w[0].look);
+    CHECK(w[1].actor == 0x200);
+    CHECK_FALSE(w[1].look);
+    // no body now (a load, left): nothing for it, the last one gets its 0
+    bodies.erase(2);
+    w = p.Wants(30, body_of);
+    REQUIRE(w.size() == 1);
+    CHECK(w[0].actor == 0x222);
+    CHECK_FALSE(w[0].look);
+    // a damaging hit ends it early; EndAll (PvP off) ends every one
+    bodies[2] = 0x200;
+    p.Wants(40, body_of);
+    p.End(2);
+    w = p.Wants(50, body_of);
+    REQUIRE(w.size() == 1);
+    CHECK_FALSE(w[0].look);
+    p.Start(2, 60, 2000);
+    p.Keep(0);
+    CHECK(p.Wants(70, body_of).size() == 2);
+    p.EndAll();
+    w = p.Wants(80, body_of);
+    CHECK(w.size() == 2);
+    CHECK(std::none_of(w.begin(), w.end(), [](const auto& x) { return x.look.has_value(); }));
+    CHECK_FALSE(p.Any());
+}
+
+TEST_CASE("player stuns F1: a boomerang's look shows only on the paralysis pose, and ends once the pose leaves it") {
+    using CoopColors::PlayerStuns;
+    CHECK(CoopColors::IsParalysisPose("Paralysis_St"));
+    CHECK(CoopColors::IsParalysisPose("DamageShock"));  // owner5c: the Player's Paralyze plays DamageShock
+    CHECK_FALSE(CoopColors::IsParalysisPose("Wait"));
+    CHECK_FALSE(CoopColors::IsParalysisPose("Damage_S"));
+    PlayerStuns p;
+    const auto body_of = [](std::uint8_t k) -> std::uint64_t { return k == 2 ? 0x200 : 0; };
+    bool frozen = false;
+    const auto pose_ok = [&](std::uint8_t) { return frozen; };
+    p.Start(2, 0, 2000, true);
+    CHECK(p.Wants(10, body_of, pose_ok).empty());  // the flinch first (or the round was refused): no look
+    CHECK(p.Wants(200, body_of, pose_ok).empty());
+    frozen = true;
+    CHECK(p.TakePoseNotes().empty());
+    auto w = p.Wants(300, body_of, pose_ok);
+    REQUIRE(w.size() == 1);
+    CHECK(w[0].look);
+    auto notes = p.TakePoseNotes();  // seen once: one note
+    REQUIRE(notes.size() == 1);
+    CHECK(notes[0].key == 2);
+    CHECK(notes[0].seen);
+    CHECK(p.Wants(400, body_of, pose_ok).size() == 1);
+    CHECK(p.TakePoseNotes().empty());
+    frozen = false;  // free again: the 0, then nothing
+    w = p.Wants(1200, body_of, pose_ok);
+    REQUIRE(w.size() == 1);
+    CHECK_FALSE(w[0].look);
+    CHECK(p.Wants(1300, body_of, pose_ok).empty());
+    CHECK_FALSE(p.Any());
+    // refused round: the pose never comes, the time ends, nothing was ever written
+    p.Start(2, 5000, 2000, true);
+    CHECK(p.Wants(5100, body_of, pose_ok).empty());
+    CHECK(p.Wants(7100, body_of, pose_ok).empty());
+    CHECK_FALSE(p.Any());
+    notes = p.TakePoseNotes();  // the time ended unseen: one not-seen note
+    REQUIRE(notes.size() == 1);
+    CHECK_FALSE(notes[0].seen);
+    // a nut's look needs no pose
+    p.Start(2, 8000, 2000);
+    CHECK(p.Wants(8100, body_of, pose_ok).size() == 1);
+    CHECK(p.Wants(10100, body_of, pose_ok).size() == 1);  // its time over: the 0
+    CHECK(p.TakePoseNotes().empty());  // a nut's look makes no pose notes
+}
+
+TEST_CASE("player stuns F1: the pose is read on the shown body, a donor while the real Player is parked (owner5c u3)") {
+    using CoopColors::PlayerStuns;
+    using SlotView = CoopPuppet::Director::SlotView;
+    // P2's real Player (slot 2) parked with a stale 'Wait'; its _Pvp donor P66 is the shown body and plays the pose
+    std::vector<SlotView> slots(2);
+    slots[0].number = 2;
+    slots[0].actor = 0x200;
+    slots[0].anim_name = "Wait";
+    slots[0].parked = true;
+    slots[1].number = CoopPuppet::kDonorBase + 2;
+    slots[1].actor = 0x6600;
+    slots[1].anim_name = "Wait";
+    const auto body_of = [](std::uint8_t k) -> std::uint64_t { return k == 2 ? 0x6600 : 0; };  // LivePvpActor(2)
+    const auto pose_ok = [&](std::uint8_t k) {
+        const std::string* anim = CoopColors::ShownAnim(slots, body_of(k));
+        return anim != nullptr && CoopColors::IsParalysisPose(*anim);
+    };
+    CHECK(CoopColors::ShownAnim(slots, 0) == nullptr);
+    CHECK(CoopColors::ShownAnim(slots, 0x999) == nullptr);
+    PlayerStuns p;
+    p.Start(2, 0, 2000, true);
+    CHECK(p.Wants(10, body_of, pose_ok).empty());
+    slots[1].anim_name = "DamageShock";  // the donor plays the stun; the parked Player stays 'Wait'
+    auto w = p.Wants(300, body_of, pose_ok);
+    REQUIRE(w.size() == 1);
+    CHECK(w[0].actor == 0x6600);
+    CHECK(w[0].look);
+    auto notes = p.TakePoseNotes();
+    REQUIRE(notes.size() == 1);
+    CHECK(notes[0].seen);
+    // the parked Player playing it while the donor is shown does not count
+    p.EndAll();
+    CHECK(p.TakePoseNotes().empty());
+    slots[1].anim_name = "Wait";
+    slots[0].anim_name = "DamageShock";
+    p.Start(2, 5000, 2000, true);
+    w = p.Wants(5100, body_of, pose_ok);  // (only the 0 for the earlier look)
+    CHECK(std::none_of(w.begin(), w.end(), [](const auto& x) { return x.look.has_value(); }));
+    CHECK(p.Wants(5200, body_of, pose_ok).empty());
+    // own body shown (twin, not parked): the same lookup finds slot 2
+    const auto own = [](std::uint8_t k) -> std::uint64_t { return k == 2 ? 0x200 : 0; };
+    const std::string* a = CoopColors::ShownAnim(slots, own(2));
+    REQUIRE(a != nullptr);
+    CHECK(*a == "DamageShock");
+}
+
+TEST_CASE("player stuns F1: a body the pose copy moves (anim_name cleared) shows the look on their command (owner8)") {
+    using CoopColors::PlayerStuns;
+    using SlotView = CoopPuppet::Director::SlotView;
+    // rc-0140 game 1: P2's real Player parked, donor P66 shown and moved by the pose copy: its anim_name is '' while it
+    // shows the stun ("never showed the stun pose in 2000 ms (last '')"); their command says DamageShock.
+    std::vector<SlotView> slots(2);
+    slots[0].number = 2;
+    slots[0].actor = 0x200;
+    slots[0].parked = true;
+    slots[1].number = CoopPuppet::kDonorBase + 2;
+    slots[1].actor = 0x6600;
+    slots[1].their_anim = "Wait";
+    const auto body_of = [](std::uint8_t k) -> std::uint64_t { return k == 2 ? 0x6600 : 0; };
+    const auto pose_ok = [&](std::uint8_t k) {
+        const std::string* anim = CoopColors::ShownAnim(slots, body_of(k));
+        return anim != nullptr && CoopColors::IsParalysisPose(*anim);
+    };
+    PlayerStuns p;
+    p.Start(2, 0, 2000, true);
+    CHECK(p.Wants(10, body_of, pose_ok).empty());
+    slots[1].their_anim = "DamageShock";
+    auto w = p.Wants(300, body_of, pose_ok);
+    REQUIRE(w.size() == 1);
+    CHECK(w[0].actor == 0x6600);
+    CHECK(w[0].look);
+    auto notes = p.TakePoseNotes();
+    REQUIRE(notes.size() == 1);
+    CHECK(notes[0].seen);
+    // the stun over on their side: the look ends (the 0 once)
+    slots[1].their_anim = "Wait";
+    w = p.Wants(1500, body_of, pose_ok);
+    CHECK(std::none_of(w.begin(), w.end(), [](const auto& x) { return x.look.has_value(); }));
+    // their command wins over a stale last play; none: the last play is read
+    slots[1].anim_name = "Run";
+    slots[1].their_anim = "DamageShock";
+    REQUIRE(CoopColors::ShownAnim(slots, 0x6600) != nullptr);
+    CHECK(*CoopColors::ShownAnim(slots, 0x6600) == "DamageShock");
+    slots[1].their_anim.clear();
+    CHECK(*CoopColors::ShownAnim(slots, 0x6600) == "Run");
 }

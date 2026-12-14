@@ -1,8 +1,8 @@
 // A slow line with jitter (player report #37, 150-350 ms ping): the real
 // server, two real clients, each behind a relay that holds every datagram for
 // a one-way delay plus a random jitter (in order), as tools/netsim does. The
-// host streams poses and samples (unreliable) and flags and a chat line
-// (reliable, like a DAMAGE) every quarter second; the joiner measures how many
+// host streams poses and samples (unreliable) and flags every tenth of a second and a chat line
+// (reliable, like a DAMAGE) every 1.25 s (the chat rate: 5 lines in any 5 s, server/session.hpp kChatLines); the joiner measures how many
 // poses come, how late the chat lines are, and how it draws the host
 // (coop/presence) with the old fixed 100 ms delay and with each player's own
 // delay from its samples' ages (show_delay.hpp).
@@ -46,7 +46,18 @@ struct EnetLife {
 struct SimClock {
   std::uint64_t ms = 100'000;
   void step() { ++ms; }
-  void enet() const { enet_time_set(static_cast<enet_uint32>(ms)); }
+  // ENet's clock runs on by the real time inside each call, and ENet stamps what it sends late in the call (its
+  // flush). Set back to `ms` at the next call, it took every answer that came sooner than that as older than its
+  // send and threw it away (protocol.c enet_protocol_handle_acknowledge: serviceTime < receivedSentTime); on a slow
+  // runner (asan, ctest -j) that was every ack, until ENet timed the peers out (Build full 42dea6a39: small path,
+  // other_drops 1 for all three joiners). So ENet's clock is `ms` plus all it ran on inside its calls so far
+  // (after() each call), and never goes back; the games' own clock (us()) stays the stepped `ms`.
+  std::uint64_t enet_ahead = 0;
+  void enet() const { enet_time_set(static_cast<enet_uint32>(ms + enet_ahead)); }
+  void after() {
+    const std::uint64_t seen = enet_time_get();
+    if (seen > ms + enet_ahead) enet_ahead = seen - ms;
+  }
   std::function<std::uint64_t()> us() const {
     return [this] { return ms * 1000u; };
   }
@@ -193,7 +204,7 @@ proto::PlayerPose pose(std::uint64_t n) {
   for (std::uint16_t b = 0; b < 60; ++b) {
     proto::PoseBone bone;
     bone.bone = b;
-    bone.rotation = std::array<std::int16_t, 4>{1, 2, 3, static_cast<std::int16_t>(n & 0x7fff)};
+    bone.rotation = static_cast<std::uint32_t>(n % 1023);
     p.bones.push_back(bone);
   }
   return p;
@@ -214,7 +225,11 @@ struct LineResult {
 
 // A minute of play over the slow line: a pose every 33 ms, a sample every
 // 16 ms, `flags` flags (reliable) every 100 ms and a chat line (reliable)
-// every 250 ms, from A (the host) to B.
+// every 1250 ms (under the server's chat rate, kChatLines in kChatWindowUs), from A (the host) to B.
+// One chat line every this many ms: 4 in any 5 s, one under the server's chat rate with room for the jitter.
+constexpr std::uint64_t kChatEveryMs = 1250;
+constexpr std::size_t kChatLinesSent = 60'000 / kChatEveryMs;
+
 LineResult play_over_slow_line(std::uint32_t flags, std::uint64_t spike_every_ms = 0,
                                std::uint64_t spike_ms = 0) {
   EnetLife enet;
@@ -224,6 +239,7 @@ LineResult play_over_slow_line(std::uint32_t flags, std::uint64_t spike_every_ms
   options.port = 0;
   options.bind = 0x7F000001u;  // 127.0.0.1 only: a test listens on no other address
   options.session.join_password = "test-pass";
+  options.session.seed_gate = false;  // (these games send no MOD_LIST)
   options.now_us = clock.us();
   coop::server::EnetServer server(options);
   REQUIRE(server.start());
@@ -250,13 +266,16 @@ LineResult play_over_slow_line(std::uint32_t flags, std::uint64_t spike_every_ms
     clock.step();
     clock.enet();
     server.service(0);
+    clock.after();
     for (auto* p : {&path_a, &path_b}) p->service();
     clock.enet();
     a.service(0);
+    clock.after();
     while (a.next_event()) {
     }
     clock.enet();
     b.service(0);
+    clock.after();
     while (auto e = b.next_event()) {
       if (e->kind == EventKind::chat) {
         chat_late.push_back(static_cast<int>(clock.ms - std::stoull(e->text)));
@@ -306,7 +325,7 @@ LineResult play_over_slow_line(std::uint32_t flags, std::uint64_t spike_every_ms
     }
     // New keys each time (a changed key waiting to be sent is merged).
     if (t % 100 == 50) REQUIRE(a.set_flags(flags_from(1 + flags * static_cast<std::uint32_t>(t / 100 % 64), flags, t)));
-    if (t % 250 == 0) REQUIRE(a.send_chat(std::to_string(clock.ms)));
+    if (t % kChatEveryMs == 0) REQUIRE(a.send_chat(std::to_string(clock.ms)));
     round();
     if (t % 16 == 8 && t > 5000) {
       ++frames;
@@ -343,7 +362,7 @@ LineResult play_over_slow_line(std::uint32_t flags, std::uint64_t spike_every_ms
 TEST_CASE("lag path: 250-490 ms ping with jitter keeps poses flowing and reliable messages prompt (report 37)") {
   const LineResult r = play_over_slow_line(40);
   CHECK(r.connected);
-  CHECK(r.chat_lines == 240);
+  CHECK(r.chat_lines == kChatLinesSent);
   CHECK(r.pose_share > 0.95);
   CHECK(r.worst_ms < 1000);
   // The other player drawn between two samples, not carried on or held
@@ -355,7 +374,7 @@ TEST_CASE("lag path: 250-490 ms ping with jitter keeps poses flowing and reliabl
 TEST_CASE("lag path: a burst of reliable traffic (the rupee loop's drops) does not hold reliable messages for seconds") {
   const LineResult r = play_over_slow_line(400);  // about 6 KB a tenth of a second
   CHECK(r.connected);
-  CHECK(r.chat_lines == 240);
+  CHECK(r.chat_lines == kChatLinesSent);
   CHECK(r.pose_share > 0.95);
   CHECK(r.worst_ms < 1000);
 }
@@ -363,7 +382,7 @@ TEST_CASE("lag path: a burst of reliable traffic (the rupee loop's drops) does n
 TEST_CASE("lag path: a 400 ms stall every 5 s (Wi-Fi) does not starve the poses afterwards") {
   const LineResult r = play_over_slow_line(40, 5000, 400);
   CHECK(r.connected);
-  CHECK(r.chat_lines == 240);
+  CHECK(r.chat_lines == kChatLinesSent);
   CHECK(r.pose_share > 0.9);
   CHECK(r.worst_ms < 1500);
 }

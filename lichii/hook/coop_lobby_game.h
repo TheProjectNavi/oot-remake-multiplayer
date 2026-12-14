@@ -76,6 +76,7 @@ struct Seen {
     bool connected = false;              // the session took this game in (WELCOME came)
     std::string refused;                 // why the session turned this game away, in full ("" it did not)
     bool banned = false;                 // that reason is the host's ban (joining again cannot work)
+    bool host_ended = false;             // that reason is the host's own stop (RefuseReason::host_ended): no tries
     // How many times the session turned this game away for a reason joining again by itself cannot undo
     // (StopsRejoin: the host's Kick or ban or no, a wrong password, another version) since co-op started. It only
     // grows (Forget keeps it), so a caller that looks less often than events come still sees each one: `refused` is
@@ -94,11 +95,14 @@ struct Seen {
 Seen Now();
 // A refusal auto-rejoin must not try again after (Seen::refusals): the host's own choice (kicked, banned, not let in)
 // or one a retry cannot change (a wrong password, another protocol version or game build). A full server or a name
-// taken may be gone a few seconds later: those still retry.
+// taken may be gone a few seconds later: those still retry. Seed gate (docs/seed-gate.md): another randomizer seed than
+// the host's (wrong_world) stops it too (the Join page offers what to do); the host's seed not checked yet
+// (world_not_ready) retries.
 inline bool StopsRejoin(coop::protocol::RefuseReason r) {
     using R = coop::protocol::RefuseReason;
     return r == R::kicked || r == R::banned || r == R::not_let_in || r == R::bad_password ||
-           r == R::wrong_protocol_version || r == R::wrong_game_build || r == R::wrong_coop_version;
+           r == R::wrong_protocol_version || r == R::wrong_game_build || r == R::wrong_coop_version ||
+           r == R::host_ended || r == R::wrong_world;   // (the host's own stop: nothing to join again, defaults-0130)
 }
 // Who asks to join this host now (the JOIN_KNOCKs not answered yet), oldest first, by nickname. Any thread.
 std::vector<std::string> Asking();

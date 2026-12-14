@@ -18,11 +18,20 @@
 # Exit 1 when the kit cannot run on this PC as it is (3, 4 AllSigned/Restricted); the others are said and the
 # start goes on. Called with $k = the kit folder (with or without a trailing \). Tests: $OOT_COOP_WC_* stand-ins.
 
-# (full and without the trailing \: collect-logs.cmd passes "<kit>\scripts\..")
+# (full and without the trailing \: collect-logs.cmd passes "<kit>\scripts\.."; a clean kit's top (Start Squadala.bat
+# passes it, design-kit-cleanup K2) -> its home "Squadala files", where scripts\, logs\ and the rest are)
 function Get-WcKit([string]$Kit) {
     $r = Resolve-Path -LiteralPath $Kit -ErrorAction SilentlyContinue
     $full = if ($r) { "$($r.ProviderPath)" } else { $Kit }
-    $full.TrimEnd('\')
+    $full = $full.TrimEnd('\')
+    if (Test-Path -LiteralPath (Join-Path $full 'Squadala files\scripts') -PathType Container) { return (Join-Path $full 'Squadala files') }
+    $full
+}
+# The folder the player unzipped: the top of a clean kit (home's parent with Tools\), else the kit itself.
+function Get-WcTop([string]$Kit) {
+    $p = Split-Path -Parent $Kit
+    if ((Split-Path -Leaf $Kit) -ieq 'Squadala files' -and $p -and (Test-Path -LiteralPath (Join-Path $p 'Tools') -PathType Container)) { return $p }
+    $Kit
 }
 
 # The kit's files that carry the "from the internet" mark. -All: every file; otherwise the few every kit has,
@@ -32,21 +41,23 @@ function Get-WcMarked([string]$Kit, [switch]$All) {
     if ($All) {
         # (not the built game, Longshot's tools or the build's work folder: the build made those here, unmarked, and
         # they are many thousands of files (35 GB). Left out before they are entered, folder by folder)
-        $skip = @('hookshot\game', 'hookshot\work', 'hookshot\tools', 'hookshot\tools.new', 'hookshot\downloads', 'logs')
-        $todo = @($Kit)
+        $top = Get-WcTop $Kit
+        $pre = if ($top -ne $Kit) { $Kit.Substring($top.Length + 1) + '\' } else { '' }
+        $skip = @('hookshot\game', 'hookshot\work', 'hookshot\tools', 'hookshot\tools.new', 'hookshot\downloads', 'logs') | ForEach-Object { "$pre$_" }
+        $todo = @($top)
         while ($todo.Count) {
             $dir = $todo[0]
             $todo = @($todo | Select-Object -Skip 1)
             foreach ($e in @(Get-ChildItem -LiteralPath $dir -Force -ErrorAction SilentlyContinue)) {
                 if ($e.PSIsContainer) {
-                    $rel = $e.FullName.Substring($Kit.Length + 1)
+                    $rel = $e.FullName.Substring($top.Length + 1)
                     if ($skip -notcontains $rel) { $todo += $e.FullName }
                 } else { $files += $e }
             }
         }
     } else {
         foreach ($n in 'Start Squadala.bat', 'scripts\start.ps1', 'scripts\play.ps1', 'hookshot\hookshot_coop.dll', 'server\coop_server.exe') {
-            $p = Join-Path $Kit $n
+            $p = if ($n -like '*.bat') { Join-Path (Get-WcTop $Kit) $n } else { Join-Path $Kit $n }
             if (Test-Path -LiteralPath $p) { $files += Get-Item -LiteralPath $p -Force }
         }
     }
@@ -138,7 +149,8 @@ function Get-WcProtectedFolder([string]$Kit) {
     $folders = @($extra)
     foreach ($f in 'Documents', 'Desktop', 'Pictures', 'Videos', 'Music', 'Favorites') {
         $folders += Join-Path $env:USERPROFILE $f
-        if ($env:OneDrive) { $folders += Join-Path $env:OneDrive $f }
+        # (row 505: OneDrive can sit on a drive that is gone now; this file runs alone, without kit-paths.ps1's Join-Path)
+        if ($env:OneDrive) { $folders += ($env:OneDrive.TrimEnd('\') + '\' + $f) }
     }
     if ($env:PUBLIC) { foreach ($f in 'Documents', 'Desktop', 'Pictures', 'Videos', 'Music') { $folders += Join-Path $env:PUBLIC $f } }
     foreach ($f in $folders) {

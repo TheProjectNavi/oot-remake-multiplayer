@@ -1,6 +1,7 @@
 #include "coop_colors.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -171,6 +172,140 @@ Applied Apply(CoopPuppet::Guest& guest, std::uint64_t actor, const Rgba& tint) {
     return Applied::written;
 }
 
+std::optional<Stun> ReadStun(CoopPuppet::Guest& guest, std::uint64_t actor) {
+    const std::uint64_t model = ModelOf(guest, actor);
+    if (model == 0) return std::nullopt;
+    Stun s;
+    if (!guest.Read(model + addr::kModelStun, &s.ratio, sizeof(s.ratio)) ||
+        !guest.Read(model + addr::kModelStunShown, &s.shown, sizeof(s.shown))) {
+        return std::nullopt;
+    }
+    if (!std::isfinite(s.ratio) || !std::isfinite(s.shown)) return std::nullopt;
+    return s;
+}
+
+Applied ApplyStun(CoopPuppet::Guest& guest, std::uint64_t actor, const Stun& stun) {
+    const std::uint64_t model = ModelOf(guest, actor);
+    if (model == 0) return Applied::no_model;
+    const auto now = ReadStun(guest, actor);
+    if (now && *now == stun) return Applied::same;
+    std::uint32_t dirty = 0;
+    if (!guest.Read(model + addr::kModelDirty, &dirty, sizeof(dirty))) return Applied::no_model;
+    guest.Write(model + addr::kModelStun, &stun.ratio, sizeof(stun.ratio));
+    guest.Write(model + addr::kModelStunShown, &stun.shown, sizeof(stun.shown));
+    dirty |= addr::kDirtyStun;
+    guest.Write(model + addr::kModelDirty, &dirty, sizeof(dirty));
+    return Applied::written;
+}
+
+std::optional<Hurt> ReadHurt(CoopPuppet::Guest& guest, std::uint64_t actor) {
+    const std::uint64_t model = ModelOf(guest, actor);
+    if (model == 0) return std::nullopt;
+    Hurt h;
+    if (!guest.Read(model + addr::kModelColor, h.colour.data(), sizeof(h.colour)) ||
+        !guest.Read(model + addr::kModelDamage, &h.damage, sizeof(h.damage)) ||
+        !guest.Read(model + addr::kModelDamageShown, &h.damage_shown, sizeof(h.damage_shown))) {
+        return std::nullopt;
+    }
+    for (const float v : {h.colour[0], h.colour[1], h.colour[2], h.colour[3], h.damage, h.damage_shown}) {
+        if (!std::isfinite(v)) return std::nullopt;
+    }
+    return h;
+}
+
+Applied ApplyHurt(CoopPuppet::Guest& guest, std::uint64_t actor, const Hurt& hurt) {
+    const std::uint64_t model = ModelOf(guest, actor);
+    if (model == 0) return Applied::no_model;
+    const auto now = ReadHurt(guest, actor);
+    if (now && *now == hurt) return Applied::same;
+    std::uint32_t dirty = 0;
+    if (!guest.Read(model + addr::kModelDirty, &dirty, sizeof(dirty))) return Applied::no_model;
+    if (!now || now->colour != hurt.colour) {
+        guest.Write(model + addr::kModelColor, hurt.colour.data(), sizeof(hurt.colour));
+        dirty |= addr::kDirtyColor;
+    }
+    if (!now || now->damage != hurt.damage || now->damage_shown != hurt.damage_shown) {
+        guest.Write(model + addr::kModelDamage, &hurt.damage, sizeof(hurt.damage));
+        guest.Write(model + addr::kModelDamageShown, &hurt.damage_shown, sizeof(hurt.damage_shown));
+        dirty |= addr::kDirtyDamage;
+    }
+    guest.Write(model + addr::kModelDirty, &dirty, sizeof(dirty));
+    return Applied::written;
+}
+
+namespace {
+Applied ApplyLook(CoopPuppet::Guest& guest, std::uint64_t actor, const Stun& look) {
+    return ApplyStun(guest, actor, look);
+}
+Applied ApplyLook(CoopPuppet::Guest& guest, std::uint64_t actor, const Hurt& look) {
+    return ApplyHurt(guest, actor, look);
+}
+}  // namespace
+
+template <class T>
+std::size_t ModelLooks<T>::Show(CoopPuppet::Guest& guest, const std::vector<Want>& wants,
+                                const std::function<bool(std::uint64_t)>& alive) {
+    std::size_t writes = 0;
+    std::map<std::uint64_t, T> kept;
+    for (const Want& w : wants) {
+        if (alive && !alive(w.actor)) continue;
+        const auto had = written_.find(w.actor);
+        const T want = w.look.value_or(T{});
+        if (want == T{}) {
+            // Its owner's look is over (or it is no copy of another player's now): the 0 only where ours was.
+            if (had != written_.end() && ApplyLook(guest, w.actor, T{}) == Applied::written) ++writes;
+            continue;
+        }
+        const Applied a = ApplyLook(guest, w.actor, want);
+        if (a == Applied::written) {
+            ++writes;
+            put_ = std::make_pair(w.actor, want);  // design-enemy-sync phase 4: Say
+            ++puts_;
+        }
+        if (a != Applied::no_model) kept[w.actor] = want;
+    }
+    written_ = std::move(kept);
+    return writes;
+}
+
+template <class T>
+std::size_t ModelLooks<T>::EndAll(CoopPuppet::Guest& guest, const std::function<bool(std::uint64_t)>& alive) {
+    std::vector<Want> ends;
+    for (const auto& [actor, look] : written_) ends.push_back({actor, std::nullopt});
+    return Show(guest, ends, alive);
+}
+
+template <class T>
+std::optional<std::string> ModelLooks<T>::Say(std::uint64_t now_us) {
+    if (!put_ || (said_at_ && now_us >= *said_at_ && now_us - *said_at_ < kSayEveryUs)) {
+        return std::nullopt;
+    }
+    char actor[24];
+    std::snprintf(actor, sizeof actor, "%#llx", static_cast<unsigned long long>(put_->first));
+    std::string line = Describe(put_->second) + " put on copy " + actor + " (its owner's, " +
+                       std::to_string(puts_) + (puts_ == 1 ? " write" : " writes") + " since the last line)";
+    put_.reset();
+    puts_ = 0;
+    said_at_ = now_us;
+    return line;
+}
+
+std::string Describe(const Stun& look) {
+    char text[48];
+    std::snprintf(text, sizeof text, "stun look %.2f", static_cast<double>(look.ratio));
+    return text;
+}
+
+std::string Describe(const Hurt& look) {
+    char text[64];
+    std::snprintf(text, sizeof text, "hurt look: flash %.2f, damage %.2f", static_cast<double>(look.colour[3]),
+                  static_cast<double>(look.damage));
+    return text;
+}
+
+template class ModelLooks<Stun>;
+template class ModelLooks<Hurt>;
+
 std::optional<std::uint32_t> TunicColour(std::string_view suffix) {
     for (const auto& t : kTunics) {
         if (!suffix.empty() && t.suffix == suffix) return t.rgb;
@@ -191,6 +326,31 @@ double TunicDistance(std::uint32_t a, std::uint32_t b) {
     return dy * dy + 2.0 * (db * db + dr * dr);
 }
 }  // namespace
+
+std::map<std::uint8_t, std::uint32_t> TunicsShown(const std::vector<std::pair<std::uint8_t, std::uint32_t>>& players,
+                                                  const std::map<std::uint8_t, TunicCopy>& copies, bool repainted,
+                                                  std::uint32_t plain) {
+    const auto preset = [plain](std::string_view suffix) { return TunicColour(suffix).value_or(plain); };
+    std::map<std::string, std::uint32_t> painted;   // a copy's suffix -> the colour its exact owner paints it
+    if (repainted) {
+        for (const auto& [number, rgb] : players) {
+            const auto it = copies.find(number);
+            if (it != copies.end() && it->second.exact && !it->second.suffix.empty()) painted[it->second.suffix] = rgb & 0xFFFFFFu;
+        }
+    }
+    std::map<std::uint8_t, std::uint32_t> out;
+    for (const auto& [number, rgb] : players) {
+        if (!repainted) {
+            out[number] = preset(TunicOf(rgb));
+            continue;
+        }
+        const auto it = copies.find(number);
+        const std::string suffix = it != copies.end() ? it->second.suffix : std::string(TunicOf(rgb));
+        const auto p = painted.find(suffix);
+        out[number] = p != painted.end() ? p->second : preset(suffix);
+    }
+    return out;
+}
 
 std::map<std::uint8_t, TunicCopy> AssignTunicCopies(const std::vector<std::pair<std::uint8_t, std::uint32_t>>& players,
                                                    const std::map<std::uint8_t, TunicCopy>& before) {

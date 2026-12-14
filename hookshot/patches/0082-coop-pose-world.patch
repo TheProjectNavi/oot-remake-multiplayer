@@ -1,0 +1,79 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: coop-fetch <coop-fetch@localhost>
+Date: Tue, 8 Dec 2026 09:00:00 +0000
+Subject: [PATCH] Co-op pose at the world build: the skeletons' world calc to the module
+
+Five wrapped game functions more in patch 0005's table
+(nx2/coop_world_wraps.py WRAPS; one id, 12, in host/hos_coop_pose_world.h),
+for oot-remake-multiplayer's design-anim-sync-p4-r3 (anim sync Phase 4):
+- 12: main+0x14e0720, +0x14e0960, +0x14e0a80, +0x14e0d00, +0x14e0ff0, the five
+  variants of nn::g3d's skeleton world calc (reached only through the member
+  table at main+0x487aae0). At the entry the skeleton's local transforms are
+  final (the actor's AS wrote them) and its world matrices are not made yet.
+The module writes the other players' posed bones into their copies' locals at
+phase 0 (answers 0: the game's function always runs), so the world the game
+draws is built from the sender's pose, not the copy's own AS. A row whose words
+differ (main+0x14e0a80 may be absent in this lift) is left out, as 0005 does.
+Nothing else changes: the wrap machinery, the checks (build id, first words)
+and the hello's bits are 0005's.
+---
+ host/hos_coop_pose_world.h | 27 ++++++++++++++++++++
+ nx2/coop_world_wraps.py    | 9 ++++++++++
+ 2 files changed, 36 insertions(+)
+ create mode 100644 host/hos_coop_pose_world.h
+
+diff --git a/host/hos_coop_pose_world.h b/host/hos_coop_pose_world.h
+new file mode 100644
+index 000000000..000000000
+--- /dev/null
++++ b/host/hos_coop_pose_world.h
+@@ -0,0 +1,27 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later
++   The skeletons' world build, on Hookshot (oot-remake-multiplayer, lichii/hook/coop_pose.h ApplyAtWorldBuild,
++   design-anim-sync-p4-r3).
++
++   Five wrapped game functions more in the one wrap table (patch 0005's nx2/coop_world_wraps.py WRAPS; the ids are in
++   the one wrap space of hos_coop_world.h), one id on all five. Patch 0082 adds their rows and this file (Hookshot's
++   host/hos_coop_pose_world.h is the same file); on Longshot v4 patches-v4 0033 adds the entry sites coop.poseWorld1..5
++   beside Longshot's own actors.pose* sites on the same entries. The module's hos_coop_wrap gets them; Hookshot announces
++   the id in HOS_COOP_WORLD_HELLO's bits. The rows (the functions' first six words, read from the game's main):
++     (12, 0x14e0720, (0xa941a009, 0x52a1800b, 0xb940012a, 0x6a2a017f, 0x540002c1, 0xf9401c2a)),
++     (12, 0x14e0960, (0xa941a009, 0x79409403, 0x52a1800b, 0xb940012a, 0x6a2a017f, 0x540002c1)),
++     (12, 0x14e0a80, (0xd503237f, 0xd10203ff, 0xa9047bfd, 0xf9002bf7, 0xa90657f6, 0xa9074ff4)),
++     (12, 0x14e0d00, (0xd503237f, 0xd10283ff, 0xa9057bfd, 0xa90667fa, 0xa9075ff8, 0xa90857f6)),
++     (12, 0x14e0ff0, (0xd503237f, 0xd10183ff, 0xa9037bfd, 0xf90023f5, 0xa9054ff4, 0x9100c3fd)),
++   Phase 0 always answers 0 (the game's function runs); phase 1 does nothing. Plain C. */
++#ifndef HOS_COOP_POSE_WORLD_H
++#define HOS_COOP_POSE_WORLD_H
++
++/* nn::g3d's skeleton world calc, five variants (scale mode / per-bone callback), each reached only through the member
++   table at main+0x487aae0 (stride 0x10: function, adjust), never by a direct call: main+0x14e0720, +0x14e0960,
++   +0x14e0a80, +0x14e0d00, +0x14e0ff0. x0 the skeleton object: +0x18 its bones' local transforms (0x60 a bone, final at
++   the entry: the AS has written them), +0x20 its world matrices (0x40 a bone, made here from the locals), u16 +0x48 its
++   bone count. The module writes the posed bones of another player's copy into the locals at the entry (phase 0), so the
++   world the game draws is built from them, whatever the copy's own AS wrote before. */
++#define HOS_COOP_WRAP_POSE_WORLD 12u
++
++#endif
+diff --git a/nx2/coop_world_wraps.py b/nx2/coop_world_wraps.py
+index 26c9a4aa5..000000000 100644
+--- a/nx2/coop_world_wraps.py
++++ b/nx2/coop_world_wraps.py
+@@ -147,6 +147,15 @@ WRAPS = (
+     # fallen tiles; the others' copies drop them through this same function, whose own MetaAI's falls it skips there
+     # (phase 0 answers 1; the function returns 1)
+     (11, 0x2718ee0, (0xd503237f, 0xa9be7bfd, 0xa9014ff4, 0x910003fd)),  # pacibsp; stp x29, x30; stp x20, x19; mov x29, sp
++    # HOS_COOP_WRAP_POSE_WORLD (patch 0082, anim-sync P4): nn::g3d's skeleton world calc, five variants (scale mode /
++    # per-bone callback), reached only through the member table at main+0x487aae0. x0 the skeleton object (+0x18 its
++    # locals, final here: the AS wrote them; +0x20 its world matrices, made from them). The module writes the others'
++    # posed bones into a copy's locals at phase 0, so the world drawn is built from them; the function always runs
++    (12, 0x14e0720, (0xa941a009, 0x52a1800b, 0xb940012a, 0x6a2a017f, 0x540002c1, 0xf9401c2a)),  # ldp x9, x8, [x0, #0x18]; mov w11, #0xc000000; ldr w10, [x9]; bics wzr, w11, w10; b.ne; ldr x10, [x1, #0x38]
++    (12, 0x14e0960, (0xa941a009, 0x79409403, 0x52a1800b, 0xb940012a, 0x6a2a017f, 0x540002c1)),  # ldp x9, x8, [x0, #0x18]; ldrh w3, [x0, #0x4a]; mov w11, #0xc000000; ldr w10, [x9]; bics; b.ne
++    (12, 0x14e0a80, (0xd503237f, 0xd10203ff, 0xa9047bfd, 0xf9002bf7, 0xa90657f6, 0xa9074ff4)),  # pacibsp; sub sp, sp, #0x80; stp x29, x30, [sp, #0x40]; str x23, [sp, #0x50]; stp x22, x21, [sp, #0x60]; stp x20, x19, [sp, #0x70]
++    (12, 0x14e0d00, (0xd503237f, 0xd10283ff, 0xa9057bfd, 0xa90667fa, 0xa9075ff8, 0xa90857f6)),  # pacibsp; sub sp, sp, #0xa0; stp x29, x30, [sp, #0x50]; stp x26, x25, [sp, #0x60]; stp x24, x23, [sp, #0x70]; stp x22, x21, [sp, #0x80]
++    (12, 0x14e0ff0, (0xd503237f, 0xd10183ff, 0xa9037bfd, 0xf90023f5, 0xa9054ff4, 0x9100c3fd)),  # pacibsp; sub sp, sp, #0x60; stp x29, x30, [sp, #0x30]; str x21, [sp, #0x40]; stp x20, x19, [sp, #0x50]; add x29, sp, #0x30
+ )
+ 
+ 
+-- 
+2.56.0.windows.4

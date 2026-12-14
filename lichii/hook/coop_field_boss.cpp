@@ -462,7 +462,7 @@ void Frame(std::uint64_t main_base, const std::optional<coop::host::PlayerReadin
                 out.lines.push_back(ok ? "fieldboss: life written" : "fieldboss: life NOT written (memory refused)");
             }
             if (out.loot) {
-                const bool shared = CoopModData::Set("navi-rpg", "bossloot", *out.loot);
+                const bool shared = CoopModData::Set("navi-rpg", "bossloot", *out.loot) == CoopModData::SetResult::done;
                 out.lines.push_back(shared ? "fieldboss: loot event shared with Navi RPG"
                                            : "fieldboss: loot event NOT shared (Navi RPG's values are full)");
             }

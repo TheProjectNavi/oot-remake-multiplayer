@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "coop_world.h"
+#include "coop_dungeon.h"
+#include "coop_gold_mode.h"
 #include "coop_pickups.h"
+#include "coop_seen.h"
 #include "coop_show_delay.h"
 
 #include <algorithm>
@@ -13,6 +16,7 @@
 #include "coop/host/game_items.hpp"
 #include "coop/protocol/codec.hpp"
 #include "coop/protocol/messages.hpp"
+#include "coop/presence/show_delay.hpp"
 
 namespace CoopWorld {
 
@@ -64,7 +68,28 @@ std::uint32_t SmallKeyFlag(std::string_view scene) {
     return count ? coop::protocol::flag_hash(*count) : 0;
 }
 
+namespace {
+// The breakable test without the twin rule (IsGoldTwin needs it on the base name).
+bool IsBreakableName(std::string_view name);
+}  // namespace
+
+bool IsGoldTwin(std::string_view name) {
+    constexpr std::string_view kSuffix = "_Gold";  // OOTRR twin.rs SUFFIX
+    if (!name.ends_with(kSuffix) || name.size() == kSuffix.size()) {
+        return false;
+    }
+    return IsBreakableName(name.substr(0, name.size() - kSuffix.size()));
+}
+
 bool IsBreakable(std::string_view name) {
+    // Row 484: a gold twin is each game's own (IsGoldTwin), so every user of
+    // this test (WorldSync's walk, IsWorldObject, the objects sync's IsShared)
+    // leaves it alone; else the server's break memory deleted it on re-entry.
+    return !IsGoldTwin(name) && IsBreakableName(name);
+}
+
+namespace {
+bool IsBreakableName(std::string_view name) {
     if (IsLock(name)) {
         return true;
     }
@@ -88,6 +113,7 @@ bool IsBreakable(std::string_view name) {
     }
     return false;
 }
+}  // namespace
 
 bool IsMovable(std::string_view name) {
     if (!name.starts_with("Obj_") || name.find("BasePosAnchor") != std::string_view::npos) {
@@ -176,7 +202,8 @@ std::uint64_t GoldPlacementOfKey(std::uint64_t key) {
     if (IsGoldSkulltulaKey(key)) {
         return key;
     }
-    return key >= 2 && IsGoldSkulltulaKey(key - 2) ? key - 2 : 0;
+    const std::uint64_t placement = coop::host::gold_skulltula_twin(key);
+    return IsGoldSkulltulaKey(placement) ? placement : 0;
 }
 
 std::uint64_t PlacementOfTokenId(std::uint64_t id) {
@@ -281,6 +308,84 @@ std::vector<std::string> TakeGiveBacks() {
     return std::exchange(give_backs, {});
 }
 
+namespace {
+std::mutex token_keys_mutex;
+std::vector<TokenKeyJob> token_keys;
+}  // namespace
+
+void QueueTokenKeys(std::uint64_t placement, int tries) {
+    std::lock_guard lock(token_keys_mutex);
+    if (token_keys.size() < 64) {
+        token_keys.push_back(TokenKeyJob{placement, tries});
+    }
+}
+
+std::vector<TokenKeyJob> TakeTokenKeys() {
+    std::lock_guard lock(token_keys_mutex);
+    return std::exchange(token_keys, {});
+}
+
+std::string WriteTokenKeys(coop::host::FlagStore& game, TokenKeyJob job) {
+    int written = 0;
+    int already = 0;
+    int failed = 0;
+    std::uint64_t missing = 0;  // a key the game's key list does not have: never asked again
+    bool store_reads = false;   // the placement (always in the game's list) read: the store works this frame
+    for (const std::uint64_t key : {job.placement, coop::host::gold_skulltula_twin(job.placement)}) {
+        const coop::protocol::FlagKey k = coop::protocol::FlagKey::key64_flag(key);
+        const auto now = game.read(k);
+        if (key == job.placement) {
+            store_reads = now.has_value();
+        }
+        if (now && now->value != 0) {
+            ++already;
+            continue;
+        }
+        if (game.write(coop::protocol::FlagEntry(k, coop::protocol::FlagKind::boolean, 1))) {
+            ++written;
+        } else if (!now && store_reads && key != job.placement && !game.busy(k)) {
+            // The twin unreadable while the placement reads and the queue has room: not the game's key, no
+            // retry can help. With nothing readable (no flag manager yet, a load) it is a refusal: tried again.
+            missing = key;
+        } else {
+            ++failed;
+        }
+    }
+    const int tries = job.tries + 1;
+    char line[256];
+    if (missing != 0 && failed == 0) {
+        std::snprintf(line, sizeof line,
+                      "world: %016llx token we made was taken here: %d of its 2 keys written (%d were set), "
+                      "key %016llx is not in the game's key list: not written",
+                      static_cast<unsigned long long>(job.placement), written, already,
+                      static_cast<unsigned long long>(missing));
+        return line;
+    }
+    if (failed > 0 && tries < kTokenKeyTries) {
+        QueueTokenKeys(job.placement, tries);
+        if (job.tries > 0) {
+            return {};  // still refused: no line each frame
+        }
+        std::snprintf(line, sizeof line,
+                      "world: %016llx token we made was taken here: %d of its 2 keys written (%d were set), "
+                      "%d refused: trying again",
+                      static_cast<unsigned long long>(job.placement), written, already, failed);
+        return line;
+    }
+    if (failed > 0) {
+        std::snprintf(line, sizeof line,
+                      "world: %016llx token we made was taken here: %d of its 2 keys still refused after %d tries: "
+                      "given up (the Skulltula can come back after a reload)",
+                      static_cast<unsigned long long>(job.placement), failed, tries);
+        return line;
+    }
+    std::snprintf(line, sizeof line,
+                  "world: %016llx token we made was taken here: %d of its 2 keys written (%d were set)%s",
+                  static_cast<unsigned long long>(job.placement), written, already,
+                  job.tries > 0 ? ", after a retry" : "");
+    return line;
+}
+
 std::string GiveBack(coop::host::FlagStore& game, std::string_view count) {
     const std::optional<std::string> name = count.empty() ? std::nullopt
                                                            : std::optional<std::string>(count);
@@ -310,6 +415,9 @@ std::string GiveBack(coop::host::FlagStore& game, std::string_view count) {
 }
 
 bool IsGrassActor(std::string_view name) {
+    if (IsGoldTwin(name)) {
+        return false;  // Obj_Plant_Grass_A_01_Gold: each game's own (row 484)
+    }
     if (name.starts_with("Obj_Plant_Grass_")) {
         return true;
     }
@@ -404,6 +512,24 @@ std::string Line(std::string_view format, std::uint64_t hash, const std::string&
     return out;
 }
 
+// The proof line of another player's move we drew (coop_seen.h, #177 and #84): a falling floor, a boulder or a
+// pot, once per follow, when it ends (or the object leaves our walk while followed). Nothing for other objects.
+template <class Object>
+void SeenMove(const Object& o, std::uint64_t now_us, std::vector<std::string>& notes) {
+    if (o.seen_from_us == 0 || o.seen_player == 0) {
+        return;
+    }
+    const double moved = Finite(o.position) && Finite(o.seen_from) ? Distance(o.seen_from, o.position) : 0.0;
+    const int p = o.seen_player;
+    if (IsShifter(o.name) && o.name.find("FallingFloor_") != std::string::npos) {
+        notes.push_back(CoopSeen::Floor(o.name, moved, (now_us - o.seen_from_us) / 1000, p));
+    } else if (IsRoller(o.name)) {
+        notes.push_back(CoopSeen::Boulder(o.name, moved, p));
+    } else if (o.name.starts_with("Obj_Pot_")) {
+        notes.push_back(CoopSeen::Pot(o.name, "carried", p));
+    }
+}
+
 } // namespace
 
 void WorldSync::Receive(const proto::Message& message) {
@@ -422,6 +548,7 @@ void WorldSync::Reset() {
     scene_since_ = 0;
     objects_.clear();
     broken_.clear();
+    held_breaks_.clear();
     remote_.clear();
     gone_.clear();
     went_.clear();
@@ -430,6 +557,7 @@ void WorldSync::Reset() {
     skulltulas_.clear();
     skulltulas_seen_us_.clear();
     skulltulas_dead_.clear();
+    owed_.clear();
     token_spots_.clear();
     // What TakenKey remembered belongs to the session that took it (review of
     // #257): a player who reconnects and loads a different save would otherwise
@@ -557,6 +685,9 @@ std::uint64_t WorldSync::IdentifyToken(const proto::Vec3& at, std::uint64_t now_
 }
 
 void WorldSync::Token(const proto::WorldBreak& b) {
+    if (CoopGoldMode::NotShared()) {
+        return;  // race mode: another game's token is nothing of ours
+    }
     auto& spots = token_spots_[scene_];
     // The token whose key `b` names is taken here too, whichever id the two
     // games picked. The id is a distance guess; the placement is the fact, and
@@ -619,6 +750,7 @@ void WorldSync::Drain(std::uint64_t now_us) {
                 Break k;
                 k.got_us = now_us;
                 k.kept = (b->flags & proto::world_break::kept) != 0;
+                k.player = b->player_number;
                 broken_.emplace(b->hash, k);
                 // Our own take of the same small key that has not gone out
                 // yet: the key is already off our walk next to our Link (or
@@ -627,7 +759,7 @@ void WorldSync::Drain(std::uint64_t now_us) {
                     give_back_.push_back(*count);
                 }
                 Token(*b);
-            } else if ((b->flags & proto::world_break::kept) != 0 && known->second.local) {
+            } else if ((b->flags & proto::world_break::kept) != 0 && known->second.local && known->second.kept) {
                 // Both games opened this lock at once: two keys went for one
                 // door. The higher player number gives its key back.
                 if (b->player_number != self_ && self_ > b->player_number &&
@@ -637,10 +769,16 @@ void WorldSync::Drain(std::uint64_t now_us) {
             } else if (known->second.local && known->second.key) {
                 // We took this small key too, and the server, which keeps the
                 // first break only, relayed theirs: they were first. Ours goes
-                // back, so the shared count rose once (issue 102).
-                known->second.key = false;
-                give_back_.push_back(known->second.count);
-                Token(*b);
+                // back, so the shared count rose once (issue 102). A lying key's
+                // break is kept (LocalBreak), and the server relays a repeated
+                // kept break too, so both takers hear the other's: as for a lock
+                // opened by both, only the higher player number gives back.
+                const bool kept_key = (b->flags & proto::world_break::kept) != 0;
+                if (!kept_key || (b->player_number != self_ && self_ > b->player_number)) {
+                    known->second.key = false;
+                    give_back_.push_back(known->second.count);
+                    Token(*b);
+                }
             } else if (known->second.local && now_us - known->second.got_us < kEchoUs) {
                 // The life 0 we read a moment ago was this player's break
                 // (it reached our copy through the enemy sharing first).
@@ -666,6 +804,23 @@ void WorldSync::Drain(std::uint64_t now_us) {
                     r.samples.pop_front();
                 }
             }
+            // Row 305 (a lifted rock stayed at the lift spot in the other game while its carrier walked): the carrier
+            // held it still, so its rest place came, then it walked on with it. A move sent after that place is the
+            // newer pose; the old place would win in PoseAt whenever the moves are a little apart and pull our copy
+            // back to it. A late move from before the place (moves are unreliable, places reliable) is stamped at
+            // least kRestUs before the place was sent, so it leaves the place alone.
+            // Part 2: a carrier who takes it again over a slow link (its move reaches us > kPlaceStaleUs after the
+            // place) is caught in its own clock by place_after_us; the arrival test stays for a placer we had no
+            // move from (and for a slowly drifting object, whose moves may run up to its place).
+            if (r.place && ((r.place_after_us && v->time_us > *r.place_after_us) ||
+                            v->time_us + kPlaceStaleUs > r.place->time_us)) {
+                r.place.reset();
+                r.place_after_us.reset();
+            }
+            if (r.newest_move_us == 0 || r.newest_mover != v->player_number || v->time_us > r.newest_move_us) {
+                r.newest_move_us = v->time_us;
+                r.newest_mover = v->player_number;
+            }
         } else if (const auto* h = std::get_if<proto::WorldHit>(&m)) {
             auto& waiting = hits_[h->hash];
             if (waiting.size() < proto::kMaxWorldHitsPerObject) {
@@ -679,6 +834,10 @@ void WorldSync::Drain(std::uint64_t now_us) {
             Remote& r = remote_[p->hash];
             r.place = Sample{now_us, p->position, p->rotation};
             ++r.place_serial;
+            r.place_after_us.reset();
+            if (r.newest_move_us != 0 && r.newest_mover == p->player_number) {
+                r.place_after_us = r.newest_move_us + kPlaceAfterUs;
+            }
             if (r.samples.empty()) {
                 r.player = p->player_number;
             }
@@ -686,8 +845,28 @@ void WorldSync::Drain(std::uint64_t now_us) {
     }
 }
 
-void WorldSync::LocalBreak(Object& o, std::uint64_t now_us, const char* how, Out& out) {
+void WorldSync::LocalBreak(Object& o, std::uint64_t now_us, const char* how, Out& out, bool held) {
     if (o.sent_break || broken_.contains(o.hash)) {
+        return;
+    }
+    // fix-rock-midair-0140 (owner 12-10: thrown rocks break in mid air): our copy of an object another game was
+    // moving live broke here (the stand-in's own drop lands at once while the thrower's rock still flies). Sent at
+    // once it deleted the mover's rock in the air. So it is held (HeldBreaks): the mover's break, or its rest place
+    // (put down whole), drops it; else it is sent once the mover stopped, so a real hit here is never lost.
+    if (!held && !o.ours && o.followed_us != 0 && now_us - o.followed_us < kQuietUs) {
+        if (!held_breaks_.contains(o.hash)) {
+            Held h;
+            h.object = o;
+            h.at_us = now_us;
+            h.how = how;
+            if (const auto r = remote_.find(o.hash); r != remote_.end()) {
+                h.place_serial = r->second.place_serial;
+            }
+            held_breaks_.emplace(o.hash, std::move(h));
+            out.notes.push_back(Line("world: %016llx %s broken here while another player moves it (%s): held "
+                                     "until the mover says", o.hash, o.name, how));
+        }
+        o.sent_break = true;
         return;
     }
     o.sent_break = true;
@@ -705,8 +884,13 @@ void WorldSync::LocalBreak(Object& o, std::uint64_t now_us, const char* how, Out
     b.scene = scene_;
     b.hash = o.hash;
     b.position = Finite(o.position) ? o.position : proto::Vec3{};
-    if (o.kept) {
+    // A lying small key (fix-small-key-edges-0143) has no 64-bit key and no saved Bool of its own (the Shadow
+    // Temple's is not mapped; the Gerudo Fortress ones are Obj_Dungeon_SmallKey_GerudoFortress_*): its break is kept as a lock's is, so the
+    // server never forgets it when the scene empties and a later entrant or joiner never finds it lying again.
+    if (o.kept || IsLyingKey(o.name)) {
         b.flags = proto::world_break::kept;
+    }
+    if (o.kept) {
         if (SmallKeyFlag(scene_) == 0 && !no_key_logged_) {
             no_key_logged_ = true;
             out.notes.push_back(Line("world: %016llx %s opened in a scene with no small key count%s",
@@ -715,6 +899,49 @@ void WorldSync::LocalBreak(Object& o, std::uint64_t now_us, const char* how, Out
     }
     out.send.emplace_back(std::move(b));
     out.notes.push_back(Line("world: %016llx %s broken here (%s): sent", o.hash, o.name, how));
+    if (IsGoldToken(o.name)) {
+        // A token we made carries no placement for the game's own pickup to set: we set its keys.
+        const std::uint64_t placement = PlacementOfTokenId(o.hash);
+        if (const auto w = owed_.find(placement); placement != 0 && w != owed_.end() && w->second.made) {
+            out.token_keys.push_back(placement);
+        }
+    }
+}
+
+void WorldSync::HeldBreaks(std::uint64_t now_us, Out& out) {
+    for (auto it = held_breaks_.begin(); it != held_breaks_.end();) {
+        const std::uint64_t hash = it->first;
+        Held& h = it->second;
+        if (broken_.contains(hash)) {
+            out.notes.push_back(Line("world: %016llx %s: the mover's break came: ours not sent%s", hash,
+                                     h.object.name, ""));
+            it = held_breaks_.erase(it);
+            continue;
+        }
+        const auto r = remote_.find(hash);
+        if (r != remote_.end() && r->second.place && r->second.place_serial != h.place_serial) {
+            // The mover put it down whole after our copy broke: the stand-in's drop broke ours, not a hit.
+            out.notes.push_back(Line("world: %016llx %s: the mover put it down whole: ours not sent%s", hash,
+                                     h.object.name, ""));
+            it = held_breaks_.erase(it);
+            continue;
+        }
+        const bool live = r != remote_.end() && !r->second.samples.empty() && now_us - r->second.got_us < kQuietUs;
+        if (live || now_us - h.at_us < kQuietUs) {
+            ++it;
+            continue;
+        }
+        // No break and no rest place from the mover once it stopped: our break was a real one (a hit here).
+        const bool here = std::any_of(objects_.begin(), objects_.end(),
+                                      [hash](const auto& e) { return e.second.hash == hash; });
+        const std::string how = h.how + ", held: the mover sent no break";
+        LocalBreak(h.object, now_us, how.c_str(), out, true);
+        if (const auto b = broken_.find(hash); b != broken_.end() && !here) {
+            b->second.seen_go = true;
+            b->second.gone_us = now_us;
+        }
+        it = held_breaks_.erase(it);
+    }
 }
 
 void WorldSync::Refund(Break& b, std::uint64_t hash, std::uint64_t now_us, const char* why) {
@@ -758,6 +985,11 @@ void WorldSync::OwnCountDrop(std::uint32_t key_flag, std::uint64_t now_us) {
 }
 
 void WorldSync::Lend(Object& o, Break& b, std::uint64_t now_us, Out& out) {
+    // A boss door's lock opens on the boss key and spends no small key (BossDoorChainLock.root): a small
+    // key lent there was only taken back again (row 73 phase 2). The boss key is shared already.
+    if (const CoopDungeon::LockDoor* door = CoopDungeon::LockDoorOf(o.hash); door != nullptr && door->boss) {
+        return;
+    }
     const std::uint32_t key = SmallKeyFlag(scene_);
     if (key == 0 || b.lent || b.refunded || b.lends >= kMaxLends || lent_hash_ != 0 ||
         now_us < lend_quiet_until_ || now_us - o.held_us < kLendWaitUs) {
@@ -804,6 +1036,94 @@ void WorldSync::ForgetKept() {
             o.remove = false;
             o.life_written_us = 0;
         }
+    }
+}
+
+void WorldSync::DoorOpenedElsewhere(std::uint64_t lock, std::uint8_t from, std::uint64_t now_us) {
+    if (lock == 0 || (from != 0 && from == self_) || broken_.contains(lock)) {
+        return;  // ours, or the record is there (their WORLD_BREAK, our own open)
+    }
+    const auto o = std::find_if(objects_.begin(), objects_.end(),
+                                [lock](const auto& e) { return e.second.hash == lock && e.second.kept; });
+    if (o == objects_.end() || o->second.sent_break || o->second.remove) {
+        return;  // not in our walk: it reads the Bool when its room loads and removes itself
+    }
+    Break k;
+    k.got_us = now_us;
+    k.kept = true;
+    broken_.emplace(lock, k);
+    char who[48];
+    std::snprintf(who, sizeof who, " (player %u)", static_cast<unsigned>(from));
+    refund_notes_.push_back(Line("world: %016llx %s: its door's open Bool came from another game%s: shut here, "
+                                 "opened as their break",
+                                 lock, o->second.name, who));
+}
+
+void WorldSync::OweToken(std::uint64_t placement, const proto::Vec3& at, std::uint64_t now_us) {
+    if (placement == 0 || CoopGoldMode::NotShared() || !Finite(at) || IsSkulltulaTaken(placement) ||
+        IsTokenTaken(TokenId(placement)) || owed_.contains(placement) || owed_.size() >= 64) {
+        return;
+    }
+    Owed w;
+    w.at = at;
+    w.due_us = now_us + kTokenOwedUs;
+    owed_.emplace(placement, w);
+}
+
+std::vector<WorldSync::MadeToken> WorldSync::MadeTokens() const {
+    std::vector<MadeToken> made;
+    for (const auto& [placement, w] : owed_) {
+        if (w.made) {
+            made.push_back({placement, w.at, w.actor});
+        }
+    }
+    return made;
+}
+
+void WorldSync::BindMadeToken(std::uint64_t placement, std::uint64_t actor) {
+    if (const auto w = owed_.find(placement); w != owed_.end() && w->second.made && w->second.actor == 0) {
+        w->second.actor = actor;
+    }
+}
+
+void WorldSync::SettleOwed(std::uint64_t now_us, Out& out) {
+    for (auto it = owed_.begin(); it != owed_.end();) {
+        const std::uint64_t placement = it->first;
+        Owed& w = it->second;
+        const std::uint64_t id = TokenId(placement);
+        if (IsTokenTaken(id) || IsSkulltulaTaken(placement)) {
+            it = owed_.erase(it);  // taken by someone: TakenKey removes what is here
+            continue;
+        }
+        std::vector<Object*> tokens;
+        for (auto& [address, o] : objects_) {
+            if (IsGoldToken(o.name) && o.hash == id && !o.remove) {
+                tokens.push_back(&o);
+            }
+        }
+        if (!w.made) {
+            if (!tokens.empty()) {
+                out.notes.push_back(Line("world: %016llx %s owed here: our game made it itself", placement, "Obj_Token_Gold", ""));
+                it = owed_.erase(it);
+                continue;
+            }
+            if (now_us >= w.due_us) {
+                w.made = true;
+                out.notes.push_back(Line("world: %016llx %s owed here (its Gold Skulltula died in another game, "
+                                         "none made here): made by us",
+                                         placement, "Obj_Token_Gold", ""));
+            }
+            ++it;
+            continue;
+        }
+        // Ours is the one the director made; any other of this id is our game's own, made late.
+        for (Object* o : tokens) {
+            if (w.actor != 0 && o->address != w.actor) {
+                o->remove = true;
+                out.notes.push_back(Line("world: %016llx %s made twice here: our game's own deleted", placement, "Obj_Token_Gold", ""));
+            }
+        }
+        ++it;
     }
 }
 
@@ -880,10 +1200,20 @@ void WorldSync::MakeBreak(Object& o, Break& b, std::uint64_t now_us, Out& out) {
             // opener spent the group's key), so a key is lent for it.
             if (o.held_us == 0) {
                 o.held_us = now_us;
+                // A fresh approach after kLendResetUs away from this lock: the lend count starts again, so the
+                // cap only stops a quick to-and-fro and never leaves the door shut for the rest of the dungeon.
+                if (b.lends > 0 && !b.lent && b.at_us != 0 && now_us - b.at_us >= kLendResetUs) {
+                    b.lends = 0;
+                    out.notes.push_back(Line("world: %016llx %s: away from it a while: keys can be lent again%s",
+                                             o.hash, o.name, ""));
+                } else if (b.lends >= kMaxLends && !b.lent) {
+                    out.notes.push_back(Line("world: %016llx %s: %s keys lent for it already: none now until our "
+                                             "Link was away from it a while",
+                                             o.hash, o.name, std::to_string(kMaxLends)));
+                }
             }
-            if (!delete_locks_) {
-                Lend(o, b, now_us, out);  // only while locks are kept: with delete on, as before door-unlock
-            }
+            b.at_us = now_us;
+            Lend(o, b, now_us, out);
             return;
         }
         o.held_us = 0;
@@ -894,8 +1224,8 @@ void WorldSync::MakeBreak(Object& o, Break& b, std::uint64_t now_us, Out& out) {
             TakeBack(b, o.hash, now_us, "our Link left the lock");
         }
     }
-    if (o.kept && !delete_locks_) {
-        return;  // the lock stays: our player opens it with a lent key (SetDeleteLocks)
+    if (o.kept) {
+        return;  // the lock stays: our player opens it with a lent key (Lend)
     }
     if (o.key) {
         // Taken in another game: ours goes at once (no life, no wait), also
@@ -912,6 +1242,9 @@ void WorldSync::MakeBreak(Object& o, Break& b, std::uint64_t now_us, Out& out) {
         out.notes.push_back(
             Line("world: %016llx %s broken by another player: a one-time holder, deleted%s", o.hash, o.name,
                  " (its item was given there)"));
+        if (b.player != 0 && o.name.starts_with("Obj_Pot_")) {
+            out.notes.push_back(CoopSeen::Pot(o.name, "broken", b.player));  // proof line (#84)
+        }
         return;
     }
     if (o.faller) {
@@ -951,6 +1284,9 @@ void WorldSync::MakeBreak(Object& o, Break& b, std::uint64_t now_us, Out& out) {
         o.life_written_us = now_us;
         out.notes.push_back(Line("world: %016llx %s broken by another player%s", o.hash, o.name,
                                  o.life ? "" : " (no life: deleted after a wait)"));
+        if (b.player != 0 && o.name.starts_with("Obj_Pot_")) {
+            out.notes.push_back(CoopSeen::Pot(o.name, "broken", b.player));  // proof line (#84), once per break
+        }
         return;
     }
     // Still standing. Grass does not go when its life is 0; something with
@@ -963,7 +1299,17 @@ void WorldSync::MakeBreak(Object& o, Break& b, std::uint64_t now_us, Out& out) {
     }
 }
 
-std::optional<WorldSync::Sample> WorldSync::PoseAt(const Remote& r, std::uint64_t now_us) const {
+// Row 392 (review): moves come at most every kMoveEveryUs and are shown up to ShowDelay::kMaxUs late; the kept
+// ones must reach back past that (a few to spare), or the copy sits on its oldest move on a slow link.
+static_assert((WorldSync::kKeepSamples - 1) * WorldSync::kMoveEveryUs >=
+                  coop::presence::ShowDelay::kMaxUs + 4 * WorldSync::kMoveEveryUs,
+              "kKeepSamples must cover the longest show delay");
+
+std::optional<WorldSync::Sample> WorldSync::PoseAt(const Remote& r, std::uint64_t now_us,
+                                                   coop::protocol::Vec3* velocity) const {
+    if (velocity != nullptr) {
+        *velocity = {};  // held at a sample or its rest place: still
+    }
     // #239: as late as the mover's puppet (its player's show delay; 100 ms on a LAN, as before).
     const std::uint64_t behind = std::max(kBehindUs, CoopShowDelay::Us(r.player));
     const std::uint64_t t = now_us > behind ? now_us - behind : 0;
@@ -983,6 +1329,15 @@ std::optional<WorldSync::Sample> WorldSync::PoseAt(const Remote& r, std::uint64_
             continue;
         }
         const float f = static_cast<float>(t - a.time_us) / static_cast<float>(b.time_us - a.time_us);
+        if (velocity != nullptr) {
+            // Row 392: the speed between the two moves it is shown between (CoopObjects::Place follows it each game
+            // frame with it, as jitter-b's townspeople: written where the present worked it out, a pot or crate
+            // carried, thrown or pushed by another player stepped unevenly on our screen).
+            const float dt = static_cast<float>(b.time_us - a.time_us) / 1e6f;
+            for (std::size_t k = 0; k < 3; ++k) {
+                (*velocity)[k] = (b.position[k] - a.position[k]) / dt;
+            }
+        }
         Sample s;
         s.time_us = t;
         float dot = 0.0f;
@@ -1069,11 +1424,17 @@ void WorldSync::Poses(std::uint64_t now_us, std::vector<CoopObjects::PoseWrite>&
         if (r == remote_.end()) {
             continue;
         }
-        if (const auto s = PoseAt(r->second, now_us)) {
+        coop::protocol::Vec3 velocity{};
+        if (const auto s = PoseAt(r->second, now_us, &velocity)) {
             CoopObjects::PoseWrite w;
             w.address = address;
             w.position = s->position;
+            w.velocity = velocity;  // row 392: followed each game frame (0: settles where it is held)
             w.rotation = CoopObjects::MatOf(s->rotation);
+            w.still = true;  // row 385: placed from another game's moves each frame (carried, thrown, pushed)
+            // Row 414: its mover may hold it (a pot or rock carried): its real Player's Lifter holds our copy while
+            // that player's sample shows the carry (object_hold::Wanted), else it follows these places.
+            w.held_by = r->second.player;
             out.push_back(w);
         }
     }
@@ -1155,7 +1516,15 @@ void WorldSync::Move(Object& o, std::uint8_t self, std::uint64_t now_us,
             out.notes.push_back(
                 Line("world: %016llx %s moved by another player%s", o.hash, o.name, ""));
         }
+        if (!o.following) {
+            o.seen_from = o.position;  // (a rest place with no moves before it: drawn as a jump, 0 ms)
+            o.seen_from_us = now_us;
+            o.seen_player = r != nullptr ? r->player : 0;
+        }
         o.following = true;
+        if (remote) {
+            o.followed_us = now_us;  // live moves only: a settling copy's breaks are ours to send at once
+        }
         o.rest = o.position;
         o.rest_rotation = o.rotation;
         o.quiet_until = now_us + kQuietUs;
@@ -1163,6 +1532,8 @@ void WorldSync::Move(Object& o, std::uint8_t self, std::uint64_t now_us,
     }
     if (o.following) {
         o.following = false;
+        SeenMove(o, now_us, out.notes);
+        o.seen_from_us = 0;
         o.rest = o.position;
         o.rest_rotation = o.rotation;
         o.quiet_until = now_us + kQuietUs;
@@ -1345,6 +1716,8 @@ void WorldSync::Tick(const std::string& scene, std::uint8_t self, std::uint64_t 
         scene_since_ = now_us;
         objects_.clear();
         broken_.clear();
+        held_breaks_.clear();
+        twins_said_ = false;
         remote_.clear();
         gone_.clear();
         went_.clear();
@@ -1353,6 +1726,7 @@ void WorldSync::Tick(const std::string& scene, std::uint8_t self, std::uint64_t 
         skulltulas_.clear();  // token_spots_ stay: a room loaded again
         skulltulas_seen_us_.clear();
         skulltulas_dead_.clear();
+        owed_.clear();  // a token we made goes with its room; the keys say the rest
         anchor_holds_.clear();
         anchor_of_.clear();  // the next room's anchors are new actors
         std::lock_guard lock(inbox_mutex_);
@@ -1394,7 +1768,16 @@ void WorldSync::Tick(const std::string& scene, std::uint8_t self, std::uint64_t 
         with_tokens = seen;
         for (CoopObjects::Seen& s : with_tokens) {
             if (IsGoldToken(s.name) && (s.hash == 0 || s.hash == kNoHash)) {
-                s.hash = IdentifyToken(s.position, now_us);
+                // One we made (OweToken) is that placement's for sure; else the distance guess.
+                for (const auto& [placement, w] : owed_) {
+                    if (w.made && w.actor != 0 && s.address == w.actor) {
+                        s.hash = TokenId(placement);
+                        break;
+                    }
+                }
+                if (s.hash == 0 || s.hash == kNoHash) {
+                    s.hash = IdentifyToken(s.position, now_us);
+                }
             }
         }
         walk = &with_tokens;
@@ -1407,6 +1790,15 @@ void WorldSync::Tick(const std::string& scene, std::uint8_t self, std::uint64_t 
             anchors_.push_back({s.address, s.position});
         }
     }
+    if (!twins_said_) {
+        const auto twins = std::count_if(seen.begin(), seen.end(),
+                                         [](const CoopObjects::Seen& s) { return IsGoldTwin(s.name); });
+        if (twins > 0) {
+            twins_said_ = true;
+            out.notes.push_back("world: " + std::to_string(twins) +
+                                " gold twins here: each game's own (their checks go by the seed's flag)");
+        }
+    }
     std::set<std::uint64_t> now_seen;
     for (const CoopObjects::Seen& s : *walk) {
         if (s.hash == 0 || s.hash == kNoHash) {
@@ -1414,6 +1806,9 @@ void WorldSync::Tick(const std::string& scene, std::uint8_t self, std::uint64_t 
         }
         const bool faller = IsFaller(s.name);
         const bool token = IsGoldToken(s.name);
+        if (token && CoopGoldMode::NotShared()) {
+            continue;  // race mode: each game's tokens are its own (coop_gold_mode.h)
+        }
         const bool key = IsLyingKey(s.name) || token;
         const bool shifter = IsShifter(s.name);
         const bool breakable = IsBreakable(s.name) || faller || key;
@@ -1576,8 +1971,12 @@ void WorldSync::Tick(const std::string& scene, std::uint8_t self, std::uint64_t 
                 gone_.push_back({o, now_us});
             }
         }
+        if (o.following) {
+            SeenMove(o, now_us, out.notes);  // taken while it fell (a keyed floor's 4 s, IsFallTaken)
+        }
         it = objects_.erase(it);
     }
+    SettleOwed(now_us, out);
     if (!player) {
         for (const Gone& g : gone_) {
             if (const auto b = broken_.find(g.object.hash); b != broken_.end() && b->second.lent) {
@@ -1630,6 +2029,7 @@ void WorldSync::Tick(const std::string& scene, std::uint8_t self, std::uint64_t 
         it = gone_.erase(it);
     }
     std::erase_if(went_, [now_us](const auto& w) { return now_us - w.first > 4 * kGoneHoldUs; });
+    HeldBreaks(now_us, out);
     // Keys given back for locks opened twice (Drain and the walk above).
     out.key_refunds.insert(out.key_refunds.end(), refunds_.begin(), refunds_.end());
     refunds_.clear();

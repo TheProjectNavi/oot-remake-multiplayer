@@ -86,12 +86,17 @@ std::span<const GroupFlag> GroupFlags();
 // (Room_D_Prefab_b6c3). Mid-visit the follower's lifts depend on our asker's EventBool: row 98(2) sets it
 // (coop_event_result.h), but the asker's own AI writes it 0 every tick until its trigger rises, so whether the room
 // sees it is not proven (deku-platforms-b21: in big-run-0115 only the camera played in the follower's game).
+// Issue 194 (fix-194-platform): the latch also opens once our asker, seen at this visit, is gone (its own event's flow
+// deleted it after our own press: b21 A 9116 / B 7586): it can no longer fire, so every later press of another player
+// is held (the lifts are timed: each press must reach every game). 'asks' names the line's events (their asker places,
+// CoopLiveEvents::Places) for that test.
 struct SwitchPlug {
     std::string_view scene;
     std::string_view name;
     std::array<float, 3> place;
     std::string_view plug;
     std::string_view guard = {};  // "" no asker; else the flags that must all be on in our game before a hold
+    std::string_view asks = {};   // the events the plug's askers ask ('+'-joined; "" no asker)
 };
 std::span<const SwitchPlug> SwitchPlugs();
 inline constexpr std::string_view kLoadGuard = "load:";

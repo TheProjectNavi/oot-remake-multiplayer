@@ -5,12 +5,29 @@
 # coopmenu\data). One missing from the kit stops the pack on the players' PCs (0.11.12 kit, db12ad12: no charsel\data,
 # FileNotFoundError on manifest.json). Dot-source kit_text.ps1 first (Copy-KitText).
 
+# The CMakeCache.txt of the build that made a DLL: in a folder above the DLL, else in -BuildDir (tools/dev/kit.ps1 passes
+# a staged copy of the module, which has no build above it). $null when neither has one.
+function Find-KitBuildCache([string]$Dll, [string]$BuildDir) {
+    for ($d = Split-Path -Parent $Dll; $d; $d = Split-Path -Parent $d) {
+        $c = Join-Path $d 'CMakeCache.txt'
+        if (Test-Path -LiteralPath $c) { return $c }
+    }
+    if ($BuildDir) { $c = Join-Path $BuildDir 'CMakeCache.txt'; if (Test-Path -LiteralPath $c) { return $c } }
+    return $null
+}
+
+# A text file a shell script reads: LF only. (Set-Content / WriteAllLines end lines with CRLF, and make_kit_linux.sh then
+# read ENet's source folder with a trailing CR and found no licence: the Linux kit of tools/dev/kit.ps1 always failed.)
+function Write-KitShellText([string]$Path, [string[]]$Lines) {
+    [IO.File]::WriteAllText($Path, (($Lines -join ([string][char]10)) + [string][char]10))
+}
+
 # Copies the tool from <Repo>\tools\puppet_pack into <Kit>\tools\puppet_pack; returns the module names copied.
 function Copy-KitPack([string]$Repo, [string]$Kit, [int]$Port) {
     $packTool = Join-Path $Repo 'tools\puppet_pack'
     # (the former emulator kit builder's list: its tests and the scene-placing test helper stay out), plus every module build.py imports.
     $packFiles = @('ainb.py', 'build.py', '__init__.py', 'byml.py', 'dumpcheck.py', 'dungeon_rooms.py', 'hud.py', 'nup.py', 'rstb.py',
-        'sarc.py', 'texture.py', 'title_menu.py', 'tunic.py', 'tunic_extra.py', 'zs.py', 'merge_tables.py')   # (merge_tables.py: play.ps1, #48)
+        'sarc.py', 'texture.py', 'title_menu.py', 'tunic.py', 'tunic_extra.py', 'zs.py', 'merge_tables.py', 'part_check.py', 'charsel_arms.py')   # (merge_tables.py: play.ps1, #48; part_check.py: kit-paths.ps1, row 280; charsel_arms.py: kit-paths.ps1, row 314)
     # And every module those import, and theirs (title_menu.py -> ui_pack.py -> msbt.py): one missing from the kit stops
     # build.py at its first import, and the pack is never made on the players' PCs.
     $packSeen = @{}
@@ -50,11 +67,17 @@ function Copy-KitPack([string]$Repo, [string]$Kit, [int]$Port) {
             }
         }
     }
+    # Every top-level data file (*.json) beside the modules, byte for byte: voices.py reads voice_table.json from its own
+    # folder and none of the three rules above copies it (row 489: no released kit 0.12.0-0.13.1 had it, so Character
+    # Select made no voices). The same set is in the pack's stale check (build.py tool_hash, Get-PuppetToolHash).
+    foreach ($j in (Get-ChildItem -LiteralPath $packTool -File -Filter '*.json')) {
+        Copy-Item -LiteralPath $j.FullName -Destination (Join-Path $Kit "tools\puppet_pack\$($j.Name)") -Force
+    }
     return @($packSeen.Keys | Sort-Object)
 }
 
 # The kit's self-check: every file of every pack data folder in the repo (tools\puppet_pack\<name>\data) is in the kit
-# byte for byte, and every strings\*.txt is there. Returns the ones missing or differing ('' none).
+# byte for byte, every strings\*.txt is there, and every top-level *.json (voice_table.json) byte for byte. Returns the ones missing or differing ('' none).
 function Test-KitPackData([string]$Repo, [string]$Kit) {
     $packTool = Join-Path $Repo 'tools\puppet_pack'
     $miss = @()
@@ -68,6 +91,10 @@ function Test-KitPackData([string]$Repo, [string]$Kit) {
     }
     foreach ($s in (Get-ChildItem -LiteralPath (Join-Path $packTool 'strings') -Filter '*.txt')) {
         if (-not (Test-Path -LiteralPath (Join-Path $Kit "tools\puppet_pack\strings\$($s.Name)"))) { $miss += "strings\$($s.Name)" }
+    }
+    foreach ($j in (Get-ChildItem -LiteralPath $packTool -File -Filter '*.json')) {   # voice_table.json (row 489)
+        $k = Join-Path $Kit "tools\puppet_pack\$($j.Name)"
+        if (-not (Test-Path -LiteralPath $k) -or (Get-FileHash -LiteralPath $k).Hash -ne (Get-FileHash -LiteralPath $j.FullName).Hash) { $miss += $j.Name }
     }
     return @($miss)
 }

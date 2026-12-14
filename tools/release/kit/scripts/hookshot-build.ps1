@@ -11,6 +11,8 @@
 #   Build-Hookshot-Coop.bat -Jobs <n>               at most n compilers at once
 #   Build-Hookshot-Coop.bat -CheckOnly              get the tools and check your game files; build nothing
 #   Build-Hookshot-Coop.bat -PackOnly               only make the puppet pack again (make-puppet-pack.cmd)
+#   (A Longshot 4 kit: -Dlss/-NoDlss, -Fsr4/-NoFsr4, -Xess/-NoXess go to scripts\upscalers-v4.ps1, Longshot 4's own
+#   builder and Squadala's profile; the lines below are the 0.13 kit's.)
 #   Build-Hookshot-Coop.bat -Dlss                   with NVIDIA DLSS ("NVIDIA DLSS.bat"): asks you to accept NVIDIA's
 #                                                   license once, then every build of this kit fetches NVIDIA's DLSS
 #                                                   SDK and builds with it (hookshot\dlss.txt remembers the choice)
@@ -18,6 +20,14 @@
 #   Build-Hookshot-Coop.bat -DlssSdk <folder>       as -Dlss, starting from NVIDIA's SDK in that folder (one the Longshot
 #                                                   Builder or Launcher fetched is found by itself): only what differs is
 #                                                   downloaded
+#   Build-Hookshot-Coop.bat -Fsr4                   with AMD FSR 4 and its native AA ("AMD FSR 4.bat", #326): asks you to
+#                                                   accept AMD's license once, then every build of this kit is made with
+#                                                   FSR 4 and fetches AMD's FSR runtime (hookshot\fsr4.txt remembers it)
+#   Build-Hookshot-Coop.bat -NoFsr4                 without FSR 4 again (the game is built again without it)
+#   Build-Hookshot-Coop.bat -Xess                   with Intel XeSS ("Intel XeSS.bat", #326): asks you to accept Intel's
+#                                                   license once, then Intel's libxess.dll is put beside the game (no
+#                                                   build: every Windows game has XeSS; hookshot\xess.txt remembers it)
+#   Build-Hookshot-Coop.bat -NoXess                 without Intel XeSS again (Intel's library taken out of the game)
 #   (for tools\hookshot\hs.py) -Tools <folder> -Work <folder>: Hookshot's tools and source, and its work folder,
 #   somewhere else than this kit's hookshot\ (one of each per pin, shared by every kit: hs-build-speed)
 #
@@ -57,6 +67,10 @@ param(
     [switch]$PackOnly,
     [switch]$Dlss,
     [switch]$NoDlss,
+    [switch]$Fsr4,
+    [switch]$NoFsr4,
+    [switch]$Xess,
+    [switch]$NoXess,
     # (Update.bat, after an update or when the kit is already the newest: the game's co-op parts the kit pins (module,
     # puppet pack, the randomizer OOTRR, stale seeds) put in now when only they are missing or stale; a game build is
     # left to the next start, which asks first)
@@ -74,14 +88,46 @@ $hs = Join-Path $kit 'hookshot'
 . (Join-Path $PSScriptRoot 'coop-ini.ps1')
 . (Join-Path $PSScriptRoot 'console-mode.ps1')   # (Read-KitPath: the questions for a path, pasted, dragged or typed)
 Set-KitTls   # (kit-mirror: Tls12 added to what Windows enables, and Tls13 where .NET has it; was Tls12 alone)
+[void](Update-KitNucleusHandler $kit)   # (every build and every Update.bat: Nucleus's copy of the handler is the kit's)
+# A Longshot 4 kit (design-v4-dlss P1): NVIDIA DLSS.bat / AMD FSR 4.bat / Intel XeSS.bat (and their -No...) build Squadala's
+# game with that upscaler through Longshot 4's own builder (--upscaler + --accept-licenses, kept in player 1's Squadala
+# profile.json; scripts\upscalers-v4.ps1). The 0.13 path below (make_game.py, hookshot\dlss.txt) is for kits without
+# Longshot 4 only. -Repair keeps its own v4 answer below.
+$upscalerSwitches = @(
+    @{ Name = 'dlss'; On = $Dlss; Off = $NoDlss }, @{ Name = 'fsr4'; On = $Fsr4; Off = $NoFsr4 }, @{ Name = 'xess'; On = $Xess; Off = $NoXess }
+) | Where-Object { $_.On -or $_.Off }
+if (-not $Repair -and ($upscalerSwitches -or $DlssSdk)) {
+    foreach ($f in 'longshot-find.ps1', 'longshot-install.ps1') { if (Test-Path -LiteralPath (Join-Path $PSScriptRoot $f)) { . (Join-Path $PSScriptRoot $f) } }
+    $v4Source = if (Get-Command Get-SquadalaProgramSource -ErrorAction SilentlyContinue) { Get-SquadalaProgramSource $kit } else { $null }
+    if ($v4Source) {
+        if ($DlssSdk) {
+            Write-Host '-DlssSdk is not used on Longshot 4: its builder downloads NVIDIA''s files itself. Run "NVIDIA DLSS.bat" without it.' -ForegroundColor Yellow
+            exit 1
+        }
+        . (Join-Path $PSScriptRoot 'upscalers-v4.ps1')
+        $upscalerCode = 0
+        foreach ($s in $upscalerSwitches) {
+            $c = @(Set-SquadalaUpscaler $kit $s.Name -Off:([bool]$s.Off))[-1]
+            if ($c) { $upscalerCode = [int]$c }
+        }
+        exit $upscalerCode
+    }
+}
 if ($Repair) {
+    # A Longshot 4 kit (0.14.0 on: longshot4\ or scripts\squadala-builders.json): no 0.13 game to repair; an older
+    # kit's Update.bat runs this after it put such a kit in. Its start puts the co-op files in (longshot-install.ps1).
+    if ((Test-Path -LiteralPath (Join-Path $kit 'longshot4\squadala-program.json')) -or (Test-Path -LiteralPath (Join-Path $kit 'scripts\squadala-builders.json'))) {
+        Write-Host 'Start Squadala.bat sets Squadala up on Longshot 4 when it starts next (your saves are copied over once).'
+        exit 0
+    }
     # Velvet (2026-11-19): Update.bat updated the kit, but the game's tools\ootrr stayed broken until a start the player
     # never watched. Now Update.bat repairs the game's co-op parts itself (the module step below, seconds) while the game
     # is closed; what needs a game build stays with the next start ("Start Squadala.bat"), which asks first.
     $need = Get-KitHookshotNeed $kit
     if ($need -eq 'offline') { Write-Host 'The game''s randomizer (OOTRR) is set up at the next start with internet.'; exit 0 }
     if ($need -ne 'module') {
-        if ($need) { Write-Host "The game: $(Get-KitHookshotNeedText $need (Get-KitHookshotGame $kit) $true)" -ForegroundColor Yellow; Write-Host '  ("Start Squadala.bat" does it at the next start.)' }
+        if ($need -eq 'mixed' -or $need -eq 'held') { Write-Host (Get-KitHookshotNeedText $need (Get-KitHookshotGame $kit) $true $kit) -ForegroundColor Yellow }
+        elseif ($need) { Write-Host "The game: $(Get-KitHookshotNeedText $need (Get-KitHookshotGame $kit) $true $kit)" -ForegroundColor Yellow; Write-Host '  ("Start Squadala.bat" does it at the next start.)' }
         else { Write-Host 'The game: its co-op parts and the randomizer (OOTRR) are the ones this version pins.' }
         exit 0
     }
@@ -209,6 +255,11 @@ if (-not $Out) {
     if ($last -and (Test-Path -LiteralPath $last -PathType Container)) { $Out = $last }
 }
 $Out = [System.IO.Path]::GetFullPath($Out)
+# Row 505 case 4: a folder given on the command line (or typed) on a drive that is gone now ends here in plain words,
+# before any work (a remembered one is checked where it is read: Get-KitHookshotGame).
+foreach ($given in @($PSBoundParameters['Out'], $Tools, $Work, $Game, $Exefs, $Longshot)) {
+    if ($given -and -not (Test-KitPathDrive $given)) { Fail "That drive is not there now: $given. Plug it in or give another folder." }
+}
 # What the game in $Out is made from: the tools' stamp, and the mods' code patches it is built with (patches 0034/0035:
 # Get-KitExefsStampLine; nothing more without code mods). The tools folder keeps $stamp.
 # Co-op's own Characters tab's code patch first, in the pack folder the build reads the mods from (in without the
@@ -220,6 +271,33 @@ elseif ($charselSync -eq 'out' -and (Test-KitCharselNativeParked (Join-Path $Out
 }
 elseif ($charselSync -eq 'out') { Write-Host '  Characters tab: Character Select''s own (his mod is in the mods)' }
 $gameWant = $stamp + (Get-KitExefsStampLine $Out)
+# --- Two guards before anything in the game folder is touched (kit-harden, 2026-11-23) ---
+# 1. A test kit (hookshot\hold-game.txt) never builds its game for patches or a pin other than the ones the game was built
+#    from: a lane kit with old patches rebuilt a newer game and left it half old, half new.
+# 2. A game whose build files are not the ones Longshot's note names (a file copied over from another build) is not built
+#    on top of, kept, or copied over: it stops here and names the file. -Rebuild is the way to build it again on purpose;
+#    it takes the wrong files and the note out first, so Longshot copies every file in again, and the finished build is
+#    checked the same way at the end.
+if (-not $CheckOnly -and -not $PackOnly) {
+    $held = Get-KitHoldGameText $kit $Out
+    if ($held) { Fail $held }
+    $bad = if (Test-KitGameUnfinished $Out) { @() } else { @(Get-KitGameBuildMismatch $Out) }
+    if ($bad.Count -and -not $Rebuild) {
+        if (Test-Path -LiteralPath (Join-Path (Get-KitTop $kit) 'Start Squadala.bat')) { Fail (Get-KitGameMixedText $bad 'Start Squadala.bat asks whether to build the game again, and does it on yes') }
+        Fail (Get-KitGameMixedText $bad)
+    }
+    if ($bad.Count) {
+        Step 'The game: its files are not from one build; taking them out so the build puts every file in again'
+        $bad | ForEach-Object { Write-Host "  - $_" }
+        Start-KitGameWrite $Out 'a build of a game whose files were not from one build'
+        foreach ($line in $bad) {
+            $rel = ($line -split ' ', 2)[0]
+            $p = Join-Path $Out $rel
+            if (Test-Path -LiteralPath $p -PathType Leaf) { Remove-Item -LiteralPath $p -Force }
+        }
+        Remove-Item -LiteralPath (Join-Path $Out '.longshot_installed.json') -Force -ErrorAction SilentlyContinue
+    }
+}
 $python = Join-Path $tools 'python\python.exe'
 
 # --- A Longshot of the player's own (kit-friction) -----------------------------------------------
@@ -242,6 +320,10 @@ function Invoke-PuppetPackStep([string]$exeDir) {
     # pack tool, other Character Select characters), and a pack kept from before for exactly these goes back in seconds.
     # make-puppet-pack.cmd (-PackOnly) always makes it.)
     $packDir = Join-Path $kit 'tools\puppet_pack'
+    # Row 526: a pack make stopped last time (window closed) left the game without its pack: the one from before back
+    # first, so this start plays with it when it still fits, else makes it again (the voices carry on where they were).
+    $afterStop = Restore-KitPuppetPackAfterStop $hs $mod
+    if ($afterStop) { Write-Host $afterStop }
     if (-not $PackOnly -and -not (Test-KitPuppetPackStale (Join-Path $mod 'coop_puppet.json') $packDir)) {
         Write-Host '  puppet pack: up to date (made again only when the pack tool, the Character Select characters or a pack file change)'
         return $true
@@ -260,16 +342,12 @@ function Invoke-PuppetPackStep([string]$exeDir) {
     # place asked for 2 minutes (nothing typed: the game starts without the pack, and the next start asks again).
     if ((-not $packFrom -or -not (Test-Path -LiteralPath $packFrom)) -and (Test-Path -LiteralPath $packTool)) {
         # First the usual places (pack-retry: the .nup moved to Downloads or the Desktop, a kit unzipped beside it).
+        # (owner 12-10, 0.14.1: the whole PC's usual places, kit-paths.ps1 Find-KitGameNupAnswer; several: picked from a list)
         $dumpCheck = Join-Path $kit 'tools\puppet_pack\dumpcheck.py'
-        $isGame = {
-            param($p)
-            $ErrorActionPreference = 'Continue'
-            & $python -I -B $dumpCheck --user-dir (Join-Path $kit 'emulator\user') --romfs $p *> $null
-            return $LASTEXITCODE -eq 0
-        }
-        $found = if ((Test-Path -LiteralPath $dumpCheck) -and (Test-Path -LiteralPath $python)) { Find-KitGameNup $packFrom $kit $isGame } else { '' }
+        $isGame = New-KitNupCheck $python $dumpCheck (Join-Path $kit 'emulator\user')
+        $found = if ((Test-Path -LiteralPath $dumpCheck) -and (Test-Path -LiteralPath $python)) { Find-KitGameNupAnswer $packFrom $kit $isGame 120 } else { '' }
         if ($found) {
-            Write-Host "  Found your game file: $found (saved in hookshot\game-files.txt)"
+            Write-Host "  (saved in hookshot\game-files.txt)"
             $packFrom = $found
             [System.IO.File]::WriteAllText((Join-Path $hs 'game-files.txt'), "$packFrom`n")
         }
@@ -304,15 +382,30 @@ function Invoke-PuppetPackStep([string]$exeDir) {
         # (why, in one line: Get-PuppetPackHint's reason; and about how long: 1 to 4 minutes, measured 3:19 on a fast PC)
         $why = if (Test-Path -LiteralPath (Join-Path $mod 'coop_puppet.json')) { Get-PuppetPackHint (Join-Path $mod 'coop_puppet.json') $packDir } else { 'Puppet pack: none yet.' }
         if ($why) { Write-Host "  $(($why -split '\. ')[0])." }
-        Write-Host '  Making the puppet pack (how you see the other players; 1 to 4 minutes) ...'
+        Write-Host '  Making the puppet pack (how you see the other players; 1 to 4 minutes; with the Character Select mod about 20 minutes the FIRST time: its characters'' voices are made from your game, then kept for later updates) ... The lines below count up: it is working, keep this window open.'
         # (the pack there is kept for later: switching Character Select back puts it back in seconds)
         $keptPack = if (-not $PackOnly) { Save-KitPuppetPack $kit $mod } else { '' }
+        # Row 526: the pack moved aside is named in pack-making.txt until the make ends, so a make stopped by a closed
+        # window or a kill puts it back at the next start (Restore-KitPuppetPackAfterStop) instead of leaving the game
+        # with no pack; Ctrl+C reaches the finally below.
+        $makingNote = Join-Path $hs 'pack-making.txt'
+        if ($keptPack) { try { [System.IO.File]::WriteAllText($makingNote, "$keptPack`n") } catch { } }
         $ErrorActionPreference = 'Continue'
         # The kit's pack command (kit-paths.ps1 Get-KitPackArgs: with the title's rows and the pause menu's tab), the
         # same one the test kits run. As the Linux kit's build.sh.
-        $packArgs = Get-KitPackArgs $packTool $packFrom $mod
-        & $python @packArgs 2>&1 | ForEach-Object { Write-Host "    $_" }
-        $code = $LASTEXITCODE
+        $packArgs = Get-KitPackArgs $packTool $packFrom $mod (Join-Path $hs 'voice-cache')
+        # Row 342 redo (forms-342-next): a kit whose module was built with -DCOOP_ENEMY_FORMS_BUILT=ON carries
+        # hookshot\ENEMY-FORMS.txt (make_kit_hookshot.ps1, from the build's CMakeCache) and packs the form actors. The
+        # normal kit has no such file (forms are out of 0.13.0); Get-KitPackArgs stays the one list the lanes read.
+        $packArgs = @($packArgs) + @(Get-KitFormsPackArgs $hs)
+        $code = $null
+        try {
+            & $python @packArgs 2>&1 | ForEach-Object { Write-Host "    $_" }
+            $code = $LASTEXITCODE
+        } finally {
+            if ($null -eq $code) { [void](Restore-KitPuppetPackAfterStop $hs $mod) }   # (stopped: the old pack back)
+            Remove-Item -LiteralPath $makingNote -Force -ErrorAction SilentlyContinue
+        }
         $made = $true
         $ErrorActionPreference = 'Stop'
         if ($code -eq 0) { Remove-Item -LiteralPath (Join-Path $hs 'pack-asked.txt') -Force -ErrorAction SilentlyContinue }
@@ -357,11 +450,12 @@ if (-not $Longshot -and $lsFresh -and -not $env:OOT_COOP_NO_LONGSHOT_ASK) {
     if (Test-Path -LiteralPath $lsNote) { $Longshot = "$(Get-Content -LiteralPath $lsNote -TotalCount 1)".Trim() }
     else {
         Write-Host ''
-        Write-Host 'Built Longshot yourself? The co-op game is a separate build (co-op is built into its source), but your own'
+        Write-Host 'Built Longshot yourself? (Not needed: the kit downloads and builds its own Longshot; your own, of any version, is not used.)'
+        Write-Host 'The co-op game is a separate build (co-op is built into its source), but your own'
         Write-Host 'Longshot can lend it your saves and its downloads. Your Longshot game folder (the one with longshot.exe): paste'
         Write-Host 'its path with Ctrl+V or right-click, or drag the folder here, then press Enter; just Enter (or 60 s) for no.'
         Write-Host '(Asked once: hookshot\longshot-folder.txt keeps the answer; delete that file to be asked again before a build.)'
-        $Longshot = Read-KitPath 60 { param($p) Test-Path -LiteralPath (Join-Path $p 'longshot.exe') }
+        $Longshot = Read-KitPath 60 { param($p) Test-Path -LiteralPath (Join-KitPath $p 'longshot.exe') }
         try { [System.IO.File]::WriteAllText($lsNote, "$(if ($Longshot) { $Longshot } else { 'none' })`n") } catch { }
     }
 }
@@ -508,12 +602,51 @@ if ($NoDlss) {
     Write-Host 'NVIDIA DLSS (NVIDIA RTX graphics cards): the build downloads NVIDIA''s DLSS SDK, under NVIDIA''s own license:' -ForegroundColor Yellow
     Write-Host "  $(Get-KitNgxLicenseUrl $tools) (the build prints NVIDIA's notice too)."
     Write-Host '  The game folder then holds NVIDIA''s files: never share it, and never post builds made with them.'
+    [void](Clear-KitKeysAhead)   # (keys typed during the start are not the answer; a local co-op digit is kept)
     $answer = "$(Read-Host '  Accept NVIDIA''s license and build with DLSS? (y/n)')".Trim()
     if ($answer -notmatch '^(?i)(y|yes|j|ja)$') { Fail 'NVIDIA''s license not accepted: nothing changed (the game stays as it is, without DLSS).' }
     [System.IO.File]::WriteAllText($dlssNote, "nvidia-license=accepted`n")
 }
 $wantDlss = -not $NoDlss -and (Test-Path -LiteralPath $dlssNote)
 $ngxSdk = Join-Path $work 'ngx-sdk'
+# AMD FSR 4 and its native AA (#326), the same way: Longshot has them only in a game built with --fsr (gpu/vk/vk_fsr4.cpp,
+# AMD's MIT headers are in Longshot's source) that has AMD's runtime beside it (amd_fidelityfx_loader_vk.dll and
+# amd_fidelityfx_upscaler_vk.dll, AMD's, under AMD's license; make_game.py --fetch-fsr-runtime downloads them, each file
+# SHA-256 checked, once AMD's license is accepted). -Fsr4 asks once and hookshot\fsr4.txt keeps the answer; -NoFsr4 takes
+# it back. Not in coop-built-from.txt either. A game with FSR 4 has make_game.py's mark .longshot_fsr: Test-KitHookshotFsr4.
+$fsr4Note = Join-Path $hs 'fsr4.txt'
+if ($NoFsr4) {
+    Remove-Item -LiteralPath $fsr4Note -Force -ErrorAction SilentlyContinue
+} elseif ($Fsr4 -and -not (Test-Path -LiteralPath $fsr4Note)) {
+    Write-Host ''
+    Write-Host 'AMD FSR 4 (AMD Radeon graphics cards, RX 6000 and newer): the build downloads AMD''s FSR runtime, under AMD''s own license:' -ForegroundColor Yellow
+    Write-Host "  $(Get-KitFfxLicenseUrl $tools) (the build prints AMD's notice too)."
+    Write-Host '  The game folder then holds AMD''s files (saved with AMD''s license beside them).'
+    [void](Clear-KitKeysAhead)   # (keys typed during the start are not the answer; a local co-op digit is kept)
+    $answer = "$(Read-Host '  Accept AMD''s license and build with FSR 4? (y/n)')".Trim()
+    if ($answer -notmatch '^(?i)(y|yes|j|ja)$') { Fail 'AMD''s license not accepted: nothing changed (the game stays as it is, without FSR 4).' }
+    [System.IO.File]::WriteAllText($fsr4Note, "amd-license=accepted`n")
+}
+$wantFsr4 = -not $NoFsr4 -and (Test-Path -LiteralPath $fsr4Note)
+$ffxSdk = Join-Path $work 'ffx-sdk'
+# Intel XeSS (#326, owner 2026-11-25), asked the same way: every Windows game of this Longshot has XeSS (gpu/vk/vk_xess.cpp),
+# it needs only Intel's libxess.dll beside longshot.exe (Intel's, under Intel's license; Longshot's fetch.py downloads it,
+# SHA-256 checked). Nothing is built for it: the co-op step puts it in or takes it out (Sync-KitHookshotXess), so every game
+# the kit puts in place matches hookshot\xess.txt. -NoXess takes it back.
+$xessNote = Join-Path $hs 'xess.txt'
+if ($NoXess) {
+    Remove-Item -LiteralPath $xessNote -Force -ErrorAction SilentlyContinue
+} elseif ($Xess -and -not (Test-Path -LiteralPath $xessNote)) {
+    Write-Host ''
+    Write-Host 'Intel XeSS (Intel Arc, and most AMD and NVIDIA graphics cards too): Intel''s library is downloaded, under Intel''s own license:' -ForegroundColor Yellow
+    Write-Host "  $(Get-KitXessLicenseUrl $tools) (the download prints Intel's notice too)."
+    Write-Host '  The game folder then holds Intel''s libxess.dll (saved with Intel''s license beside it). No game build is needed.'
+    [void](Clear-KitKeysAhead)   # (keys typed during the start are not the answer; a local co-op digit is kept)
+    $answer = "$(Read-Host '  Accept Intel''s license and put Intel XeSS in the game? (y/n)')".Trim()
+    if ($answer -notmatch '^(?i)(y|yes|j|ja)$') { Fail 'Intel''s license not accepted: nothing changed (the game stays as it is, without Intel XeSS).' }
+    [System.IO.File]::WriteAllText($xessNote, "intel-license=accepted`n")
+}
+$wantXess = -not $NoXess -and (Test-Path -LiteralPath $xessNote)
 
 # A second kit on this PC (unzipped twice, or a Windows copy of a kit): another kit's game made from the same
 # release, pin and patches is copied into this kit's own hookshot\game (a minute or two) instead of built again
@@ -529,7 +662,7 @@ if (-not $Rebuild -and -not $CheckOnly -and $Out -ieq $defaultOut -and -not (Fin
     }
     $list = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'OoT-Coop\kits.txt' } else { '' }
     if ($list -and (Test-Path -LiteralPath $list)) { $others += @(Get-Content -LiteralPath $list | Where-Object { $_ }) }
-    $from = Find-KitHookshotGameToCopy $kit $gameWant $others -Dlss $wantDlss
+    $from = Find-KitHookshotGameToCopy $kit $gameWant $others -Dlss $wantDlss -Fsr4 $wantFsr4
     if ($from) {
         Step "The game: copying the one another kit on this PC built ($from), instead of building it again"
         Write-Host '  The copy starts with that kit''s saves (as they are now); from then on each kit has its own.'
@@ -538,7 +671,10 @@ if (-not $Rebuild -and -not $CheckOnly -and $Out -ieq $defaultOut -and -not (Fin
         # (marked first: robocopy may copy coop-built-from.txt before longshot.exe or image.bin, and a copy that stops
         # half way must not look built: rows 239/240)
         Start-KitGameWrite $Out 'a copy from another kit'
-        & robocopy $from $Out /E /R:1 /W:1 /NFL /NDL /NJH /NJS /NP /XF coop.ini coop-options.ini *.log *_log.txt $KitGameUnfinishedFile | Out-Null
+        # (not that kit's other players: local co-op's local-players\playerN and Nucleus's nucleus-players hold their saves,
+        # and robocopy would follow the instances' links into romfs and mods, a second game each)
+        $xdPlayers = @('local-players', 'nucleus-players') | ForEach-Object { Join-Path $from $_ }
+        & robocopy $from $Out /E /R:1 /W:1 /NFL /NDL /NJH /NJS /NP /XD @xdPlayers /XF coop.ini coop-options.ini coop-player.ini *.log *_log.txt $KitGameUnfinishedFile | Out-Null
         if ($LASTEXITCODE -ge 8 -or -not (Find-HookshotExe $Out)) {
             Write-Host "  Copying failed (robocopy $LASTEXITCODE): the game is built here instead." -ForegroundColor Yellow
             # (only a folder this copy made: one that was there before may hold the player's own files)
@@ -561,7 +697,7 @@ if (-not $Rebuild -and -not $CheckOnly -and (Find-HookshotExe $Out) -and $stampW
     Write-Host '  Keeping the game as it is built now, for later (about 650 MB, a few seconds) ...'
     $line = Save-KitGameVariant $kit $Out
     if ($line) { Write-Host $line }
-    $kept = if ($wantDlss -eq (Test-KitHookshotDlss $Out)) { Find-KitGameVariant $kit $gameWant $wantDlss } else { '' }
+    $kept = if ($wantDlss -eq (Test-KitHookshotDlss $Out) -and $wantFsr4 -eq (Test-KitHookshotFsr4 $Out)) { Find-KitGameVariant $kit $gameWant $wantDlss $wantFsr4 } else { '' }
     if ($kept) {
         Step 'The game: putting back the build made before with these mods (seconds, instead of building it again)'
         $wasUnfinished = Test-KitGameUnfinished $Out
@@ -577,7 +713,7 @@ if (-not $Rebuild -and -not $CheckOnly -and (Find-HookshotExe $Out) -and $stampW
 # Rows 239/240: a build, put back or copy stopped half way (Start-KitGameWrite's marker still there). Its kept build is
 # put back when there is one; otherwise the game is built again below, never started or kept as it is.
 if (-not $Rebuild -and -not $CheckOnly -and (Test-KitGameUnfinished $Out)) {
-    $kept = if ($wantDlss -eq (Test-KitHookshotDlss $Out)) { Find-KitGameVariant $kit $gameWant $wantDlss } else { '' }
+    $kept = if ($wantDlss -eq (Test-KitHookshotDlss $Out) -and $wantFsr4 -eq (Test-KitHookshotFsr4 $Out)) { Find-KitGameVariant $kit $gameWant $wantDlss $wantFsr4 } else { '' }
     if ($kept) {
         Step 'The game: its last build was stopped half way; putting back the build made before with these mods (seconds)'
         if (Restore-KitGameVariant $kept $Out) { Complete-KitGameWrite $Out; Write-Host "  Put back into $Out." }
@@ -592,13 +728,13 @@ $oldStamp = Join-Path $Out 'coop-built-from.txt'
 if (-not $Rebuild -and -not $CheckOnly -and (Find-HookshotExe $Out) -and (Test-Path -LiteralPath $oldStamp)) {
     $base = { param($s) (@("$s" -replace "`r", '' -split "`n") | Where-Object { $_ -match '^(release|commit)=' }) -join "`n" }
     if ((& $base ([System.IO.File]::ReadAllText($oldStamp))) -ne (& $base $stamp)) {
-        $from = Find-KitHookshotCachedGame $gameWant -Dlss $wantDlss
+        $from = Find-KitHookshotCachedGame $gameWant -Dlss $wantDlss -Fsr4 $wantFsr4
         # (the same layout only: longshot.exe at the top, or in bin\ in both)
         $flat = { param($g) (Split-Path -Parent (Find-HookshotExe $g)).TrimEnd('\') -ieq ([System.IO.Path]::GetFullPath($g)).TrimEnd('\') }
         if ($from -and (& $flat $from) -ne (& $flat $Out)) { $from = '' }
         if ($from) {
             Step "The game: copying the build of this version from the game cache on this PC ($from), instead of building it again"
-            $xd = @('user', 'save', 'autotest-save', 'mods') | ForEach-Object { Join-Path $from $_ }
+            $xd = @('user', 'save', 'autotest-save', 'mods', 'local-players', 'nucleus-players') | ForEach-Object { Join-Path $from $_ }
             # (its build stamp last: a copy that stops half way leaves the old stamp, and the game is built again)
             $xf = @('hookshot_coop.dll', 'coop.ini', 'coop-options.ini', 'longshot_log.txt', 'longshot_log.old.txt', 'control.json', 'longshot_options.ini', 'language.txt',
                 'coop-built-from.txt', $KitGameUnfinishedFile) | ForEach-Object { Join-Path $from $_ }
@@ -610,6 +746,8 @@ if (-not $Rebuild -and -not $CheckOnly -and (Find-HookshotExe $Out) -and (Test-P
             } else {
                 # (a copy without DLSS over a game that had it: NVIDIA's runtimes go too, as make_game.py's place_ngx_runtime does)
                 if (-not $wantDlss) { Remove-Item -LiteralPath (Join-Path $Out 'ngx') -Recurse -Force -ErrorAction SilentlyContinue }
+                # (and without FSR 4 over a game that had it: its mark goes, as a build without --fsr removes it)
+                if (-not $wantFsr4) { Remove-Item -LiteralPath (Join-Path $Out '.longshot_fsr') -Force -ErrorAction SilentlyContinue }
                 Copy-Item -LiteralPath (Join-Path $from 'coop-built-from.txt') -Destination $oldStamp -Force
                 Complete-KitGameWrite $Out
                 Write-Host "  Copied into $Out; your saves and settings there are as they were."
@@ -636,6 +774,12 @@ if ($gameReady -and ($wantDlss -ne $gameDlss) -and ($wantDlss -or $NoDlss)) {
         else { 'NVIDIA DLSS off: the game is built again without it.' })
     $gameReady = $false
 }
+$gameFsr4 = Test-KitHookshotFsr4 $Out
+if ($gameReady -and ($wantFsr4 -ne $gameFsr4) -and ($wantFsr4 -or $NoFsr4)) {
+    Write-Host $(if ($wantFsr4) { 'AMD FSR 4: the game has no FSR 4 yet, so it is built again with it (much shorter than the first build).' }
+        else { 'AMD FSR 4 off: the game is built again without it.' })
+    $gameReady = $false
+}
 
 if (-not $Game -and (-not $gameReady -or $Rebuild -or $CheckOnly)) {
     # As make-puppet-pack.cmd: the .nup in a folder of the emulator's game list.
@@ -657,21 +801,31 @@ if (-not $Game -and (-not $gameReady -or $Rebuild -or $CheckOnly)) {
             $refused = if (Test-Path -LiteralPath $gameRejected) { "$(Get-Content -LiteralPath $gameRejected -TotalCount 1)".Trim() } else { '' }
             if ($refused -and $refused -ieq $remembered) { $a = @{ Why = 'Longshot''s check refused it the last time.' } }
             if ($a.Why) { Write-Host "The game files from the last time cannot be taken: $($a.Why)" -ForegroundColor Yellow }
-            else { $Game = $remembered; Write-Host "Your game (from the last time): $Game" }
+            else {
+                $Game = $remembered; Write-Host "Your game (from the last time): $Game"
+                # (0.14.1: a newer .nup beside it, the kit or the kit's parent is asked about once; kit-paths.ps1
+                # Request-KitNewerNup, the answers in hookshot\game-file-answers.txt; game-files.txt keeps its format)
+                $dumpCheck = Join-Path $kit 'tools\puppet_pack\dumpcheck.py'
+                if ($remembered -like '*.nup' -and (Test-Path -LiteralPath $dumpCheck) -and (Test-Path -LiteralPath $python) -and (Get-Command Request-KitNewerNup -ErrorAction SilentlyContinue)) {
+                    $note = Join-Path $hs 'game-file-answers.txt'
+                    if (@(Find-KitNewerNups $remembered $kit $note).Count -gt 0) {
+                        $n = Request-KitNewerNup $remembered $kit (New-KitNupCheck $python $dumpCheck (Join-Path $kit 'emulator\user')) $note
+                        if ($n) { $a = Resolve-KitGameAnswer $n; if ($a.Why) { Write-Host "  Not taken: $($a.Why)" -ForegroundColor Yellow } else { $Game = $a.Path } }
+                    }
+                }
+            }
         }
     }
     if (-not $Game) {
-        # (the usual places first, as the puppet pack does: beside the kit, Downloads, the Desktop; the right game only)
+        # (the PC's usual places first, kit-paths.ps1 Find-KitGameNupAnswer: the right game only; several: picked from a list)
         $dumpCheck = Join-Path $kit 'tools\puppet_pack\dumpcheck.py'
         if ((Test-Path -LiteralPath $dumpCheck) -and (Test-Path -LiteralPath $python)) {
-            $isGame = {
-                param($p)
-                $ErrorActionPreference = 'Continue'
-                & $python -I -B $dumpCheck --user-dir (Join-Path $kit 'emulator\user') --romfs $p *> $null
-                return $LASTEXITCODE -eq 0
+            $isGame = New-KitNupCheck $python $dumpCheck (Join-Path $kit 'emulator\user')
+            $found = Find-KitGameNupAnswer '' $kit $isGame
+            if ($found) {
+                $a = Resolve-KitGameAnswer $found
+                if ($a.Why) { Write-Host "  Not taken: $($a.Why)" -ForegroundColor Yellow } else { $Game = $a.Path }
             }
-            $found = Find-KitGameNup '' $kit $isGame
-            if ($found -and -not (Resolve-KitGameAnswer $found).Why) { $Game = $found; Write-Host "Found your game: $Game" }
         }
     }
     if (-not $Game) {
@@ -740,6 +894,8 @@ function Invoke-MakeGame([string[]]$MoreArgs, [string]$Log = '') {
     }
     # (NVIDIA DLSS: make_game.py fetches NVIDIA's SDK into this folder (--fetch-ngx-sdk) and builds the renderer with it)
     if ($wantDlss) { $env:LONGSHOT_NGX_SDK = $ngxSdk }
+    # (AMD FSR 4: make_game.py fetches AMD's runtime into this folder (--fetch-fsr-runtime) and puts it beside the game)
+    if ($wantFsr4) { $env:LONGSHOT_FFX_SDK = $ffxSdk }
     # (a shared work folder keeps all its build files, the translated C too: the next build of this pin
     # skips the translation unless a lift file changed. A kit's own folder keeps Longshot's default.)
     if ($sharedWork) { $env:LONGSHOT_KEEP_BUILD_FILES = '1' }
@@ -803,6 +959,8 @@ if ($gameReady -and -not $Rebuild -and -not $CheckOnly) {
     if ($Jobs) { $buildArgs += @('--jobs', "$Jobs") }
     # (only what is missing is downloaded; the license was accepted above, hookshot\dlss.txt)
     if ($wantDlss) { $buildArgs += @('--fetch-ngx-sdk', '--accept-nvidia-license') }
+    # (AMD FSR 4: the renderer built with it, and AMD's runtime fetched, only what is missing; hookshot\fsr4.txt)
+    if ($wantFsr4) { $buildArgs += @('--fsr', '--fetch-fsr-runtime', '--accept-amd-license') }
     # (#229: an SDK the Longshot Builder or Launcher already fetched on this PC, or -DlssSdk, seeds the build's own SDK
     # folder; the fetch then keeps each file whose SHA-256 is the pinned one and downloads only the rest. Copied, never
     # used in place: the fetch would otherwise write into the Builder's folder)
@@ -845,10 +1003,15 @@ if ($gameReady -and -not $Rebuild -and -not $CheckOnly) {
     if ($code -ne 0) {
         # (make_game.py's own words for a failed SDK download are the Builder's, "untick NVIDIA DLSS": the kit's way is -NoDlss)
         $noDlssHint = if ($wantDlss) { ' This build was with NVIDIA DLSS: if NVIDIA''s SDK could not be downloaded (offline?), "NVIDIA DLSS.bat" -NoDlss builds the game without it.' } else { '' }
+        if ($wantFsr4) { $noDlssHint += ' This build was with AMD FSR 4: if AMD''s runtime could not be downloaded (offline?), "AMD FSR 4.bat" -NoFsr4 builds the game without it.' }
         Fail "The build stopped (exit $code). Its log: $buildLog$noDlssHint"
     }
     $exe = Find-HookshotExe $Out
     if (-not $exe) { Fail "The build finished but there is no longshot.exe in $Out. Its log: $buildLog" }
+    # (kit-harden: the build's own files are checked against Longshot's note before the game counts as built; a game that
+    # fails stays marked unfinished, so it is never started or kept)
+    $badAfter = @(Get-KitGameBuildMismatch $Out)
+    if ($badAfter.Count) { Fail ("The build finished but its files are not from one build (the game stays marked unfinished): " + ($badAfter -join '; ') + ". Its log: $buildLog") }
     [System.IO.File]::WriteAllText($gameStamp, $gameWant)
     Complete-KitGameWrite $Out
 }
@@ -861,6 +1024,9 @@ $outNote = if ($Out.StartsWith($kitFull, [StringComparison]::OrdinalIgnoreCase))
 # --- 4: co-op into the game ----------------------------------------------------------------
 Step 'Co-op into the game'
 $exeDir = Split-Path -Parent $exe
+# (Intel XeSS: Intel's library beside longshot.exe exactly when hookshot\xess.txt says so; a failed download only warns)
+$xessSaid = Sync-KitHookshotXess $exeDir $wantXess $python $tools (Join-Path $work 'xess-sdk')
+if ($xessSaid) { $xessSaid | ForEach-Object { Write-Host $_ } }
 # The module and the Visual C++ runtime it needs (when the kit carries it), beside longshot.exe.
 # (a kit always has it; a hand-made test folder may not yet: the game is built, and co-op is off until it is there)
 $module = Join-Path $hs 'hookshot_coop.dll'
@@ -901,7 +1067,7 @@ $ootrr = Install-KitOotrr $kit $exeDir $downloads
 foreach ($l in $ootrr.Lines) { Write-Host "  $l" -ForegroundColor $(if ($ootrr.Ok -or $ootrr.Why -eq 'offline') { 'Gray' } else { 'Yellow' }) }
 # (another release than the one before: its seeds are other worlds, Remove-KitRandoSeeds)
 if ($ootrr.Ok -and $ootrr.Had -and $ootrr.Had -ne $ootrr.Release) {
-    foreach ($l in @(Remove-KitRandoSeeds $exeDir $ootrr.Release)) { Write-Host "  $l" }
+    foreach ($l in @(Remove-KitRandoSeeds $exeDir $ootrr.Release $ootrr.Had)) { Write-Host "  $l" }
 }
 
 # The puppet pack (Invoke-PuppetPackStep above), from the same game files.
@@ -919,7 +1085,7 @@ if ($lsImage) {
 # A desktop shortcut to the kit's one start file, "Start Squadala.bat", once, for the kit's own game (not for a game
 # hs.py builds elsewhere). "Play Squadala" (its name up to v0.11.2, "Play OoT Co-op", counts as there: start.ps1
 # renames it; update.ps1 Update-KitStartLinks points every older shortcut at "Start Squadala.bat").
-$launcher = Join-Path $kit 'Start Squadala.bat'
+$launcher = Join-Path (Get-KitTop $kit) 'Start Squadala.bat'
 if (-not $PSBoundParameters.ContainsKey('Out') -and -not $Tools -and (Test-Path -LiteralPath $launcher) -and
     -not $env:OOT_COOP_NO_SHORTCUT) {
     try {
@@ -929,7 +1095,7 @@ if (-not $PSBoundParameters.ContainsKey('Out') -and -not $Tools -and (Test-Path 
             $shell = New-Object -ComObject WScript.Shell
             $s = $shell.CreateShortcut($link)
             $s.TargetPath = $launcher
-            $s.WorkingDirectory = $kit
+            $s.WorkingDirectory = Split-Path -Parent $launcher
             $s.IconLocation = "$exe,0"
             $s.Description = 'OoT co-op on Hookshot: host or join, updates itself'
             $s.Save()
@@ -939,11 +1105,11 @@ if (-not $PSBoundParameters.ContainsKey('Out') -and -not $Tools -and (Test-Path 
 }
 
 # Problem reports (problem-send.ps1, docs/problem-reports.md): the one-line y/n question at the first setup, when the kit
-# never answered it (Enter, no key in 20 s or no console is no; it asks again at a start). Never stops the build.
+# never answered it (Yes is the default: Enter, no key in 20 s or no console is yes; N is no). Never stops the build.
 try { & (Join-Path $PSScriptRoot 'problem-send.ps1') -AtStart } catch { }
 
 Write-Host ''
-if (Test-Path -LiteralPath (Join-Path $kit 'Start Squadala.bat')) {
+if (Test-Path -LiteralPath $launcher) {
     Write-Host 'Done. The game is ready: "Start Squadala.bat" (or the desktop shortcut) starts it; Host and Join are in the game.' -ForegroundColor Green
     Write-Host "  The game: $exe. Its log (longshot_log.txt in the game's logs folder) says 'coop: module loaded'."
     exit 0

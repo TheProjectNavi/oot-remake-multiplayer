@@ -21,3 +21,7 @@ overlay_url=https://raw.githubusercontent.com/snaildev99/oot-remake-multiplayer/
 overlay_sha256=1786e236a0514d768e0d8602995f812b69728b06599f20cdd5d70c60c886ad48
 ips_url=
 ips_sha256=
+# code_sha256: the code the kit puts in the folder's exefs (his release's .ips, or ips_url's, without his customizer:
+# Complete-KitCharacterSelectFolder); Longshot 4's start accepts that code for the player only when every exefs file
+# there is one of these (longshot-install.ps1 Approve-SquadalaKitModCode, longshot-install.sh). Move it with release=.
+code_sha256=a35e5f317b6da314c0a439d6ca81862e49c0adde992004b2015c8c6d4834808f

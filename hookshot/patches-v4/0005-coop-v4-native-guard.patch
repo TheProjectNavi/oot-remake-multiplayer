@@ -1,0 +1,469 @@
+coop: v4 native guard (v3 0053): coop.native.* replace sites + coop_native_guard.c, coop_world.c
+
+Base: Longshot v4.1.0 + patches-v4 0001-0004. Apply with: git apply hookshot/patches-v4/0005-coop-v4-native-guard.patch
+
+diff --git a/builder/crates/sites/tests/site_owners.txt b/builder/crates/sites/tests/site_owners.txt
+index 8fbd96347..14d8f681a 100644
+--- a/builder/crates/sites/tests/site_owners.txt
++++ b/builder/crates/sites/tests/site_owners.txt
+@@ -317,3 +317,8 @@ coop.frame	core
+ coop.aiHold	core
+ coop.puppetHair	core
+ coop.puppetHairPart	core
++coop.native.contactPlayer	core
++coop.native.contactFallHeight	core
++coop.native.contactBoots	core
++coop.native.potRollingPlayer	core
++coop.native.stepSwitchPlayer	core
+diff --git a/game/crates/game-core/src/engine.rs b/game/crates/game-core/src/engine.rs
+index 74e96b123..2bddfb017 100644
+--- a/game/crates/game-core/src/engine.rs
++++ b/game/crates/game-core/src/engine.rs
+@@ -115,6 +115,11 @@ pub fn callbacks() -> Vec<EngineCallback> {
+         EngineCallback { site: "coop.aiHold", handler: Handler::C(host_sys::sites::coop_hold()) },
+         EngineCallback { site: "coop.puppetHair", handler: Handler::C(host_sys::sites::coop_puppet_hair()) },
+         EngineCallback { site: "coop.puppetHairPart", handler: Handler::C(host_sys::sites::coop_puppet_hair_part()) },
++        EngineCallback { site: "coop.native.contactPlayer", handler: Handler::C(host_sys::sites::coop_native_x8()) },
++        EngineCallback { site: "coop.native.contactFallHeight", handler: Handler::C(host_sys::sites::coop_native_x8()) },
++        EngineCallback { site: "coop.native.contactBoots", handler: Handler::C(host_sys::sites::coop_native_x8()) },
++        EngineCallback { site: "coop.native.potRollingPlayer", handler: Handler::C(host_sys::sites::coop_native_x8()) },
++        EngineCallback { site: "coop.native.stepSwitchPlayer", handler: Handler::C(host_sys::sites::coop_native_x9()) },
+         // (the gameplay angle scaled by the mods' field-of-view factors; the mods' cameras' field of view)
+         rust("camera.lens", on_camera_lens),
+         // (heart protection, the Debug tab's, whichever mod set it: the Damage taken mod's handler scales before it)
+diff --git a/game/crates/host-sys/src/ffi.rs b/game/crates/host-sys/src/ffi.rs
+index dd67abf96..baa746eed 100644
+--- a/game/crates/host-sys/src/ffi.rs
++++ b/game/crates/host-sys/src/ffi.rs
+@@ -135,6 +135,10 @@ unsafe extern "C" {
+     pub fn hos_coop_site_puppet_hair(c: *mut Ctx) -> c_int;
+     /// host/coop_bridge.c: `coop.puppetHairPart`, 1 when that component's +0x20 is 0.
+     pub fn hos_coop_site_puppet_hair_part(c: *mut Ctx) -> c_int;
++    /// host/coop_bridge.c: the `coop.native.*` loads into x8: 0 for a co-op native copy's table, else the game's word.
++    pub fn hos_coop_site_native_x8(c: *mut Ctx) -> c_int;
++    /// host/coop_bridge.c: the same load into x9 (`coop.native.stepSwitchPlayer`).
++    pub fn hos_coop_site_native_x9(c: *mut Ctx) -> c_int;
+ 
+     // ---- waits, virtual cores and the scheduling trace (host/hos_thread.c, host/hos_chain.c: hos.h) ----
+     /// 1 when this system has a wait on a word (WaitOnAddress); 0: [`hos_wait_on`] returns at once.
+diff --git a/game/crates/host-sys/src/sites.rs b/game/crates/host-sys/src/sites.rs
+index f94e9bdb8..3d5b2d276 100644
+--- a/game/crates/host-sys/src/sites.rs
++++ b/game/crates/host-sys/src/sites.rs
+@@ -41,6 +41,10 @@ site_fns! {
+     coop_puppet_hair => hos_coop_site_puppet_hair;
+     /// `coop.puppetHairPart`: that component's missing +0x20 skips them too (host/coop_bridge.c).
+     coop_puppet_hair_part => hos_coop_site_puppet_hair_part;
++    /// `coop.native.*` (x8): a co-op native copy has no Player component for the game's queries (host/coop_bridge.c).
++    coop_native_x8 => hos_coop_site_native_x8;
++    /// `coop.native.stepSwitchPlayer` (x9): the same (host/coop_bridge.c).
++    coop_native_x9 => hos_coop_site_native_x9;
+     /// `present.eventPoll` and `present.eventPollLoop`: the game's present poll answered at once with the render thread,
+     /// else the call made (host/nvn_native.c).
+     present_event_poll => hos_site_present_event_poll;
+diff --git a/game/sites/sites.toml b/game/sites/sites.toml
+index e00d2f671..49391b42c 100644
+--- a/game/sites/sites.toml
++++ b/game/sites/sites.toml
+@@ -4053,3 +4053,73 @@ offset = 0x104
+ to = 0x178
+ at = "jump"
+ builds.e0f3ccfa = { fn = "f_804d8240" }
++
++# Co-op's guard for the other players' real Player (oot-remake-multiplayer patch 0053, docs/native-player.md G1): five
++# queries test the touching actor's component table (x8) for the Player component (+0x358, slot 107); for another
++# player's native copy (host/coop_native_guard.c hos_coop_native_copy: the module's list) the load gives 0, so the copy
++# takes each query's own "no Player component" branch. The callback makes the load itself (a `replace`): the word the
++# game loads for every other actor.
++[[site]]
++name = "coop.native.contactPlayer"
++engine = "hos_coop_site_native_x8"
++doc = "QueryPhysicsContactPlayer is about to load the touching actor's Player component (x8 from [x8, #0x358]); a co-op copy's gives 0"
++shape = "data"
++thread = "worker"
++args = ["x8:ptr:table"]
++signature = "b4000748 f941ad08 b4000708"   # (unique in main e0f3ccfa)
++signature_offset = 0x130
++offset = 0x134
++at = "replace"
++builds.e0f3ccfa = { fn = "f_82acd3a0" }
++
++[[site]]
++name = "coop.native.contactFallHeight"
++engine = "hos_coop_site_native_x8"
++doc = "QueryGetContactPlayerFallHeight / QueryGetContactPlayerActor is about to load the touching actor's Player component (x8 from [x8, #0x358]); a co-op copy's gives 0"
++shape = "data"
++thread = "worker"
++args = ["x8:ptr:table"]
++signature = "f9413908 b4000088 f941ad08 f9000be8 b5000788"   # (unique in main e0f3ccfa)
++signature_offset = 0x140
++offset = 0x148
++at = "replace"
++builds.e0f3ccfa = { fn = "f_82a2bcf0" }
++
++[[site]]
++name = "coop.native.contactBoots"
++engine = "hos_coop_site_native_x8"
++doc = "QueryIsContactPlayerEquipBoots is about to load the touching actor's Player component (x8 from [x8, #0x358]); a co-op copy's gives 0"
++shape = "data"
++thread = "worker"
++args = ["x8:ptr:table"]
++signature = "f9413908 b4000088 f941ad08 f9000be8 b5000828"   # (unique in main e0f3ccfa)
++signature_offset = 0x12c
++offset = 0x134
++at = "replace"
++builds.e0f3ccfa = { fn = "f_82a4bf20" }
++
++[[site]]
++name = "coop.native.potRollingPlayer"
++engine = "hos_coop_site_native_x8"
++doc = "QueryPotContactRollingPlayer is about to load the touching actor's Player component (x8 from [x8, #0x358]); a co-op copy's gives 0"
++shape = "data"
++thread = "worker"
++args = ["x8:ptr:table"]
++signature = "17ffff95 f9413908 f941ad08 b4000188"   # (unique in main e0f3ccfa)
++signature_offset = 0x214
++offset = 0x21c
++at = "replace"
++builds.e0f3ccfa = { fn = "f_82ae9460" }
++
++[[site]]
++name = "coop.native.stepSwitchPlayer"
++engine = "hos_coop_site_native_x9"
++doc = "QueryStepSwitchIsOnAffectObject / QueryStepSwitchIsOnAmosStatue is about to load the touching actor's Player component (x9 from [x8, #0x358]); a co-op copy's gives 0"
++shape = "data"
++thread = "worker"
++args = ["x8:ptr:table"]
++signature = "f9413908 f941ad09 b5fff989"   # (unique in main e0f3ccfa)
++signature_offset = 0x208
++offset = 0x20c
++at = "replace"
++builds.e0f3ccfa = { fn = "f_82b09af0" }
+diff --git a/host/coop_bridge.c b/host/coop_bridge.c
+index e7cdb3b97..97c7597bd 100644
+--- a/host/coop_bridge.c
++++ b/host/coop_bridge.c
+@@ -253,3 +253,23 @@ int hos_coop_site_puppet_hair(Ctx *c) {
+     return 1;
+ }
+ int hos_coop_site_puppet_hair_part(Ctx *c) { return c->x[8] == 0; }
++
++/* (patch 0053) coop.native.* (game/sites/sites.toml, `replace` of `ldr xD, [x8, #0x358]`): the load made here, 0 when the
++   table is a co-op native copy's (host/coop_native_guard.c, the module's list), so the copy takes the query's own "no
++   Player component" branch; every other actor gets the game's word. A base below 1 MB is loaded as the game would. */
++int hos_coop_native_copy(uint64_t table);
++static uint64_t native_load(const Ctx *c) {
++    const uint64_t t = c->x[8];
++    if (t >= 0x100000 && hos_coop_native_copy(t)) return 0;
++    uint64_t v;
++    memcpy(&v, A64_PTR(t + 0x358), sizeof v);
++    return v;
++}
++int hos_coop_site_native_x8(Ctx *c) {
++    c->x[8] = native_load(c);
++    return 0;
++}
++int hos_coop_site_native_x9(Ctx *c) {
++    c->x[9] = native_load(c);
++    return 0;
++}
+diff --git a/host/coop_native_guard.c b/host/coop_native_guard.c
+new file mode 100644
+index 000000000..6a11f0f1b
+--- /dev/null
++++ b/host/coop_native_guard.c
+@@ -0,0 +1,87 @@
++/* Co-op (oot-remake-multiplayer, GPL-3.0; its docs/native-player.md "Guard plan" G1, patch 0053): another player's
++   real Player (a native copy) is never taken for the player by the game's contact and step-switch queries.
++
++   nx2/coop_native_guard.py puts Lifter.unless on five loads of the Player component ([table+0x358], x8 = the touching
++   actor's component table; hos_coop_native_guard.h lists them): with a real table the load runs here instead, and
++   gives 0 when hos_coop_native_copy says the table is a copy's, so the game takes its own "not the player" branch.
++   The module lists the copies' tables (its export hos_coop_native_copies: HOS_COOP_NATIVE_GUARD_SLOTS words, 0 =
++   none). The export is looked up once, after the module said it is on (host/coop_world.c: a module the bridge
++   refused is unloaded and never says so); without the module or the export every table is the player's own, as
++   shipped. */
++#if !defined(_WIN32) && !defined(_GNU_SOURCE)
++#define _GNU_SOURCE   /* (RTLD_DEFAULT) */
++#endif
++#include "hos_coop_native_guard.h"
++#include "hos_coop_seat_links.h"   /* (patch 0078) */
++#include <stddef.h>
++#ifdef _WIN32
++#define WIN32_LEAN_AND_MEAN
++#include <windows.h>
++#else
++#include <dlfcn.h>
++#endif
++
++extern int hos_coop_world_on(void);   /* host/coop_world.c */
++
++static const uint64_t *copies;   /* (atomic) the module's words, once looked up */
++static int looked;               /* (atomic) 1 once the lookup was made with the module on */
++
++static const uint64_t *find(void) {
++    if (__atomic_load_n(&looked, __ATOMIC_ACQUIRE)) return __atomic_load_n(&copies, __ATOMIC_RELAXED);
++    if (!hos_coop_world_on()) return NULL;   /* (counts its own looks: one per 256 calls) */
++#ifdef _WIN32
++    HMODULE m = GetModuleHandleA("hookshot_coop.dll");
++    hos_coop_native_copies_fn f = m ? (hos_coop_native_copies_fn)(void *)GetProcAddress(m, "hos_coop_native_copies") : NULL;
++#else
++    void *m = dlopen("hookshot_coop.so", RTLD_NOW | RTLD_NOLOAD);
++    hos_coop_native_copies_fn f = (hos_coop_native_copies_fn)(m ? dlsym(m, "hos_coop_native_copies")
++                                                                : dlsym(RTLD_DEFAULT, "hos_coop_native_copies"));
++#endif
++    const uint64_t *w = f ? f() : NULL;   /* (NULL: a module without row 11's guard) */
++    __atomic_store_n(&copies, w, __ATOMIC_RELAXED);
++    __atomic_store_n(&looked, 1, __ATOMIC_RELEASE);
++    return w;
++}
++
++int hos_coop_native_copy(uint64_t table) {
++    if (!table) return 0;
++    const uint64_t *w = find();
++    if (!w) return 0;
++    for (int i = 0; i < HOS_COOP_NATIVE_GUARD_SLOTS; i++) {
++        if (__atomic_load_n(&w[i], __ATOMIC_RELAXED) == table) return 1;
++    }
++    return 0;
++}
++
++/* (patch 0078, row 509) a local co-op seat's Link: the module's export hos_coop_seat_links (hos_coop_seat_links.h,
++   HOS_COOP_SEAT_SLOTS words, 0 = none), looked up once as above; without the module or the export no table is a
++   seat's (a module from before 0078 has no such export). nx2/coop_player_pos.py asks it for every Player's frame. */
++static const uint64_t *seats;    /* (atomic) the module's seat words, once looked up */
++static int seats_looked;         /* (atomic) 1 once that lookup was made with the module on */
++
++static const uint64_t *find_seats(void) {
++    if (__atomic_load_n(&seats_looked, __ATOMIC_ACQUIRE)) return __atomic_load_n(&seats, __ATOMIC_RELAXED);
++    if (!hos_coop_world_on()) return NULL;
++#ifdef _WIN32
++    HMODULE m = GetModuleHandleA("hookshot_coop.dll");
++    hos_coop_seat_links_fn f = m ? (hos_coop_seat_links_fn)(void *)GetProcAddress(m, "hos_coop_seat_links") : NULL;
++#else
++    void *m = dlopen("hookshot_coop.so", RTLD_NOW | RTLD_NOLOAD);
++    hos_coop_seat_links_fn f = (hos_coop_seat_links_fn)(m ? dlsym(m, "hos_coop_seat_links")
++                                                          : dlsym(RTLD_DEFAULT, "hos_coop_seat_links"));
++#endif
++    const uint64_t *w = f ? f() : NULL;
++    __atomic_store_n(&seats, w, __ATOMIC_RELAXED);
++    __atomic_store_n(&seats_looked, 1, __ATOMIC_RELEASE);
++    return w;
++}
++
++int hos_coop_seat_link(uint64_t table) {
++    if (!table) return 0;
++    const uint64_t *w = find_seats();
++    if (!w) return 0;
++    for (int i = 0; i < HOS_COOP_SEAT_SLOTS; i++) {
++        if (__atomic_load_n(&w[i], __ATOMIC_RELAXED) == table) return 1;
++    }
++    return 0;
++}
+diff --git a/host/coop_world.c b/host/coop_world.c
+new file mode 100644
+index 000000000..4cba0d94e
+--- /dev/null
++++ b/host/coop_world.c
+@@ -0,0 +1,68 @@
++/* Co-op (oot-remake-multiplayer, GPL-3.0; its docs/hookshot.md "World hooks", patch 0005): the game's world events
++   straight to the co-op module, through the game's own functions.
++
++   Two kinds of hook, both made when Hookshot is built (nx2/coop_world_wraps.py):
++   - an event after one instruction (Lifter.after): hos_coop_world_event, to the module's hos_coop_world;
++   - a wrapped game function (Lifter.wraps): every call of f_<entry> and the indirect table reach hos_coop_w_<entry>
++     (a64_hooks.c), which calls hos_coop_wrap before (phase 0: 1 = the module did the call's work, the game's function
++     is not run) and after (phase 1) the game's function, to the module's hos_coop_wrap with the registers.
++   The bridge (coop_bridge.c) loads the module at the first frame hook; until then, without it, or with a module that has
++   no such export, a hook costs a load and a counter. The exports are kept only once the module says it is on
++   (HOS_COOP_WORLD_HELLO answers 1): a module the bridge refused and unloads never answers 1, and one that is on stays
++   loaded until exit. */
++#if !defined(_WIN32) && !defined(_GNU_SOURCE)
++#define _GNU_SOURCE   /* (RTLD_DEFAULT) */
++#endif
++#include "hos.h"
++#include "hos_coop_world.h"
++#include <stddef.h>
++#ifdef _WIN32
++#define WIN32_LEAN_AND_MEAN
++#include <windows.h>
++#else
++#include <dlfcn.h>
++#endif
++
++/* (v4: the bit of each world wrap this build has. v3 had it from the lift (gen/a64_hooks.c); on v4 the wraps become sites in
++   phase P2 (design-longshot4), which set their bits here. 0 = none yet: the module runs without world wraps) */
++const uint64_t hos_coop_wrap_mask = 0;
++
++static hos_coop_world_fn world;   /* (atomic) the module's exports, once it said it is on */
++static hos_coop_wrap_fn wrap;
++static int found;                 /* (atomic) 1 once both were looked up with the module on */
++static uint32_t wait;             /* (atomic) hooks until the next look */
++
++static int find(void) {
++    if (__atomic_load_n(&found, __ATOMIC_ACQUIRE)) return 1;
++    if (__atomic_fetch_add(&wait, 1, __ATOMIC_RELAXED) % 256 != 0) return 0;   /* (a look per 256 hooks) */
++#ifdef _WIN32
++    HMODULE m = GetModuleHandleA("hookshot_coop.dll");
++    if (!m) return 0;
++    hos_coop_world_fn w = (hos_coop_world_fn)(void *)GetProcAddress(m, "hos_coop_world");
++    hos_coop_wrap_fn p = (hos_coop_wrap_fn)(void *)GetProcAddress(m, "hos_coop_wrap");
++#else
++    void *m = dlopen("hookshot_coop.so", RTLD_NOW | RTLD_NOLOAD);
++    hos_coop_world_fn w = (hos_coop_world_fn)(m ? dlsym(m, "hos_coop_world") : dlsym(RTLD_DEFAULT, "hos_coop_world"));
++    hos_coop_wrap_fn p = (hos_coop_wrap_fn)(m ? dlsym(m, "hos_coop_wrap") : dlsym(RTLD_DEFAULT, "hos_coop_wrap"));
++#endif
++    /* (a = this file's level, b = the wrap ids this build has, as bits: gen/a64_hooks.c) */
++    if (!w || w(HOS_COOP_WORLD_HELLO, HOS_COOP_WORLD_VERSION, hos_coop_wrap_mask) != 1) return 0;
++    __atomic_store_n(&wrap, p, __ATOMIC_RELAXED);   /* (may stay NULL: a module with events and no wraps) */
++    __atomic_store_n(&world, w, __ATOMIC_RELAXED);
++    __atomic_store_n(&found, 1, __ATOMIC_RELEASE);
++    return 1;
++}
++
++/* 1 once the module said it is on (it then stays loaded until exit): patch 0053's guard (coop_native_guard.c) looks up
++   its export only then. */
++int hos_coop_world_on(void) { return find(); }
++
++void hos_coop_world_event(uint32_t event, uint64_t a, uint64_t b) {
++    if (find()) __atomic_load_n(&world, __ATOMIC_RELAXED)(event, a, b);
++}
++
++int hos_coop_wrap(uint32_t id, int phase, Ctx *A64_NOESC c) {
++    if (!find()) return 0;
++    hos_coop_wrap_fn p = __atomic_load_n(&wrap, __ATOMIC_RELAXED);
++    return p ? p(id, phase, c->x, c) : 0;
++}
+diff --git a/host/game_host.h b/host/game_host.h
+index cbfaa9f58..c7b8eae20 100644
+--- a/host/game_host.h
++++ b/host/game_host.h
+@@ -200,6 +200,8 @@ int hos_coop_site_frame(Ctx *c);
+ int hos_coop_site_hold(Ctx *c);
+ int hos_coop_site_puppet_hair(Ctx *c);        /* (coop.puppetHair, coop.puppetHairPart: 1 jumps past the hair marks) */
+ int hos_coop_site_puppet_hair_part(Ctx *c);
++int hos_coop_site_native_x8(Ctx *c);   /* (coop.native.*: the Player component load, 0 for a co-op native copy) */
++int hos_coop_site_native_x9(Ctx *c);
+ /* host/hos_zstd.c: `zstd.frames`' whole-buffer decode. */
+ int hos_zstd_frames(Ctx *c);
+ 
+diff --git a/host/hos_coop_native_guard.h b/host/hos_coop_native_guard.h
+new file mode 100644
+index 000000000..9b183b82c
+--- /dev/null
++++ b/host/hos_coop_native_guard.h
+@@ -0,0 +1,29 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later
++   The native copies' world guard on Hookshot (oot-remake-multiplayer, docs/native-player.md "Guard plan" G1; our
++   patch 0053, row 11).
++
++   Another player's real Player_<Age> (a native copy, coop_native_player_game.h) has the Player component
++   ([actor+0x270]+0x358, slot 107). Five queries of the game take any actor that touches them with that component for
++   the player: a copy pressed floor switches, rolled pots and counted for fall heights in the viewer's game. Patch 0053
++   (nx2/coop_native_guard.py) guards those five loads (Lifter.unless): the load gives 0 when its base (x8, the touching
++   actor's component table) is one the module lists, so the game takes its own "not the player" branch. The sites, in
++   main of e0f3ccfaf50065ae (word checked; base x8):
++     main+0x2aad4d4 f941ad08 ldr x8,[x8,#0x358]  QueryPhysicsContactPlayer
++     main+0x2a0be38 f941ad08 ldr x8,[x8,#0x358]  QueryGetContactPlayerFallHeight / Actor
++     main+0x2a2c054 f941ad08 ldr x8,[x8,#0x358]  QueryIsContactPlayerEquipBoots
++     main+0x2ac967c f941ad08 ldr x8,[x8,#0x358]  QueryPotContactRollingPlayer
++     main+0x2ae9cfc f941ad09 ldr x9,[x8,#0x358]  QueryStepSwitchIsOnAffectObject / AmosStatue
++   The module's export hos_coop_native_copies() gives HOS_COOP_NATIVE_GUARD_SLOTS words, one per player 1-16 (slot
++   n-1): that player's copy's component table, 0 = none. The module writes them atomically (lichii/hook/
++   coop_native_guard.h); Hookshot reads them with relaxed atomic loads. The words live as long as the module (never
++   unloaded). Hookshot's host/hos_coop_native_guard.h is the same file. Plain C. */
++#ifndef HOS_COOP_NATIVE_GUARD_H
++#define HOS_COOP_NATIVE_GUARD_H
++
++#include <stdint.h>
++
++#define HOS_COOP_NATIVE_GUARD_SLOTS 16
++
++typedef const uint64_t *(*hos_coop_native_copies_fn)(void);   /* the module's list of copy tables */
++
++#endif
+diff --git a/host/hos_coop_seat_links.h b/host/hos_coop_seat_links.h
+new file mode 100644
+index 000000000..437743bd4
+--- /dev/null
++++ b/host/hos_coop_seat_links.h
+@@ -0,0 +1,24 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later
++   The local co-op seats' Links on Hookshot (oot-remake-multiplayer, its patch 0078, row 509).
++
++   A local co-op seat's Link (docs/local-coop.md) is the game's own Player_<Age>, made by the module's puppet Director
++   as player kMaxPlayers + k (k = 1-3). Like another player's real Player it runs the Player component's frame step,
++   which writes the game's one PlayerStatus.CurrentPos (main+0x608224 of e0f3ccfaf50065ae); the game's boss-room
++   check reads that value, so a seat's Link outside the room looped "Cannot exit right now." Patch 0078
++   (nx2/coop_player_pos.py) skips that write for another player's Player: one named Coop..., one of patch 0053's
++   copies, or one of these seats (host/coop_native_guard.c, hos_coop_seat_link).
++
++   The module's export hos_coop_seat_links() gives HOS_COOP_SEAT_SLOTS words (slot k-1: seat k's Link's component
++   table, [actor+0x270]; 0 = none), never our own Link's table. The module writes them atomically (lichii/hook/
++   coop_native_guard.h, SetSeat / Clear); Hookshot reads them with relaxed atomic loads. The words live as long as the
++   module (never unloaded). Hookshot's host/hos_coop_seat_links.h is the same file. Plain C. */
++#ifndef HOS_COOP_SEAT_LINKS_H
++#define HOS_COOP_SEAT_LINKS_H
++
++#include <stdint.h>
++
++#define HOS_COOP_SEAT_SLOTS 4
++
++typedef const uint64_t *(*hos_coop_seat_links_fn)(void);   /* the module's list of seat Links' tables */
++
++#endif
+diff --git a/host/hos_coop_world.h b/host/hos_coop_world.h
+new file mode 100644
+index 000000000..486456f08
+--- /dev/null
++++ b/host/hos_coop_world.h
+@@ -0,0 +1,49 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later
++   Co-op's world hooks on Hookshot (oot-remake-multiplayer, docs/hookshot.md "World hooks"; our patch 0005).
++
++   On the emulator co-op learns what the game does in its world through code caves patched into the game (the pause
++   counters' cave, lichii/hook/coop_counter.s, fills a ring in the game's heap). On Hookshot the game is C: a lift-time
++   hook at the game function calls hos_coop_world_event (Hookshot's host/coop_world.c), which hands the event to the
++   module's optional export hos_coop_world. No guest memory, no cave, no game call.
++
++   The same file is in Hookshot's host/ through our patch 0005 and in our repository (hookshot/src): keep them equal
++   (tests/hookshot/module_test.cpp checks it). Plain C. */
++#ifndef HOS_COOP_WORLD_H
++#define HOS_COOP_WORLD_H
++#include <stdint.h>
++
++/* The level of the hooks in this file: one more with every change of the events or the wraps. Hookshot tells the module
++   at HOS_COOP_WORLD_HELLO, so a module knows what the Hookshot it runs in has (1, the first, sent 0 there). */
++#define HOS_COOP_WORLD_VERSION 4u
++
++/* Events. a and b as listed; a new event takes the next number, an old module answers 0 to one it does not know. */
++#define HOS_COOP_WORLD_HELLO 0u           /* asked by Hookshot before it keeps the exports: 1 once the module is on.
++                                             a = HOS_COOP_WORLD_VERSION, b = this build's wraps (bit id for each) */
++#define HOS_COOP_WORLD_COUNTER_START 1u   /* main+0x5e6760 started an AI ExecuteGenericCounter: a = the node */
++/* The event numbers are one space over two headers: 0-1 above; 2-15 are the actor events' (hos_coop_actors.h, patch
++   0007); the world's next ones here are 16-63. */
++#define HOS_COOP_WORLD_ACTOR_FIRST 2u
++#define HOS_COOP_WORLD_ACTOR_LAST 15u
++#define HOS_COOP_WORLD_NEXT_FIRST 16u
++#define HOS_COOP_WORLD_NEXT_LAST 63u
++
++/* Wrapped game functions (nx2/coop_world_wraps.py WRAPS: id, main offset, first words). A new wrap takes the next id. */
++#define HOS_COOP_WRAP_FLAG_APPLY 1u   /* main+0xb99980: the game applies its queued flag writes (the save load's too) */
++#define HOS_COOP_WRAP_TIME_SET 2u     /* main+0xeee640: the game sets its clock (x0 the time object, w1 seconds since
++                                         midnight, w2 a mode, w3 days or -1); every time change goes through it */
++#define HOS_COOP_WRAP_EVENT_REQUEST 3u /* main+0xd7a820: the game asks its event manager for an event (x0 the manager,
++                                         x1 the request: the event's name is the char* at +0x1a90; returns x0 not 0
++                                         when taken): cutscenes, story scenes, a dungeon room's events */
++
++/* The module's exports (extern "C"), both optional. Called on the game thread that ran the hooked function (not always
++   the calc thread): quick, no lock the game waits on, no game call. hos_coop_world returns 1 when taken.
++   hos_coop_wrap: phase 0 before the game's function, phase 1 after it; x = the guest registers x0-x31 (x[31] is SP),
++   read and written in place (arguments at phase 0, x0 the result at phase 1); ctx = the game's context (for later
++   use with HosCoopApi::call, not yet allowed here). Phase 0 returning 1 means the module did the call's work and the
++   game's function is not run (phase 1 still comes); return 0 to let the game run it, as nearly always.
++   The first call can be a phase 1 without its phase 0: the exports are looked up while the game runs, and a function
++   that was running then ends with them found. */
++typedef int (*hos_coop_world_fn)(uint32_t event, uint64_t a, uint64_t b);
++typedef int (*hos_coop_wrap_fn)(uint32_t id, int phase, uint64_t *x, void *ctx);
++
++#endif

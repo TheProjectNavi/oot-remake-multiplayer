@@ -33,6 +33,9 @@ using coop::protocol::Vec3;
 
 // The actor names of enemy and boss shots that are shared.
 bool IsEnemyShot(std::string_view name);
+// Beams, breath and auras: they last and follow their maker, so each game keeps its own (never a shot, never a
+// shared object or boss part: CoopObjects::IsShared). Exact names (Pack/Actor).
+bool IsLastingBeam(std::string_view name);
 // A split shot (docs/boss-multiplayer.md): an attack that is real in every game. Each game keeps the one its own
 // copy of the boss fires (never stopped, never deleted) and the owner's is not sent (Decide says keep), so it
 // hits every player as it would alone. Phantom Ganon's stage 1 thunder bolt and its four shockwaves.

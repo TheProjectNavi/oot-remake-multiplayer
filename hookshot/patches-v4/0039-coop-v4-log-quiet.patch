@@ -1,0 +1,378 @@
+coop: v4 log quiet (design-longshot-stats phase 1): a release game's log holds back repeated renderer/host stats; HOS_LOG_ALL=1 writes every line
+
+Base: Longshot v4.1.0 + patches-v4 0001-0038. Apply with: git apply hookshot/patches-v4/0039-coop-v4-log-quiet.patch
+
+patches/0084-coop-log-quiet on v4: host/hos_log_quiet.h (the same file), hos_vlog's hold rule, hos_log_module for
+coop_bridge.c bridge_log, hos_fatal's hos_log_held_out; a crash report writes the held lines in log_drain_raw (the
+crash writer, "[longshot pre-crash] " marked) before the queue, and log_crash_begin stops holding.
+
+diff --git a/host/coop_bridge.c b/host/coop_bridge.c
+index 98eab970a..87f526e2c 100644
+--- a/host/coop_bridge.c
++++ b/host/coop_bridge.c
+@@ -107,7 +107,14 @@ static int bridge_call(void *ctx, const HosCoopCall *k, uint64_t *x0) {
+     *c = saved;
+     return 1;
+ }
+-static void bridge_log(const char *line) { hos_log("%s", line ? line : ""); }
++/* (coop-log-quiet) the module's lines are never held back by their shape; its LOG_DEBUG lines ("debug: ...") are debug
++   lines, held in release games (HOS_LOG_ALL=1 writes them) */
++static void bridge_log(const char *line) {
++    void hos_log_module(int level, const char *text);   /* (hos_thread.c) */
++    if (!line) line = "";
++    if (!strncmp(line, "debug: ", 7)) hos_log_module(HOS_LOG_DEBUG, line + 7);
++    else hos_log_module(HOS_LOG_INFO, line);
++}
+ /* Bytes for the next call's pointers: in the game's stack between the call's stack words (bridge_call's sp + 32) and the
+    hook's own sp, which the called function does not touch: [sp - 0x1c0, sp - 0xc0). */
+ static uint64_t bridge_scratch(void *ctx, const void *data, size_t n) {
+diff --git a/host/hos_log_quiet.h b/host/hos_log_quiet.h
+new file mode 100644
+index 000000000..8abc4ed49
+--- /dev/null
++++ b/host/hos_log_quiet.h
+@@ -0,0 +1,145 @@
++/* (coop) host/hos_log_quiet.h: a release game's log stays small (oot-remake-multiplayer design-longshot-stats, phase 1).
++   The renderer and the host write statistics at info level all game long (a 2 h session: 40 MB of them). hos_vlog asks
++   lq_decide about each host or renderer info line: a line whose shape (the words holding a digit as '#', the first 48
++   characters) was written LQ_ALLOW times is then written once per LQ_PERIOD_MS, and the one written says how many of
++   its shape were held back. A shape quiet for LQ_PERIOD_MS has its allowance again. Held lines (and the debug lines)
++   go into a ring of the last LQ_RING, which a crash writes into the log before the queue: the last moments in detail.
++   Plain C: static storage, no heap, no CRT stream (the ring is written by crash reports). One lock, lq_lock, an atomic
++   flag a crash takes without waiting. HOS_LOG_ALL=1 (hos_thread.c) asks none of this: every line written, as before. */
++#ifndef HOS_LOG_QUIET_H
++#define HOS_LOG_QUIET_H
++#include <stddef.h>
++#include <stdint.h>
++#include <string.h>
++
++enum {
++    LQ_SLOTS = 4096,          /* shapes (open addressing; a power of 2) */
++    LQ_ALLOW = 5,             /* written as they come */
++    LQ_PERIOD_MS = 300000,    /* then one per 5 min */
++    LQ_SHAPE_CHARS = 48,
++    LQ_RING = 2048,           /* held lines kept for a crash */
++    LQ_RING_CAP = 1100,       /* a held line's bytes, its '\n' and NUL included */
++    LQ_REPORT_MS = 600000,    /* "log: N lines held back in 10 min" */
++};
++
++typedef struct {
++    uint32_t key;      /* 0: free */
++    uint32_t written;  /* since the shape's allowance began */
++    uint32_t held;     /* since the last one written */
++    uint64_t last_ms;  /* the last one written */
++} LqShape;
++
++static LqShape lq_shapes[LQ_SLOTS];
++static int lq_table_full_said;
++static char lq_ring[LQ_RING][LQ_RING_CAP];
++static unsigned lq_ring_head, lq_ring_count;   /* (oldest at head) */
++static uint64_t lq_held_count;                 /* held since the last report */
++static uint64_t lq_report_at;                  /* 0: not started */
++static char lq_lock_flag;
++
++static inline void lq_lock(void) {
++    while (__atomic_test_and_set(&lq_lock_flag, __ATOMIC_ACQUIRE)) {
++    }
++}
++static inline int lq_try_lock(void) { return !__atomic_test_and_set(&lq_lock_flag, __ATOMIC_ACQUIRE); }
++static inline void lq_unlock(void) { __atomic_clear(&lq_lock_flag, __ATOMIC_RELEASE); }
++
++/* FNV-1a over the line's shape: words (between spaces) holding a digit as one '#', the first LQ_SHAPE_CHARS characters.
++   "vk: 120 presents, 7.9 ms" and "vk: 240 presents, 8.1 ms" are one shape */
++static inline uint32_t lq_shape_key(const char *s) {
++    uint32_t h = 2166136261u;
++    int n = 0;
++    while (*s && n < LQ_SHAPE_CHARS) {
++        if (*s == ' ' || *s == '\n') {
++            h = (h ^ (unsigned char)' ') * 16777619u;
++            n++, s++;
++            continue;
++        }
++        const char *e = s;
++        int digit = 0;
++        for (; *e && *e != ' ' && *e != '\n'; e++)
++            if (*e >= '0' && *e <= '9') digit = 1;
++        if (digit) {
++            h = (h ^ (unsigned char)'#') * 16777619u;
++            n++;
++        } else {
++            for (; s < e && n < LQ_SHAPE_CHARS; s++, n++) h = (h ^ (unsigned char)*s) * 16777619u;
++        }
++        s = e;
++    }
++    return h ? h : 1;
++}
++
++/* 1: write the line (*held_before: lines of its shape held since the last one written, for the written one to say);
++   0: hold it. *table_full: 1 the first time a shape found no room (written: fail open; the caller says so once).
++   The caller holds lq_lock. */
++static inline int lq_decide(const char *text, uint64_t now_ms, uint32_t *held_before, int *table_full) {
++    *held_before = 0;
++    *table_full = 0;
++    const uint32_t key = lq_shape_key(text);
++    uint32_t i = key & (LQ_SLOTS - 1);
++    for (int probe = 0; probe < LQ_SLOTS; probe++, i = (i + 1) & (LQ_SLOTS - 1)) {
++        LqShape *s = &lq_shapes[i];
++        if (!s->key) {
++            s->key = key, s->written = 1, s->held = 0, s->last_ms = now_ms;
++            return 1;
++        }
++        if (s->key != key) continue;
++        if (s->written < LQ_ALLOW) {
++            s->written++, s->last_ms = now_ms;
++            return 1;
++        }
++        if (now_ms - s->last_ms >= LQ_PERIOD_MS) {
++            /* (none held since the last one and that was LQ_PERIOD_MS ago: the shape went quiet; a new burst of it
++               has the allowance again) */
++            s->written = s->held ? s->written + 1 : 1;
++            *held_before = s->held;
++            s->held = 0, s->last_ms = now_ms;
++            return 1;
++        }
++        s->held++;
++        lq_held_count++;
++        return 0;
++    }
++    if (!lq_table_full_said) lq_table_full_said = *table_full = 1;
++    return 1;
++}
++
++/* A held line (debug lines too) into the ring; the oldest goes when it is full. The caller holds lq_lock. */
++static inline void lq_ring_put(const char *line) {
++    char *slot = lq_ring[(lq_ring_head + lq_ring_count) % LQ_RING];
++    if (lq_ring_count == LQ_RING) lq_ring_head = (lq_ring_head + 1) % LQ_RING;
++    else lq_ring_count++;
++    size_t n = strlen(line);
++    if (n > LQ_RING_CAP - 2) n = LQ_RING_CAP - 2;
++    memcpy(slot, line, n);
++    if (!n || slot[n - 1] != '\n') slot[n++] = '\n';
++    slot[n] = 0;
++}
++
++/* The ring, oldest first, to out (a crash writer: no heap), then empty. out returns 0 to stop (its deadline). */
++static inline unsigned lq_ring_drain(int (*out)(const char *line, void *u), void *u) {
++    unsigned n = 0;
++    while (lq_ring_count) {
++        if (!out(lq_ring[lq_ring_head], u)) break;
++        lq_ring_head = (lq_ring_head + 1) % LQ_RING;
++        lq_ring_count--;
++        n++;
++    }
++    return n;
++}
++
++/* Lines held in the last LQ_REPORT_MS, once that time is up (else 0); the first call starts the clock. Under lq_lock. */
++static inline uint64_t lq_report_due(uint64_t now_ms) {
++    if (!lq_report_at) {
++        lq_report_at = now_ms ? now_ms : 1;
++        return 0;
++    }
++    if (now_ms - lq_report_at < LQ_REPORT_MS) return 0;
++    const uint64_t n = lq_held_count;
++    lq_held_count = 0;
++    lq_report_at = now_ms;
++    return n;
++}
++
++#endif
+diff --git a/host/hos_thread.c b/host/hos_thread.c
+index 926064f84..92340e281 100644
+--- a/host/hos_thread.c
++++ b/host/hos_thread.c
+@@ -9,6 +9,7 @@
+ #include "game_settings.h"   /* (HOS_SETTING_START: the thread settings as the run started) */
+ #include "hos_crash_record.h"
+ #include "hos_report_prefixes.h"
++#include "hos_log_quiet.h"   /* (oot-remake-multiplayer coop-log-quiet: a release game's log stays small) */
+ #ifndef LONGSHOT_ENV_H   /* (env_on: the switches' one rule) */
+ #include "../gpu/vk/compat/longshot_env.h"
+ #endif
+@@ -256,6 +257,27 @@ int hos_thread_priority(HosThread *t, int set, int value) {
+ #endif
+ }
+ 
++/* (coop-log-quiet, host/hos_log_quiet.h) a crash report or hos_fatal began: nothing more is held */
++static int log_quiet_crashing;
++
++static int log_held_line(const char *line, void *u) {
++    (void)u;
++#ifdef __EMSCRIPTEN__
++    fputs(line, stderr);
++#else
++    DWORD written;
++    WriteFile(GetStdHandle(STD_ERROR_HANDLE), line, (DWORD)strlen(line), &written, NULL);
++#endif
++    return 1;
++}
++
++/* the held lines straight to the handle, oldest first (hos_fatal: no heap, no CRT stream) */
++static void log_held_raw(void) {
++    const int got = lq_try_lock();   /* (a crash in the middle of a put: the ring written as it is) */
++    lq_ring_drain(log_held_line, NULL);
++    if (got) lq_unlock();
++}
++
+ #if !defined(__EMSCRIPTEN__)   /* (Linux: host/posix's SRW locks, condition variables and threads) */
+ static SRWLOCK log_lock = SRWLOCK_INIT, log_write_lock = SRWLOCK_INIT;
+ static CONDITION_VARIABLE log_cv = CONDITION_VARIABLE_INIT;
+@@ -439,10 +461,18 @@ static int log_raw_write_queued(const char *line, ULONGLONG until) {
+     return 1;
+ }
+ 
++/* (coop-log-quiet) a held line through the crash writer, marked as the queue's are */
++static int log_held_crash_line(const char *line, void *u) { return log_raw_write_queued(line, *(const ULONGLONG *)u); }
++
+ /* The queued lines on a crash or on a reentrant flush from the normal writer. */
+ static void log_drain_raw(ULONGLONG until) {
+     if (!TryAcquireSRWLockExclusive(&log_lock)) return;
+     if (!until || TryAcquireSRWLockExclusive(&log_raw_lock)) {
++        if (until) {   /* (coop-log-quiet: a crash writes the held lines first, then the queue: the last moments end it) */
++            const int got = lq_try_lock();
++            lq_ring_drain(log_held_crash_line, &until);
++            if (got) lq_unlock();
++        }
+         while (log_count) {
+             const char *line = log_q[log_head];
+             if (until) {
+@@ -487,6 +517,7 @@ static void log_close(void) { log_out(1); }
+ /* (longshot) A crash report needs no heap or CRT stream. SIGABRT can arrive with the allocator locked. Wait for the
+    in-flight batch, then give the reporting thread first use of stderr. The report and queue share this deadline. */
+ static int log_crash_begin(void) {
++    __atomic_store_n(&log_quiet_crashing, 1, __ATOMIC_RELEASE);   /* (coop-log-quiet: nothing more is held) */
+     const ULONGLONG until = GetTickCount64() + LOG_CRASH_WAIT_MS;
+     ULONGLONG expected = 0;
+     if (!__atomic_compare_exchange_n(&log_crash_deadline, &expected, until, 0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED))
+@@ -597,6 +628,22 @@ static void log_close(void) {}
+ #endif
+ 
+ void hos_log_flush(void) { log_flush(); }
++
++/* (coop-log-quiet) hos_fatal: the held lines into the log before the queue is flushed; from here on nothing is held. The
++   writer's batch finishes first (at most 2 s). Crash reports write them in log_drain_raw */
++void hos_log_held_out(void) {
++    __atomic_store_n(&log_quiet_crashing, 1, __ATOMIC_RELEASE);
++#if !defined(__EMSCRIPTEN__)
++    if (log_async_now() > 0 && !log_on_writer) {
++        int got = 0;
++        for (int i = 0; i < 2000 && !(got = TryAcquireSRWLockExclusive(&log_write_lock)); i++) Sleep(1);
++        log_held_raw();
++        if (got) ReleaseSRWLockExclusive(&log_write_lock);
++        return;
++    }
++#endif
++    log_held_raw();
++}
+ void hos_log_close(void) { log_close(); }
+ void hos_log_crash_init(void) { log_crash_init(); }
+ int hos_log_crash_begin(void) { return log_crash_begin(); }
+@@ -624,7 +671,51 @@ static const char *log_level_tag(int level) {
+     }
+ }
+ 
+-static void hos_vlog(int level, const char *fmt, va_list ap) {
++/* (coop-log-quiet, oot-remake-multiplayer design-longshot-stats) HOS_LOG_ALL=1: every line written, as before (the owner's
++   test kits, the lanes, autotest). Otherwise (release kits) the host's and the renderer's info lines go through
++   host/hos_log_quiet.h (a repeated shape: 5 written, then one per 5 min) and debug/trace lines are held; warnings, errors,
++   the module's lines (bridge_log, hos_log_module), fatal/CRASH/device-lost lines and everything once a crash began are
++   always written. A held line goes to the ring as "[hos T] [held] <text>": a crash writes it before the queue */
++static int log_quiet_all = -1;
++static int log_quiet_said;
++static void hos_log_src(int level, int module, const char *fmt, ...);
++
++static int log_quiet_keep(const char *text) {
++    return !strncmp(text, HOS_REPORT_DEVICE_LOST_PREFIX, sizeof HOS_REPORT_DEVICE_LOST_PREFIX - 1) ||
++           !strncmp(text, HOS_REPORT_FATAL_PREFIX, sizeof HOS_REPORT_FATAL_PREFIX - 1) || !strncmp(text, "CRASH", 5) ||
++           strstr(text, "FATAL") || strstr(text, "fatal") || strstr(text, "device lost");
++}
++
++/* 1: hold the line. *held_before: lines of its shape held since the last one written (the written one says so) */
++static int log_quiet_hold(int level, int module, const char *text, uint32_t *held_before) {
++    *held_before = 0;
++    if (log_quiet_all < 0) log_quiet_all = env_on("HOS_LOG_ALL");
++    if (log_quiet_all || level <= HOS_LOG_WARN || __atomic_load_n(&log_quiet_crashing, __ATOMIC_ACQUIRE)) return 0;
++    if (level != HOS_LOG_INFO) return 1;
++    if (module || log_quiet_keep(text)) return 0;
++    int full;
++    lq_lock();
++    const int write = lq_decide(text, GetTickCount64(), held_before, &full);
++    lq_unlock();
++    if (full) hos_log_at(HOS_LOG_WARN, "log: shape table full: lines of new shapes are written as they come");
++    return !write;
++}
++
++/* the mode at the first line; every 10 min the count of lines held */
++static void log_quiet_tick(void) {
++    if (!__atomic_exchange_n(&log_quiet_said, 1, __ATOMIC_ACQ_REL))
++        hos_log_src(HOS_LOG_INFO, 1, log_quiet_all ? "log: HOS_LOG_ALL=1: every line written"
++                                                   : "log: quiet: a host or renderer line seen 5 times is then written once per "
++                                                     "5 min, debug lines are held back; a crash writes the last %d held "
++                                                     "(HOS_LOG_ALL=1 writes every line)", LQ_RING);
++    if (log_quiet_all || __atomic_load_n(&log_quiet_crashing, __ATOMIC_ACQUIRE)) return;   /* (a crash: no lock) */
++    lq_lock();
++    const uint64_t n = lq_report_due(GetTickCount64());
++    lq_unlock();
++    if (n) hos_log_src(HOS_LOG_INFO, 1, "log: %llu lines held back in 10 min (HOS_LOG_ALL=1 writes them)", (unsigned long long)n);
++}
++
++static void hos_vlog_src(int level, int module, const char *fmt, va_list ap) {
+     char buf[1024], line[LOG_LINE_CAP];
+     vsnprintf(buf, sizeof buf, fmt, ap);
+     if (!strncmp(buf, HOS_REPORT_DEVICE_LOST_PREFIX, sizeof HOS_REPORT_DEVICE_LOST_PREFIX - 1))
+@@ -633,17 +724,43 @@ static void hos_vlog(int level, const char *fmt, va_list ap) {
+         hos_crash_record_fatal(NULL, strstr(buf, "VK_ERROR_DEVICE_LOST") ? HOS_CRASH_REASON_DEVICE_LOST : HOS_CRASH_REASON_VULKAN);
+     /* (longshot) raw: the builder takes the player's home folder and name out of each line as it copies the game's stderr
+        into the log (build_core::game_log) */
+-    snprintf(line, sizeof line, "[hos %s] %s%s\n", cur ? cur->name : "host", log_level_tag(level), buf);
++    uint32_t held_before;
++    const int hold = log_quiet_hold(level, module, buf, &held_before);
++    if (held_before) {
++        size_t n = strlen(buf);
++        const int nl = n && buf[n - 1] == '\n';
++        snprintf(buf + n - nl, sizeof buf - (n - nl), " (+%u like it held back)%s", (unsigned)held_before, nl ? "\n" : "");
++    }
++    snprintf(line, sizeof line, "[hos %s] %s%s\n", cur ? cur->name : "host", hold ? "[held] " : log_level_tag(level), buf);
+     extern volatile int hos_control_on;   /* (control.c: log lines for its subscribers) */
+     if (hos_control_on) {
+         void hos_control_log(const char *line);
+         hos_control_log(line);
+     }
+-    if (log_queue(line)) return;
+-    fputs(line, stderr);
+-    fflush(stderr);
++    if (hold) {
++        lq_lock();
++        if (level != HOS_LOG_INFO) lq_held_count++;
++        lq_ring_put(line);
++        lq_unlock();
++    } else if (!log_queue(line)) {
++        fputs(line, stderr);
++        fflush(stderr);
++    }
++    log_quiet_tick();
+ }
+ 
++static void hos_vlog(int level, const char *fmt, va_list ap) { hos_vlog_src(level, 0, fmt, ap); }
++
++static void hos_log_src(int level, int module, const char *fmt, ...) {
++    va_list ap;
++    va_start(ap, fmt);
++    hos_vlog_src(level, module, fmt, ap);
++    va_end(ap);
++}
++
++/* (coop-log-quiet) the module's lines (coop_bridge.c bridge_log): never held back by their shape */
++void hos_log_module(int level, const char *text) { hos_log_src(level, 1, "%s", text ? text : ""); }
++
+ void hos_log(const char *fmt, ...) {
+     va_list ap;
+     va_start(ap, fmt);
+@@ -666,6 +783,7 @@ void hos_fatal(Ctx *c, const char *fmt, ...) {
+     va_start(ap, fmt);
+     vsnprintf(buf, sizeof buf, fmt, ap);
+     va_end(ap);
++    hos_log_held_out();   /* (coop-log-quiet: the held lines, then the queue) */
+     log_flush();
+     char fatal[1400];
+     int fn = snprintf(fatal, sizeof fatal, "[hos %s] FATAL: %s", cur ? cur->name : "host", buf);

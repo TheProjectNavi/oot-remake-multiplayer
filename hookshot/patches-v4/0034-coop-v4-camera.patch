@@ -1,0 +1,172 @@
+coop: v4 the scene's camera for the co-op module (v3 patch 0001's note_scene_draw): name tags, markers, map marks
+
+Base: Longshot v4.1.0 (73526462e) + patches-v4 0001-0033. Apply with: git apply hookshot/patches-v4/0034-coop-v4-camera.patch
+
+fix-v4-camera (review-owner5b-u1-u4 "the v4 camera patch unit"). v3's patch 0001 hands each scene draw's camera block to
+the module (gpu/vk/vk_coop.cpp note_scene_draw, called from vk_draw.cpp draw() beside temporal_note_scene_draw); v4 never
+had it, so the module's hos_coop_camera_wanted / hos_coop_camera were never called: CoopCamera::Latest() stayed empty
+("markers: no camera"), and with it the name tags, markers, minimap player marks and every other reader of the camera.
+- gpu/vk/vk_coop_camera.{h,cpp} (built by build-compile plan.rs's gpu/vk/*.cpp): the renderer is its own library
+  (longshot_vk), so it finds the module's two exports itself, as v3 did: Windows GetModuleHandleA("hookshot_coop.dll");
+  Linux the loaded object whose file is hookshot_coop.so (dl_iterate_phdr: host/coop_bridge.c dlopens it by its full
+  path, RTLD_LOCAL, and a CMake MODULE has no soname), opened again with RTLD_NOLOAD. Looked for every 4096 scene draws
+  until loaded; a module without them is said once in the log and never looked for again.
+- note_scene_draw: v3's checks (a B10G11R11 colour target of at least 640x360 with depth, the block at least 0x130
+  bytes), the module's wanted(frame, w, h) (the largest scene target of a frame wins), then the vertex stage's uniform
+  buffer 3 (NVN's binding 0), its first 0x130 bytes as the submission had them (memory_read_as_submitted): the game's own
+  world-to-clip matrix at 0x30 (the projection it drew with, so the Field of view setting is in it) and the target's
+  size at 0x120. frame = texture_frame_no() (the presents: a new number every drawn frame); width/height the target as
+  drawn (resolution scale included).
+- vk_draw.cpp draw(): called first in the "at.n && at.color[0] && at.depth" block, outside the upscalers' and the lean
+  mode's gates, so it runs with no upscaler too. Without the module: one load a scene draw.
+Rebuilds the game.
+
+diff --git a/gpu/vk/vk_coop_camera.cpp b/gpu/vk/vk_coop_camera.cpp
+new file mode 100644
+index 000000000..63607e075
+--- /dev/null
++++ b/gpu/vk/vk_coop_camera.cpp
+@@ -0,0 +1,94 @@
++// (oot-remake-multiplayer, patches-v4 0034) The game's camera for the co-op module (vk_coop_camera.h). The renderer is
++// its own library (longshot_vk), so it finds the module's exports itself, as v3's vk_coop.cpp did: hookshot_coop, which
++// host/coop_bridge.c loads beside the game and keeps until exit. Its exports check that co-op is on (they do nothing
++// before its start or after its stop).
++#include "vk_coop_camera.h"
++
++#include <atomic>
++#include <cstring>
++
++#include "vk_internal.h"   // (logf, memory_read_as_submitted)
++#include "vk_texture.h"    // (Texture, texture_frame_no)
++
++#ifdef _WIN32
++#define WIN32_LEAN_AND_MEAN
++#include <windows.h>
++#else
++#include <dlfcn.h>
++#include <link.h>
++#endif
++
++namespace mkwvk::coop {
++namespace {
++
++typedef int (*camera_wanted_fn)(uint64_t frame, float width, float height);              // (hos_coop_draw.h)
++typedef void (*camera_fn)(uint64_t frame, const float* block, float width, float height);
++
++std::atomic<camera_wanted_fn> wanted_fn{nullptr};
++std::atomic<camera_fn> camera_fn_{nullptr};
++std::atomic<uint32_t> look_wait{0};   // (scene draws until the next look for the module)
++std::atomic<bool> gave_up{false};     // (a module without the two exports: never looked for again)
++
++#ifndef _WIN32
++// (the bridge dlopens the module by its full path, RTLD_LOCAL, and a CMake MODULE has no soname: found by its path's
++//  file name among the loaded objects, then opened again by that path with RTLD_NOLOAD for its handle)
++int find_path(struct dl_phdr_info* info, size_t, void* out) {
++    const char* p = info->dlpi_name;
++    if (!p || !*p) return 0;
++    const char* base = strrchr(p, '/');
++    base = base ? base + 1 : p;
++    if (strcmp(base, "hookshot_coop.so") != 0) return 0;
++    *static_cast<const char**>(out) = p;
++    return 1;
++}
++#endif
++
++// (looked for every 4096 scene draws, a few times a second, until the module is loaded)
++void find() {
++    if (look_wait.fetch_add(1, std::memory_order_relaxed) % 4096 != 0) return;
++#ifdef _WIN32
++    HMODULE m = GetModuleHandleA("hookshot_coop.dll");
++    if (!m) return;
++    auto cw = (camera_wanted_fn)(void*)GetProcAddress(m, "hos_coop_camera_wanted");
++    auto cf = (camera_fn)(void*)GetProcAddress(m, "hos_coop_camera");
++#else
++    const char* path = nullptr;
++    dl_iterate_phdr(find_path, &path);
++    void* m = path ? dlopen(path, RTLD_NOW | RTLD_NOLOAD) : nullptr;
++    if (!m) return;
++    auto cw = (camera_wanted_fn)dlsym(m, "hos_coop_camera_wanted");
++    auto cf = (camera_fn)dlsym(m, "hos_coop_camera");
++    dlclose(m);   // (NOLOAD's own count only: the bridge's handle keeps it loaded)
++#endif
++    if (!cw || !cf) {
++        gave_up.store(true, std::memory_order_release);
++        logf("vk: co-op: the module has no hos_coop_camera: no camera for its name tags");
++        return;
++    }
++    camera_fn_.store(cf, std::memory_order_release);
++    wanted_fn.store(cw, std::memory_order_release);
++    logf("vk: co-op: the scene's camera goes to the module (hos_coop_camera)");
++}
++
++}  // namespace
++
++void note_scene_draw(const Texture* color0, uint32_t width, uint32_t height, uint64_t camera, uint64_t camera_size) {
++    auto cw = wanted_fn.load(std::memory_order_acquire);
++    if (!cw) [[unlikely]] {
++        if (gave_up.load(std::memory_order_relaxed)) return;
++        find();
++        cw = wanted_fn.load(std::memory_order_acquire);
++        if (!cw) return;
++    }
++    // (the scene's colour target, as v3: B10G11R11 with depth, not a small pass: reflections, shadows, half-size copies)
++    if (!color0 || !camera || camera_size < 0x130 || width < 640 || height < 360 ||
++        color0->format != VK_FORMAT_B10G11R11_UFLOAT_PACK32)
++        return;
++    const uint64_t frame = texture_frame_no();
++    if (!cw(frame, (float)width, (float)height)) return;
++    float block[0x130 / 4];
++    if (!memory_read_as_submitted(camera, block, sizeof block)) return;
++    if (const auto cf = camera_fn_.load(std::memory_order_acquire)) cf(frame, block, (float)width, (float)height);
++}
++
++}  // namespace mkwvk::coop
+diff --git a/gpu/vk/vk_coop_camera.h b/gpu/vk/vk_coop_camera.h
+new file mode 100644
+index 000000000..35baf5b9a
+--- /dev/null
++++ b/gpu/vk/vk_coop_camera.h
+@@ -0,0 +1,21 @@
++// (oot-remake-multiplayer, patches-v4 0034) The game's camera for the co-op module's name tags, markers and map marks
++// (v3 patch 0001's vk_coop.cpp note_scene_draw, ported to Longshot v4): hookshot_coop's optional exports
++// hos_coop_camera_wanted / hos_coop_camera (the module's hos_coop_draw.h). Nothing happens without the module.
++#pragma once
++
++#include <cstdint>
++
++namespace mkwvk {
++struct Texture;
++}
++
++namespace mkwvk::coop {
++
++/// A draw into a target with depth (vk_draw.cpp draw(), beside temporal_note_scene_draw), on the thread that records it:
++/// when the module wants a camera from a target this size this frame (the largest scene target of a frame wins), it gets
++/// the draw's vertex-stage uniform buffer 3 (NVN's binding 0), its first 0x130 bytes: the game's camera block, the
++/// world-to-clip matrix the game drew with at 0x30 (the Field of view setting in it) and the target's size at 0x120.
++/// `width`/`height`: the colour target's size as drawn (resolution scale included). One load while there is no module.
++void note_scene_draw(const Texture* color0, uint32_t width, uint32_t height, uint64_t camera, uint64_t camera_size);
++
++}  // namespace mkwvk::coop
+diff --git a/gpu/vk/vk_draw.cpp b/gpu/vk/vk_draw.cpp
+index a4e2ac8bc..f37f5de7b 100644
+--- a/gpu/vk/vk_draw.cpp
++++ b/gpu/vk/vk_draw.cpp
+@@ -72,6 +72,7 @@
+ #include "vk_fsr3fi.h"     // (frames_wanted)
+ #include "vk_fsr3.h"          // (AMD FSR 3.1 in the gameplay upscale's place)
+ #include "vk_fsr3_inputs.h"
++#include "vk_coop_camera.h"   // (oot-remake-multiplayer, patches-v4 0034: the camera for co-op's name tags)
+ #include "reactive_policy.h"
+ #include "upscaler_rows.h"
+ #include "linux_pressure.h"
+@@ -11651,6 +11652,9 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
+     // (the Upscaler row as it runs, vk_temporal.h: with Streamline's loader the row can wait for a restart)
+     const int upscaler_row = temporal_row();
+     if (at.n && at.color[0] && at.depth) {
++        // (oot-remake-multiplayer, patches-v4 0034) the scene's camera for the co-op module: every scene draw, whatever
++        //  the upscaler and lean mode (one load without the module)
++        coop::note_scene_draw(at.color[0], at.width, at.height, s.ubo[0][0].addr, s.ubo[0][0].size);
+         // (asked only for a draw with a depth target, the only kind that can be the scene; with no upscaler or frame
+         //  generation the scene's other takers too: scene_takers_no_engine, temporal_note_scene_draw's own list)
+         const bool temporal_scene_on =

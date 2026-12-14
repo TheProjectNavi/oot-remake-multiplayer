@@ -51,6 +51,29 @@ TEST_CASE("bomb share: our lift is a Lifted copy its owner does not hold") {
     CHECK_FALSE(LiftedHere(std::nullopt, false));
 }
 
+TEST_CASE("bomb share: bomb-putaway-0131: our Lifter holding the copy is our lift, wherever it is drawn") {
+    // The game's own word (Lifter held id == the copy's id): no animation, our Link far or not read.
+    CHECK(TakenByOurLift(true, std::nullopt, false, false));
+    CHECK(TakenByOurLift(true, false, false, false));
+    // Never a copy its owner holds.
+    CHECK_FALSE(TakenByOurLift(true, true, true, true));
+    // Without the Lifter: the old way in, Lifted beside our Link only.
+    CHECK(TakenByOurLift(false, true, false, true));
+    CHECK_FALSE(TakenByOurLift(false, true, false, false));
+    CHECK_FALSE(TakenByOurLift(false, std::nullopt, false, true));
+}
+
+TEST_CASE("bomb share: row 308: the director yields a lying bomb copy to our lift until the take or a refusal") {
+    // share on, Item_Bomb, owner does not hold it, not taking, not refused, not removed
+    CHECK(YieldsToLift(true, "Item_Bomb", false, false, false, false));
+    CHECK_FALSE(YieldsToLift(false, "Item_Bomb", false, false, false, false));  // switch off: as before
+    CHECK_FALSE(YieldsToLift(true, "NormalArrow", false, false, false, false));
+    CHECK_FALSE(YieldsToLift(true, "Item_Bomb", true, false, false, false));   // the owner holds it
+    CHECK_FALSE(YieldsToLift(true, "Item_Bomb", false, true, false, false));   // taking: place is off already
+    CHECK_FALSE(YieldsToLift(true, "Item_Bomb", false, false, true, false));   // refused: back to the owner's place
+    CHECK_FALSE(YieldsToLift(true, "Item_Bomb", false, false, false, true));   // removed
+}
+
 TEST_CASE("bomb share: one fuse: the new owner goes off when the old owner's fuse would") {
     proto::ObjectState s;
     s.time.server_time_us = 10'000'000;
@@ -94,7 +117,8 @@ TEST_CASE("bomb share: stash count: a taken unlit bomb that goes as the pouch ri
     CHECK_FALSE(pouch.RoseNear(2'000'000 + kStashWindowUs + 1));
     CHECK(GoneReason(true, false, pouch.RoseNear(2'100'000), proto::RemoveReason::exploded) ==
           proto::RemoveReason::picked_up);
-    // A lit one, one we did not take, or no rise: as the sync judged it.
+    // Row 308: lit does not matter, only a fuse that ran out here (blown).
+    // Blown, one we did not take, or no rise: as the sync judged it.
     CHECK(GoneReason(true, true, true, proto::RemoveReason::exploded) == proto::RemoveReason::exploded);
     CHECK(GoneReason(false, false, true, proto::RemoveReason::exploded) == proto::RemoveReason::exploded);
     CHECK(GoneReason(true, false, false, proto::RemoveReason::gone) == proto::RemoveReason::gone);

@@ -17,8 +17,12 @@
 //
 // Rules, each frame with the values read (Picks::Frame):
 // - Off, no mod, the age unknown, or the title: nothing.
-// - Snail's page open or its swap in flight: a changed pick is the player's choice for the current age (stored, not
-//   written: his page writes it).
+// - Snail's page open or its swap in flight, or his Customize screen shown (found from its layout by co-op's pause
+//   tab, coop_pause_tab_module.cpp, so it does not rest on the CharacterMenu_IsPageOpen flag; row 519): a changed
+//   pick is the player's choice for the current age (stored, not written: his page writes it).
+// - Within kChoiceFrames after that screen was left: the FIRST change of the value that is not ours (his page's own
+//   swap write, which can land after the screen is gone) is the player's choice too; a second change in that window
+//   (a revert right after the page closed) is written over like any other.
 // - This age has no pick yet: the current pick becomes it (turning the feature on changes nothing on screen).
 // - Else the stored pick for this age is the one wanted (Link when its model is not installed; the stored pick is
 //   kept for when it is); when the mod's value differs, it is written, again at most every kRewriteFrames. The log
@@ -28,6 +32,7 @@
 #pragma once
 
 #include <charconv>
+#include <cstdio>
 #include <cstdint>
 #include <map>
 #include <optional>
@@ -77,12 +82,14 @@ struct Input {
     bool page_open = false;            // his page is up (CharacterMenu_IsPageOpen)
     bool swap_busy = false;            // his page's camera, slide or field swap still running
     bool title = false;                // the title screen (the age read there is a stale save's)
+    bool screen_open = false;          // his Customize screen shows (co-op's pause tab finds it from its layout)
 };
 
 struct Step {
     std::optional<std::int32_t> write;  // store this in the mod's value now
     bool stored_changed = false;        // the picks changed: save them
     bool say = false;                   // log this write (the first of a run: a fight over the value is said once)
+    bool after_screen = false;          // stored_changed by the one change taken after his Customize screen was left
 };
 
 // A model is here (`files` nothing: unknown, so every pick counts as installed, as Pickable does).
@@ -102,6 +109,7 @@ inline std::optional<std::int32_t> Wanted(const Stored& s, std::optional<bool> c
 class Picks {
 public:
     static constexpr int kRewriteFrames = 30;
+    static constexpr int kChoiceFrames = 60;   // after his Customize screen was left: his swap's write still counts
 
     explicit Picks(Stored s = {}) : s_(s) {}
 
@@ -119,16 +127,37 @@ public:
     // `files` nothing: the models are unknown (NPC models there, no pack to name them): every pick counts as installed.
     Step Frame(const Input& in, const std::optional<std::map<std::uint16_t, std::uint16_t>>& files) {
         Step out;
+        // His Customize screen: while it shows the window is full; it runs down once the screen is left.
+        const bool after_screen = !in.screen_open && choice_window_ > 0;
+        if (in.screen_open) {
+            choice_window_ = kChoiceFrames;
+            choice_taken_ = false;
+        } else if (choice_window_ > 0) {
+            --choice_window_;
+        }
         if (!s_.on || !in.pick || !in.childhood || in.title) {
             last_seen_.reset();
             return out;
         }
         std::optional<std::int32_t>& mine = *in.childhood ? s_.child : s_.adult;
-        if (in.page_open || in.swap_busy) {
-            if (last_seen_ && *in.pick != *last_seen_ && IsInstalled(*in.pick, files) && mine != *in.pick) {
-                mine = *in.pick;   // the player picked on his page: this age's character
+        const bool changed = last_seen_ && *in.pick != *last_seen_;
+        // The player's choice: stored for this age, not written (his page writes it).
+        const auto choose = [&] {
+            if (IsInstalled(*in.pick, files) && mine != *in.pick) {
+                mine = *in.pick;
                 out.stored_changed = true;
             }
+        };
+        if (in.page_open || in.swap_busy || in.screen_open) {
+            if (changed) choose();   // the player picked on his page: this age's character
+            last_seen_ = *in.pick;
+            wait_ = 0;
+            return out;
+        }
+        if (after_screen && changed && !choice_taken_ && (!mine || *in.pick != Want(*mine, files))) {
+            choice_taken_ = true;   // (only the first: a revert after it is written over)
+            choose();
+            out.after_screen = out.stored_changed;
             last_seen_ = *in.pick;
             wait_ = 0;
             return out;
@@ -139,7 +168,7 @@ public:
             out.stored_changed = true;
             return out;
         }
-        const std::int32_t want = IsInstalled(*mine, files) ? *mine : 0;
+        const std::int32_t want = Want(*mine, files);
         if (*in.pick == want) {
             wait_ = 0;
             said_ = -1;
@@ -159,8 +188,14 @@ public:
     void Wrote(std::int32_t value) { said_ = value; }
 
 private:
+    static std::int32_t Want(std::int32_t mine, const std::optional<std::map<std::uint16_t, std::uint16_t>>& files) {
+        return IsInstalled(mine, files) ? mine : 0;
+    }
+
     Stored s_;
     std::optional<std::int32_t> last_seen_;
+    int choice_window_ = 0;      // frames left after his Customize screen was left (kChoiceFrames)
+    bool choice_taken_ = false;  // that window's one change has been taken as the player's choice
     int wait_ = 0;
     std::int32_t said_ = -1;   // the value last written (taken) and logged, until the mod's value is the wanted one
 };
@@ -331,52 +366,109 @@ struct Reader {
 
 }  // namespace detail
 
+// One "characters" row as read (ReadRows): the mod's stored number, name, "picker" and model file number.
+struct CharacterRow {
+    std::int32_t number = 0;
+    bool has_number = false;
+    bool picker = false;
+    std::string name;
+    std::optional<std::int32_t> file;   // "file": the C<NNN> of its model (Player_<Age>_C<NNN>), when the row has one
+};
+
+namespace detail {
+// The "characters" rows in file order; false when the list cannot be read to its end (the rows read so far are kept).
+inline bool ReadRows(std::string_view text, std::vector<CharacterRow>& out) {
+    const auto key = text.find("\"characters\"");
+    if (key == std::string_view::npos) return false;
+    Reader r{text, key + 12};
+    if (!r.Eat(':') || !r.Eat('[')) return false;
+    if (r.Eat(']')) return true;
+    while (r.Eat('{')) {
+        CharacterRow row;
+        while (!r.Eat('}')) {
+            const auto k = r.String();
+            if (!k || !r.Eat(':')) return false;
+            r.Space();
+            if (*k == "number" || *k == "picker" || *k == "file") {
+                const std::size_t from = r.at;
+                if (!r.Skip()) return false;
+                std::string_view v = text.substr(from, r.at - from);
+                while (!v.empty() && IsSpace(v.back())) v.remove_suffix(1);
+                if (*k == "picker") {
+                    row.picker = v == "true";
+                } else {
+                    std::int32_t n = 0;
+                    const auto res = std::from_chars(v.data(), v.data() + v.size(), n);
+                    const bool ok = res.ec == std::errc{} && n >= 0;
+                    if (*k == "number") {
+                        row.has_number = ok;
+                        row.number = n;
+                    } else if (ok) {
+                        row.file = n;
+                    }
+                }
+            } else if (*k == "name") {
+                const auto v = r.String();
+                if (!v) return false;
+                row.name = *v;
+            } else if (!r.Skip()) {
+                return false;
+            }
+            r.Eat(',');
+        }
+        out.push_back(std::move(row));
+        if (!r.Eat(',')) return r.Eat(']');
+    }
+    return false;
+}
+}  // namespace detail
+
 // The characters a player can pick on the mod's page: the "characters" rows with "picker": true, in file order, by the
 // mod's stored number and name (a row without a number or a name is left out; a list that cannot be read is empty).
 // Which of them have a model on this PC is CoopCharSlots::Installed's question (Pickable).
 inline std::vector<Character> ParseCharacters(std::string_view text) {
+    std::vector<CharacterRow> rows;
+    detail::ReadRows(text, rows);
     std::vector<Character> out;
-    const auto key = text.find("\"characters\"");
-    if (key == std::string_view::npos) return out;
-    detail::Reader r{text, key + 12};
-    if (!r.Eat(':') || !r.Eat('[')) return out;
-    while (r.Eat('{')) {
-        Character c;
-        bool has_number = false, picker = false;
-        std::string name;
-        while (!r.Eat('}')) {
-            const auto k = r.String();
-            if (!k || !r.Eat(':')) return out;
-            r.Space();
-            if (*k == "number" || *k == "picker") {
-                const std::size_t from = r.at;
-                if (!r.Skip()) return out;
-                std::string_view v = text.substr(from, r.at - from);
-                while (!v.empty() && detail::IsSpace(v.back())) v.remove_suffix(1);
-                if (*k == "picker") {
-                    picker = v == "true";
-                } else {
-                    std::int32_t n = 0;
-                    const auto res = std::from_chars(v.data(), v.data() + v.size(), n);
-                    has_number = res.ec == std::errc{} && n >= 0;
-                    c.number = n;
-                }
-            } else if (*k == "name") {
-                const auto v = r.String();
-                if (!v) return out;
-                name = *v;
-            } else if (!r.Skip()) {
-                return out;
-            }
-            r.Eat(',');
-        }
-        if (has_number && picker && !name.empty()) {
-            c.name = std::move(name);
-            out.push_back(std::move(c));
-        }
-        if (!r.Eat(',')) break;
+    for (auto& row : rows) {
+        if (row.has_number && row.picker && !row.name.empty()) out.push_back(Character{row.number, std::move(row.name)});
     }
     return out;
+}
+
+// Row 519 (3.2): our own pick's "installed" test = the Character Select mod's OWN model files, the ones the game loads
+// for Link (not the puppet pack's map, which is for other players' puppets: a kept pack variant made without the NPC
+// models reverted picks the mod could show). The stored number -> model file number of every "picker" row with a
+// "number" and a "file" whose player_<child|adult>_c<NNN>.player_<child|adult>.bfres.zs is in `model_names` (the mod's
+// romfs/Model listing, lower case: CoopManifestCache::FileNames); either age is enough, as tools/puppet_pack/build.py
+// find_characters and CoopPuppetConfig's PackCharacterFiles. Nothing when the list cannot be read (unknown: a pick is
+// kept: CoopPuppetConfig::CharacterScan::own).
+template <class Names>
+inline std::map<std::uint16_t, std::uint16_t> OwnFilesOfRows(const std::vector<CharacterRow>& rows, const Names& model_names) {
+    std::map<std::uint16_t, std::uint16_t> out;
+    for (const auto& row : rows) {
+        if (!row.picker || !row.has_number || !row.file || row.number > 0xFFFF || *row.file > 0xFFFF) continue;
+        bool there = false;
+        char name[96];
+        for (const char* v : {"child", "adult"}) {
+            std::snprintf(name, sizeof name, "player_%s_c%03u.player_%s.bfres.zs", v, static_cast<unsigned>(*row.file), v);
+            if (model_names.count(std::string(name)) != 0) there = true;
+        }
+        if (there) out.emplace(static_cast<std::uint16_t>(row.number), static_cast<std::uint16_t>(*row.file));
+    }
+    return out;
+}
+template <class Names>
+inline std::optional<std::map<std::uint16_t, std::uint16_t>> OwnFilesOrUnknown(std::string_view characters_json,
+                                                                               const Names& model_names) {
+    std::vector<CharacterRow> rows;
+    if (!detail::ReadRows(characters_json, rows)) return std::nullopt;
+    return OwnFilesOfRows(rows, model_names);
+}
+// The same map; a list that cannot be read is an empty one (no model of the mod is known).
+template <class Names>
+inline std::map<std::uint16_t, std::uint16_t> OwnFiles(std::string_view characters_json, const Names& model_names) {
+    return OwnFilesOrUnknown(characters_json, model_names).value_or(std::map<std::uint16_t, std::uint16_t>{});
 }
 
 // The rows the settings page can offer: the pickable characters whose model is installed (`files` nothing: unknown,

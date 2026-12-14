@@ -31,6 +31,37 @@ const char* password_problem(std::string_view password) {
   return nullptr;
 }
 
+std::optional<protocol::DifficultyChoice> parse_difficulty(const std::string& text) {
+  using protocol::DifficultyPreset;
+  protocol::DifficultyChoice c;
+  if (text == "auto") return c;
+  // "<level>,fixed": the level does not scale with the players.
+  std::string level = text;
+  if (level.size() > 6 && level.compare(level.size() - 6, 6, ",fixed") == 0) {
+    c.auto_scale = false;
+    level.resize(level.size() - 6);
+  }
+  if (level == "easy" || level == "normal" || level == "hard") {
+    c.preset = level == "easy" ? DifficultyPreset::easy : level == "hard" ? DifficultyPreset::hard : DifficultyPreset::normal;
+    return c;
+  }
+  if (level.rfind("custom:", 0) != 0) return std::nullopt;
+  std::uint16_t v[3] = {};
+  std::size_t start = 7;
+  for (int k = 0; k < 3; ++k) {
+    const std::size_t comma = k < 2 ? level.find(',', start) : level.size();
+    if (comma == std::string::npos || !parse_number(level.substr(start, comma - start), v[k]) ||
+        v[k] % protocol::kDifficultyStep != 0) {
+      return std::nullopt;
+    }
+    start = comma + 1;
+  }
+  c.preset = DifficultyPreset::custom;
+  c.custom = protocol::bosses_as_enemies({v[0], v[1], v[2]});
+  if (!(protocol::clamp_difficulty(c.custom) == c.custom)) return std::nullopt;   // (each within its slider's ends)
+  return c;
+}
+
 std::optional<CommandLine> parse_command_line(const std::vector<std::string>& args,
                                               std::string& error) {
   CommandLine line;
@@ -67,6 +98,22 @@ std::optional<CommandLine> parse_command_line(const std::vector<std::string>& ar
         return std::nullopt;
       }
       (arg == "--test-delay-ms" ? line.test_delay.round_trip_ms : line.test_delay.jitter_ms) = ms;
+    } else if (arg == "--test-loss-pct") {
+      // TEST ONLY (test_delay.hpp), as --test-delay-ms.
+      std::uint32_t pct = 0;
+      if (!has_value || !parse_number(args[++i], pct) || pct > 100) {
+        error = "--test-loss-pct needs a percent from 0 to 100";
+        return std::nullopt;
+      }
+      line.test_delay.loss_pct = pct;
+    } else if (arg == "--test-rate-kbps") {
+      // TEST ONLY (test_delay.hpp), as --test-delay-ms.
+      std::uint32_t kbps = 0;
+      if (!has_value || !parse_number(args[++i], kbps) || kbps > 1'000'000) {
+        error = "--test-rate-kbps needs a number of kbit/s up to 1000000";
+        return std::nullopt;
+      }
+      line.test_delay.rate_kbps = kbps;
     } else if (arg == "--owner-hold-ms") {
       std::uint32_t ms = 0;
       if (!has_value || !parse_number(args[++i], ms)) {
@@ -125,6 +172,25 @@ std::optional<CommandLine> parse_command_line(const std::vector<std::string>& ar
         error = "--pvp needs on or off";
         return std::nullopt;
       }
+      ++i;
+    } else if (arg == "--party-wait") {
+      const std::string value = has_value ? args[i + 1] : std::string();
+      if (value == "on" || value == "1" || value == "yes") {
+        line.party_wait = true;
+      } else if (value == "off" || value == "0" || value == "no") {
+        line.party_wait = false;
+      } else {
+        error = "--party-wait needs on or off";
+        return std::nullopt;
+      }
+      ++i;
+    } else if (arg == "--difficulty") {
+      const auto choice = parse_difficulty(has_value ? args[i + 1] : std::string());
+      if (!choice) {
+        error = "--difficulty needs auto, easy, normal, hard or custom:LIFE,DAMAGE,ENEMIES (percent, steps of 25)";
+        return std::nullopt;
+      }
+      line.difficulty = *choice;
       ++i;
     } else if (arg == "--dbno") {
       const std::string value = has_value ? args[i + 1] : std::string();
@@ -300,7 +366,7 @@ std::optional<CommandLine> parse_command_line(const std::vector<std::string>& ar
     return std::nullopt;
   }
   if (line.test_delay.on() && (line.relay || !line.join.empty())) {
-    error = "--test-delay-ms / --test-jitter-ms are for a game server, not --relay or --join";
+    error = "--test-delay-ms / --test-jitter-ms / --test-loss-pct / --test-rate-kbps are for a game server, not --relay or --join";
     return std::nullopt;
   }
   if (line.relay && !line.port_given) line.port = 27530;
@@ -311,8 +377,8 @@ const char* usage() {
   return "usage: coop_server [--port N] [--bind ADDRESS] [--allow LIST]\n"
          "                   [--game-build ID] [--max-players N] [--max-half-open N]\n"
          "                   [--pose-upload-kbps N] [--run-for-ms N]\n"
-         "                   [--password TEXT | --password-env NAME] [--pvp on|off]\n"
-         "                   [--dbno on|off] [--approve-joins] [--same-network-open]\n"
+         "                   [--password TEXT | --password-env NAME] [--pvp on|off] [--party-wait on|off]\n"
+         "                   [--difficulty WHICH] [--dbno on|off] [--approve-joins] [--same-network-open]\n"
          "  --port N         UDP port to listen on (default 27510, 0 for any)\n"
          "  --bind ADDRESS   listen only on this IPv4 address of this PC, for\n"
          "                   example its Hamachi or Radmin address (default: all)\n"
@@ -371,8 +437,16 @@ const char* usage() {
          "                   and Cloudflare's free ones)\n"
          "  --join ADDRESS:PORT [--game-port N]  Join.bat's helper for an invite\n"
          "                   code: the game connects to 127.0.0.1:N (27512)\n"
-         "  --pvp on|off     players can hurt each other (default: off); the\n"
+         "  --pvp on|off     players can hurt each other (default: on); the\n"
          "                   host can change it in the game with /pvp\n"
+         "  --party-wait on|off  wait for the party before a boss door, a locked\n"
+         "                   room or a big chest (default: on); the host can\n"
+         "                   change it in the game with /wait\n"
+         "  --difficulty WHICH  auto, easy, normal, hard or custom:LIFE,DAMAGE,\n"
+         "                   ENEMIES (percent, steps of 25), scaled with the number\n"
+         "                   of players unless \",fixed\" follows (default: auto,\n"
+         "                   normal scaled); the host can change it in the game\n"
+         "                   with /difficulty\n"
          "  --dbno on|off    down but not out: a player at no hearts crawls and\n"
          "                   can be revived (default: on); the host can change\n"
          "                   it in the game with /dbno\n"
@@ -383,7 +457,10 @@ const char* usage() {
          "                   join without the join password\n"
          "  --test-delay-ms N --test-jitter-ms J  TESTS ONLY (needs OOT_COOP_TEST=1):\n"
          "                   hold every packet N/2 ms each way, +- up to J ms,\n"
-         "                   in order (a bad connection for Longshot autotests)\n";
+         "                   in order (a bad connection for Longshot autotests)\n"
+         "  --test-loss-pct P --test-rate-kbps K  TESTS ONLY (needs OOT_COOP_TEST=1):\n"
+         "                   lose P% of the unreliable packets each way; each\n"
+         "                   player's line K kbit/s each way, in order\n";
 }
 
 }  // namespace coop::server

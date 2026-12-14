@@ -83,6 +83,20 @@ public:
             }
         }
         from_spawn_ = std::exchange(spawned_, false);
+        if (ease_from_) {
+            // EaseFrom: drawn from there this frame, the gap to the target closing over its time.
+            const Vec3 from = *std::exchange(ease_from_, std::nullopt);
+            Set(target);
+            last_ms_ = now_ms;
+            if (Distance(from, target) < kWarpM) {
+                offset_ = Vec3{from[0] - target[0], from[1] - target[1], from[2] - target[2]};
+                start_ms_ = now_ms;
+                ease_ms_ = std::max<std::uint64_t>(ease_from_ms_, 1);
+                drawn_ = from;
+                return from;
+            }
+            return target;
+        }
         if (!drawn_ || !last_target_) {
             Set(target);
             last_ms_ = now_ms;
@@ -146,6 +160,12 @@ public:
     // that catch-up, not a move of the player (DrawAt does not log it as a target jump).
     bool FromSpawn() const { return from_spawn_; }
 
+    // interactions-smooth P1 (a thrown copy handed back to its samples): the next Step draws it at `from` (where the
+    // game has it) and eases to its target over `ease_ms`, whatever the gap (under kWarpM), never a one-frame step.
+    void EaseFrom(const Vec3& from, std::uint64_t ease_ms) {
+        ease_from_ = from;
+        ease_from_ms_ = ease_ms;
+    }
     // Drawn here from now on, no ease (a new puppet; a hide: it is out of sight).
     void Set(const Vec3& at) {
         drawn_ = at;
@@ -159,6 +179,7 @@ public:
         last_target_.reset();
         offset_.reset();
         spawned_ = from_spawn_ = false;
+        ease_from_.reset();
     }
     bool Easing() const { return offset_.has_value(); }
     const std::optional<Vec3>& Drawn() const { return drawn_; }
@@ -172,6 +193,8 @@ private:
     std::uint64_t ease_ms_ = kEaseMs;
     bool spawned_ = false;     // Spawned, no Step since
     bool from_spawn_ = false;  // the last Step was the first after Spawned
+    std::optional<Vec3> ease_from_;  // EaseFrom, no Step since
+    std::uint64_t ease_from_ms_ = 0;
 };
 
 // The drawn steps of one puppet: Step returns the snap to log, if any.

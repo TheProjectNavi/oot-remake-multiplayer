@@ -3,7 +3,10 @@
 add_library(coop_protocol STATIC
   protocol/src/codec.cpp
   protocol/src/join_password.cpp
+  protocol/src/mod_world.cpp
   protocol/src/official_mark.cpp
+  protocol/src/race.cpp
+  protocol/src/heroes_villains.cpp
   protocol/src/traffic_crypto.cpp
 )
 target_include_directories(coop_protocol PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/protocol/include")
@@ -16,6 +19,7 @@ endif()
 add_library(coop_net STATIC
   net/src/clock.cpp
   net/src/client.cpp
+  net/src/traffic.cpp
 )
 target_include_directories(coop_net PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/net/include")
 target_link_libraries(coop_net PUBLIC coop_protocol PRIVATE enet coop_warnings)
@@ -26,6 +30,21 @@ add_library(coop STATIC
 )
 target_include_directories(coop PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_link_libraries(coop PUBLIC enet coop_protocol coop_net PRIVATE coop_warnings)
+
+# The co-op version text (coop/version.hpp version_text()): one generated file, written by cmake/coop_version.cmake
+# from git describe on every build and only when the text changes. Its own library, linked only by the module, the
+# server and the emulator's core, so a new commit or tag recompiles one small file and relinks those (no test relinks);
+# tools/dev/kit.ps1 -Tag re-stamps the text in the built files with no compile at all (design-dev-speed 3.4).
+set(_coop_version_cpp "${CMAKE_CURRENT_BINARY_DIR}/coop_version/version.cpp")
+add_custom_target(coop_version_text
+  COMMAND "${CMAKE_COMMAND}" "-DCOOP_GIT_DIR=${CMAKE_CURRENT_SOURCE_DIR}/.." "-DCOOP_VERSION_OUT=${_coop_version_cpp}"
+          -P "${CMAKE_CURRENT_SOURCE_DIR}/../cmake/coop_version.cmake"
+  BYPRODUCTS "${_coop_version_cpp}"
+  COMMENT "co-op version (git describe)"
+  VERBATIM)
+add_library(coop_version STATIC "${_coop_version_cpp}")
+add_dependencies(coop_version coop_version_text)
+target_include_directories(coop_version PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 
 # Presence: where to draw the other players, from their decoded messages.
 # No sockets and no game, so Lichii and the recomp can both call it.
@@ -39,16 +58,20 @@ target_link_libraries(coop_presence PUBLIC coop_protocol PRIVATE coop_warnings)
 # emulator implements) and builds PLAYER_SAMPLE and PLAYER_STATUS. No sockets.
 add_library(coop_host STATIC
   host/src/flags.cpp
+  host/src/flag_census.cpp
+  host/src/flag_digest.cpp
   host/src/flag_watcher.cpp
   host/src/game_flags.cpp
   host/src/game_flag_events.cpp
   host/src/game_items.cpp
+  host/src/key_item_tally.cpp
   host/src/lent_keys.cpp
   host/src/map_drop_log.cpp
   host/src/notify.cpp
   host/src/one_way_keeper.cpp
   host/src/game_memory.cpp
   host/src/player_reader.cpp
+  host/src/as_vars.cpp
   host/src/sampler.cpp
   host/src/save_transfer.cpp
   host/src/session.cpp

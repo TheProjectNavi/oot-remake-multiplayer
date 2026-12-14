@@ -118,6 +118,8 @@ The emulator's DLSS path already finds the game's camera (`RasterizerVulkan::Tra
 
 The largest such target of a frame wins (reflections and half-size passes use the same buffer layout and are smaller), and the hook uses the last finished frame's. Which way clip y runs on the picture comes from the draw's viewport (`scale_y`, a `NegativeY` swizzle, a lower-left window origin). All this is done only while Ocarina of the right build runs with co-op on (`CoopCamera::SetWanted`), so the renderer pays nothing otherwise.
 
+That frame is 1-3 frames old. On Hookshot the game also hands the module the gameplay view it builds now (`hos_coop_view`, patch 0019: its eye and target), and `CoopCamera::Now` moves the finished frame by how that view changed since the frame was drawn: `m * V(then)^-1 * V(now)`, `then` being the kept view (the last 8) noted no later than the frame whose eye and facing are nearest the frame's (tags-jitter-0121). Only the change is used: the game's drawn camera need not face exactly from its noted eye to its noted target, and a camera at rest gets the frame's own matrix back (tag-pos-384: putting the frame's lens onto `V(now)` itself turned every tag by that difference, ~150 px sideways in the owner's rc17s Kakariko shot). A view more than 4 m or 45 degrees from the frame's camera (another camera, a cut) is not used: the frame as it is.
+
 `coop: camera found (WxH, clip y up|down), markers on` is logged when it is first found, and `coop: camera lost, markers off` when it is gone for 250 ms (menus, loading).
 
 ### The first run (2026-11-08, one PC, two instances)

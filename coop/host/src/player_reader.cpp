@@ -8,6 +8,7 @@
 
 #include "addresses.hpp"
 #include "coop/host/game_flags.hpp"
+#include "coop/host/mirror_shield.hpp"
 #include "coop/protocol/codec.hpp"
 
 namespace coop::host {
@@ -198,6 +199,22 @@ std::optional<bool> PlayerReader::read_event_running() {
   return std::nullopt;
 }
 
+std::optional<protocol::AsVars> PlayerReader::read_as_vars(AsVarsMemo& memo) {
+  const auto actor = find_player_actor();
+  if (!actor) return std::nullopt;
+  const auto components = read_ptr(memory_, *actor + addr::kActorComponents);
+  if (!components) return std::nullopt;
+  const auto as = read_ptr(memory_, *components + addr::kComponentsAs);
+  if (!as) return std::nullopt;
+  const auto inner = read_ptr(memory_, *as + addr::kAsComponentInner);
+  if (!inner) return std::nullopt;
+  const auto controller = read_ptr(memory_, *inner + addr::kAsInnerController);
+  if (!controller) return std::nullopt;
+  const auto instance = read_ptr(memory_, *controller + as_addr::kControllerAs);
+  if (!instance) return std::nullopt;
+  return coop::host::read_as_vars(memory_, *instance, memo);
+}
+
 std::optional<protocol::Animation> PlayerReader::read_animation() {
   const auto actor = find_player_actor();
   if (!actor) return std::nullopt;
@@ -286,6 +303,29 @@ std::optional<protocol::Equipment> PlayerReader::read_equipment() {
   if (e.drawn) e.lit = read_lit(*e.drawn);
   if (e == protocol::Equipment{}) return std::nullopt;
   return e;
+}
+
+std::optional<std::uint8_t> PlayerReader::read_guard_state(const std::optional<protocol::Animation>& animation) {
+  const auto actor = find_player_actor();
+  if (!actor) return std::nullopt;
+  const auto components = read_ptr(memory_, *actor + addr::kActorComponents);
+  if (!components) return std::nullopt;
+  const auto user = read_ptr(memory_, *components + addr::kComponentsEquipmentUser);
+  if (!user) return std::nullopt;
+  const auto word = read_u32(memory_, *user + addr::kEquipmentUserGuardWord);
+  if (!word) return std::nullopt;
+  std::uint8_t state = 0;
+  if ((*word & addr::kEquipmentUserGuarding) != 0) state |= protocol::kGuardStateGuarding;
+  // Z-targeting: the main AS is one of the lock-on moves (LockOnWait, LockOnMove, CrouchLockOnMove, ...), the rule
+  // lichii's CoopPvpNative::LockOnStance has (any case).
+  if (animation) {
+    std::string name = animation->name;
+    for (char& c : name) {
+      if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    if (name.find("lockon") != std::string::npos) state |= protocol::kGuardStateLockOn;
+  }
+  return state;
 }
 
 std::optional<std::uint8_t> PlayerReader::read_drawn() {
@@ -412,6 +452,17 @@ std::optional<std::string> PlayerReader::read_slot_name(std::uint32_t slot_index
   return read_link_name(addr::kEquipSlots + addr::kEquipSlotStride * slot_index);
 }
 
+std::string PlayerReader::read_armor_links_text() {
+  std::string out;
+  for (std::uint32_t i = 0; i < addr::kArmorLinkCount; ++i) {
+    const auto name = read_armor_link_name(i);
+    if (name && name->empty()) continue;
+    if (!out.empty()) out += ' ';
+    out += name ? "'" + *name + "'" : std::string("?");
+  }
+  return out;
+}
+
 std::optional<std::string> PlayerReader::read_armor_link_name(std::uint32_t link_index) {
   if (link_index >= addr::kArmorLinkCount) return std::nullopt;
   return read_link_name(addr::kArmorLinks + addr::kEquipSlotStride * link_index);
@@ -441,7 +492,9 @@ std::optional<std::string> PlayerReader::read_armor_link_name(std::uint32_t link
 // so the flag is never sent for a moment. A flag naming anything else stands
 // (Armor_Adult_Normal is no piece in a child's links).
 // An ADULT keeps the rule before row 148 (its gear on a puppet is not yet
-// checked against the links in a game): a flag with a name stands, an empty
+// checked against the links in a game; the game that draws the puppet logs
+// "coop: seen: gear of p<n> (adult): tunic <x>, boots <y>" after each change,
+// read by tools/seen_check.py): a flag with a name stands, an empty
 // or unknown flag is filled from a link piece of its kind. The one exception
 // (puppet-gear-148, the other direction): a flag naming a CHILD's piece
 // (Armor_Child_*: the bracelet, a mask) is decided by the links at any age,
@@ -566,6 +619,8 @@ std::optional<PlayerReading> PlayerReader::read() {
   if (!position) return std::nullopt;
   PlayerReading reading;
   reading.position = *position;
+  const auto link = find_player_actor();
+  reading.link_actor = link.has_value();  // issue #341: the GameUI copy outlives Link
   reading.rotation = read_rotation();
   reading.age = read_age();
   reading.scene = read_scene();
@@ -581,8 +636,20 @@ std::optional<PlayerReading> PlayerReader::read() {
     }
   }
   reading.animation = read_animation();
+  if (as_vars_memo_ != nullptr) reading.as_vars = read_as_vars(*as_vars_memo_);
   reading.equipment = read_equipment();
+  if (link) {
+    // fix-twinrova-0140: the Mirror Shield state the battle manager of the boss owner's game asks of our copy there.
+    const auto read = [this](std::uint64_t a, void* out, std::size_t n) {
+      return memory_.read(a, std::span<std::uint8_t>(static_cast<std::uint8_t*>(out), n));
+    };
+    reading.shield_state = mirror_shield::state_of(read, *link);
+  }
   if (const auto life = read_life()) reading.dead = *life <= 0;
+  reading.guard_state = read_guard_state(reading.animation);
+  if (reading.guard_state && (reading.event_running.value_or(false) || reading.dead.value_or(false))) {
+    reading.guard_state = 0;  // an event or Game Over: nobody's strike is judged there (the victim keeps it off)
+  }
   return reading;
 }
 

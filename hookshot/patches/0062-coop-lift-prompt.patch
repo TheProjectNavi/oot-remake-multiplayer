@@ -1,0 +1,151 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: coop-fetch <coop-fetch@localhost>
+Date: Tue, 1 Dec 2026 19:00:00 +0000
+Subject: [PATCH] Co-op lift prompt: a carried Link shows no action prompt
+
+oot-remake-multiplayer's row 312: a carried player's own Link, placed in
+the carrier's hands, had the carrier's liftable copy in reach, so the
+game's Pick Up came and went on the carried player's screen; the game's
+Ruto carry shows the carried one no prompt. nx2/coop_copy_prompt.py's
+guard (patch 0060, main+0x2e73d84) now asks host/coop_lift_prompt.c's
+hos_coop_lift_prompt (the module's export hos_coop_lift_prompt_word,
+host/hos_coop_lift_prompt.h) for every Player that is not a listed copy:
+carried -> w8, +0x1854 and w9 are 0 (the step's clear: no prompt); else
+as shipped. Without the module or the export the word is 0.
+---
+ host/coop_lift_prompt.c     | 47 ++++++++++++++++++++++++++++++++++++++
+ host/hos_coop_lift_prompt.h | 21 +++++++++++++++++
+ nx2/coop_copy_prompt.py     | 19 ++++++++++++++--
+ 3 files changed, 84 insertions(+), 3 deletions(-)
+ create mode 100644 host/coop_lift_prompt.c
+ create mode 100644 host/hos_coop_lift_prompt.h
+
+diff --git a/host/coop_lift_prompt.c b/host/coop_lift_prompt.c
+new file mode 100644
+index 0000000..5b78af6
+--- /dev/null
++++ b/host/coop_lift_prompt.c
+@@ -0,0 +1,47 @@
++/* Co-op (oot-remake-multiplayer, GPL-3.0; its row 312, patch 0062): the lift's word for the action-prompt guard.
++
++   nx2/coop_copy_prompt.py's guard on main+0x2e73d84 (the Player step's one way into its set and clear of the HUD's
++   action-button prompt) asks hos_coop_lift_prompt for every Player that is not another player's copy:
++   HOS_COOP_LIFT_PROMPT_CARRIED (another player carries our Link: no action prompt), else HOS_COOP_LIFT_PROMPT_NONE
++   (as shipped). The
++   module gives the word (its export hos_coop_lift_prompt_word). The export is looked up once, after the module said
++   it is on (host/coop_world.c's hos_coop_world_on, patch 0053); without the module or the export the word is NONE. */
++#if !defined(_WIN32) && !defined(_GNU_SOURCE)
++#define _GNU_SOURCE   /* (RTLD_DEFAULT) */
++#endif
++#include "hos_coop_lift_prompt.h"
++#include <stddef.h>
++#ifdef _WIN32
++#define WIN32_LEAN_AND_MEAN
++#include <windows.h>
++#else
++#include <dlfcn.h>
++#endif
++
++extern int hos_coop_world_on(void);   /* host/coop_world.c (patch 0053) */
++
++static const uint32_t *word;   /* (atomic) the module's word, once looked up */
++static int looked;             /* (atomic) 1 once the lookup was made with the module on */
++
++static const uint32_t *find(void) {
++    if (__atomic_load_n(&looked, __ATOMIC_ACQUIRE)) return __atomic_load_n(&word, __ATOMIC_RELAXED);
++    if (!hos_coop_world_on()) return NULL;
++#ifdef _WIN32
++    HMODULE m = GetModuleHandleA("hookshot_coop.dll");
++    hos_coop_lift_prompt_word_fn f =
++        m ? (hos_coop_lift_prompt_word_fn)(void *)GetProcAddress(m, "hos_coop_lift_prompt_word") : NULL;
++#else
++    void *m = dlopen("hookshot_coop.so", RTLD_NOW | RTLD_NOLOAD);
++    hos_coop_lift_prompt_word_fn f = (hos_coop_lift_prompt_word_fn)(m ? dlsym(m, "hos_coop_lift_prompt_word")
++                                                                      : dlsym(RTLD_DEFAULT, "hos_coop_lift_prompt_word"));
++#endif
++    const uint32_t *w = f ? f() : NULL;   /* (NULL: a module without row 312's word) */
++    __atomic_store_n(&word, w, __ATOMIC_RELAXED);
++    __atomic_store_n(&looked, 1, __ATOMIC_RELEASE);
++    return w;
++}
++
++unsigned hos_coop_lift_prompt(void) {
++    const uint32_t *w = find();
++    return w ? __atomic_load_n(w, __ATOMIC_RELAXED) : HOS_COOP_LIFT_PROMPT_NONE;
++}
+diff --git a/host/hos_coop_lift_prompt.h b/host/hos_coop_lift_prompt.h
+new file mode 100644
+index 0000000..7eba817
+--- /dev/null
++++ b/host/hos_coop_lift_prompt.h
+@@ -0,0 +1,21 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later
++   The lift's action-prompt word on Hookshot (oot-remake-multiplayer row 312; our patch 0062).
++
++   The game's one action-button prompt is set and cleared by the Player step main+0x2e73160 from the action its
++   picker gives each frame. Patch 0062 (nx2/coop_copy_prompt.py, the guard patch 0060 put on main+0x2e73d84) reads the
++   module's word for every Player that is not another player's copy: CARRIED, our Link is carried by another player
++   (no action prompt, as the game's Ruto carry shows none); NONE, the game's own prompt. The module's export
++   hos_coop_lift_prompt_word() gives the word; it writes it atomically (lichii/hook/coop_lift_prompt.h) and Hookshot
++   reads it with a relaxed atomic load. The word lives as long as the module (never unloaded). Hookshot's
++   host/hos_coop_lift_prompt.h is the same file. Plain C. */
++#ifndef HOS_COOP_LIFT_PROMPT_H
++#define HOS_COOP_LIFT_PROMPT_H
++
++#include <stdint.h>
++
++#define HOS_COOP_LIFT_PROMPT_NONE 0u
++#define HOS_COOP_LIFT_PROMPT_CARRIED 1u
++
++typedef const uint32_t *(*hos_coop_lift_prompt_word_fn)(void);   /* the module's lift mode word */
++
++#endif
+diff --git a/nx2/coop_copy_prompt.py b/nx2/coop_copy_prompt.py
+index 5fc3a0b..ad876d8 100644
+--- a/nx2/coop_copy_prompt.py
++++ b/nx2/coop_copy_prompt.py
+@@ -20,6 +20,12 @@ branch at main+0x2e73f7c also goes), so the copy keeps its own +0x1854 and the H
+ load runs as shipped. The viewer's Link, puppets and every other actor run as shipped; without the module or its
+ list nothing changes.
+ 
++Patch 0062 (row 312, the lifted player): for every other Player the guard then reads the module's lift word
++(host/coop_lift_prompt.c, hos_coop_lift_prompt; 0 without the module). CARRIED (another player carries our Link):
++w8, the shown +0x1854 and w9 are 0, so the step goes to the clear: a carried Link shows no action prompt, as the
++game's Ruto carry shows none (the carrier's liftable copy in reach offered 'Pick Up' on some frames, not others).
++Any other word: the load runs as shipped.
++
+ The words and the build id are checked; another game version, or a site another patch guards, leaves it out.
+ """
+ 
+@@ -28,6 +34,7 @@ BUILD_ID = "e0f3ccfaf50065ae4ea01eb5aeb13b1a45da3348"
+ NULL_BELOW = 0x100000    # (as nx2/coop_null_guards.py: the guest's first MB is unmapped)
+ SITE = 0x2e73d84         # ldr w9, [x19, #0x1c2c]
+ SKIP = 0x2e73d9c         # ldr x21, [x19, #0x18]: after the set and the clear
++CARRIED = 1              # patch 0062: the module's lift word (host/hos_coop_lift_prompt.h): our Link is carried
+ WORDS = ((0x2e73d80, 0xb9185668),   # str w8, [x19, #0x1854]: the shown action
+          (0x2e73d84, 0xb95c2e69),   # ldr w9, [x19, #0x1c2c]
+          (0x2e73d88, 0x372067a9),   # tbnz w9, #4, main+0x2e74a7c (-> set 0x1d)
+@@ -51,8 +58,13 @@ def text():
+             "static volatile long said; if (said++ < 4) hos_log(\"coop: copy prompt: another player's real Player \"\n"
+             "\"%%#llx leaves the action prompt to our Link (nx2/coop_copy_prompt.py)\", (unsigned long long)coop_a); "
+             "goto L_%08x; } "
+-            "c->x[9] = (uint64_t)*(uint32_t *)A64_PTR(c->x[19] + 0x1c2c); }"
+-            % (NULL_BELOW, NULL_BELOW, MAIN + SKIP))
++            "{ extern unsigned hos_coop_lift_prompt(void); "
++            "if (hos_coop_lift_prompt() == %du) { extern void hos_log(const char *fmt, ...); static volatile long said_c; "
++            "if (said_c++ < 4) hos_log(\"coop: lift prompt: our Link is carried: \"\n"
++            "\"no action prompt (nx2/coop_copy_prompt.py, patch 0062)\"); "
++            "c->x[8] = 0; *(uint32_t *)A64_PTR(c->x[19] + 0x1854) = 0; c->x[9] = 0; } "
++            "else c->x[9] = (uint64_t)*(uint32_t *)A64_PTR(c->x[19] + 0x1c2c); } }"
++            % (NULL_BELOW, NULL_BELOW, MAIN + SKIP, CARRIED))
+ 
+ 
+ def install(lifter, img, build_id):
+@@ -72,5 +84,6 @@ def install(lifter, img, build_id):
+         print("co-op copy prompt: main+%#x has a guard already: left out" % SITE)
+         return 0
+     lifter.unless[MAIN + SITE] = text()
+-    print("co-op copy prompt: another player's real Player leaves the action prompt to our Link (main+%#x)" % SITE)
++    print("co-op copy prompt: another player's real Player leaves the action prompt to our Link, and a carried "
++          "Link shows none (main+%#x)" % SITE)
+     return 1

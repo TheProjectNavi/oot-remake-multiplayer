@@ -42,11 +42,15 @@ TEST_CASE("dungeon: a mid-boss beaten is shared, its fight start is not (mid-bos
     CHECK_FALSE(has("Enemy_MiddleBoss_IronKnuckle_Nabooru_BossAppear"));
 }
 
-TEST_CASE("dungeon: an enemy room's clear reaches every game at once, never held (rows 160/161)") {
+TEST_CASE("dungeon: an enemy room's clear sets our asker's result, then its flags land (rows 160/161, 336)") {
     // Dodongo's Cavern's Lizalfos rooms: the shutters are NOT(clear flag OR asker EventBool) and the room deletes its
-    // Lizalfos on the clear flag (romfs Gimmick_DodongoCavern_MiddleBoss01/02). A game that never gets the flag (row
-    // 160: a player spectating or teleported out when the group won) re-makes the fight and stays locked in. So the
-    // flag and the event's played flag land live: no dungeon hold, no result guard, and the event is class live.
+    // Lizalfos on the clear flag (romfs Gimmick_DodongoCavern_MiddleBoss01/02). Row 336 (aetherrose 0.12.0 host log
+    // 20261128-081808): the clear flag landed in the game that did not play the event (its Lizalfos were deleted and
+    // its chest appeared) and the shutters stayed shut until a reload, as in rows 62 and 72. The game that played it
+    // also has the asker's EventBool on that OR. So the event is class asker: our asker gets EventBool (+ EX1 and
+    // EventFinish, as the event's flow sets them), and the clear flag (it deletes our asker) waits as a result guard
+    // until that is set, the same order as in the game that played it. The flag itself is never in the dungeon hold
+    // (row 160: a game away from the room gets it when it leaves the dungeon or loads, or once our result is set).
     for (const std::string_view room : {"01", "02"}) {
         const std::string flag = std::string("Gimmick_DefeatEnemy_Open_DodongoCave_") + std::string(room);
         const std::string event = std::string("DodongoCavern_Gimmick_DefeatLizalfos") + std::string(room);
@@ -59,12 +63,31 @@ TEST_CASE("dungeon: an enemy room's clear reaches every game at once, never held
         REQUIRE(find(flag) != flags.end());
         REQUIRE(find(played) != flags.end());
         CHECK_FALSE(CoopDungeon::HeldIn(find(flag)->hash).has_value());
-        CHECK_FALSE(CoopDungeon::HeldIn(find(played)->hash).has_value());
-        CHECK(CoopEventResult::IsLive(event));
+        CHECK_FALSE(CoopEventResult::IsLive(event));
+        const auto lines = CoopEventResult::AskerLines(event, "DodongoCavern");
+        REQUIRE(lines.size() == 1);
+        const auto outs = CoopEventResult::SplitOutputs(lines[0]->outputs);
+        CHECK(std::find(outs.begin(), outs.end(), "EventBool") != outs.end());
+        CHECK(std::find(outs.begin(), outs.end(), "EventFinish") != outs.end());
+        bool guarded = false;
         for (const auto& g : CoopEventResult::Guards()) {
-            CHECK(g.flag != flag);
+            guarded |= g.flag == flag && g.event == event;
             CHECK(g.flag != played);
         }
+        CHECK(guarded);
+    }
+}
+
+TEST_CASE("dungeon: every room event whose asker drives a shutter's lock is class asker (row 336)") {
+    // tools/puppet_pack/eye_switches.py LOCK_INPUTS: the enemy rooms of Fire, Forest, Ganon, Gerudo and Shadow too.
+    for (const std::string_view event :
+         {"DodongoCavern_Gimmick_DefeatLizalfos01", "DodongoCavern_Gimmick_DefeatLizalfos02",
+          "FireTemple_Room24_FocusOnGimmick", "FocusOnGimmick_FireTemple_FlareDancer02",
+          "ForestTemple_Room04_OpenDoor_AppearTBox", "ForestTemple_Room22_ShutterOpen_TBoxAppear",
+          "GerudoTrainingGround_Room07_TreasureAppear", "InsideGanonCastle_Dungeon_AppaerTreasureBox_12",
+          "ShadowTemple_04_EnemyAnnihilation_Clear"}) {
+        CAPTURE(event);
+        CHECK_FALSE(CoopEventResult::IsLive(event));
     }
 }
 
@@ -241,7 +264,8 @@ TEST_CASE("dungeon: Merge adds to the list, makes one when there is none, or doe
 
     const std::size_t all =
         CoopDungeon::Flags().size() + CoopDungeon::LiveFlags().size() + CoopDungeon::AutogenFlags().size() +
-        CoopDungeon::Keys().size() + CoopDungeon::WorldKeys().size();
+        CoopDungeon::LockDoorFlags().size() + CoopDungeon::SongOfTimeFlags().size() + CoopDungeon::Keys().size() +
+        CoopDungeon::WorldKeys().size();
     const std::size_t n = CoopDungeon::Merge(none, true);
     REQUIRE(none.has_value());
     CHECK(n == all);
@@ -467,7 +491,8 @@ TEST_CASE("dungeon: the Deku torch plate's unnamed autogen bool is shared (deku-
     for (const auto& f : CoopDungeon::AutogenFlags()) {
         CHECK(seen.insert(f.hash).second);
         CHECK_FALSE(named.contains(f.hash));  // a named flag belongs in Flags()
-        CHECK(CoopDungeon::IsDungeonScene(f.dungeon));
+        // A dungeon's, or the overworld's Gerudo Fortress switch shutters (flag census p2).
+        CHECK((CoopDungeon::IsDungeonScene(f.scene) || std::string_view(f.scene) == "GerudoFortress"));
         CHECK(list->contains(host::FlagKey(f.hash, std::uint16_t{0})));
         CHECK_FALSE(CoopDungeon::HeldIn(f.hash).has_value());  // written at once, as the web's flag
         plate |= f.hash == 0x0f8f3fa3;
@@ -509,10 +534,12 @@ TEST_CASE("dungeon: the Fire Temple pillar's fallen state and every room's unnam
     std::map<std::string, int> per_dungeon;
     for (const auto& f : CoopDungeon::AutogenFlags()) {
         autogen.insert(f.hash);
-        ++per_dungeon[f.dungeon];
+        ++per_dungeon[f.scene];
     }
-    // Generated from the romfs (tools/puppet_pack/autogen_flags.py): 47 room bools in 6 dungeons.
-    CHECK(autogen.size() == 47);
+    // Generated from the romfs (tools/puppet_pack/autogen_flags.py): 47 room bools in 6 dungeons, and 12 in
+    // the overworld (Gerudo Fortress's switch shutters, flag-census phase 2).
+    CHECK(autogen.size() == 59);
+    CHECK(per_dungeon["GerudoFortress"] == 12);
     CHECK(per_dungeon["FireTemple"] == 18);
     CHECK(per_dungeon["GerudoTrainingGround"] == 22);
     // The big pillar's Buried (Logic/FireTemple_Level_Room_10_Prefab_3284; its event flow waits on the name),
@@ -531,6 +558,51 @@ TEST_CASE("dungeon: the Fire Temple pillar's fallen state and every room's unnam
     // A hammered the pillar from its top (it rode down, its game buried it); B stood on top too. B's game
     // gets the bool, so its room graph makes the fallen pillar and the respawn swap at the bottom.
     const auto key = host::FlagKey(0xa82cc7a2, std::uint16_t{0});
+    REQUIRE(list->contains(key));
+    Game a;
+    Game b;
+    a.set(key, 0);
+    b.set(key, 0);
+    host::FlagWatcher wa(*list, host::FlagRole::player);
+    host::FlagWatcher wb(*list, host::FlagRole::player);
+    wa.frame(a);
+    wb.frame(b);
+    a.set(key, 1);
+    const auto out = wa.frame(a);
+    REQUIRE(out.size() == 1);
+    proto::Message m;
+    REQUIRE(proto::decode(out[0].bytes, m) == proto::Error::none);
+    const auto* set = std::get_if<proto::FlagSet>(&m);
+    REQUIRE(set);
+    REQUIRE(set->flags.size() == 1);
+    wb.receive(proto::Message{proto::FlagState{1, set->flags}});
+    wb.frame(b);
+    CHECK(b.values[key].value == 1);
+}
+
+TEST_CASE("dungeon: a Gerudo Fortress switch shutter A opened is open in B, gossip fairies stay own (flag census p2)") {
+    namespace proto = coop::protocol;
+    std::optional<host::SharedFlags> list;
+    CoopDungeon::Merge(list, true);
+    REQUIRE(list);
+    // Every one of the 12 GerudoFortress_SwitchShutterSet_61bb bools (generated; each in every test save's
+    // Bool table) is shared.
+    int fortress = 0;
+    for (const auto& f : CoopDungeon::AutogenFlags()) {
+        if (std::string_view(f.scene) == "GerudoFortress") {
+            ++fortress;
+            CHECK(list->contains(host::FlagKey(f.hash, std::uint16_t{0})));
+        }
+    }
+    CHECK(fortress == 12);
+    // A gossip stone's fairy comes for one player's song: one per overworld scene checked, never shared.
+    for (const std::uint32_t h : {0x17e51915u, 0x25cffe70u, 0x0297f2bfu, 0x23e180dfu, 0x13fb6ae2u, 0x7244f1efu}) {
+        CHECK_FALSE(list->contains(host::FlagKey(h, std::uint16_t{0})));
+    }
+
+    // A pressed the switch: its game writes the shutter's bool true once. B (elsewhere) gets it; its room
+    // graph opens the shutter when B comes there.
+    const auto key = host::FlagKey(0x055c19b6, std::uint16_t{0});
     REQUIRE(list->contains(key));
     Game a;
     Game b;
@@ -1038,4 +1110,89 @@ TEST_CASE("dungeon: a player still behind the boss door does not shut it for one
     wb.receive(m);
     wb.frame(b);
     CHECK(b.values[beaten].value == 1);
+}
+
+TEST_CASE("dungeon: every locked door's saved open bool is shared, one per door (row 73 / #237)") {
+    std::optional<host::SharedFlags> list;
+    CoopDungeon::Merge(list, true);
+    REQUIRE(list);
+    std::set<std::uint32_t> other;
+    for (const auto& f : CoopDungeon::Flags()) other.insert(f.hash);
+    for (const auto& f : CoopDungeon::LiveFlags()) other.insert(f.hash);
+    for (const auto& f : CoopDungeon::AutogenFlags()) other.insert(f.hash);
+    // Generated from the romfs (tools/puppet_pack/lock_doors.py): 56 doors = the 56 members of IsChainLockDoorOpen.
+    std::set<std::uint32_t> doors;
+    for (const auto& f : CoopDungeon::LockDoorFlags()) {
+        CHECK(doors.insert(f.hash).second);
+        CHECK_FALSE(other.contains(f.hash));  // in no other list of Merge
+        CHECK(list->contains(host::FlagKey(f.hash, std::uint16_t{0})));
+        CHECK_FALSE(CoopDungeon::HeldIn(f.hash).has_value());  // written at once: the lock reads it at its room's load
+        CHECK(CoopDungeon::LocksOfDoorFlag(f.hash).size() >= 1);
+        CHECK(CoopDungeon::LocksOfDoorFlag(f.hash).size() <= 2);
+    }
+    CHECK(doors.size() == 56);
+    // The design's vectors: murmur3("IsChainLockDoorOpen.<door Hash>") of two Well doors and a Dream World door.
+    for (const std::uint32_t h : {0xdca8147au, 0xa671b161u, 0xddd94d9du}) {
+        CHECK(doors.contains(h));
+    }
+    // 92 locks; each names a door of the table; sorted by door bool so LocksOfDoorFlag is one run.
+    CHECK(CoopDungeon::LockDoors().size() == 92);
+    std::set<std::uint64_t> locks;
+    for (const auto& l : CoopDungeon::LockDoors()) {
+        CHECK(locks.insert(l.lock).second);
+        CHECK(doors.contains(l.flag));
+        REQUIRE(CoopDungeon::LockDoorOf(l.lock) != nullptr);
+        CHECK(CoopDungeon::LockDoorOf(l.lock)->flag == l.flag);
+    }
+    CHECK(std::is_sorted(CoopDungeon::LockDoors().begin(), CoopDungeon::LockDoors().end(),
+                         [](const auto& a, const auto& b) { return a.flag < b.flag; }));
+    // The Well door 15964434394101837654's two locks.
+    const auto* a = CoopDungeon::LockDoorOf(13936830990940936217ull);
+    const auto* b = CoopDungeon::LockDoorOf(6473379215105332547ull);
+    REQUIRE(a != nullptr);
+    REQUIRE(b != nullptr);
+    CHECK(a->flag == 0xdca8147au);
+    CHECK(b->flag == 0xdca8147au);
+    CHECK_FALSE(a->boss);
+    CHECK(CoopDungeon::LocksOfDoorFlag(0xdca8147au).size() == 2);
+    CHECK(CoopDungeon::LockDoorOf(0x12345678ull) == nullptr);
+    CHECK(CoopDungeon::LocksOfDoorFlag(0x12345678u).empty());
+    // A boss lock (Obj_DoorChainLock_A_02, Dream World door 10618823405418294250) has the boss bit, as its door.
+    const auto* boss = CoopDungeon::LockDoorOf(2416674380212775721ull);
+    REQUIRE(boss != nullptr);
+    CHECK(boss->boss);
+    CHECK(boss->flag == 0xddd94d9du);
+    for (const auto& f : CoopDungeon::LockDoorFlags()) {
+        if (f.hash == 0xddd94d9du) {
+            CHECK(f.boss);
+        }
+        if (f.hash == 0xdca8147au) {
+            CHECK(f.door == 15964434394101837654ull);
+        }
+    }
+}
+
+TEST_CASE("dungeon: every Song of Time sign's saved state bool is shared (sot-blocks)") {
+    std::optional<host::SharedFlags> list;
+    CoopDungeon::Merge(list, true);
+    REQUIRE(list);
+    // The Spirit Temple's room 16 signs: A plays the song, B's blocks must move too.
+    CHECK(list->contains(host::FlagKey(host::flag_hash("IsSongOfTimeSymbolChangeState.282862333568476644"), 0)));
+    CHECK(list->contains(host::FlagKey(host::flag_hash("IsSongOfTimeSymbolChangeState.10944141327475646774"), 0)));
+    std::set<std::uint32_t> other;
+    for (const auto& f : CoopDungeon::Flags()) other.insert(f.hash);
+    for (const auto& f : CoopDungeon::LiveFlags()) other.insert(f.hash);
+    for (const auto& f : CoopDungeon::AutogenFlags()) other.insert(f.hash);
+    for (const auto& f : CoopDungeon::LockDoorFlags()) other.insert(f.hash);
+    std::set<std::uint32_t> seen;
+    for (const auto& f : CoopDungeon::SongOfTimeFlags()) {
+        const std::string name = "IsSongOfTimeSymbolChangeState." + std::to_string(f.sign);
+        CHECK_MESSAGE(host::flag_hash(name) == f.hash, name);
+        CHECK(seen.insert(f.hash).second);
+        CHECK_FALSE(other.contains(f.hash));
+        CHECK(list->contains(host::FlagKey(f.hash, std::uint16_t{0})));
+        CHECK_FALSE(CoopDungeon::HeldIn(f.hash).has_value());  // written at once, as the lock doors' bools
+    }
+    CHECK(seen.size() == 12);  // 13 signs; Spirit Temple room 22's keeps no saved state
+    CHECK_FALSE(seen.contains(host::flag_hash("IsSongOfTimeSymbolChangeState.11723591217473557144")));
 }

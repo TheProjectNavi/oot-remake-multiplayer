@@ -1,0 +1,172 @@
+From 8e5e1a1d6ac586b58e4be55a6e9cdee725eaf109 Mon Sep 17 00:00:00 2001
+From: coop-fetch <coop-fetch@localhost>
+Date: Sat, 5 Dec 2026 00:30:00 -0900
+Subject: [PATCH] Co-op draw slot guard: a draw job ends its own command buffer
+ on the slot it started with
+
+main+0x5b520 (draw one pass into its own command buffer, draw job kind
+3) takes a slot at its start (an index past the table becomes slot 0),
+stores its own command buffer object (sp+0x70) in slot+0x38 and keeps
+the slot at [sp+0x1e0]. At its end it works the slot out again from
+the frame set and its number, and ends the recording of whatever
+[slot+0x38] holds. Two overflow jobs on slot 0 at once, or a frame set
+flip while it draws, leave the end with another job's object or 0: a
+null read at main+0x5bc14 and the end recording with a null buffer
+(a crash putting on the Goron Tunic, lr main+0x5bc58; row 502).
+
+nx2/coop_cmdbuf_slot_guard.py: three Lifter.unless (patch 0023) rows.
+A at main+0x5bbec: the end's slot is the start slot [sp+0x1e0] when
+that is set and differs. B at main+0x5bc14 and main+0x5bc40 (after
+each ldr x8, [x22, #0x38]): x8 is the job's own sp+0x70 when it is
+not, so every job ends its own recording once. Each row does the
+instruction it stands in for. One log line at most every 10 s from
+each guard with the slot table's counters. Build e0f3ccfa only, words
+checked, all three or none. Called from nx2/coop_hooks.py install().
+---
+ nx2/coop_cmdbuf_slot_guard.py | 120 ++++++++++++++++++++++++++++++++++
+ nx2/coop_hooks.py             |   2 +
+ 2 files changed, 122 insertions(+)
+ create mode 100644 nx2/coop_cmdbuf_slot_guard.py
+
+diff --git a/nx2/coop_cmdbuf_slot_guard.py b/nx2/coop_cmdbuf_slot_guard.py
+new file mode 100644
+index 000000000..b24fa13a9
+--- /dev/null
++++ b/nx2/coop_cmdbuf_slot_guard.py
+@@ -0,0 +1,120 @@
++"""Co-op's guard for a draw job that ends on a command-buffer slot it did not start with (oot-remake-multiplayer's
++patch 0077, its docs/hookshot.md "Draw slot guard"; row 502).
++
++main+0x5b520 draws one pass into its own command buffer (draw job kind 3, on a render worker). The slot table T is
++[renderer+0x798]: +0xb8 slots taken this frame (atomic), +0xd0 slots in all, +0xd8 the slot array (0x98 bytes each),
+++0xe0 frame sets, +0xe1 the current frame set, +0xea slots a frame set, +0xec the most slots ever taken in one frame.
++At its start (main+0x5b620..0x5b64c) the job takes n = T.b8++ and the slot T.e1 * T.ea + n; an index past the table
++becomes slot 0 (main+0x5c038). main+0x5b91c stores the job's own command buffer object (sp+0x70) in slot+0x38 (the
++only non-zero store to slot+0x38 in the function) and main+0x5b924 keeps the slot at [sp+0x1e0]. At its end
++(main+0x5bbc0..0x5bbe8) the job works the slot out AGAIN into x22 from T.e1 and n (same clamp to 0), reads
++[x22+0x38] at main+0x5bc10 and main+0x5bc3c and ends that object's recording (main+0x5bc54, x0 = [obj+0xd8]). Its
++exit (main+0x5bdb8..0x5bdc0) clears [[sp+0x1e0]+0x38]. Two overflow jobs on slot 0 at once (H1), or a frame flip of
++T.e1 while the job draws (H2), leave the end with another job's object or with 0: Mr. Cursey's crash putting on the
++Goron Tunic (null read 0x168 at main+0x5bc14, then the end recording with a null buffer, lr main+0x5bc58).
++
++The guards (Lifter.unless, patch 0023; each does the instruction it stands in for itself):
++  A at main+0x5bbec (`ldrb w8, [x26, #0xe9]`, just after x22 is worked out): when [sp+0x1e0] is not 0 and is not
++    x22, x22 = [sp+0x1e0]. The job ends on the slot it started with (and that its exit clears). Fixes H2.
++  B at main+0x5bc14 (`ldrb w9, [x8, #0x168]`) and main+0x5bc40 (`ldr x21, [x8, #0xd8]`), each right after an
++    `ldr x8, [x22, #0x38]`: when x8 is not sp+0x70, x8 = sp+0x70. Every job ends ITS OWN recording exactly once: no
++    null, no other job's buffer ended, no double end. In a run without the race x8 is sp+0x70 already (no change).
++    For H1 the two jobs still share slot 0's result fields (main+0x5bc58..), so one pass can be lost or doubled for
++    that one frame, as the game already does when two overflow jobs do not overlap.
++
++One log line at most every 10 s from each guard: `coop: draw slots: guard A|B (<case>): taken <T.b8> of <T.ea> a
++frame set, total <T.d0>, most <T.ec>, frame set <T.e1> of <T.e0>, slot index <(x22 - T.d8) / 0x98>, start slot
++index <([sp+0x1e0] - T.d8) / 0x98>, fired <count>`. `most` above `of` = H1 (the table overflowed); guard A = H2.
++x26 is T at all three places (main+0x5bbc0; callee-saved over the blr at main+0x5bc0c).
++
++The words are checked and the build id; another game version, or a guard already at a site, leaves the guards out
++(all three or none).
++"""
++
++MAIN = 0x80020000
++BUILD_ID = "e0f3ccfaf50065ae4ea01eb5aeb13b1a45da3348"
++SITE_A = 0x5bbec          # ldrb w8, [x26, #0xe9]: x22 = the end's slot, worked out again
++SITE_B1 = 0x5bc14         # ldrb w9, [x8, #0x168]: x8 = [x22+0x38]
++SITE_B2 = 0x5bc40         # ldr x21, [x8, #0xd8]: x8 = [x22+0x38] again
++WORDS = ((0x5b620, 0x9102e388),    # add x8, x28, #0xb8
++         (0x5b624, 0xb8290116),    # ldadd w9, w22, [x8]: n = T.b8++
++         (0x5b634, 0x1b085929),    # madd w9, w9, w8, w22: T.e1 * T.ea + n
++         (0x5b63c, 0x6b0a013f),    # cmp w9, w10 (T.d0)
++         (0x5b640, 0x54004fc2),    # b.hs main+0x5c038: past the table ->
++         (0x5c038, 0x2a1f03e9),    # mov w9, wzr: slot 0
++         (0x5b64c, 0x9b2a2135),    # smaddl x21, w9, w10, x8: the start slot
++         (0x5b78c, 0xb9000ff6),    # str w22, [sp, #0xc]: n kept
++         (0x5b914, 0x9101c3e8),    # add x8, sp, #0x70: the job's own command buffer object
++         (0x5b91c, 0xf9001ea8),    # str x8, [x21, #0x38]
++         (0x5b924, 0xa91e57f5),    # stp x21, x21, [sp, #0x1e0]: the start slot kept
++         (0x5bbc0, 0xf943ce7a),    # ldr x26, [x19, #0x798]: T
++         (0x5bbc4, 0xb9400fea),    # ldr w10, [sp, #0xc]: n
++         (0x5bbe4, 0x1a9f3108),    # csel w8, w8, wzr, lo: the same clamp to slot 0
++         (0x5bbe8, 0x9b292916),    # smaddl x22, w8, w9, x10: the end's slot, worked out again
++         (0x5bbec, 0x3943a748),    # ldrb w8, [x26, #0xe9]                      <- guard A
++         (0x5bc0c, 0xd63f0100),    # blr x8 (x26 is callee-saved)
++         (0x5bc10, 0xf9401ec8),    # ldr x8, [x22, #0x38]
++         (0x5bc14, 0x3945a109),    # ldrb w9, [x8, #0x168]                      <- guard B
++         (0x5bc3c, 0xf9401ec8),    # ldr x8, [x22, #0x38]
++         (0x5bc40, 0xf9406d15),    # ldr x21, [x8, #0xd8]                       <- guard B
++         (0x5bc4c, 0xaa1503e0),    # mov x0, x21
++         (0x5bc54, 0xd63f0100),    # blr x8: end recording (x0 = the buffer)
++         (0x5bdb8, 0xf940f3e8),    # ldr x8, [sp, #0x1e0]
++         (0x5bdc0, 0xf9001d1f))    # str xzr, [x8, #0x38]: the exit clears the START slot's object
++START = "*(uint64_t *)A64_PTR(c->x[31] + 0x1e0)"
++OWN = "(c->x[31] + 0x70)"
++
++
++def log_text(guard, case):
++    """The capped log line (at most one every 10 s from this guard); `case` is a C expression giving a string."""
++    return ("{ extern void hos_log(const char *fmt, ...); extern int64_t hos_now_ns(void); "
++            "static volatile int64_t coop_said = -10000000000LL; static volatile long coop_fired; "
++            "long coop_n = ++coop_fired; int64_t coop_now = hos_now_ns(); "
++            "if (coop_now - coop_said >= 10000000000LL) { uint64_t coop_tb = c->x[26], coop_arr; coop_said = coop_now; "
++            "coop_arr = *(uint64_t *)A64_PTR(coop_tb + 0xd8); "
++            "hos_log(\"coop: draw slots: guard " + guard + " (%s): taken %u of %u a frame set, total %u, most %u, \"\n"
++            "\"frame set %u of %u, slot index %lld, start slot index %lld, fired %ld (nx2/coop_cmdbuf_slot_guard.py)\", "
++            + case + ", (unsigned)*(uint32_t *)A64_PTR(coop_tb + 0xb8), (unsigned)*(uint16_t *)A64_PTR(coop_tb + 0xea), "
++            "(unsigned)*(uint32_t *)A64_PTR(coop_tb + 0xd0), (unsigned)*(uint16_t *)A64_PTR(coop_tb + 0xec), "
++            "(unsigned)*(uint8_t *)A64_PTR(coop_tb + 0xe1), (unsigned)*(uint8_t *)A64_PTR(coop_tb + 0xe0), "
++            "(long long)((int64_t)(c->x[22] - coop_arr) / 0x98), "
++            "(long long)((int64_t)(" + START + " - coop_arr) / 0x98), coop_n); } } ")
++
++
++COND_A = "%s != 0 && %s != c->x[22]" % (START, START)
++TEXT_A = (log_text("A", "\"the end's slot is not the start slot\"")
++          + "c->x[22] = %s; " % START
++          + "c->x[8] = *(uint8_t *)A64_PTR(c->x[26] + 0xe9);   /* (nx2/coop_cmdbuf_slot_guard.py) */")
++COND_B = "c->x[8] != %s" % OWN
++CASE_B = "c->x[8] ? \"the slot held another job's buffer\" : \"the slot's buffer was 0\""
++TEXT_B1 = (log_text("B", CASE_B) + "c->x[8] = %s; " % OWN
++           + "c->x[9] = *(uint8_t *)A64_PTR(c->x[8] + 0x168);   /* (nx2/coop_cmdbuf_slot_guard.py) */")
++TEXT_B2 = (log_text("B", CASE_B) + "c->x[8] = %s; " % OWN
++           + "c->x[21] = *(uint64_t *)A64_PTR(c->x[8] + 0xd8);   /* (nx2/coop_cmdbuf_slot_guard.py) */")
++GUARDS = ((SITE_A, COND_A, TEXT_A), (SITE_B1, COND_B, TEXT_B1), (SITE_B2, COND_B, TEXT_B2))
++
++
++def install(lifter, img, build_id):
++    """The three guards into lifter.unless (patch 0023); none when the build or a word differs or a site is guarded
++    already. Returns how many went in (3 or 0)."""
++    if build_id != BUILD_ID:
++        print("co-op draw slot guard: build %s is not %s: left out" % (build_id or "?", BUILD_ID))
++        return 0
++    for off, want in WORDS:
++        try:
++            have = img.word(MAIN + off)
++        except Exception:
++            have = None
++        if have != want:
++            print("co-op draw slot guard: main+%#x holds %s, not %08x: left out" % (
++                off, "?" if have is None else "%08x" % have, want))
++            return 0
++    for site, _, _ in GUARDS:
++        if MAIN + site in lifter.unless:
++            print("co-op draw slot guard: main+%#x is guarded already: left out" % site)
++            return 0
++    for site, cond, text in GUARDS:
++        lifter.unless[MAIN + site] = (cond, text)
++    print("co-op draw slot guard: at main+%#x, main+%#x, main+%#x (a draw job ends its own command buffer on the slot "
++          "it started with)" % (SITE_A, SITE_B1, SITE_B2))
++    return len(GUARDS)
+diff --git a/nx2/coop_hooks.py b/nx2/coop_hooks.py
+index 01c89b828..362cbdbfa 100644
+--- a/nx2/coop_hooks.py
++++ b/nx2/coop_hooks.py
+@@ -75,6 +75,8 @@ def install(lifter, img, build_id):
+     coop_puppet_bow_guard.install(lifter, img, build_id)
+     import coop_heap_null_guard   # (patch 0076: a pool heap the game could not make takes the game's null return)
+     coop_heap_null_guard.install(lifter, img, build_id)
++    import coop_cmdbuf_slot_guard   # (patch 0077: a draw job ends its own command buffer on the slot it started with)
++    coop_cmdbuf_slot_guard.install(lifter, img, build_id)
+     import coop_platform_lift   # (patch 0003: looping platforms' pause counters)
+     coop_platform_lift.install(lifter, img, build_id)
+     import coop_title_hooks   # (patch 0004: the title menu)
+-- 
+2.56.0.windows.4
+

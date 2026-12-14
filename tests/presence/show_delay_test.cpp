@@ -21,7 +21,8 @@ constexpr std::uint64_t kStart = 10'000'000;
 // when it comes; step() every 16 ms. Returns the last delay; `backwards` is
 // set when the shown time (now - delay) ever went back.
 std::uint64_t feed(ShowDelay& d, std::uint64_t& now, double seconds, std::uint64_t age_us,
-                   std::uint64_t jitter_us, bool* backwards = nullptr, std::uint32_t seed = 1) {
+                   std::uint64_t jitter_us, bool* backwards = nullptr, std::uint32_t seed = 1,
+                   std::uint64_t floor_us = kFloor) {
   std::mt19937 rng(seed);
   std::uniform_int_distribution<std::uint64_t> jitter(0, jitter_us);
   const std::uint64_t end = now + static_cast<std::uint64_t>(seconds * 1e6);
@@ -34,7 +35,7 @@ std::uint64_t feed(ShowDelay& d, std::uint64_t& now, double seconds, std::uint64
       d.seen(now - age, now);
       next_sample += 50'000;
     }
-    delay = d.step(now, kFloor);
+    delay = d.step(now, floor_us);
     const std::uint64_t shown = now - delay;
     if (backwards != nullptr && shown < last_shown) *backwards = true;
     last_shown = shown;
@@ -49,6 +50,36 @@ TEST_CASE("show delay: a LAN keeps the old 100 ms") {
   std::uint64_t now = kStart;
   CHECK(d.step(now, kFloor) == kFloor);
   CHECK(feed(d, now, 5.0, 5'000, 10'000) == kFloor);
+}
+
+// interactions-smooth P6: with the 60 ms floor a LAN is drawn at its aim (age + the 60 ms margin), 25-40 ms sooner
+// than on the old 100 ms floor, never back in time; over the internet nothing changes; the setting parses safely.
+TEST_CASE("show delay: the 60 ms floor shows a LAN sooner, the internet as before") {
+  using coop::presence::floor_from_ms;
+  using coop::presence::kLanFloorUs;
+  {
+    ShowDelay d;
+    std::uint64_t now = kStart;
+    bool backwards = false;
+    const std::uint64_t lan = feed(d, now, 5.0, 5'000, 10'000, &backwards, 1, kLanFloorUs);
+    CHECK_FALSE(backwards);
+    CHECK(lan >= kLanFloorUs);
+    CHECK(lan <= 78'000);           // 90th percentile age (<= 15 ms) + 60 ms
+    CHECK(kFloor - lan >= 22'000);  // 25-40 ms sooner than the old floor
+  }
+  {
+    ShowDelay old, now_floor;
+    std::uint64_t a = kStart, b = kStart;
+    CHECK(feed(old, a, 5.0, 150'000, 20'000) == feed(now_floor, b, 5.0, 150'000, 20'000, nullptr, 1, kLanFloorUs));
+  }
+  CHECK(floor_from_ms(nullptr) == kLanFloorUs);
+  CHECK(floor_from_ms("") == kLanFloorUs);
+  CHECK(floor_from_ms("100") == coop::presence::kOldFloorUs);
+  CHECK(floor_from_ms("45") == 45'000);
+  CHECK(floor_from_ms("10") == kLanFloorUs);    // under 30 ms: the default
+  CHECK(floor_from_ms("9000") == kLanFloorUs);  // over 600 ms
+  CHECK(floor_from_ms("1e2") == kLanFloorUs);
+  CHECK(floor_from_ms("99999999999999999999") == kLanFloorUs);
 }
 
 TEST_CASE("show delay: 250 ms old samples are drawn behind their age plus a send interval") {

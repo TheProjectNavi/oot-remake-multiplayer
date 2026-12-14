@@ -1,0 +1,135 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: coop-fetch <coop-fetch@localhost>
+Date: Sat, 12 Dec 2026 16:00:00 -0900
+Subject: [PATCH] Co-op load scene guard: the game's RequestLoadCurrentScene
+ with no map takes its own exit
+
+SeqExecuteBancBasedResourceMgrRequestLoadCurrentScene (vtable main+0x4bc4b70 slot 29, body main+0x112b3b0) reads
+[[Banc]+0x38]+0x150 with no check; after a DeleteMap (main+0x955510 clears Banc+0x38) and before a new map it reads
+guest 0x150 (rows 860 890, ModuleSystemWorker2).
+
+nx2/coop_load_scene_no_map.py: Lifter.unless (patch 0023) at main+0x112b3e0 (ldr x8, [x19, #0x38]): when
+[x19+0x38] is 0, go to main+0x112b830, the function's own exit (the target of its cbz on no Banc module). Counted by
+host/coop_scene_guard.c (exported hos_coop_scene_guard_hits, read by the co-op module), one log line each time (at
+most 8). Build e0f3ccfa only, words checked. Called from nx2/coop_hooks.py install().
+---
+ host/coop_scene_guard.c       | 23 +++++++++++++
+ nx2/coop_hooks.py             |  2 ++
+ nx2/coop_load_scene_no_map.py | 65 +++++++++++++++++++++++++++++++++++
+ 3 files changed, 90 insertions(+)
+ create mode 100644 host/coop_scene_guard.c
+ create mode 100644 nx2/coop_load_scene_no_map.py
+
+diff --git a/host/coop_scene_guard.c b/host/coop_scene_guard.c
+new file mode 100644
+index 000000000..96f563903
+--- /dev/null
++++ b/host/coop_scene_guard.c
+@@ -0,0 +1,23 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later
++   Co-op's count of the game's "load the current scene" steps run with no map (oot-remake-multiplayer's patch 0090,
++   nx2/coop_load_scene_no_map.py; rows 860 890). The guard in the lifted step calls hos_coop_scene_guard_hit each time it
++   skips the step; the co-op module reads hos_coop_scene_guard_hits (an export of the exe, found by name) to log the scene
++   flow's state the first time. Any thread. */
++#include <stdint.h>
++
++#ifdef _WIN32
++#define HOS_COOP_SCENE_EXPORT __declspec(dllexport)
++#else
++#define HOS_COOP_SCENE_EXPORT __attribute__((visibility("default")))
++#endif
++
++static volatile long scene_guard_hits;
++
++void hos_coop_scene_guard_hit(void) {
++    __atomic_fetch_add(&scene_guard_hits, 1, __ATOMIC_RELAXED);
++}
++
++/* How many times the guard skipped the step since the start. */
++HOS_COOP_SCENE_EXPORT int hos_coop_scene_guard_hits(void) {
++    return (int)__atomic_load_n(&scene_guard_hits, __ATOMIC_RELAXED);
++}
+diff --git a/nx2/coop_hooks.py b/nx2/coop_hooks.py
+index a75b1c260..9b6a61dbb 100644
+--- a/nx2/coop_hooks.py
++++ b/nx2/coop_hooks.py
+@@ -81,6 +81,8 @@ def install(lifter, img, build_id):
+     coop_charsel_screens_free.install(lifter, img, build_id)
+     import coop_save_picture_guard   # (patch 0088: a save slot's picture with no decode heap takes the game's no-picture path)
+     coop_save_picture_guard.install(lifter, img, build_id)
++    import coop_load_scene_no_map   # (patch 0090: the game's "load the current scene" step with no map takes its own exit)
++    coop_load_scene_no_map.install(lifter, img, build_id)
+     import coop_cmdbuf_slot_guard   # (patch 0077: a draw job ends its own command buffer on the slot it started with)
+     coop_cmdbuf_slot_guard.install(lifter, img, build_id)
+     import coop_platform_lift   # (patch 0003: looping platforms' pause counters)
+diff --git a/nx2/coop_load_scene_no_map.py b/nx2/coop_load_scene_no_map.py
+new file mode 100644
+index 000000000..c7a2c8f0d
+--- /dev/null
++++ b/nx2/coop_load_scene_no_map.py
+@@ -0,0 +1,65 @@
++"""Co-op's guard for the game's "load the current scene" step when no map is set (oot-remake-multiplayer's patch 0090,
++its docs/hookshot.md "Load scene with no map"; rows 860 890: a read of guest 0x150 in ModuleSystemWorker2).
++
++SeqExecuteBancBasedResourceMgrRequestLoadCurrentScene (vtable main+0x4bc4b70 slot 29, the thunk main+0x112b3a0: x0 the
++resource manager) runs main+0x112b3b0: x19 = the Banc module (*main+0x4e919d0, "the current scene"); `cbz x19` goes to
++the function's own exit main+0x112b830 (a plain return: the Sequence walker main+0x74d950 does not read w0); then
++`ldr x8, [x19, #0x38]` (main+0x112b3e0) and `ldr x0, [x8, #0x150]` (main+0x112b3f4) with no check. Banc+0x38 is the
++current map's ref-counted resource (+0x164 its count); main+0x955510 clears it (`str xzr, [x0, #0x38]`), called by
++SeqExecuteDeleteMap and main+0x3bab900. So when the scene flow runs this step after "delete the map" and before a new map
++is set, the game reads guest 0x150 and closes.
++
++The guard: before main+0x112b3e0, when [x19+0x38] is 0, go to main+0x112b830, the exit the game's own cbz takes when
++there is no Banc module (same sp; the registers the prologue saved are restored there). Nothing is requested for a
++map that is not there; with a map the step runs as shipped. host/coop_scene_guard.c counts each skip
++(hos_coop_scene_guard_hit), which the co-op module reads (exported hos_coop_scene_guard_hits) to log the scene flow's
++state once a run; this file logs one line itself (at most 8 a run). The words are checked and the build id; another
++game version leaves the guard out.
++"""
++
++MAIN = 0x80020000
++BUILD_ID = "e0f3ccfaf50065ae4ea01eb5aeb13b1a45da3348"
++SITE = 0x112b3e0          # ldr x8, [x19, #0x38]: the current map, or 0 after a DeleteMap
++EXIT = 0x112b830          # ldp x20, x19, [sp, #0x50]: the function's own exit (the cbz's target when there is no Banc)
++MAP = 0x38                # Banc+0x38: the current map's resource (main+0x955510 clears it)
++WORDS = ((0x112b3a8, 0xf9400100),   # ldr x0, [x8]: the thunk's resource manager (slot 29 of vtable main+0x4bc4b70)
++         (0x112b3ac, 0x14000001),   # b main+0x112b3b0: the thunk into the step
++         (0x112b3b0, 0xd503237f),   # pacibsp: main+0x112b3b0
++         (0x112b3d4, 0xf9445108),   # ldr x8, [x8, #0x8a0]: the Banc module's pointer (main+0x4e919d0)
++         (0x112b3d8, 0xf9400113),   # ldr x19, [x8]: the Banc module
++         (0x112b3dc, 0xb40022b3),   # cbz x19, main+0x112b830: no Banc module -> the exit
++         (0x112b3e0, 0xf9401e68),   # ldr x8, [x19, #0x38]: the current map
++         (0x112b3f4, 0xf940a900),   # ldr x0, [x8, #0x150]: the read of guest 0x150 when the map is 0
++         (0x112b830, 0xa9454ff4),   # ldp x20, x19, [sp, #0x50]: the exit
++         (0x112b848, 0xd65f0fff))   # retab
++COND = "recomp_load64(c, c->x[19] + 0x%xULL) == 0" % MAP
++TEXT = ("{ extern void hos_log(const char *fmt, ...); extern void hos_coop_scene_guard_hit(void); "
++        "static volatile long said; hos_coop_scene_guard_hit(); "
++        "if (said++ < 8) { hos_log(\"coop: scene flow: the game's RequestLoadCurrentScene ran with no map (Banc %%#llx +0x38 \"\n"
++        "\"is 0: deleted, no new one yet): skipped, the step's own exit taken (nx2/coop_load_scene_no_map.py)\", "
++        "(unsigned long long)c->x[19]); } "
++        "goto L_%08x; }   /* (nx2/coop_load_scene_no_map.py) */") % (MAIN + EXIT)
++
++
++def install(lifter, img, build_id):
++    """The guard into lifter.unless (patch 0023); nothing when the build or a word differs. Returns 1 when it went in."""
++    if build_id != BUILD_ID:
++        print("co-op load scene guard: build %s is not %s: left out" % (build_id or "?", BUILD_ID))
++        return 0
++    for off, want in WORDS:
++        try:
++            have = img.word(MAIN + off)
++        except Exception:
++            have = None
++        if have != want:
++            print("co-op load scene guard: main+%#x holds %s, not %08x: left out" % (
++                off, "?" if have is None else "%08x" % have, want))
++            return 0
++    pc = MAIN + SITE
++    if pc in lifter.unless:
++        print("co-op load scene guard: main+%#x is guarded already: left out" % SITE)
++        return 0
++    lifter.unless[pc] = (COND, TEXT)
++    print("co-op load scene guard: at main+%#x (RequestLoadCurrentScene with no map takes main+%#x, its own exit)" % (
++        SITE, EXIT))
++    return 1

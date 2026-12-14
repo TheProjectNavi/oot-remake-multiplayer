@@ -1,0 +1,411 @@
+// The Squadala window's tests, run with `Longshot.exe mod test` in game/mods/squadala of a v4 tree (tools/
+// squadala_ui_mod.py puts it there). game.ipc puts a fake module at the window's endpoint that speaks the module's side
+// of "squadala-ui" v1 (hookshot/src/coop_ui_ipc_codec.h): hello_r, a page, input_r, want.
+import type { FakeGame, Tests } from "longshot/testing";
+import { DIM_OPACITY, Frames, GOLD, frame, tintLook } from "../src/proto.ts";
+import { SET_MAX, handle } from "../src/mods.ts";
+import type { Host, HostRow } from "../src/mods.ts";
+
+type Msg = Record<string, unknown> & { t: string };
+
+const PAGE = {
+  t: "page", tab: 0, rev: 1, selected: 0, typing: 0,
+  rows: [
+    { name: "Host a game", value: "", kind: 0, on: 0, left: 0, right: 1, fixed: 0 },
+    { name: "Players", value: "4", kind: 1, on: 0, left: 1, right: 1, fixed: 0 },
+    { name: "Co-op", value: "", kind: 3, on: 0, left: 0, right: 0, fixed: 0 },
+    { name: "Your name", value: "dauro", kind: 0, on: 0, left: 0, right: 0, fixed: 0 },
+  ],
+  help_title: "Host a game", help: "Others join with your code.", hint: "", gold: "", change: "Change",
+  confirm: "OK", back: "Back",
+};
+
+/** The fake module: every message the mod sent, and send() to answer */
+interface Fake {
+  got: Msg[];
+  send(m: object): void;
+  backTaken: number;
+}
+
+/** The mod connected to a fake module on Windows' pipe (the first endpoint it tries); hello answered */
+async function connected(game: FakeGame): Promise<Fake> {
+  game.ipc.platform = "windows";
+  await game.frames(1);
+  const pipe = game.ipc.attempts.map((a) => a.endpoint).find((e) => e.startsWith("pipe:"));
+  if (!pipe) throw new Error("the mod asked for no pipe");
+  const fake: Fake = { got: [], send: () => {}, backTaken: 1 };
+  game.ipc.listen(pipe, (conn) => {
+    const f = new Frames();
+    fake.send = (m) => conn.send(frame(m)!);
+    conn.on("data", (bytes: Uint8Array) => {
+      for (const m of f.push(bytes) as Msg[]) {
+        fake.got.push(m);
+        if (m.t === "hello") fake.send({ t: "hello_r", v: 1, module: "test", tabs: ["Multiplayer", "Mods"], title: "Squadala" });
+        if (m.t === "show" && m.tab === 0) fake.send(PAGE);
+        if (m.t === "input") fake.send({ t: "input_r", seq: m.seq, taken: m.ev === "back" ? fake.backTaken : 1 });
+      }
+    });
+  });
+  await game.frames(10, { dt: 1 });   // (the round of endpoints ends, then the retry, every 2 s, reaches it)
+  if (!fake.got.some((m) => m.t === "hello"))
+    throw new Error(`no hello: ${JSON.stringify(game.ipc.attempts)} ${game.ipc.connections(pipe).length}`);
+  return fake;
+}
+
+/** The module wants the window open on tab 0, and the page is drawn */
+async function opened(game: FakeGame, fake: Fake): Promise<void> {
+  fake.send({ t: "want", what: "open", tab: 0 });
+  await game.frames(4);
+}
+
+const inputs = (fake: Fake, ev?: string) => fake.got.filter((m) => m.t === "input" && (!ev || m.ev === ev));
+
+export default {
+  // design-menu-ux G6: a row's tint as the window draws it (coop_menu_tint.h numbers; the page's tint_rgb)
+  "G6 tint: a player's colour from tint_rgb, gold, dim; 0, unknown or a bad colour is the window's own": async (_game, assert) => {
+    const rgb = Array.from({ length: 16 }, (_, i) => (i === 2 ? "#40c0ff" : "#000000"));
+    const page = { ...PAGE, tint_rgb: rgb };
+    const r = PAGE.rows[0];
+    assert.deepEqual(tintLook({ ...r, tint: 3 }, page), { color: "#40c0ff" });
+    assert.deepEqual(tintLook({ ...r, tint: 18 }, page), { color: GOLD });
+    assert.deepEqual(tintLook({ ...r, tint: 17 }, page), { opacity: DIM_OPACITY });
+    assert.equal(tintLook(r, page), null);                              // (no tint: an older module)
+    assert.equal(tintLook({ ...r, tint: 0 }, page), null);
+    assert.equal(tintLook({ ...r, tint: 3 }, PAGE), null);              // (no tint_rgb: no colour)
+    assert.equal(tintLook({ ...r, tint: 99 }, page), null);
+    assert.equal(tintLook({ ...r, tint: 3 }, { ...page, tint_rgb: ["red"] }), null);
+  },
+
+  "G6 end: the chat page's rows scroll, following the end; a name row shows its time": async (game, assert) => {
+    const fake = await connected(game);
+    await opened(game, fake);
+    const rgb = Array.from({ length: 16 }, () => "#ff8040");
+    fake.send({
+      ...PAGE, rev: 2, end: 1, tint_rgb: rgb, selected: 3,
+      rows: [
+        { name: "Saria", value: "12:03", kind: 3, on: 0, left: 0, right: 0, fixed: 0, tint: 2 },
+        { name: "hi there", value: "", kind: 4, on: 0, left: 0, right: 0, fixed: 0 },
+        { name: "New", value: "", kind: 4, on: 0, left: 0, right: 0, fixed: 0, tint: 18 },
+        { name: "Say something", value: "", kind: 0, on: 0, left: 0, right: 0, fixed: 0 },
+        { name: "Quick message", value: "Hi!", kind: 1, on: 0, left: 0, right: 1, fixed: 0 },
+      ],
+    });
+    await game.frames(4);
+    const scroll = game.ui.query({ kind: "Scroll" });
+    assert.ok(scroll, "the rows are in a Scroll that follows the end");
+    assert.ok(game.ui.query("12:03", { within: scroll! }), "the name row's time");
+    assert.ok(game.ui.query("Saria", { within: scroll! }));
+    assert.ok(game.ui.query("hi there", { within: scroll! }));
+    fake.send({ ...PAGE, rev: 3 });   // (a page without end: no Scroll)
+    await game.frames(4);
+    assert.equal(game.ui.findAll({ kind: "Scroll" }).length, 0, "no end: the rows as before");
+  },
+
+  "is a system mod: ipc, its window and its key granted": async (game, assert) => {
+    assert.equal(game.system, true);
+    assert.ok(game.granted.has("ipc") && game.granted.has("ui.window"));
+  },
+
+  "no module answering: the window says co-op is not running in this game, then connects when one comes": async (game, assert) => {
+    game.ipc.platform = "windows";
+    game.input.tapKey("F2");
+    await game.frames(2);
+    assert.ok(game.ui.text().includes("Connecting to co-op..."), "connecting at first");
+    await game.frames(80, { dt: 1 });   // (10 rounds of endpoints, one every 2 s or more)
+    const t = game.ui.text();
+    assert.ok(t.includes("Co-op is not running in this game") && t.includes("Squadala kit"), `the plain note: ${t}`);
+    assert.ok(!t.includes("Connecting to co-op..."), "no endless connecting");
+    assert.equal(game.logs.filter((l) => l.text.includes("no co-op module answered")).length, 1, "one log line, once");
+    const pipe = game.ipc.attempts.map((a) => a.endpoint).find((e) => e.startsWith("pipe:"))!;
+    game.ipc.listen(pipe, (conn) => {
+      const f = new Frames();
+      conn.on("data", (bytes: Uint8Array) => {
+        for (const m of f.push(bytes) as Msg[]) {
+          if (m.t === "hello") conn.send(frame({ t: "hello_r", v: 1, module: "test", tabs: ["Multiplayer", "Mods"], title: "Squadala" })!);
+          if (m.t === "show" && m.tab === 0) conn.send(frame(PAGE)!);
+        }
+      });
+    });
+    await game.frames(10, { dt: 1 });
+    assert.ok(!game.ui.text().includes("Co-op is not running"), "a module that comes late still connects");
+  },
+
+  "connects to the module's endpoint and says hello, version 1; no window until one is wanted": async (game, assert) => {
+    const fake = await connected(game);
+    const hello = fake.got.find((m) => m.t === "hello")!;
+    assert.equal(hello.v, 1);
+    assert.equal(typeof hello.pid, "number");
+    assert.equal(game.ui.windows().length, 0);
+  },
+
+  "want open: the window shows the tabs, the page's rows, its help and prompts; show is sent": async (game, assert) => {
+    const fake = await connected(game);
+    await opened(game, fake);
+    const w = game.ui.window("Navi");
+    assert.ok(w && w.open && w.focused);
+    assert.ok(fake.got.some((m) => m.t === "show" && m.tab === 0));
+    const t = game.ui.text();
+    assert.ok(game.ui.find({ kind: "Tabs" }), "the tabs (their titles the engine's)");
+    for (const s of ["Host a game", "Players", "Co-op", "Your name", "dauro",
+      "Others join with your code.", "Change", "OK", "Back"])
+      assert.ok(t.includes(s), `shows ${s}`);
+  },
+
+  "each press is sent: Down selects the next row, Right steps a choice, A does an action": async (game, assert) => {
+    const fake = await connected(game);
+    await opened(game, fake);
+    game.ui.nav("confirm");
+    await game.frames(2);
+    assert.ok(inputs(fake, "confirm").length >= 1, "A on Host a game: confirm");
+    game.ui.nav("down");
+    await game.frames(2);
+    assert.ok(inputs(fake, "select").some((m) => m.arg === 1), "the focus on Players: select 1");
+    game.ui.nav("right");
+    await game.frames(2);
+    assert.equal(inputs(fake, "right").length, 1);
+    game.ui.nav("left");
+    await game.frames(2);
+    assert.equal(inputs(fake, "left").length, 1);
+    game.ui.nav("down");
+    await game.frames(2);
+    assert.ok(inputs(fake, "select").some((m) => m.arg === 3), "the heading is passed: select 3");
+  },
+
+  "a typed row is a text field: its text goes to the module whole": async (game, assert) => {
+    const fake = await connected(game);
+    await opened(game, fake);
+    fake.send({ ...PAGE, rev: 2, selected: 3, typing: 1 });
+    await game.frames(3);
+    const field = game.ui.find({ kind: "TextInput" });
+    assert.ok(field, "a text field");
+    game.ui.change(field!, "Zelda");
+    await game.frames(2);
+    const sent = fake.got.filter((m) => m.t === "text");
+    assert.ok(sent.length >= 1);
+    assert.equal(sent[sent.length - 1].value, "Zelda");
+    assert.equal(sent[sent.length - 1].row, 3);
+  },
+
+  "Back with nowhere to go closes the window and hides the tab; Back taken keeps it": async (game, assert) => {
+    const fake = await connected(game);
+    await opened(game, fake);
+    fake.backTaken = 1;
+    game.ui.nav("back");
+    await game.frames(4);
+    assert.equal(inputs(fake, "back").length, 1);
+    assert.ok(game.ui.window("Navi")?.open, "taken: open again");
+    fake.backTaken = 0;
+    game.ui.nav("back");
+    await game.frames(4);
+    assert.equal(inputs(fake, "back").length, 2);
+    assert.ok(!game.ui.window("Navi")?.open, "not taken: closed");
+    assert.ok(fake.got.some((m) => m.t === "hide" && m.tab === 0));
+  },
+
+  "a pad reaches every row: no control missed": async (game, assert) => {
+    const fake = await connected(game);
+    await opened(game, fake);
+    const r = game.ui.reachable({ surface: "window" });
+    assert.equal(r.missed.length, 0, JSON.stringify(r.missed));
+  },
+
+  "invalid UTF-8 in a frame is U+FFFD, never a broken link": async (_game, assert) => {
+    const body = [0x7b, 0x22, 0x74, 0x22, 0x3a, 0x22, 0xf7, 0xbf, 0xbf, 0xbf, 0xed, 0xa0, 0x80, 0x80, 0x22, 0x7d];
+    const f = new Frames();
+    const got = f.push(Uint8Array.from([body.length, 0, 0, 0, ...body])) as Msg[];
+    assert.equal(f.broken, false);
+    assert.equal(got.length, 1);
+    assert.ok(/^�+$/.test(got[0].t));
+  },
+
+  "want close closes it with no Back": async (game, assert) => {
+    const fake = await connected(game);
+    await opened(game, fake);
+    fake.send({ t: "want", what: "close" });
+    await game.frames(3);
+    assert.ok(!game.ui.window("Navi")?.open);
+    assert.equal(inputs(fake, "back").length, 0);
+  },
+
+  // ---- the Mods page's edits through mods-host (src/mods.ts, design-longshot4-p4 2.9 P-A) ----
+
+  "hello says caps mods: this window edits the mods list": async (game, assert) => {
+    const fake = await connected(game);
+    const hello = fake.got.find((m) => m.t === "hello")!;
+    assert.ok(Array.isArray(hello.caps) && (hello.caps as string[]).includes("mods"));
+    assert.ok(game.granted.has("mods.host"));
+  },
+
+  "mods_set one row goes to setMods as is: refused and unknown_mod come back as the why": async (_game, assert) => {
+    const host = fakeHost([row("a/req", true, true), row("a/b", true)]);
+    let r = await handle(host, { t: "mods_set", seq: 4, mods: [{ id: "a/b", on: false }] });
+    assert.deepEqual([r.seq, r.ok, r.skipped.length], [4, true, 0]);
+    assert.deepEqual(host.calls, [[{ id: "a/b", on: false }]]);
+    r = await handle(host, { t: "mods_set", seq: 5, mods: [{ id: "a/req", on: false }] });
+    assert.deepEqual([r.ok, r.why], [false, "refused"]);
+    r = await handle(host, { t: "mods_set", seq: 6, mods: [{ id: "a/gone", on: true }] });
+    assert.deepEqual([r.ok, r.why], [false, "unknown_mod"]);
+  },
+
+  "Original game on: a required row that is on is left on and named in skipped, no refused": async (_game, assert) => {
+    const host = fakeHost([row("system/menu", true, false, true), row("a/req", true, true), row("a/seed", true),
+      row("local/coop-puppet", true), row("a/off", false)]);
+    const r = await handle(host, { t: "mods_set", seq: 1, original: "on", own: ["local/coop-puppet"] });
+    assert.deepEqual([r.ok, r.why, r.skipped], [true, "", ["a/req"]]);
+    assert.deepEqual(host.calls, [[{ id: "a/seed", on: false }]]);
+  },
+
+  "Original game off: a saved id no longer installed is in skipped, the rest switched on": async (_game, assert) => {
+    const host = fakeHost([row("a/seed", false), row("a/chars", false)]);
+    const r = await handle(host, { t: "mods_set", seq: 2,
+      mods: [{ id: "a/seed", on: true }, { id: "a/gone", on: true }, { id: "a/chars", on: true }] });
+    assert.deepEqual([r.ok, r.skipped], [true, ["a/gone"]]);
+    assert.deepEqual(host.calls, [[{ id: "a/seed", on: true }, { id: "a/chars", on: true }]]);
+  },
+
+  "a 300-entry list goes in two setMods calls, 256 then 44, in order": async (_game, assert) => {
+    const rows: HostRow[] = [];
+    for (let i = 0; i < 300; i++) rows.push(row(`m/${i}`, true));
+    const host = fakeHost(rows);
+    const r = await handle(host, { t: "mods_set", seq: 3, original: "on", own: [] });
+    assert.ok(r.ok);
+    assert.deepEqual(host.calls.map((c) => c.length), [SET_MAX, 44]);
+    assert.equal(host.calls[1][0].id, "m/256");
+  },
+
+  "mods_move is moveTo with the mod whose place; a bad request and a safe start answer ok false": async (_game, assert) => {
+    const host = fakeHost([row("a/x", true), row("a/y", true)]);
+    let r = await handle(host, { t: "mods_move", seq: 7, id: "a/x", to: "a/y" });
+    assert.ok(r.ok);
+    assert.deepEqual(host.edits, [["moveTo", { id: "a/x", to: "a/y" }]]);
+    r = await handle(host, { t: "mods_set", seq: 8, original: "on", own: [], mods: [] });
+    assert.deepEqual([r.ok, r.why], [false, "bad request"]);
+    host.channel = false;
+    r = await handle(host, { t: "mods_set", seq: 9, mods: [{ id: "a/x", on: false }] });
+    assert.deepEqual([r.ok, r.why], [false, "Started without mods (safe start)"]);
+  },
+
+  // ---- group G2: the picture, its live place, the wants (rows 0019, 0037, 0039, 0072) ----
+
+  "a flat picture is drawn in a square, in order; its colours and outlines as the module says": async (game, assert) => {
+    const fake = await connected(game);
+    await opened(game, fake);
+    fake.send({ t: "picture", tab: 0, rev: 1, live: 0, shapes: [
+      [0x204080ff, 0, 0, 0, 1, 0, 1, 1, 0, 1],
+      [0xffffff80, 1, 0.25, 0.25, 0.75, 0.25, 0.5, 0.75],
+      [0x11223344, 0, 0.5, 0.5, 0.6, 0.6],   // (two points: left out)
+    ] });
+    await game.frames(3);
+    const paths = (game.ui.canvas() as { op: string; fill?: unknown; stroke?: unknown; points?: number[][] }[])
+      .filter((c) => c.op === "path");
+    assert.equal(paths.length, 2, JSON.stringify(paths));
+    assert.ok(paths[0].fill != null && paths[0].stroke == null, `the first filled: ${JSON.stringify(paths[0])}`);
+    assert.ok(paths[1].stroke != null && paths[1].fill == null, `the second an outline: ${JSON.stringify(paths[1])}`);
+    assert.deepEqual(paths[0].points![2], [320, 320], "the unit square is the 320 px picture");
+  },
+
+  "a live picture draws no square, and the window tells the module the game's picture right of it": async (game, assert) => {
+    const fake = await connected(game);
+    await opened(game, fake);
+    await game.frames(3);
+    const rects = () => fake.got.filter((m) => m.t === "rect");
+    const last = () => rects()[rects().length - 1];
+    assert.ok(rects().length >= 1, "a rect once the window is laid out");
+    const r = last();
+    assert.equal(r.open, true);
+    assert.equal(r.tab, 0);
+    assert.ok((r.x0 as number) > 0 && (r.x0 as number) <= 0.9, `x0 ${r.x0}: the window's right edge`);
+    assert.equal(r.x1, 1);
+    assert.equal(r.y0, 0);
+    assert.equal(r.y1, 1);
+    assert.ok((r.aspect as number) > 0.5 && (r.aspect as number) < 4, `aspect ${r.aspect}`);
+    fake.send({ t: "picture", tab: 0, rev: 1, live: 0, shapes: [[0xff0000ff, 0, 0, 0, 1, 0, 1, 1]] });
+    await game.frames(2);
+    assert.equal(game.ui.findAll({ kind: "Canvas" }).length, 1, "flat: the square");
+    fake.send({ t: "picture", tab: 0, rev: 2, live: 1, shapes: [] });
+    await game.frames(2);
+    assert.equal(game.ui.findAll({ kind: "Canvas" }).length, 0, "live: no square (the game shows beside the window)");
+    const n = rects().length;
+    await game.frames(40, { dt: 0.05 });
+    assert.equal(rects().length, n, "the same place is not sent again");
+    fake.send({ t: "want", what: "close" });
+    await game.frames(3);
+    assert.equal(last().open, false, "closed: the place is gone");
+  },
+
+  "want longshot opens Longshot's own menu and leaves the window as it is": async (game, assert) => {
+    const fake = await connected(game);
+    await opened(game, fake);
+    fake.send({ t: "want", what: "longshot" });
+    await game.frames(3);
+    assert.ok(game.ui.window("Navi")?.open, "the window stays");
+    assert.equal(inputs(fake).length, 0, "no press of the module's");
+  },
+
+  "want restart asks once more; Restart now answers yes, through the kit": async (game, assert) => {
+    const fake = await connected(game);
+    await opened(game, fake);
+    fake.send({ t: "want", what: "restart", how: "kit", text: "Restart the game now?" });
+    await game.frames(3);
+    const t = game.ui.text();
+    assert.ok(t.includes("Restart the game now?") && t.includes("Restart now") && t.includes("Not now"));
+    game.ui.nav("confirm");   // (Restart now has the focus)
+    await game.frames(3);
+    const answers = fake.got.filter((m) => m.t === "restart");
+    assert.equal(answers.length, 1);
+    assert.equal(answers[0].answer, "yes");
+    assert.ok(!game.modsTab.edits().includes("restartToApply"), "the kit's restart is the module's");
+    assert.ok(game.ui.text().includes("Host a game"), "the page again");
+  },
+
+  "a game the kit did not start: yes restarts through Longshot's builder; B is not now": async (game, assert) => {
+    const fake = await connected(game);
+    await opened(game, fake);
+    fake.send({ t: "want", what: "restart", how: "longshot", text: "Restart the game now?" });
+    await game.frames(3);
+    game.ui.nav("back");
+    await game.frames(4);
+    let answers = fake.got.filter((m) => m.t === "restart");
+    assert.equal(answers.length, 1);
+    assert.equal(answers[0].answer, "no");
+    assert.equal(inputs(fake, "back").length, 0, "B on the question is not the module's Back");
+    assert.ok(game.ui.window("Navi")?.open, "the window stays, on its page");
+    fake.send({ t: "want", what: "restart", how: "longshot", text: "Restart the game now?" });
+    await game.frames(3);
+    game.ui.press("Restart now");
+    await game.frames(3);
+    answers = fake.got.filter((m) => m.t === "restart");
+    assert.equal(answers[answers.length - 1].answer, "yes");
+    assert.ok(game.modsTab.edits().includes("restartToApply"), JSON.stringify(game.modsTab.edits()));
+  },
+} satisfies Tests;
+
+function row(id: string, enabled: boolean, required = false, system = false): HostRow {
+  return { id, enabled, required, system };
+}
+
+/** mods-host as setMods behaves (reference.md: all-or-nothing, refused / unknown_mod), every call recorded */
+function fakeHost(rows: HostRow[]): Host & { calls: { id: string; on: boolean }[][]; edits: [string, object][];
+  channel: boolean } {
+  const h = {
+    calls: [] as { id: string; on: boolean }[][],
+    edits: [] as [string, object][],
+    channel: true,
+    tab: () => ({ mods: rows }),
+    state: () => ({ channel: h.channel, why: h.channel ? "" : "Started without mods (safe start)" }),
+    setMods: (mods: { id: string; on: boolean }[]) => {
+      for (const m of mods) {
+        const r = rows.find((x) => x.id === m.id);
+        if (!r) return Promise.reject({ code: "unknown_mod", message: "No mod" });
+        if (!m.on && r.required) return Promise.reject({ code: "refused", message: "cannot" });
+      }
+      h.calls.push(mods);
+      return Promise.resolve(true);
+    },
+    edit: (op: string, args: object) => {
+      h.edits.push([op, args]);
+      return Promise.resolve(true);
+    },
+  };
+  return h;
+}

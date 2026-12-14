@@ -1,0 +1,184 @@
+coop: v4 player input (v3 0017): coop.pad* after sites in the Player's pad read f_80594ab0, wrap mask bits 16-19
+
+Base: Longshot v4.1.0 + patches-v4 0001-0007. Apply with: git apply hookshot/patches-v4/0008-coop-v4-player-input.patch
+
+diff --git a/builder/crates/sites/tests/site_owners.txt b/builder/crates/sites/tests/site_owners.txt
+index c6323e27e..d6a7fd401 100644
+--- a/builder/crates/sites/tests/site_owners.txt
++++ b/builder/crates/sites/tests/site_owners.txt
+@@ -325,3 +325,7 @@ coop.native.stepSwitchPlayer	core
+ coop.playerPos	core
+ coop.playerDir	core
+ coop.playerSlot	core
++coop.padOffButtons	core
++coop.padButtons	core
++coop.padOffSticks	core
++coop.padSticks	core
+diff --git a/game/crates/game-core/src/engine.rs b/game/crates/game-core/src/engine.rs
+index 48836d349..c829e00d0 100644
+--- a/game/crates/game-core/src/engine.rs
++++ b/game/crates/game-core/src/engine.rs
+@@ -123,6 +123,10 @@ pub fn callbacks() -> Vec<EngineCallback> {
+         EngineCallback { site: "coop.playerPos", handler: Handler::C(host_sys::sites::coop_player_pos()) },
+         EngineCallback { site: "coop.playerDir", handler: Handler::C(host_sys::sites::coop_player_dir()) },
+         EngineCallback { site: "coop.playerSlot", handler: Handler::C(host_sys::sites::coop_player_slot()) },
++        EngineCallback { site: "coop.padOffButtons", handler: Handler::C(host_sys::sites::coop_pad_off_buttons()) },
++        EngineCallback { site: "coop.padButtons", handler: Handler::C(host_sys::sites::coop_pad_buttons()) },
++        EngineCallback { site: "coop.padOffSticks", handler: Handler::C(host_sys::sites::coop_pad_off_sticks()) },
++        EngineCallback { site: "coop.padSticks", handler: Handler::C(host_sys::sites::coop_pad_sticks()) },
+         // (the gameplay angle scaled by the mods' field-of-view factors; the mods' cameras' field of view)
+         rust("camera.lens", on_camera_lens),
+         // (heart protection, the Debug tab's, whichever mod set it: the Damage taken mod's handler scales before it)
+diff --git a/game/crates/host-sys/src/ffi.rs b/game/crates/host-sys/src/ffi.rs
+index 45d372e71..9d8f0fb44 100644
+--- a/game/crates/host-sys/src/ffi.rs
++++ b/game/crates/host-sys/src/ffi.rs
+@@ -145,6 +145,14 @@ unsafe extern "C" {
+     pub fn hos_coop_site_player_dir(c: *mut Ctx) -> c_int;
+     /// host/coop_bridge.c: `coop.playerSlot`, the system list for the saved place (0 for another player's Player).
+     pub fn hos_coop_site_player_slot(c: *mut Ctx) -> c_int;
++    /// host/coop_bridge.c: `coop.padOffButtons`, the Player's pad read handed to the co-op module (pad site 22); 0.
++    pub fn hos_coop_site_pad_off_buttons(c: *mut Ctx) -> c_int;
++    /// host/coop_bridge.c: `coop.padButtons`, the Player's pad read handed to the co-op module (pad site 20); 0.
++    pub fn hos_coop_site_pad_buttons(c: *mut Ctx) -> c_int;
++    /// host/coop_bridge.c: `coop.padOffSticks`, the Player's pad read handed to the co-op module (pad site 23); 0.
++    pub fn hos_coop_site_pad_off_sticks(c: *mut Ctx) -> c_int;
++    /// host/coop_bridge.c: `coop.padSticks`, the Player's pad read handed to the co-op module (pad site 21); 0.
++    pub fn hos_coop_site_pad_sticks(c: *mut Ctx) -> c_int;
+ 
+     // ---- waits, virtual cores and the scheduling trace (host/hos_thread.c, host/hos_chain.c: hos.h) ----
+     /// 1 when this system has a wait on a word (WaitOnAddress); 0: [`hos_wait_on`] returns at once.
+diff --git a/game/crates/host-sys/src/sites.rs b/game/crates/host-sys/src/sites.rs
+index 3a010e759..3e960f17e 100644
+--- a/game/crates/host-sys/src/sites.rs
++++ b/game/crates/host-sys/src/sites.rs
+@@ -51,6 +51,14 @@ site_fns! {
+     coop_player_dir => hos_coop_site_player_dir;
+     /// `coop.playerSlot`: only our Link writes the saved place (host/coop_bridge.c).
+     coop_player_slot => hos_coop_site_player_slot;
++    /// `coop.padOffButtons`: the Player's pad read, to the co-op module (host/coop_bridge.c).
++    coop_pad_off_buttons => hos_coop_site_pad_off_buttons;
++    /// `coop.padButtons`: the Player's pad read, to the co-op module (host/coop_bridge.c).
++    coop_pad_buttons => hos_coop_site_pad_buttons;
++    /// `coop.padOffSticks`: the Player's pad read, to the co-op module (host/coop_bridge.c).
++    coop_pad_off_sticks => hos_coop_site_pad_off_sticks;
++    /// `coop.padSticks`: the Player's pad read, to the co-op module (host/coop_bridge.c).
++    coop_pad_sticks => hos_coop_site_pad_sticks;
+     /// `present.eventPoll` and `present.eventPollLoop`: the game's present poll answered at once with the render thread,
+     /// else the call made (host/nvn_native.c).
+     present_event_poll => hos_site_present_event_poll;
+diff --git a/game/sites/sites.toml b/game/sites/sites.toml
+index 40a5e6c2b..0fa5807b5 100644
+--- a/game/sites/sites.toml
++++ b/game/sites/sites.toml
+@@ -4167,3 +4167,55 @@ signature_offset = 0x204
+ offset = 0x204
+ at = "replace"
+ builds.e0f3ccfa = { fn = "f_806280c0" }
++
++# Co-op: the Player's real pad read f_80594ab0 (main+0x574ab0, the Player component's input step; oot-remake-multiplayer
++# patch 0017, rows 368/369: getController and the input-off check are inlined here). After each of four instructions the
++# co-op module gets the registers (host/coop_world.c hos_coop_wrap, phase 2, ids 20-23): it keeps what the game read for
++# our Link and puts another player's input (or nothing) in for another player's Link. x19 = the component all through.
++[[site]]
++name = "coop.padOffButtons"
++engine = "hos_coop_site_pad_off_buttons"
++doc = "The Player's pad read, after `ldr x9, [x16]` (the co-op module's pad site 22)"
++shape = "data"
++thread = "worker"
++signature_offset = 0x4c
++signature = "f9400209 f9479a94"   # (ldr x9, [x16]: the local game's input-off set before the buttons' read)
++offset = 0x4c
++at = "after"
++builds.e0f3ccfa = { fn = "f_80594ab0" }
++
++[[site]]
++name = "coop.padButtons"
++engine = "hos_coop_site_pad_buttons"
++doc = "The Player's pad read, after `csel w8, w11, wzr, ne` (the co-op module's pad site 20)"
++shape = "data"
++thread = "worker"
++signature_offset = 0xec
++signature = "1a9f1168 12000559"   # (csel w8, w11, wzr, ne: w10 pressed, w9 held, w8 released)
++offset = 0xec
++at = "after"
++builds.e0f3ccfa = { fn = "f_80594ab0" }
++
++[[site]]
++name = "coop.padOffSticks"
++engine = "hos_coop_site_pad_off_sticks"
++doc = "The Player's pad read, after `ldr x9, [x16]` (the co-op module's pad site 23)"
++shape = "data"
++thread = "worker"
++signature_offset = 0x430
++signature = "f9400209 aa1703f5"   # (ldr x9, [x16]: the input-off set before the sticks' read)
++offset = 0x430
++at = "after"
++builds.e0f3ccfa = { fn = "f_80594ab0" }
++
++[[site]]
++name = "coop.padSticks"
++engine = "hos_coop_site_pad_sticks"
++doc = "The Player's pad read, after `ldr s2, [x19, #0xe84]` (the co-op module's pad site 21)"
++shape = "data"
++thread = "worker"
++signature_offset = 0x4c8
++signature = "bd4e8662 b9402a68"   # (ldr s2, [x19, #0xe84]: s0/s1 move stick, s12/s11 the other, both paths joined)
++offset = 0x4c8
++at = "after"
++builds.e0f3ccfa = { fn = "f_80594ab0" }
+diff --git a/host/coop_bridge.c b/host/coop_bridge.c
+index ae24b35f6..d9c81aafe 100644
+--- a/host/coop_bridge.c
++++ b/host/coop_bridge.c
+@@ -332,3 +332,17 @@ int hos_coop_site_player_slot(Ctx *c) {
+         memcpy(&c->x[8], A64_PTR(c->x[24] + 0x1f0), sizeof c->x[8]);   /* (ldr x8, [x24, #0x1f0]) */
+     return 0;
+ }
++
++/* coop.pad* (v3 patch 0017, rows 368/369): the Player's real pad read f_80594ab0 (main+0x574ab0), after four of its
++   instructions; the registers go to the module as v3's Lifter.after did (host/coop_world.c hos_coop_wrap, phase 2 = a
++   site, ids 20-23 as the module's CoopPlayerInput): it keeps the game's read for our Link and puts another player's
++   input in for another player's Link (x10/x9/x8 the buttons, s0/s1/s12/s11 the sticks, x9 the input-off set). */
++int hos_coop_wrap(uint32_t id, int phase, Ctx *A64_NOESC c);
++static int pad_site(Ctx *c, uint32_t id) {
++    if (__atomic_load_n(&state, __ATOMIC_ACQUIRE) == 2) hos_coop_wrap(id, 2, c);
++    return 0;
++}
++int hos_coop_site_pad_buttons(Ctx *c) { return pad_site(c, 20u); }
++int hos_coop_site_pad_sticks(Ctx *c) { return pad_site(c, 21u); }
++int hos_coop_site_pad_off_buttons(Ctx *c) { return pad_site(c, 22u); }
++int hos_coop_site_pad_off_sticks(Ctx *c) { return pad_site(c, 23u); }
+diff --git a/host/coop_world.c b/host/coop_world.c
+index 4cba0d94e..8f6cb0d61 100644
+--- a/host/coop_world.c
++++ b/host/coop_world.c
+@@ -24,8 +24,11 @@
+ #endif
+ 
+ /* (v4: the bit of each world wrap this build has. v3 had it from the lift (gen/a64_hooks.c); on v4 the wraps become sites in
+-   phase P2 (design-longshot4), which set their bits here. 0 = none yet: the module runs without world wraps) */
+-const uint64_t hos_coop_wrap_mask = 0;
++   phase P2 (design-longshot4), which set their bits here. 0 = none yet: the module runs without world wraps)
++   Bits 16-19 = v3 patch 0017's set: the module's native-player verdict (CoopPlayerInput::WrapsIn) asks for them. Its real
++   work on both is the Player's pad read, the coop.pad* sites (host/coop_bridge.c), placed in every build (a signature
++   that is not found stops the build); its wraps 16-19 never run in this game (rows 368/369), so none is made here. */
++const uint64_t hos_coop_wrap_mask = (1ull << 16) | (1ull << 17) | (1ull << 18) | (1ull << 19);
+ 
+ static hos_coop_world_fn world;   /* (atomic) the module's exports, once it said it is on */
+ static hos_coop_wrap_fn wrap;
+diff --git a/host/game_host.h b/host/game_host.h
+index d3ea5aae1..3aa2f6cf1 100644
+--- a/host/game_host.h
++++ b/host/game_host.h
+@@ -205,6 +205,10 @@ int hos_coop_site_native_x9(Ctx *c);
+ int hos_coop_site_player_pos(Ctx *c);    /* (coop.playerPos/Dir/Slot: only our Link writes the one-player slots) */
+ int hos_coop_site_player_dir(Ctx *c);
+ int hos_coop_site_player_slot(Ctx *c);
++int hos_coop_site_pad_buttons(Ctx *c);       /* (coop.pad*: the Player's pad read to the module, ids 20-23; 0) */
++int hos_coop_site_pad_sticks(Ctx *c);
++int hos_coop_site_pad_off_buttons(Ctx *c);
++int hos_coop_site_pad_off_sticks(Ctx *c);
+ /* host/hos_zstd.c: `zstd.frames`' whole-buffer decode. */
+ int hos_zstd_frames(Ctx *c);
+ 

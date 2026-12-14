@@ -17,7 +17,9 @@ void LogLine(const char* level, fmt::format_string<Args...> format, Args&&... ar
 }  // namespace CoopCompat
 
 #define LOG_TRACE(category, ...) ((void)0)
-#define LOG_DEBUG(category, ...) ((void)0)
+// "debug: ": patched Longshot (coop-log-quiet) writes it at debug level: held in a release game, written with
+// HOS_LOG_ALL=1 (lichii/hook/coop_log_quiet.h).
+#define LOG_DEBUG(category, ...) ::CoopCompat::LogLine("debug: ", __VA_ARGS__)
 #define LOG_INFO(category, ...) ::CoopCompat::LogLine("", __VA_ARGS__)
 #define LOG_WARNING(category, ...) ::CoopCompat::LogLine("warning: ", __VA_ARGS__)
 #define LOG_ERROR(category, ...) ::CoopCompat::LogLine("error: ", __VA_ARGS__)

@@ -281,7 +281,32 @@ bool Wardrobe::Busy() const {
     return busy_;
 }
 
+void Wardrobe::Paints(const std::vector<std::shared_ptr<const Texels>>& from) {
+    if (host_.textures == nullptr || (painted_to_ == target_ && painted_from_ == from)) return;
+    for (const auto& old : painted_from_) {   // colours no longer painted: Longshot draws the game's own there again
+        if (std::find(from.begin(), from.end(), old) != from.end()) continue;
+        for (const Texture& t : *old) {
+            if (!t.texels.empty()) host_.textures->Paint(t.texels.data(), nullptr, t.texels.size());
+        }
+    }
+    for (const auto& c : from) {
+        const bool fits = target_ && SameLayout(*c, *target_);
+        for (std::size_t i = 0; i < c->size(); ++i) {
+            const auto& f = (*c)[i].texels;
+            if (f.empty()) continue;
+            const auto* to = fits && (*target_)[i].texels.size() == f.size() && (*target_)[i].texels != f
+                                 ? &(*target_)[i].texels
+                                 : nullptr;
+            host_.textures->Paint(f.data(), to ? to->data() : nullptr, f.size());
+        }
+    }
+    painted_from_ = from;
+    painted_to_ = target_;
+}
+
 void Wardrobe::Clear() {
+    Paints({});   // (before the overrides: a texture made in between is not painted again)
+    painted_to_ = nullptr;
     for (Place& p : places_) {
         if (p.overridden) {
             host_.textures->Override(p.address, p.serial, nullptr, static_cast<std::size_t>(p.size));
@@ -379,6 +404,13 @@ void Wardrobe::Once(std::uint64_t now_ms) {
     if (!target_) {
         return;
     }
+    {   // (the colours the game's memory may hold, other than the one asked for: Longshot paints those as it)
+        std::vector<std::shared_ptr<const Texels>> from;
+        for (const auto& c : {start_, green_}) {
+            if (c && c != target_ && std::find(from.begin(), from.end(), c) == from.end()) from.push_back(c);
+        }
+        Paints(from);
+    }
 
     // The game's textures, again when it made or finalized one (a scene
     // change, an age change, a new shield) or the pause screen closed.
@@ -394,7 +426,7 @@ void Wardrobe::Once(std::uint64_t now_ms) {
         // What the game's memory may hold: the start's colour first (the kit put
         // its files in), then the game's own, then the one asked for.
         std::vector<std::shared_ptr<const Texels>> colours;
-        for (const auto& c : {start_, green_, target_}) {
+        for (const auto& c : {start_, green_, host_.target_in_memory ? target_ : nullptr}) {
             if (c && std::find(colours.begin(), colours.end(), c) == colours.end()) {
                 colours.push_back(c);
             }
@@ -478,7 +510,7 @@ void Wardrobe::Once(std::uint64_t now_ms) {
     } else {
         // Nothing made or finalized: the young misses only (texels that came in late).
         std::vector<std::shared_ptr<const Texels>> colours;
-        for (const auto& c : {start_, green_, target_}) {
+        for (const auto& c : {start_, green_, host_.target_in_memory ? target_ : nullptr}) {
             if (c && std::find(colours.begin(), colours.end(), c) == colours.end()) {
                 colours.push_back(c);
             }

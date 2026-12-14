@@ -1,0 +1,85 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: coop-fetch <coop-fetch@localhost>
+Date: Thu, 3 Dec 2026 09:00:00 +0000
+Subject: [PATCH] Co-op event pause: the game's pause of one actor to the
+ module
+
+Two more wrapped game functions in patch 0005's table
+(nx2/coop_world_wraps.py WRAPS; their ids in host/hos_coop_event_pause.h),
+for oot-remake-multiplayer's design-pause-run-v2 (in a session with the
+host's "World runs" option, an event stops only its own cast):
+- 43: main+0xa6740, pause one actor (x0 the actor, w1 the kind): sets
+  bit kind + 10 of +0x30, queues the actor, calls its "on pause"; 0 when
+  the bit is already held. The event manager's non-member walk pauses
+  every actor in no event with kind 0 here (main+0xf47184).
+- 44: main+0xa66a0, its quick form (a deferred request at +0x4ac, or
+  into 43).
+For an actor in no event, kind 0, the option in force (no scene load,
+no kept event), the module skips the call at phase 0 (return 1) and
+answers 0 at phase 1 (the function's own "held"; nothing written). The
+un-pause returns at once on a clear bit, so the event's release does
+nothing to that actor. The rows go after 0059's (not at the table's
+end). Nothing else changes: the wrap machinery, the checks (build id,
+first words) and the hello's bits are 0005's.
+---
+ host/hos_coop_event_pause.h | 29 +++++++++++++++++++++++++++++
+ nx2/coop_world_wraps.py     |  7 +++++++
+ 2 files changed, 36 insertions(+)
+ create mode 100644 host/hos_coop_event_pause.h
+
+diff --git a/host/hos_coop_event_pause.h b/host/hos_coop_event_pause.h
+new file mode 100644
+index 0000000..0000000
+--- /dev/null
++++ b/host/hos_coop_event_pause.h
+@@ -0,0 +1,29 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later
++   The game's pause of one actor, on Hookshot (oot-remake-multiplayer, design-pause-run-v2: in a session with the
++   host's "World runs" option, an event stops only its own cast; the actors that are not in it keep running).
++
++   Two wrapped game functions more in the one wrap table (patch 0005's nx2/coop_world_wraps.py WRAPS; the ids are in
++   the one wrap space of hos_coop_world.h). Patch 0067 adds their rows and this file (Hookshot's
++   host/hos_coop_event_pause.h is the same file). The module's hos_coop_wrap gets them; Hookshot announces them in
++   HOS_COOP_WORLD_HELLO's bits only when the functions' first words match. The rows:
++     (43, 0xa6740, (0xd503237f, 0xa9bc7bfd, 0xa9015ff8, 0xa90257f6, 0xa9034ff4, 0x910003fd)),
++     (44, 0xa66a0, (0xb9403008, 0x52800029, 0x1ac12129, 0x0a482928, 0x7200151f, 0x54000401)),
++   Plain C. */
++#ifndef HOS_COOP_EVENT_PAUSE_H
++#define HOS_COOP_EVENT_PAUSE_H
++
++/* main+0xa6740 (f_800c6740): pause one actor (x0 the actor, w1 the pause kind 0-5). State (+0x2c) 2..6 only; sets
++   bit (kind + 10) of +0x30 by cas, queues the actor to its manager on its first pause bit (main+0xb3db0), calls its
++   vtable +0x100 ("on pause", kind); returns 0 when the bit was already held (nothing written). The event manager's
++   non-member walk (main+0xf46e20) pauses every actor in no event with kind 0 here (call at main+0xf47184). For an
++   actor in no event, kind 0, in a session with the option in force (no scene load, no kept event), the module skips
++   the call at phase 0 (return 1) and answers 0 at phase 1: the function's own "held" answer, nothing written. The
++   un-pause (main+0x3f2e10) returns at once on a clear bit, so the event's release of that actor does nothing. Every
++   other call: one atomic read, and the game's function runs. */
++#define HOS_COOP_WRAP_EVENT_PAUSE 43u
++/* main+0xa66a0 (f_800c66a0): its quick form (same arguments). An actor in state 4 whose component asks for it gets a
++   deferred request (3 | kind << 2 in the low 6 bits of +0x4ac, applied by the actor manager later); else it falls
++   into main+0xa6740. Wrapped too, so a refused pause is never posted as a deferred request. */
++#define HOS_COOP_WRAP_EVENT_PAUSE_QUICK 44u
++
++#endif
+diff --git a/nx2/coop_world_wraps.py b/nx2/coop_world_wraps.py
+index 0000000..0000000 100644
+--- a/nx2/coop_world_wraps.py
++++ b/nx2/coop_world_wraps.py
+@@ -89,6 +89,13 @@ WRAPS = (
+     # slot; returns a bool). Every play ends here, the Player's own state steps' too. The module answers 1 (as played)
+     # for its own downed Link held in a lying pose (its controller), slot 0, any command but the pose, as for 0049
+     (40, 0x2028f0, (0xd503237f, 0xd102c3ff, 0x6d0523e9, 0xa9067bfd, 0xa90767fa, 0xa9085ff8)),  # pacibsp; sub sp, sp, #0xb0; stp d9, d8, [sp, #0x50]; stp x29, x30, [sp, #0x60]; stp x26, x25, [sp, #0x70]; stp x24, x23, [sp, #0x80]
++    # HOS_COOP_WRAP_EVENT_PAUSE (patch 0067): pause one actor (x0 the actor, w1 the kind). For an actor in no event and
++    # kind 0 (the event's non-member pause), in a session with the module's "World runs" option, the module skips it at
++    # phase 0 (return 1, x0 0: the function's own "already held"), so the actor keeps running; every other call runs it
++    (43, 0xa6740, (0xd503237f, 0xa9bc7bfd, 0xa9015ff8, 0xa90257f6, 0xa9034ff4, 0x910003fd)),  # pacibsp; stp x29, x30, [sp, #-0x40]!; stp x24, x23, [sp, #0x10]; stp x22, x21, [sp, #0x20]; stp x20, x19, [sp, #0x30]; mov x29, sp
++    # HOS_COOP_WRAP_EVENT_PAUSE_QUICK (patch 0067): its quick form (a deferred request at +0x4ac, or into 0xa6740): the
++    # same answer, so a refused pause is never posted for later
++    (44, 0xa66a0, (0xb9403008, 0x52800029, 0x1ac12129, 0x0a482928, 0x7200151f, 0x54000401)),  # ldr w8, [x0, #0x30]; mov w9, #1; lsl w9, w9, w1; and w8, w9, w8, lsr #10; tst w8, #0x3f; b.ne
+     # HOS_COOP_WRAP_CRAWL_CAMERA (patch 0064): the PlayerCamera switcher's update (x0 the node), which reads its owner's
+     # flags word ([[[[[x0+8]+8]+0x1f0]+0x270]+0x360]+0x7d0) and picks the 'Crawl' camera while bit 20 is set. For its own
+     # downed Link's PlayerCamera the module sets that bit at phase 0, on the game's thread; the function always runs
+-- 
+2.56.0.windows.4
+
