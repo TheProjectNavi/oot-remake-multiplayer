@@ -508,10 +508,10 @@ std::string PutSelfSkin(const std::string& id) {
                        std::all_of(id.begin(), id.end(), [](char c) { return std::isalnum(static_cast<unsigned char>(c)) != 0; });
     std::string put;
     std::error_code ec;
-    const auto title = Common::FS::GetEdenPath(Common::FS::EdenPath::LoadDir) / "0400486024DEC000";
-    for (const auto& mod : std::filesystem::directory_iterator(title, ec)) {
+    const std::string manifest = "coop_puppet.json";   // (only whether a folder is a pack: the cache reads them)
+    for (const auto& mod : std::filesystem::directory_iterator(CoopPackDir::ModsDir(), ec)) {
         const auto pack = mod.path();
-        if (!std::filesystem::exists(pack / "coop_puppet.json", ec)) {
+        if (!std::filesystem::exists(pack / manifest, ec)) {
             continue;
         }
         // (Navi) Every pack file any skin has for your own Link: its Player_<Age> packs and, for a skin that

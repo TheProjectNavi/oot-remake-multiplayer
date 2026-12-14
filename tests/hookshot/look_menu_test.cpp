@@ -58,8 +58,9 @@ TEST_CASE("look menu: every part on the list, by item, under its heading") {
     // on open) and the See everyone as Link switch (a row of kind 1).
     CHECK(parts == static_cast<int>(link_parts) + 1);
     CHECK(link_parts == static_cast<std::ptrdiff_t>(CoopLook::kParts) - 6);
-    CHECK(headings == 14);   // Tunic, 3 shields, 3 swords, Boots, Gauntlets, Eyes, Hair (0.11.9), Link (look-link-cs), Navi (row 316), Epona
-    CHECK(v.rows[static_cast<std::size_t>(v.selected)].kind == 1);   // a part, not a heading
+    CHECK(headings == 16);   // Game characters, Custom models (Navi), Tunic, 3 shields, 3 swords, Boots, Gauntlets, Eyes, Hair (0.11.9), Link (look-link-cs), Navi (row 316), Epona
+    CHECK(v.rows[static_cast<std::size_t>(v.selected)].kind == 0);   // (Navi) Link to wear, not a heading
+    CHECK(v.rows[static_cast<std::size_t>(v.selected)].name == "Link");
     CHECK(v.rows[static_cast<std::size_t>(RowOf(page, "Hylian Shield", "Frame"))].value == "Default");
     CHECK(v.back == "Back");
     CHECK_FALSE(v.picture.empty());

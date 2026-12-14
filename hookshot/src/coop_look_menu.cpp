@@ -474,10 +474,9 @@ std::vector<Page::Line> Page::Lines() const {
                        std::any_of(custom_.begin(), custom_.end(), [&](const Character& ch) { return ch.id == pick_.id; });
     const auto worn = [&](const std::string& id) { return (known ? pick_.id == id : id.empty()) ? "Wearing" : ""; };
     const std::string when =
-        "Confirm wears it. The other players see it on your Link once co-op can send it (the mod-data channel); "
-        "your own Link changes at the next start.";
+        "Confirm wears it (your own Link at the next start).";
     out.push_back({{"Game characters", "", 3}, What::kHeading, Part::tunic, ""});
-    out.push_back({{"Link", worn(""), 0}, What::kCharacter, Part::tunic, "Link, the game's own model. " + when, ""});
+    out.push_back({{"Link", worn(""), 0}, What::kCharacter, Part::tunic, "The game's own Link. " + when, ""});
     out.push_back({{"Custom models", "", 3}, What::kHeading, Part::tunic, ""});
     if (custom_.empty()) {
         out.push_back({{"None in the puppet pack yet: put a model mod in the kit's coop-models folder and start again",

@@ -1404,12 +1404,15 @@ TEST_CASE("pause tab: Customize Link opens the customizer, its changes are asked
     m.Press(Input::kDecide);
     CHECK(m.page() == Page::kCustomize);
     View v = m.view();
-    CHECK(v.rows[0].name == "Your name");   // (the name first, then the parts)
+    CHECK(v.rows[0].name == "Your name");   // (the name first, then the characters, then the parts)
     CHECK(v.rows[1].kind == RowKind::kNote);   // (fix-menu-help-fit-0141-2: how the colour rows work, on the page)
     CHECK(v.rows[1].name == CoopLookMenu::kListHowTo);
     CHECK(v.rows[2].kind == RowKind::kHeading);
-    CHECK(v.rows[2].name == "Tunic");
-    CHECK(Selected(m) == "Kokiri Tunic");
+    CHECK(v.rows[2].name == "Game characters");   // (Navi: the Characters rows)
+    CHECK(Selected(m) == "Link");
+    const int tunic = RowOf(m, "Tunic");
+    CHECK(v.rows[static_cast<std::size_t>(tunic)].kind == RowKind::kHeading);
+    SelectRow(m, "Kokiri Tunic");
     CHECK_FALSE(m.Picture().empty());
     CHECK_FALSE(m.TakeRequest());
     m.Press(Input::kRight);   // the tunic: red
@@ -1420,7 +1423,7 @@ TEST_CASE("pause tab: Customize Link opens the customizer, its changes are asked
     CHECK(m.look()[CoopLook::Part::boots] == 0x112233u);   // the rest as it was worn
     CHECK(m.options().colour == "red");                     // the Settings page's row agrees
     // The mouse: a click on a part's right half.
-    m.Click(4, 1);   // Goron Tunic (Your name, the note, Tunic, Kokiri Tunic above it)
+    m.Click(RowOf(m, "Goron Tunic"), 1);   // Goron Tunic (Navi: the Characters rows above Tunic)
     CHECK(m.look()[CoopLook::Part::goron_tunic] == CoopColors::Parse("red"));
     m.Press(Input::kBack);
     CHECK(m.page() == Page::kMain);
@@ -2239,7 +2242,10 @@ TEST_CASE("pause tab: Customize Link with a Character Select character picked sa
     CHECK(Selected(m) == "Goron Tunic");
     m.Press(Input::kUp);
     m.Press(Input::kUp);
-    CHECK(Selected(m) == "Your name");   // (Up from the first part, past the notes)
+    CHECK(Selected(m) == "See everyone as Link");   // (Navi: Up from the first part, to the Characters rows)
+    m.Press(Input::kUp);
+    m.Press(Input::kUp);
+    CHECK(Selected(m) == "Your name");   // (past Link and the notes)
 }
 
 TEST_CASE("pause tab: with Character Select's code in the game, Link's colours have one home: his Customize screen") {
@@ -4609,8 +4615,8 @@ const MapLine kMapMultiplayer[] = {
     {"Settings > Game > Original game", MapSet::kNone, "D4 A D5 A D4", "D4 A D5 A D4", "D3 A D5 A D4"},
     // Customize Link
     {"Customize Link > Your name", MapSet::kNone, "D3 A U", "D3 A U", "D2 A U"},
-    {"Customize Link > Kokiri Tunic", MapSet::kNone, "D3 A", "D3 A", "D2 A"},
-    {"Customize Link > All parts to the game's own", MapSet::kNone, "D3 A D31", "D3 A D31", "D2 A D31"},
+    {"Customize Link > Kokiri Tunic", MapSet::kNone, "D3 A D2", "D3 A D2", "D2 A D2"},   // (Navi: past Link and See everyone as Link)
+    {"Customize Link > All parts to the game's own", MapSet::kNone, "D3 A D33", "D3 A D33", "D2 A D33"},   // (Navi: the Characters rows)
     // The title's Host and Join (their pages open straight from the title's buttons)
     {"Who can join", MapSet::kTitleHost, "U4", nullptr, nullptr},
     {"Start hosting", MapSet::kTitleHost, "", nullptr, nullptr},

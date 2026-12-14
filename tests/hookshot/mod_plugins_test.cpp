@@ -833,13 +833,15 @@ TEST_CASE("mod plugins v4: without the game's data channel the calls answer as a
 TEST_CASE("mod plugins v5: version 5, the label calls appended after version 4's table, the loader's version the same") {
     Run r;
     const CoopModApi* a = g.api[0];
-    CHECK(COOP_MOD_API_VERSION == 5u);
-    CHECK(a->version == 5u);
+    CHECK(COOP_MOD_API_VERSION == 6u);   // (Navi: version 6 adds on_menu and host_number after label_clear)
+    CHECK(a->version == 6u);
     CHECK(CoopMods::kApiVersion == static_cast<int>(COOP_MOD_API_VERSION));
     // version 4's table ended with data_get_text: label_set starts where it ended, label_clear after it
     CHECK(offsetof(CoopModApi, label_set) == offsetof(CoopModApi, data_get_text) + sizeof(void*));
     CHECK(offsetof(CoopModApi, label_clear) == offsetof(CoopModApi, label_set) + sizeof(void*));
-    CHECK(sizeof(CoopModApi) == offsetof(CoopModApi, label_clear) + sizeof(void*));
+    CHECK(offsetof(CoopModApi, on_menu) == offsetof(CoopModApi, label_clear) + sizeof(void*));
+    CHECK(offsetof(CoopModApi, host_number) == offsetof(CoopModApi, on_menu) + sizeof(void*));
+    CHECK(sizeof(CoopModApi) == offsetof(CoopModApi, host_number) + sizeof(void*));
     CHECK(a->size == sizeof(CoopModApi));
     CHECK(a->label_set != nullptr);
     CHECK(a->label_clear != nullptr);
@@ -847,14 +849,14 @@ TEST_CASE("mod plugins v5: version 5, the label calls appended after version 4's
     CHECK(COOP_MOD_LABEL_MAX_BYTES == 48u);
 }
 
-TEST_CASE("mod plugins v5: a mod.json asking a newer api than this table is refused, 5 loads") {
+TEST_CASE("mod plugins v5: a mod.json asking a newer api than this table is refused, 6 loads") {
     Run r([](Run& run) {
-        run.folder.Code("3-five", "five", "b.dll", R"(, "api": 5)");
-        run.folder.Code("2-six", "six", "a.dll", R"(, "api": 6)");
+        run.folder.Code("3-six", "six", "b.dll", R"(, "api": 6)");
+        run.folder.Code("2-seven", "seven", "a.dll", R"(, "api": 7)");
     });
     const auto running = r.host->Running();
-    CHECK(std::find(running.begin(), running.end(), "five") != running.end());
-    CHECK(std::find(running.begin(), running.end(), "six") == running.end());
+    CHECK(std::find(running.begin(), running.end(), "six") != running.end());
+    CHECK(std::find(running.begin(), running.end(), "seven") == running.end());
 }
 
 TEST_CASE("mod plugins v5: label_set keeps a label per slot, replaced when set again, bad calls answer 0, said once") {
