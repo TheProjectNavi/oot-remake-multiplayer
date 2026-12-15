@@ -3,7 +3,7 @@
 // (PvP falls), Navi's "invader" value and the invaded world's lines. The trip's steps (title, join, leave) are the
 // pause menu's (hookshot/src/coop_pause.cpp), which reads and sets what is here. Any thread.
 //
-//   /invade          an invasion (the invasion song does the same, once its notes are read: INVASION.md)
+//   /invade          an invasion (the invasion song on the Ocarina does the same: A X R A X R, INVASION.md)
 //   /invade stop     call it off, or leave the world invaded
 #pragma once
 
@@ -30,6 +30,8 @@ struct Asked {
     bool stop = false;
 };
 Asked TakeAsked();
+// The invasion song was played on our Ocarina (coop_ocarina_sound.cpp): as /invade.
+void SongPlayed();
 // The network thread: each event. A PvP fall (PVP_RESULT with life 0): the host's to us, or ours.
 void OnEvent(const coop::net::Event& event, coop::net::Client& client);
 // Since the last call: the world's host fell to us; we fell.

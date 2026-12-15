@@ -16,6 +16,17 @@ Song Must(std::string_view letters) { return *SongOf(letters); }
 
 }  // namespace
 
+std::optional<Note> NoteOfOcarina(std::uint8_t sound) {
+    switch (sound) {
+    case 4: return Note::a;
+    case 7: return Note::down;
+    case 11: return Note::right;
+    case 13: return Note::left;
+    case 16: return Note::up;
+    default: return std::nullopt;
+    }
+}
+
 std::optional<Song> SongOf(std::string_view letters) {
     Song song;
     for (char c : letters) {

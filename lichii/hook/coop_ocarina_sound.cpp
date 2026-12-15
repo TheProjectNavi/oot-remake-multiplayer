@@ -481,6 +481,8 @@ void ResetSender() {
 #include "coop/host/session.hpp"
 #include "coop/net/client.hpp"
 #include "coop/protocol/messages.hpp"
+#include "coop_invasion.h"
+#include "coop_invasion_game.h"
 #include "core/core.h"
 #ifdef COOP_HOOKSHOT
 #include "coop_runtime.h"
@@ -493,6 +495,44 @@ void ResetSender() {
 namespace CoopOcarinaSound {
 
 namespace {
+
+// (Navi) The invasion song (INVASION.md), read from our own pad's note buttons while our Link plays the Ocarina, in
+// a session or not (upstream's notes are caught only in one): each fresh press, the newest; the Ocarina put away
+// starts it again. The present thread only.
+constexpr std::uint64_t kSongButtonA = 1u << 0, kSongButtonX = 1u << 2, kSongButtonY = 1u << 3,
+                        kSongButtonL = 1u << 6, kSongButtonR = 1u << 7;
+constexpr std::uint64_t kSongButtons = kSongButtonA | kSongButtonX | kSongButtonY | kSongButtonL | kSongButtonR;
+std::uint8_t SongNoteOf(std::uint64_t button) {   // (the OCARINA_NOTE numbers, as the notes' own: D F A B HighD)
+    switch (button) {
+    case kSongButtonL: return 4;
+    case kSongButtonR: return 7;
+    case kSongButtonY: return 11;
+    case kSongButtonX: return 13;
+    case kSongButtonA: return 16;
+    default: return 0;
+    }
+}
+CoopInvasion::SongReader g_song;
+std::uint64_t g_song_held = 0;
+bool g_was_playing = false;
+
+void SongFrame(Core::System& system, const std::optional<std::string>& command) {
+    const bool playing = command && Playing(*command);
+    if (g_was_playing && !playing) g_song.Reset();
+    g_was_playing = playing;
+    const std::uint64_t held = playing ? (OwnPadButtons(system) & kSongButtons) : 0;
+    const std::uint64_t pressed = held & ~g_song_held;
+    g_song_held = held;
+    std::uint8_t note = 0;
+    for (std::uint64_t bit = 1; bit != 0 && bit <= kSongButtons; bit <<= 1) {
+        if ((pressed & bit) != 0 && SongNoteOf(bit) > note) note = SongNoteOf(bit);
+    }
+    if (note == 0) return;
+    if (const auto classic = CoopInvasion::NoteOfOcarina(note); classic && g_song.Play(*classic)) {
+        LOG_INFO(Core, "coop: ocarina: the invasion song was played");
+        CoopInvasionGame::SongPlayed();
+    }
+}
 
 std::uint64_t Buttons(Core::System& system) {
 #ifdef COOP_HOOKSHOT
@@ -529,6 +569,7 @@ void Frame(Core::System& system, const std::optional<std::string>& command,
     const std::function<std::optional<Bend>()> read_bend =
         memory != nullptr ? std::function<std::optional<Bend>()>([memory] { return ReadBend(*memory); })
                           : std::function<std::optional<Bend>()>();
+    SongFrame(system, command);   // (Navi) the invasion song
     auto out = Step(command, scene, blocked || session == nullptr, now_ms, read_bend);
     for (const auto& line : out.lines) {
         LOG_INFO(Core, "coop: {}", line);
@@ -541,7 +582,6 @@ void Frame(Core::System& system, const std::optional<std::string>& command,
             }
         });
     }
-    (void)system;  // phase 2: no pad bit is read for the notes
     if (session == nullptr) {
         return;
     }

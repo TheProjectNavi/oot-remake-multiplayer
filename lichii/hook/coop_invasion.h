@@ -27,6 +27,10 @@ namespace CoopInvasion {
 enum class Note : std::uint8_t { a, down, right, left, up };
 using Song = std::vector<Note>;
 
+// The note an Ocarina note sound is (coop_ocarina_sound.h NoteOf: 4 the low D, 7 F, 11 A, 13 B, 16 the high D), as
+// the original game's buttons name it: L is A, R C-Down, Y C-Right, X C-Left, A C-Up. Nothing for another sound.
+std::optional<Note> NoteOfOcarina(std::uint8_t sound);
+
 // "A D R L U" letters (any case, spaces between optional) to notes; nothing for another letter.
 std::optional<Song> SongOf(std::string_view letters);
 std::string LettersOf(const Song& song);

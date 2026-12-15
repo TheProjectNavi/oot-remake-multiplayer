@@ -59,6 +59,13 @@ bool OnChat(std::string_view text) {
     return false;
 }
 
+void SongPlayed() {
+    Glue& g = TheGlue();
+    std::lock_guard lock(g.mutex);
+    g.asked.start = true;
+    g.lines.push_back("invasion: you played the invasion song");
+}
+
 Asked TakeAsked() {
     Glue& g = TheGlue();
     std::lock_guard lock(g.mutex);
