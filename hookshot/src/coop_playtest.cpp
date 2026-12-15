@@ -648,7 +648,7 @@ std::string Handle(const Request& r) {
             if (!gate.Step(30, kHoldWait)) return fail("timeout", "the frames did not run in time");
         }
         const auto until = std::chrono::steady_clock::now() + std::chrono::duration<double>(r.timeout_s);
-        std::string wait_for = r.scene;   // the map to wait for: the teleport route takes Longshot's (Link's age, its spelling)
+        std::string wait_for = r.scene;   // the map to wait for: the teleport route takes Navi's (Link's age, its spelling)
         // Free play, an entrance or a map Longshot's list lacks (a boss stage): the game's own map change event
         // (CoopTeleport::MapChange). Refused with the reason when the scene or start is not one the game has.
         const auto ask_map_event = [&]() -> std::string {
@@ -668,7 +668,7 @@ std::string Handle(const Request& r) {
         } else {
             const auto id = g_control.Send("\"cmd\":\"teleport\",\"to\":" + Quote(r.scene) +
                                            ",\"wait\":true,\"timeout\":" + std::to_string(static_cast<int>(r.timeout_s)) + "}");
-            if (!id) return fail("no_control", "HOS_CONTROL unset or unreachable: the free-play warp needs Longshot's teleport");
+            if (!id) return fail("no_control", "HOS_CONTROL unset or unreachable: the free-play warp needs Navi's teleport");
             std::optional<Value> taken;
             while (!taken && std::chrono::steady_clock::now() < until) {
                 if (!gate.Step(2, kHoldWait)) return fail("timeout", "the frames did not run in time");
@@ -676,7 +676,7 @@ std::string Handle(const Request& r) {
             }
             if (!taken) {
                 return ErrorReply(r.id, gate.Frame(), gate.Held(), "timeout",
-                                  "Longshot did not take the teleport within " + std::to_string(static_cast<int>(r.timeout_s)) +
+                                  "Navi did not take the teleport within " + std::to_string(static_cast<int>(r.timeout_s)) +
                                       " s (it takes it at Link's next update, in play)");
             }
             if (taken->Bool("ok") != true) {
@@ -685,7 +685,7 @@ std::string Handle(const Request& r) {
                 if (code == "not_found") {
                     // Not in Longshot's list (a boss stage): the module's map change event takes any scene it knows.
                     if (const std::string why = ask_map_event(); !why.empty()) {
-                        return fail("not_in_event", r.scene + " is not in Longshot's teleport list (" + message +
+                        return fail("not_in_event", r.scene + " is not in Navi's teleport list (" + message +
                                                         ") and the module's map change event cannot take it: " + why);
                     }
                     plan.route = WarpRoute::map_event;

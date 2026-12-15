@@ -284,7 +284,7 @@ struct Opening {
     bool input = false;    // CoopInput::Available, and its rows
     std::string controller, keyboard;
     std::optional<std::vector<std::string>> microphones;   // (only while voice is on: none opened)
-    bool skip_title = false;   // Longshot's Skip title screen is on (design-longshot4-ui 0028; off g_mutex: the game's list)
+    bool skip_title = false;   // Navi's Skip title screen is on (design-longshot4-ui 0028; off g_mutex: the game's list)
     std::shared_ptr<const CoopPuppetConfig::CharacterScan> characters;   // (the worker's last: FeedCharacterAges)
 };
 Opening GatherOpening() {
@@ -1523,7 +1523,7 @@ std::string g_seed_join;            // the refused join's code (coop.ini last_in
 std::uint64_t g_seed_since_ms = 0;  // the Yes
 std::atomic<bool> g_seed_close{false};   // Tick closes the game, out of g_mutex (its exit stops co-op, which locks it)
 bool g_seed_repaint = false;   // (g_mutex) SeedGateWork changed the page: MenuStep publishes it
-bool g_seed_came = false;      // (g_mutex) a new offer: MenuStep brings Longshot's menu to the Multiplayer tab
+bool g_seed_came = false;      // (g_mutex) a new offer: MenuStep brings Navi's menu to the Multiplayer tab
 constexpr std::uint64_t kSeedGraceMs = 2000;   // (the randomizer's check starts its build at once; asked after this)
 // fix-rando-players-0142: the Building page's ceiling. A build is OOTRR's generate and build, each ended at its own
 // limit (coop_rando.h kRunLimit, 10 minutes): past both and a margin the page shows the failed page with the
@@ -2433,7 +2433,7 @@ void InvadeStep(std::uint64_t now) {
     in.my_protocol = coop::protocol::kProtocolVersion;
     const CoopTitleMenu::Options o = g_menu.options();
     in.own_room = o.relay_room;
-    in.connected = g_doing == "joined" && CoopModData::Session().in_session;
+    in.connected = g_doing == "joined" && CoopModData::MyNumber() != 0;
     in.failed = st.state == HOS_COOP_FAILED || (ours && g_doing.empty());
     in.host_down = CoopInvasionGame::TakeHostDown();
     in.we_down = CoopInvasionGame::TakeWeDown();
@@ -2754,7 +2754,7 @@ static void MenuStep() {
         if (std::exchange(g_seed_came, false) && !g_native &&
             (g_shown || g_tab_shown[kLobbyTab] || g_tab_shown[kModsTab])) {
             g_wanted = kMultiplayerTab;
-            LOG_INFO(Core, "coop: seed gate: Longshot's menu goes to the Multiplayer tab, where the offer is");
+            LOG_INFO(Core, "coop: seed gate: Navi's menu goes to the Multiplayer tab, where the offer is");
         }
         g_outside = outside ? &*outside : nullptr;
         g_opening = opening ? &*opening : nullptr;
@@ -3628,7 +3628,7 @@ static void OpenAsPlayer(CoopPauseMenu::Page page) {
         return;
     }
     // (why not the - menu, for the test's log: gate-ui-epona-0121 had only 'opened on a page' to go by)
-    LOG_INFO(Core, "coop: test menu: {}: Longshot's menu on co-op's tab (our - tabs {}, the - menu can open now {}, "
+    LOG_INFO(Core, "coop: test menu: {}: Navi's menu on co-op's tab (our - tabs {}, the - menu can open now {}, "
                    "a co-op tab shows {})",
              CoopPauseMenu::PageWord(page), now.minus_tabs ? "yes" : "no", now.minus_now ? "yes" : "no",
              now.tab_shown ? "yes" : "no");

@@ -35,7 +35,7 @@ inline constexpr const char* kOldWindowLine =
 inline constexpr const char* kUnreadableLine = "The mods list cannot be read";
 inline constexpr const char* kSavingLine = "Saving...";
 // v4: SetOn(off) of a module-only row (Loader::ModuleOnlyLocked)
-inline constexpr const char* kModuleOnlyLine = "Longshot does not list this mod: its own On setting is its switch.";
+inline constexpr const char* kModuleOnlyLine = "Navi does not list this mod: its own On setting is its switch.";
 
 // One row of the tab. The first row wins a game file two mods have.
 struct Row {

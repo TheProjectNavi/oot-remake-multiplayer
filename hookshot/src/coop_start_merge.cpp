@@ -75,7 +75,7 @@ constexpr const char* kBusyLine =
 
 std::string LeftOnLine(const std::string& id) {
     return "coop: original game: " + id +
-           " is on and has code (or is a downloaded mod): left on; switch it off in Longshot's Mods tab";
+           " is on and has code (or is a downloaded mod): left on; switch it off in Navi's Mods tab";
 }
 
 std::mutex g_pending_mutex;
@@ -446,7 +446,7 @@ std::vector<std::string> BootSwitches(const fs::path& profile, bool confined, Io
     io.ReleaseLock();
     if (!left.empty()) {
         log.push_back("coop: mods: " + ids(left) +
-                      ": asked last run, but it has code or asks net/ipc (Longshot's to switch): left to Squadala's "
+                      ": asked last run, but it has code or asks net/ipc (Navi's to switch): left to Squadala's "
                       "window, or switch it in Squadala's Mods tab");
     }
     if (!written) return log;   // (the file kept whole: the next start tries again)

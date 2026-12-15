@@ -136,7 +136,7 @@ std::string MicStatusWords(MicStatus s) {
     switch (s) {
     case MicStatus::no_voice: return "(no microphone here)";
     case MicStatus::not_connected: return "(not connected)";
-    case MicStatus::game_off: return "(Off in Longshot)";
+    case MicStatus::game_off: return "(Off in Navi)";
     case MicStatus::not_started: return "(did not start)";
     case MicStatus::silent: return "(only silence)";
     default: return {};
@@ -146,17 +146,17 @@ std::string MicStatusWords(MicStatus s) {
 std::string MicStatusNote(MicStatus s) {
     switch (s) {
     case MicStatus::no_voice:
-        return "Voice chat: this game hands co-op no microphone (an older Longshot): the others hear nothing.";
+        return "Voice chat: this game hands co-op no microphone (an older Navi): the others hear nothing.";
     case MicStatus::not_connected:
         return "Voice chat: the chosen microphone is not connected: the others hear nothing until it is back.";
     case MicStatus::game_off:
-        return "Voice chat: the others hear nothing: Longshot's Insert menu has the Microphone Off or its gain at 0 "
+        return "Voice chat: the others hear nothing: Navi's Insert menu has the Microphone Off or its gain at 0 "
                "(Audio: Microphone). Turn it on there, or choose a microphone here.";
     case MicStatus::not_started:
         return "Voice chat: the microphone did not start: the others hear nothing.";
     case MicStatus::silent:
         return "Voice chat: your microphone gives only silence: check Windows' microphone privacy setting (desktop "
-               "apps), that the device is not muted, Longshot's Insert menu (Audio: Microphone and its gain), or "
+               "apps), that the device is not muted, Navi's Insert menu (Audio: Microphone and its gain), or "
                "choose a microphone here.";
     default: return {};
     }
@@ -674,7 +674,7 @@ void NoteStatus() {
 void SetGameMic(int state) {
     const int was = g_game_mic.exchange(state);
     if (was != state) {
-        LOG_INFO(Core, "coop: voice: Longshot's Insert-menu microphone {}",
+        LOG_INFO(Core, "coop: voice: Navi's Insert-menu microphone {}",
                  state < 0 ? "not known" : state == 0 ? "Off (or its gain 0)" : "on");
     }
 }

@@ -165,7 +165,7 @@ index 000000000..fc0a5c410
 +   the guest context that runs it; a save write made while that note is open is the copy's (or the seat's) write. Phase 1
 +   only logs it (once per member and caller) and counts the per-site guards' hits against it (N8).
 +
-+   The note is kept per guest context (the Ctx), not per host thread: Longshot runs nn::async fibers that may resume on
++   The note is kept per guest context (the Ctx), not per host thread: Navi runs nn::async fibers that may resume on
 +   another host thread (host/hos_thread.c "fibers"), while a fiber's lifted frames keep their Ctx wherever they run.
 +   A nest is told apart by the guest SP at the wrapped call (x[31], the same at its return).
 +

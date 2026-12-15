@@ -535,7 +535,7 @@ void Wardrobe::Once(std::uint64_t now_ms) {
     if (drawn != 0) {
         said_nothing_found_ = false;
         host_.log("coop: look: your Link's " + host_.what + " is " + target_name_ + " now (" + std::to_string(drawn) +
-                  " texture(s) drawn so by Longshot's texture overrides; the game's memory is left as it is)");
+                  " texture(s) drawn so by Navi's texture overrides; the game's memory is left as it is)");
     }
     if (want == (start_ ? host_.start : host_.base) && target_ == (start_ ? start_ : green_) &&
         std::none_of(places_.begin(), places_.end(), [](const Place& p) { return p.overridden; })) {

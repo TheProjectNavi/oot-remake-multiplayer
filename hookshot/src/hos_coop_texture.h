@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Texture overrides (oot-remake-multiplayer, docs/hookshot.md "Texture overrides"; our patch 0020): a module may have
-   Longshot's renderer draw a texture with other texels, while the game's memory keeps the game's own. Nothing of the
+   Navi's renderer draw a texture with other texels, while the game's memory keeps the game's own. Nothing of the
    game is written: the renderer takes the module's bytes where it would read the texture's storage, and uploads the
    texture again when an override is set or taken away. The Link customizer paints Link's gear and tunic with it.
 
@@ -19,7 +19,7 @@
      makes it again), its overrides go with it (the memory may hold something else next). One texture's override:
      another texture over the same storage (an alias) shows it too while it lasts, and loses it with that texture.
    - hos_coop_texture_paint (fix-donor-tunic-flash-0142): from now on every texture whose storage starts with the n
-     bytes `from` is drawn with the n bytes `to` (both copied), as an override of its own, set by Longshot itself the
+     bytes `from` is drawn with the n bytes `to` (both copied), as an override of its own, set by Navi itself the
      moment the game makes the texture, or at its upload when its texels came later, and when the call is made for
      those the game has: nothing of the game's is drawn for a frame in between (a texture the game makes again, a
      puppet's copy made anew). Laid only while the storage still holds `from`. Painting the same `from` again
@@ -28,7 +28,7 @@
    For the renderers (host/coop_texture.c): hos_coop_texture_overridden(address, n), whether any override overlaps that
    range, and hos_coop_texture_overlay(address, data, n), the overrides laid over `data` (guest memory of that range).
    Generic: any module, any texture, with no further Longshot build. The Vulkan renderer takes them.
-   The same file is in Longshot's host/ through our patch and in our repository (hookshot/src): keep them equal
+   The same file is in Navi's host/ through our patch and in our repository (hookshot/src): keep them equal
    (tests/hookshot/module_test.cpp checks it). Plain C. */
 #ifndef HOS_COOP_TEXTURE_H
 #define HOS_COOP_TEXTURE_H

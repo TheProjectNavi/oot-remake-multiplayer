@@ -136,21 +136,26 @@ bool TakeWeDown() {
 }
 
 bool HostHere() {
-    const auto view = CoopModData::Session();
-    return view.in_session && view.host != 0 &&
-           std::any_of(view.players.begin(), view.players.end(), [&](const auto& p) { return p.first == view.host; });
+    const std::uint8_t host = CoopModData::HostNumber();
+    const auto players = CoopModData::Players();
+    return host != 0 &&
+           std::any_of(players.begin(), players.end(), [&](const auto& p) { return p.first == host; });
 }
 
-void SetInvading(bool invading) { CoopModData::Set(kModId, kKey, CoopInvasion::InvaderValue(invading)); }
+void SetInvading(bool invading) {
+    const auto value = CoopInvasion::InvaderValue(invading);
+    CoopModData::Set(kModId, kKey, value);
+}
 
 void Frame() {
-    const auto view = CoopModData::Session();
+    const auto players = CoopModData::Players();
+    const std::uint8_t me = CoopModData::MyNumber();
     Glue& g = TheGlue();
     std::lock_guard lock(g.mutex);
     std::set<std::uint8_t> now;
-    for (const auto& [number, name] : view.players) {
-        if (number == view.me) continue;
-        const auto value = CoopModData::Of(number, kModId, kKey);
+    for (const auto& [number, name] : players) {
+        if (number == me) continue;
+        const auto value = CoopModData::Get(number, kModId, kKey);
         const auto invading = value ? CoopInvasion::ReadInvaderValue(*value) : std::nullopt;
         if (invading.value_or(false)) now.insert(number);
         for (auto& line : g.victim.Heard(number, name, invading.value_or(false))) g.lines.push_back(std::move(line));

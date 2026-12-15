@@ -64,7 +64,7 @@ inline constexpr std::string_view kSummary[] = {
     "drops: # lying",
     "party hud: anim ",
     "map: the HUD ",
-    "Longshot's menu: ",
+    "Navi's menu: ",
     "dbno: the game's perception ",
     "frame: ",
     "npc-anim: ",

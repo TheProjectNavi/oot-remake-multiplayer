@@ -333,7 +333,7 @@ export default {
     assert.equal(last().open, false, "closed: the place is gone");
   },
 
-  "want longshot opens Longshot's own menu and leaves the window as it is": async (game, assert) => {
+  "want longshot opens Navi's own menu and leaves the window as it is": async (game, assert) => {
     const fake = await connected(game);
     await opened(game, fake);
     fake.send({ t: "want", what: "longshot" });
@@ -358,7 +358,7 @@ export default {
     assert.ok(game.ui.text().includes("Host a game"), "the page again");
   },
 
-  "a game the kit did not start: yes restarts through Longshot's builder; B is not now": async (game, assert) => {
+  "a game the kit did not start: yes restarts through Navi's builder; B is not now": async (game, assert) => {
     const fake = await connected(game);
     await opened(game, fake);
     fake.send({ t: "want", what: "restart", how: "longshot", text: "Restart the game now?" });

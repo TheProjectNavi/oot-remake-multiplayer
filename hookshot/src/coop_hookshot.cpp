@@ -3092,7 +3092,7 @@ static void SceneStep() {
     if (std::exchange(stepping, !presents) == presents) {
         LOG_INFO(Core, "coop: scene: {}", presents
             ? "Hookshot's present thread builds it again (hos_coop_draw): the game's thread leaves it"
-            : "no draw from Hookshot (no hos_coop_draw on this Longshot): the banner, form strip, party HUD and free "
+            : "no draw from Hookshot (no hos_coop_draw on this Navi): the banner, form strip, party HUD and free "
               "play are stepped on the game's thread (NativeStep)");
     }
     if (presents) return;
@@ -3465,7 +3465,7 @@ bool Start(const HosCoopApi* api) {
     CoopPauseTab::Init(api);   // the pause menu's Multiplayer tab (patch 0030)
     CoopPauseWorld::Init(api);   // row 299's PauseMgr probe (test only: the bridge asks)
     CoopEventRun::Init(api);     // design-pause-run-v2 phase 1: events stop only their own cast (patch 0067)
-    CoopLongshotSettings::Init(api);   // Longshot's own settings for the Settings tab (patch 0032; none from an older Hookshot)
+    CoopLongshotSettings::Init(api);   // Navi's own settings for the Settings tab (patch 0032; none from an older Hookshot)
     CoopLocalPace::Init(api);   // rows 436 + 83: the local pace's hold (patch 0071's frame_cap; none from an older Hookshot)
     CoopPause::Init(server);
     CoopTestInput::SetMenuOpener(CoopPause::TestMenu);   // (the autotest's menu step; only a commands file asks it)
@@ -3617,7 +3617,7 @@ void Frame(void* ctx, int site) {
             }
         }
         CoopModsRuntime::Frame();
-        CoopVoiceGameMic::Poll();   // (row 229) Longshot's Insert-menu microphone, for the voice's Default
+        CoopVoiceGameMic::Poll();   // (row 229) Navi's Insert-menu microphone, for the voice's Default
         CoopPause::Tick();   // the Multiplayer tab's follow-ups, also while the menu is closed
         CoopRogueModule::Frame();   // (Trial of Courage P0: LICHII_COOP_TRIAL_DEV=1 only; else returns at once)
         TestState();         // (LICHII_COOP_TEST_STATE=1 only)
@@ -3708,7 +3708,7 @@ void Frame(void* ctx, int site) {
             }
             static bool said_unknown = false;
             if (!hud_runs && !std::exchange(said_unknown, true)) {
-                LOG_WARNING(Core, "coop: native ui: this Longshot's patch 0018 does not say which screens run: no screen is "
+                LOG_WARNING(Core, "coop: native ui: this Navi's patch 0018 does not say which screens run: no screen is "
                                   "called into (the native chat, the party HUD and the balloons wait)");
             }
         }
@@ -6567,11 +6567,11 @@ static int KeyPress(uint32_t vk, bool repeat) {
             route = CoopMenuTabsRule::F1::kLongshot;
         }
         if (route == CoopMenuTabsRule::F1::kLongshotOnCoop) {
-            LOG_INFO(Core, "coop: F1: Longshot's menu on co-op's Multiplayer tab (our - menu cannot open now)");
+            LOG_INFO(Core, "coop: F1: Navi's menu on co-op's Multiplayer tab (our - menu cannot open now)");
             CoopPause::WantMultiplayerTab();
             return 1;
         }
-        LOG_INFO(Core, "coop: F1: Longshot's own ({})", now.minus_tabs ? "co-op's tab shows: it closes" : "no - tabs of ours");
+        LOG_INFO(Core, "coop: F1: Navi's own ({})", now.minus_tabs ? "co-op's tab shows: it closes" : "no - tabs of ours");
     }
     return 0;
 }
@@ -6606,7 +6606,7 @@ COOP_HOOKSHOT_EXPORT int hos_coop_keys_taken(void) {
 // (nothing thrown crosses into Longshot's C: a failed copy of the session is no line, Longshot's own stays).
 COOP_HOOKSHOT_EXPORT int hos_coop_discord_state(char* out, size_t cap) noexcept {
     if (out == nullptr || cap == 0 || g_original_on) {
-        return 0;   // (original game: Longshot's own line)
+        return 0;   // (original game: Navi's own line)
     }
     out[0] = '\0';
     try {
@@ -6744,7 +6744,7 @@ COOP_HOOKSHOT_EXPORT int hos_coop_menu_tabs(void) {
         const int tabs = CoopMenuTabsRule::LongshotTabs(MenuNow(), CoopPause::Tabs());
         static std::atomic<int> told{-1};
         if (told.exchange(tabs) != tabs) {
-            LOG_INFO(Core, "coop: Longshot's menu: {} of co-op's tabs ({})", tabs,
+            LOG_INFO(Core, "coop: Navi's menu: {} of co-op's tabs ({})", tabs,
                      tabs > 0 ? "our - menu cannot open now, or one shows" : "co-op's home is the - menu");
         }
         return tabs;

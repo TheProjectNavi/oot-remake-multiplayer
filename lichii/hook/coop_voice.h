@@ -69,7 +69,7 @@ struct Settings {
     float range_m = 30.0f;      // heard up to here (the server sends a little further)
     bool muted = false;         // our microphone
     bool deafened = false;      // the others' voices
-    std::string mic;            // the microphone by its name ("": the game's, Longshot's Insert menu's)
+    std::string mic;            // the microphone by its name ("": the game's, Navi's Insert menu's)
     Test test = Test::none;     // the start's only: Set keeps it
     bool operator==(const Settings&) const = default;
 };

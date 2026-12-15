@@ -457,7 +457,7 @@ std::vector<Tab::Line> Tab::Lines() const {
             if (rando_locked) l.help = CoopI18n::Tr(kHostSetsThis);   // (A still opens its page, with its About)
             out.push_back(std::move(l));
         }
-        if (restart_) {   // (rows 472 + 473: last, below every mod; pressed twice, as Longshot's Gameplay Restart)
+        if (restart_) {   // (rows 472 + 473: last, below every mod; pressed twice, as Navi's Gameplay Restart)
             Line r;
             r.row = Make("Reset game", "", RowKind::kAction);
             r.act = Act::kReset;

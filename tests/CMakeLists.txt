@@ -201,6 +201,7 @@ add_executable(coop_tests
   lichii/scrubs_test.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../lichii/hook/coop_scrubs.cpp
   lichii/cheat_items_test.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../lichii/hook/coop_cheat_items.cpp
   lichii/field_boss_test.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../lichii/hook/coop_field_boss.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/../lichii/hook/coop_possess.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../lichii/hook/coop_invasion.cpp   # (Navi)
   lichii/rpg_effects_test.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../lichii/hook/coop_rpg_effects.cpp
   lichii/cheat_give_test.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../lichii/hook/coop_cheat_give.cpp
   lichii/rogue_kit_test.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../lichii/hook/coop_rogue_kit.cpp

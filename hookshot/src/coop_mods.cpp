@@ -395,7 +395,7 @@ void Loader::Start() {
             problems.push_back(problem);
         }
         lines.push_back(std::to_string(mods_.size()) + " mods in " + ToUtf8(root_) +
-                        (v4_ ? "; the list is " + ToUtf8(p4_.profile / CoopProfileMods::kFile) + " (Longshot's)"
+                        (v4_ ? "; the list is " + ToUtf8(p4_.profile / CoopProfileMods::kFile) + " (Navi's)"
                          : exe_reads_list_ ? "" : "; this hookshot.exe does not read the Mods tab's list (patch 0011): "
                                                 "Hookshot's own order, no switches"));
         if (sibling) {

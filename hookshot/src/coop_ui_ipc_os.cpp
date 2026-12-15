@@ -56,7 +56,7 @@ public:
     void Check() {
         if (connected_ || said_ || std::chrono::steady_clock::now() - since_ < std::chrono::seconds(30)) return;
         said_ = true;
-        Log("coop: Squadala window: no client after 30 s (system/squadala not in this Longshot?)");
+        Log("coop: Squadala window: no client after 30 s (system/squadala not in this Navi?)");
     }
 
 private:

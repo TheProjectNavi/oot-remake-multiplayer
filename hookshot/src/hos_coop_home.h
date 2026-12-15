@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    The co-op module's one home on Longshot 4 (oot-remake-multiplayer, design-longshot4-install section 3). patches-v4
-   0027 adds this file (Longshot's host/hos_coop_home.h is the same file) and host/coop_bridge.c hos_coop_boot calls it.
+   0027 adds this file (Navi's host/hos_coop_home.h is the same file) and host/coop_bridge.c hos_coop_boot calls it.
 
    The builder plays a profile's game from <version>/builds/<name>/ (docs/dev/reference/build.md "Play: the version
    folder and the profile"): builds/default, or builds/<stamp> for a profile with accepted code mods, a NEW folder the

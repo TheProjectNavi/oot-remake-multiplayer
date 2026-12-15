@@ -44,7 +44,7 @@ inline std::string ManifestText() {
     {"key": "button", "name": "Forms button", "type": "choice",
      "choices": [{"value": "stick_l", "name": "Left stick (hold)"}, {"value": "stick_r", "name": "Right stick (hold)"}],
      "default": "stick_l",
-     "help": "Hold it half a second to pick a form. Keyboard: the key of that stick press (Longshot's defaults: Ctrl / C). With Longshot's Sprint row on, the pad's left stick press is Sprint: pick Right stick."},
+     "help": "Hold it half a second to pick a form. Keyboard: the key of that stick press (Navi's defaults: Ctrl / C). With Navi's Sprint row on, the pad's left stick press is Sprint: pick Right stick."},
     {"key": "unlock", "name": "Unlock forms", "type": "choice", "shared": true, "default": "kills",
      "choices": [{"value": "kills", "name": "By kills"}, {"value": "all", "name": "All open"}],
      "help": "By kills: a form opens when you have beaten that enemy enough times. The form list shows your count. All open: every form from the start. Your counts are the save's own and do not change with this. In co-op the host's choice is everyone's."}

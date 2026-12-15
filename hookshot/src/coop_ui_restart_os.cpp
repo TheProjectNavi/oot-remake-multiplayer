@@ -158,7 +158,7 @@ bool Restart(LogFn log) {
         quit(HOS_COOP_RESTART_EXIT_CODE);
         return true;
     }
-    Say(log, "restart: this game is not the kit's (or a local co-op game on one PC): Longshot's own restart");
+    Say(log, "restart: this game is not the kit's (or a local co-op game on one PC): Navi's own restart");
     return false;
 }
 

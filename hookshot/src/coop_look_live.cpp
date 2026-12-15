@@ -844,7 +844,7 @@ void StartModule() {
 
     g_textures = std::make_unique<GameTextures>();
     if (!g_textures->Known()) {
-        LOG_WARNING(Core, "coop: look: this Longshot has no texture overrides (patch 0020): your own Link keeps the "
+        LOG_WARNING(Core, "coop: look: this Navi has no texture overrides (patch 0020): your own Link keeps the "
                           "game's colours (the others see yours all the same)");
     }
     CoopLookTunic::Wardrobe::Host host;
@@ -975,9 +975,9 @@ void StartModule() {
     g_pool = pool;
     CoopLookShare::EnableCopies(pool);
     LOG_INFO(Core, "coop: look: other players' gear colours on their puppets {}",
-             pool > 0    ? "on (pack copies, drawn by Longshot's texture overrides)"
+             pool > 0    ? "on (pack copies, drawn by Navi's texture overrides)"
              : slots     ? "off (the puppet pack has no item copies; make it again)"
-             : gear_file ? "off (this Longshot has no texture overrides, patch 0020)"
+             : gear_file ? "off (this Navi has no texture overrides, patch 0020)"
                          : "off (the puppet pack has no coop_look/gear.bin; make it again)");
     // The game started in green's files (the kit puts them in: the colour is
     // painted on them): the worker's first step paints the settings' colour.

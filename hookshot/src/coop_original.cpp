@@ -266,7 +266,7 @@ bool Tab::Input(int event, int arg, int arg2) {
         if (arg == 0 && (arg2 == 0 || (arg2 < 0) == on_)) Flip();
         return true;
     case HOS_COOP_MENU_BACK:
-        return false;   // (nothing to go back to: Longshot closes the menu)
+        return false;   // (nothing to go back to: Navi closes the menu)
     default:
         return true;
     }

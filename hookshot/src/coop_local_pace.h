@@ -29,7 +29,7 @@ struct Tuning {
 };
 
 inline constexpr int kSlots = 8;            // games one PC can count (a 9th is logged once and runs alone)
-inline constexpr int kUncapped = 1000;      // Longshot's "Uncapped" (nn_vi.c FPS_UNCAPPED)
+inline constexpr int kUncapped = 1000;      // Navi's "Uncapped" (nn_vi.c FPS_UNCAPPED)
 
 // One game's slot as this game reads it. beat_ms is on ONE clock every process of the PC shares (GetTickCount64),
 // never a per-process clock.

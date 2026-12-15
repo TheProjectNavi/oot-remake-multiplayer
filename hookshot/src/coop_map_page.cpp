@@ -61,7 +61,7 @@ MenuStateFn FindMenuState() {
         const auto f = reinterpret_cast<MenuStateFn>(FindExport("hos_coop_menu_state"));
         LOG_INFO(Core, "coop: map: {}", f ? "the game's menus are known (patch 0018): players on the Map page, the "
                                             "minimap's icons hidden behind menus"
-                                          : "this Longshot has no menu state (patch 0018): nothing on the Map page, "
+                                          : "this Navi has no menu state (patch 0018): nothing on the Map page, "
                                             "the minimap's icons stay over menus");
         return f;
     }();
@@ -297,7 +297,7 @@ bool AskHudRefresh() {
     static const Fn fn = reinterpret_cast<Fn>(FindExport("hos_coop_hud_refresh"));
     static bool told = false;
     if (fn == nullptr) {
-        if (!told) LOG_INFO(Core, "coop: map refresh: this Longshot's patch 0018 has no HUD refresh: not asked");
+        if (!told) LOG_INFO(Core, "coop: map refresh: this Navi's patch 0018 has no HUD refresh: not asked");
         told = true;
         return false;
     }

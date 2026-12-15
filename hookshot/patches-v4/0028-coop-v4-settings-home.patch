@@ -87,7 +87,7 @@ index 000000000..b445a87dc
 @@ -0,0 +1,52 @@
 +/* SPDX-License-Identifier: GPL-3.0-or-later
 +   The co-op settings file a game reads (coop.ini) on Longshot 4 (oot-remake-multiplayer, design-longshot4-install
-+   appendix A3 (5)). patches-v4 0028 adds this file (Longshot's host/hos_coop_ini.h is the same file as
++   appendix A3 (5)). patches-v4 0028 adds this file (Navi's host/hos_coop_ini.h is the same file as
 +   hookshot/src/hos_coop_ini.h) and host/coop_bridge.c hos_coop_boot calls it.
 +
 +   The builder sets LONGSHOT_PROFILE for every game it plays (docs/dev/reference/profiles.md "The profile folder"). Local

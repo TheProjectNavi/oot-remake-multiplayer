@@ -21,8 +21,10 @@
 #include "coop_difficulty.h"
 #include "coop_emote.h"
 #include "coop_hv_side.h"
+#include "coop_invasion.h"   // (Navi)
 #include "coop_lobby.h"
 #include "coop_party_wait.h"
+#include "coop_possess.h"    // (Navi)
 #include "coop_pause_menu.h"
 #include "coop_pvp.h"
 #include "coop_teleport.h"
@@ -64,6 +66,8 @@ bool Taken(const std::string& text) {
     if (const auto w = CoopChat::ParseWhisper(text)) {   // (/w, /r: SendChat's private line, before the chat)
         return !w->text.empty() && (w->reply || !w->who.empty());
     }
+    if (CoopPossess::Parse(text)) return true;   // (Navi)
+    if (const auto c = CoopInvasion::ParseCommand(text)) return *c != CoopInvasion::Command::bad;   // (Navi)
     if (CoopTeleport::Parse(text) || CoopPvp::Parse(text)) {
         return true;
     }
@@ -123,6 +127,7 @@ TEST_CASE("chat commands: every command the game handles is on the Commands page
         {"Lobby", "lichii/hook/coop_lobby.cpp"},       {"FieldBoss", "lichii/hook/coop_field_boss.cpp"},
         {"Emote", "lichii/hook/coop_emote.cpp"},
         {"PartyWait", "lichii/hook/coop_party_wait.cpp"}, {"HvSideGame", "lichii/hook/coop_hv_side.cpp"},
+        {"Possess", "lichii/hook/coop_possess.cpp"}, {"InvasionGame", "lichii/hook/coop_invasion_game.cpp"},   // (Navi)
     };
     const std::string hook = Code(ReadSource("lichii/hook/coop_hook.cpp"));
     const auto begin = hook.find("bool SendChat(const std::string& text) {");

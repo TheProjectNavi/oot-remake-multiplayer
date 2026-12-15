@@ -309,18 +309,15 @@ const std::vector<Command>& Commands() {
          "Makes that enemy in front of you, in your game only (at most 3)."},
         {"/fieldboss clear", "Takes away the enemies /fieldboss made."},
         // (Navi) Possession (Navi's INVASION.md; lichii/hook/coop_possess.cpp Parse).
-        {"/possess", "You take over the nearest enemy your game owns, within 6 m of your Link, and fight as it. Never "
-                     "a boss. Needs a co-op game."},
+        {"/possess", "You fight as the nearest enemy (6 m, never a boss). Needs a co-op game."},
         {"/possess <name>", "The same, only an enemy whose name holds <name> (/possess wolfos)."},
         {"/release", "Lets the enemy go: it fights on by itself."},
         // (Navi) Invasion (Navi's INVASION.md; lichii/hook/coop_invasion_game.cpp OnChat).
-        {"/invade", "Goes into another player's world that allows invaders, as its enemy. Playing your invasion song "
-                    "on the Ocarina does the same."},
+        {"/invade", "Goes into a world that allows invaders, as its enemy. Your invasion song does too."},
         {"/invade stop", "Calls the invasion off, or leaves the world you invade."},
         {"/invade song", "Says your invasion song, as the Ocarina's buttons."},
         {"/invade song record",
-         "Learns a new invasion song: take out the Ocarina, play it (5 to 12 notes), put the Ocarina away. Play it "
-         "the same way to invade. It is kept for the next start."},
+         "Learns a new invasion song: play 5 to 12 notes, then put the Ocarina away. It is kept."},
         {"/invade song default", "The default invasion song again: A X R A X R."},
         {"/pvp", "Says whether players can hurt each other (PvP) in this game."},
         {"/pvp on, /pvp off", "The host only: lets players hurt each other, or stops it, for everyone."},
@@ -1159,7 +1156,7 @@ std::vector<Menu::Line> Menu::Lines() const {
         }
         if (options_.voice && !local_seat_ && microphones_) {
             out.push_back({Choice("Microphone", MicWords(options_.voice_mic, *microphones_, voice_words_)), Act::kMic,
-                           "The microphone your voice is recorded from. Default: the one Longshot's Insert menu "
+                           "The microphone your voice is recorded from. Default: the one Navi's Insert menu "
                            "chooses (Gameplay: Microphone), the Ocarina's too. Left and Right go through the "
                            "microphones plugged in now. One unplugged: the others hear nothing until it is back."});
         }

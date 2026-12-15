@@ -14,7 +14,7 @@ namespace CoopMenuTabsRule {
 struct Now {
     bool minus_tabs = true;   // the pack has our - tabs (has_pack and no - menu seen without them: NoMinusTabs)
     bool minus_now = false;   // our - menu can open now: free play (our Link in a scene, no event, no load) or a game menu up
-    bool tab_shown = false;   // one of co-op's tabs shows in Longshot's menu now (HOS_COOP_MENU_SHOW .. _HIDE)
+    bool tab_shown = false;   // one of co-op's tabs shows in Navi's menu now (HOS_COOP_MENU_SHOW .. _HIDE)
 };
 
 // How many of co-op's tabs Longshot's menu shows (`tabs`: CoopPause::Tabs()). A tab that shows stays while it does,
@@ -27,7 +27,7 @@ enum class F1 {
     kLongshot,          // F1 left to Longshot: it opens or closes its own menu (a pack without our - tabs, as before;
                         // or one of co-op's tabs shows: F1 closes the menu, as Longshot's F1 does)
     kMinusMenu,         // the game's - menu on co-op's Multiplayer tab (CoopPauseTab::OpenMultiplayer), free play
-    kLongshotOnCoop,    // Longshot's menu opened on co-op's Multiplayer tab (hos_coop_menu_wanted), F1 taken
+    kLongshotOnCoop,    // Navi's menu opened on co-op's Multiplayer tab (hos_coop_menu_wanted), F1 taken
 };
 
 constexpr F1 OnF1(const Now& now) {

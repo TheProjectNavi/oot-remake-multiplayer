@@ -815,13 +815,13 @@ FontMetrics MetricsOf(const std::vector<std::uint8_t>& font) {
     if (os2 != 0 && os2_len >= 90 && Be(font, os2, 2) >= 2) {   // sCapHeight: OS/2 version 2 and later
         cap = static_cast<std::int16_t>(Be(font, os2 + 88, 2));
     }
-    if (cap <= 0 && head != 0) {   // none: Longshot's 0.7 em
+    if (cap <= 0 && head != 0) {   // none: Navi's 0.7 em
         cap = static_cast<int>(0.7f * static_cast<float>(Be(font, head + 18, 2)));
     }
     if (cap > 0 && cap < ascender * 2) {
         m.cap = static_cast<float>(cap) / span;
     } else {
-        m.cap = 0.7f * m.ascent;   // (nothing usable: about Longshot's share of the line)
+        m.cap = 0.7f * m.ascent;   // (nothing usable: about Navi's share of the line)
     }
     return m;
 }

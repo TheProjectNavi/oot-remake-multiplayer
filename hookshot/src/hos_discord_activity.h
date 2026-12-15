@@ -1,11 +1,11 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
-   The Discord status's activity text (oot-remake-multiplayer's patch 0026, Longshot's host/discord_rpc.c).
+   The Discord status's activity text (oot-remake-multiplayer's patch 0026, Navi's host/discord_rpc.c).
 
-   The same file is in Longshot's host/ through the patch and in our repository (hookshot/src): keep them equal
+   The same file is in Navi's host/ through the patch and in our repository (hookshot/src): keep them equal
    (tests/hookshot/module_test.cpp checks it; tests/hookshot/discord_activity_test.cpp checks what it writes).
    Plain C with static inline functions only: no state, no I/O, so the tests drive it as discord_rpc.c does.
 
-   With no setting and no module line the SET_ACTIVITY frame is byte for byte the one Longshot wrote before the patch:
+   With no setting and no module line the SET_ACTIVITY frame is byte for byte the one Navi wrote before the patch:
    details "<name>", state and the art's hover text "<name> <version>", the art <default image>. A setting replaces one
    of them; discord_image=none sends no art at all (Discord then shows the application's own icon). */
 #ifndef HOS_DISCORD_ACTIVITY_H

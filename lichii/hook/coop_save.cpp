@@ -1192,7 +1192,7 @@ void RestageSaveFolder() {
     g_restage_due = false;
     if (RemountLocked(g_dir)) {
         LOG_INFO(Core, "coop: save: the slots fixed on the title are in the folder the game plays: mounted again, so the "
-                       "game reads them (Longshot copies it again when nothing is open there, else it says it kept it)");
+                       "game reads them (Navi copies it again when nothing is open there, else it says it kept it)");
     } else {
         LOG_WARNING(Core, "coop: save: the slots fixed on the title: the folder {} could not be mounted again: the game "
                           "reads them from its next start", g_dir.string());

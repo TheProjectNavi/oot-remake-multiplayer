@@ -536,7 +536,7 @@ TEST_CASE("playtest: a failed answer always names a reason, even when the game o
     CHECK(given.find("want: wait TICKS") != std::string::npos);
     CHECK(given.find("no reason was given") == std::string::npos);       // a real reason is kept as it is
     // Longshot's teleport: the code and the message; with no message, a sentence that says so.
-    CHECK(TeleportFailure("failed", "not in play") == "Longshot's teleport: failed: not in play");
+    CHECK(TeleportFailure("failed", "not in play") == "Navi's teleport: failed: not in play");
     const std::string bare = TeleportFailure("failed", "");
     CHECK(bare.find("failed") != std::string::npos);
     CHECK(bare.find("no message") != std::string::npos);
@@ -1045,7 +1045,7 @@ TEST_CASE("playtest: not_ready says why the Link members are null, and is null w
     CHECK(LinkMembers(&old).find(",\"not_ready\":\"the Link sample is older than the frame") != std::string::npos);
 
     // no reply at all: the reason points to `control`
-    CHECK(LinkMembers(nullptr).find(",\"not_ready\":\"no answer from Longshot") != std::string::npos);
+    CHECK(LinkMembers(nullptr).find(",\"not_ready\":\"no answer from Navi") != std::string::npos);
 }
 
 TEST_CASE("playtest: a give is refused while a load runs, and goes otherwise") {

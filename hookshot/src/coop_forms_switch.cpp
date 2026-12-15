@@ -202,7 +202,7 @@ std::string ButtonHelp(const std::optional<Binds>& binds, std::uint32_t talk_key
     std::string out = "Hold it half a second to pick a form.";
     // (Sprint's row on: Sprint takes the pad's left stick press, design 2 row 3; the stick's own control then has none)
     const bool sprint_ls = b.sprint_on && Holds(b.sprint_pad, HOS_COOP_BIND_PAD_LSTICK);
-    if (sprint_ls) out += " Longshot's Sprint has the pad's left stick press: pick Right stick.";
+    if (sprint_ls) out += " Navi's Sprint has the pad's left stick press: pick Right stick.";
     out += " Keys: left stick " + Keys(b.ls_key) + ", right stick " + Keys(b.rs_key) + ".";
     // (the pad only when it is not the sticks' own presses: a player who moved them, or Sprint's moved one)
     const bool ls_own = b.ls_pad[0] == HOS_COOP_BIND_PAD_LSTICK && b.ls_pad[1] < 0;
@@ -213,7 +213,7 @@ std::string ButtonHelp(const std::optional<Binds>& binds, std::uint32_t talk_key
     if ((b.sprint_auto & HOS_COOP_BIND_AUTO_B) != 0 && talk_key != 0 &&
         (b.b_key[0] == static_cast<int>(talk_key) || b.b_key[1] == static_cast<int>(talk_key))) {
         out += " Warning: Sprint moved B to " + KeyText(static_cast<int>(talk_key)) +
-               ", the push-to-talk key: change one in Longshot's Controls.";
+               ", the push-to-talk key: change one in Navi's Controls.";
     }
     return out;
 }

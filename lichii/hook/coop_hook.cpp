@@ -5901,7 +5901,7 @@ void StuckLoadFrame(Core::System& system) {
         const std::string line =
             fmt::format("a scene load (the game's Sequence_IsLoadingBanc) has run {} s and not ended: the game waits "
                         "for something that does not come (row 242: a mod's file naming a file no folder has). "
-                        "Longshot's 'fs: ... not found' lines above name the missing files{}",
+                        "Navi's 'fs: ... not found' lines above name the missing files{}",
                         st.watch.LoadMs() / 1000,
                         st.watch.Opening() ? " (a new file's opening: its movie's time allowed on top)" : "");
         CoopStuckLoad::About about;

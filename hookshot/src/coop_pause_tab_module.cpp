@@ -175,7 +175,7 @@ CoopMenuNav::Repeat g_menu_keys_repeat;   // co-op's menu's typing keys on the +
 std::atomic<bool> g_menu_host_rules{false};   // (Host settings: the page opens at its host rows, FollowMenu)
 std::atomic<bool> g_menu_focus_reset{false};   // (the view came: the game's cursor's row then is no choice)
 int g_menu_focus_seen = -2;                     // the game's cursor's row as last followed. g_mutex
-std::uint64_t g_menu_click_ms = 0;   // the left button last down on the list or Link (Longshot's A for it: not one)
+std::uint64_t g_menu_click_ms = 0;   // the left button last down on the list or Link (Navi's A for it: not one)
 bool g_model_dragging = false;       // the left button went down on Link (Customize Link): its moves turn him
 float g_model_drag_x = 0.0f;
 // The pad's and the mouse's last state for the cells (OnPad, g_mutex).
@@ -209,7 +209,7 @@ std::uint64_t g_pages_gen = 0, g_pages_screen = 0, g_system_pane = 0;
 std::uint64_t g_settings_button = 0;
 std::array<std::uint64_t, kRows> g_sys_buttons{};
 std::array<float, kRows> g_sys_rest_y{};
-int g_settings_button_shown = -1;   // (whether System shows ours: 2 Longshot Settings, 0 none; -1 not set yet)
+int g_settings_button_shown = -1;   // (whether System shows ours: 2 Navi Settings, 0 none; -1 not set yet)
 bool g_pages_looked = false, g_pages_ok = false;
 std::uint64_t g_pages_layout = 0;  // the layout the pages' panes were looked up in (the early page switch checks it)
 
@@ -1232,18 +1232,18 @@ void LookPages(void* ctx, bool calls, const Facts& f, std::uint64_t gen) {
             g_sys_rest_y[k] = g_sys_buttons[k] != 0 ? Read<float>(g_sys_buttons[k] + kPaneOwnY) : 0.0f;
         }
         g_settings_button_shown = -1;
-        LOG_INFO(Core, "coop: pause tab: System's button of ours: Longshot Settings (Pa_Button_05) {:#x}{}",
+        LOG_INFO(Core, "coop: pause tab: System's button of ours: Navi Settings (Pa_Button_05) {:#x}{}",
                  g_settings_button, g_settings_button != 0 ? "" : " (not in the pack: build it again)");
     }
     g_pages_layout = f.layout;
-    LOG_INFO(Core, "coop: pause tab: the pages' panes: Pa_System_00 {:#x}{}", g_system_pane, g_pages_ok ? "" : " (no System page: Longshot Settings stays off)");
+    LOG_INFO(Core, "coop: pause tab: the pages' panes: Pa_System_00 {:#x}{}", g_system_pane, g_pages_ok ? "" : " (no System page: Navi Settings stays off)");
     if (g_pages_ok) {
         // The rows say what they do only through the live texts (the pack's Coop_Live_NN): a pack without them would
         // show its fixed words over rows that do other things, so the page stays off then, as without its panes.
         std::lock_guard lock(g_live_mutex);
         if (!LiveLookup(ctx, 0, gen) && g_live[0].bad) {
             g_pages_ok = false;
-            LOG_INFO(Core, "coop: pause tab: the pack has no live texts (Coop_Live_00): Longshot Settings stays off "
+            LOG_INFO(Core, "coop: pause tab: the pack has no live texts (Coop_Live_00): Navi Settings stays off "
                            "(build the puppet pack again)");
         }
     }
@@ -1468,7 +1468,7 @@ void SystemButtons(void* ctx) {
     if (g_settings_button != 0) SetVisible(ctx, g_settings_button, want != 0);
     PlaceSystemButtons(ctx, want != 0);
     g_settings_button_shown = want;
-    LOG_INFO(Core, "coop: pause tab: System's button of ours: Longshot Settings {}", want != 0 ? "shown" : "hidden");
+    LOG_INFO(Core, "coop: pause tab: System's button of ours: Navi Settings {}", want != 0 ? "shown" : "hidden");
 }
 
 // A screen's own menu sound for one of our acts (CoopMenuNav::kSound*), on an update (CoopModsRuntime::ScreenSound: the
@@ -3311,7 +3311,7 @@ bool ReadCursor(float* x, float* y, bool* left) {
     return true;
 #else
     (void)x, (void)y, (void)left;
-    return false;   // (Longshot's mouse in the game's menus is Windows' only)
+    return false;   // (Navi's mouse in the game's menus is Windows' only)
 #endif
 }
 
@@ -3742,7 +3742,7 @@ void OnScreen(void* ctx, std::uint64_t screen) noexcept {
             (void)g_page.MinusTabChanged();   // (G3b: no views to drop on a tab change; the flag is taken)
             if (f.kind == Kind::kPages) LookPages(ctx, calls, f, gen);
             if (f.kind != Kind::kBlocker) g_page.SetUsable(CanCall() && g_pages_ok && g_settings_button != 0);
-            if (f.kind != Kind::kBlocker) {   // (Longshot Settings: its page, System's button and Longshot's settings)
+            if (f.kind != Kind::kBlocker) {   // (Navi Settings: its page, System's button and Navi's settings)
                 // (player report 261: the button opens Longshot's own menu; offered only where the module can open it)
                 g_page.SetLongshotMenu(CanOpenLongshotMenu());
                 g_page.SetSettingsUsable(g_page.Usable() && g_settings_button != 0 && g_page.LongshotMenu());
@@ -4192,7 +4192,7 @@ std::uint64_t OnPad(std::uint64_t buttons, std::int32_t stick[4]) noexcept {
                     case CoopPlayersOpen::Step::kNoTabs:
                         g_players_no_tabs = true;
                         LOG_INFO(Core, "coop: pause tab: F6/F1: the - menu has no tabs of ours (build the puppet pack "
-                                       "again): F6 shows the list over the picture, F1 Longshot's menu with co-op's tabs");
+                                       "again): F6 shows the list over the picture, F1 Navi's menu with co-op's tabs");
                         if (g_players_to_main.load()) OpenLongshotMenu();   // (F1: its menu, as before, co-op's tabs in it)
                         break;
                     case CoopPlayersOpen::Step::kNotFree:
@@ -4295,14 +4295,14 @@ std::uint64_t OnPad(std::uint64_t buttons, std::int32_t stick[4]) noexcept {
             }
             if (g_page.TakeOpenLongshotMenu()) {
                 const bool opened = OpenLongshotMenu();
-                LOG_INFO(Core, "coop: pause tab: Longshot Settings: {}",
-                         opened ? "Longshot's Insert menu opened (game_insert_menu_show, patches-v4 0045)"
-                                : "Longshot's own menu asked for (hos_coop_menu_wanted, whichever window is in front)");
+                LOG_INFO(Core, "coop: pause tab: Navi Settings: {}",
+                         opened ? "Navi's Insert menu opened (game_insert_menu_show, patches-v4 0045)"
+                                : "Navi's own menu asked for (hos_coop_menu_wanted, whichever window is in front)");
             }
             if (g_page.TakeRefusedA()) {
                 g_page.Sound(CoopMenuNav::kSoundRefused);   // (the game's "no effect", row 424)
                 LOG_INFO(Core, "coop: pause tab: an A on System's button of ours while the page cannot show (usable {}, "
-                               "panes {}, Longshot Settings button {:#x}, the menu seen {} ms ago in state {}): kept from the "
+                               "panes {}, Navi Settings button {:#x}, the menu seen {} ms ago in state {}): kept from the "
                                "game",
                          g_page.Usable(), g_pages_ok, g_settings_button, NowMs() - g_pages_seen_ms.load(),
                          g_pages_seen_state.load());
@@ -4531,7 +4531,7 @@ static bool StartMultiplayerRun(int page) noexcept {
         std::lock_guard lock(g_players_mutex);
         if (!g_players_run.On()) {
             const bool menu_up = GameMenuUp();
-            if (!menu_up && !FreePlayNow()) return false;   // (an event, a load: F1 stays Longshot's)
+            if (!menu_up && !FreePlayNow()) return false;   // (an event, a load: F1 stays Navi's)
             g_players_to_main = true;
             g_run_page = page;
             g_players_run.Start(CoopGameClock::NowMs(), menu_up);

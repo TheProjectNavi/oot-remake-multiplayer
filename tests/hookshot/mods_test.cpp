@@ -1293,7 +1293,7 @@ TEST_CASE("mods: Forms button help names the game's controls, an older game keep
     Binds s = d;
     s.sprint_on = true, s.sprint_pad[0] = 7, s.ls_pad[0] = -1;
     h = ButtonHelp(s, 'V');
-    CHECK(h.find("Longshot's Sprint has the pad's left stick press: pick Right stick.") != std::string::npos);
+    CHECK(h.find("Navi's Sprint has the pad's left stick press: pick Right stick.") != std::string::npos);
     CHECK(h.find("Pad: left stick") == std::string::npos);
     // Sprint's row off but its input still on L3: no Sprint line (the stick is the game's again)
     s.sprint_on = false;
@@ -1330,7 +1330,7 @@ TEST_CASE("mods: Forms button help names the game's controls, an older game keep
     CHECK(calls == 14);
     CHECK(read->sprint_on);
     CHECK(read->ls_pad[0] == -1);
-    CHECK(ButtonHelp(read, 'V') == "Hold it half a second to pick a form. Longshot's Sprint has the pad's left stick press: pick "
+    CHECK(ButtonHelp(read, 'V') == "Hold it half a second to pick a form. Navi's Sprint has the pad's left stick press: pick "
                                    "Right stick. Keys: left stick Ctrl, right stick C.");
     // names
     CHECK(CoopFormsSwitch::KeyText(0xA2) == "Left Ctrl");

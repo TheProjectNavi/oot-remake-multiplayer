@@ -591,9 +591,9 @@ std::string Reply(const CoopModJson::Value& id, std::uint64_t frame, bool paused
 std::string TeleportFailure(std::string_view code, std::string_view message) {
     const std::string c = code.empty() ? "failed" : std::string(code);
     if (message.empty()) {
-        return "Longshot's teleport: " + c + ", with no message from Longshot (its log, longshot_log.txt, may say why)";
+        return "Navi's teleport: " + c + ", with no message from Navi (its log, longshot_log.txt, may say why)";
     }
-    return "Longshot's teleport: " + c + ": " + std::string(message);
+    return "Navi's teleport: " + c + ": " + std::string(message);
 }
 
 std::string ErrorReply(const CoopModJson::Value& id, std::uint64_t frame, bool paused, std::string_view code,
@@ -842,13 +842,13 @@ bool SnapshotMissing(const CoopModJson::Value* status) {
 }
 
 std::string NotReadyReason(const CoopModJson::Value* status) {
-    if (!status) return "no answer from Longshot's control bridge, so there is no Link sample (see `control`)";
+    if (!status) return "no answer from Navi's control bridge, so there is no Link sample (see `control`)";
     if (SnapshotIsOld(status)) {
         return "the Link sample is older than the frame: no Link update ran (a title, a pause or a load is on); "
                "step a frame in play, then read the state again";
     }
     if (SnapshotMissing(status)) {
-        return "no Link sample has been taken yet: Longshot takes it in a running Link update (a title, a pause or a "
+        return "no Link sample has been taken yet: Navi takes it in a running Link update (a title, a pause or a "
                "load runs none); step a frame in play, then read the state again";
     }
     return "";
@@ -1014,7 +1014,7 @@ TeleportWait ReadTeleport(const CoopModJson::Value& reply, std::string_view scen
     if (reply.Bool("accepted") == false) {
         out.failed = true;
         out.code = "refused";
-        out.why = "Longshot sent the teleport to " + out.wait_for +
+        out.why = "Navi sent the teleport to " + out.wait_for +
                   ", but the game's event manager did not accept it (an event or a load was in the way): try again "
                   "when the game is in free play (Longshot allows one teleport every 8 s)";
     }

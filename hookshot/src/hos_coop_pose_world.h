@@ -5,7 +5,7 @@
    Five wrapped game functions more in the one wrap table (patch 0005's nx2/coop_world_wraps.py WRAPS; the ids are in
    the one wrap space of hos_coop_world.h), one id on all five. Patch 0082 adds their rows and this file (Hookshot's
    host/hos_coop_pose_world.h is the same file); on Longshot v4 patches-v4 0033 adds the entry sites coop.poseWorld1..5
-   beside Longshot's own actors.pose* sites on the same entries. The module's hos_coop_wrap gets them; Hookshot announces
+   beside Navi's own actors.pose* sites on the same entries. The module's hos_coop_wrap gets them; Hookshot announces
    the id in HOS_COOP_WORLD_HELLO's bits. The rows (the functions' first six words, read from the game's main):
      (12, 0x14e0720, (0xa941a009, 0x52a1800b, 0xb940012a, 0x6a2a017f, 0x540002c1, 0xf9401c2a)),
      (12, 0x14e0960, (0xa941a009, 0x79409403, 0x52a1800b, 0xb940012a, 0x6a2a017f, 0x540002c1)),
