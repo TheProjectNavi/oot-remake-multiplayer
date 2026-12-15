@@ -143,6 +143,10 @@ bool HostService::set_join_password(const std::string& password, std::string& er
     error = "that join password is kept for public games; choose another one";
     return false;
   }
+  if (protocol::is_invader_join_password(password)) {
+    error = "that join password is kept for invaders; choose another one";
+    return false;
+  }
   if (const char* why = password_problem(password)) {
     error = std::string("the join password is ") + why;
     return false;
@@ -189,6 +193,16 @@ bool HostService::start(std::string& error) {
   } else if (protocol::is_public_join_password(config_.session.join_password)) {
     return fail("that join password is kept for public games; choose another one", HostProblem::kNoPassword);
   }
+  if (protocol::is_invader_join_password(config_.session.join_password)) {
+    return fail("that join password is kept for invaders; choose another one", HostProblem::kNoPassword);
+  }
+  if (config_.invaders) {
+    if (config_.relay_via.empty() || config_.relay_room.empty()) {
+      return fail("allowing invaders needs the game list's server (Relay) and a room name", HostProblem::kRelay);
+    }
+    config_.session.invader_password = protocol::invader_join_password(config_.relay_room);
+    config_.relay_list = protocol::invaders_listing(config_.relay_list.empty() ? config_.relay_room : config_.relay_list);
+  }
   if (config_.session.join_password.empty()) {
     return fail("a join password is needed: every session has one, and it also encrypts the traffic",
                 HostProblem::kNoPassword);
@@ -234,6 +248,10 @@ bool HostService::start(std::string& error) {
     say("players must give the join password to join; the traffic is encrypted");
   }
   if (config_.session.pvp) say("PvP is on: players can hurt each other");
+  if (config_.invaders) {
+    say("invaders allowed: one player at a time may invade this world through the relay's room list; they change "
+        "nothing of its progress");
+  }
   if (config_.session.approve_joins) say("each new player waits until the host lets them in (/allow or /deny)");
   if (config_.session.same_network_open) {
     say("players from a private address (this network) join without the join password");

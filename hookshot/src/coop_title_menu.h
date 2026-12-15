@@ -133,6 +133,9 @@ struct Options {
     // through the relay only, listed in Public games; HosCoopHostOptions::public_game); off, the default, a
     // private game (friends with the password).
     bool public_game = false;
+    // (Navi) invaders (INVASION.md): on, hosting with a relay room lets one invader at a time in through the relay's
+    // room list (HosCoopHostOptions::invaders); off, the default.
+    bool invaders = false;
     bool upnp = true;              // upnp (the host's router forward)
     std::string password;          // server_password ("": a new one each session)
     bool debug_panel = false;      // LICHII_COOP_DEBUG_PANEL

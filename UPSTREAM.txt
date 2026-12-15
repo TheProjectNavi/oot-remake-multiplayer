@@ -14,6 +14,11 @@ Link, in our game only, keys with bit 60): lichii/hook/coop_field_boss.*.
 And Hyrule Field's guardian: at night the field's lowest player number makes a mini-boss there, shared as a
 rolled enemy (IsRolled, in the field only), its life raised; its fall shares Navi RPG's "bossloot" (NAVI_FIELD_BOSS=0
 turns it off). CoopTime::ClockSeconds (the clock read alone too). Mod API 4's shared(): player 0 is our own value.
+And possession and invasion (Navi's INVASION.md, 2026-12-02): /possess and /release (lichii/hook/coop_possess.*, the
+test drive's pose in coop_objects.cpp); /invade (lichii/hook/coop_invasion*.*, hookshot/src/coop_pause.cpp InvadeStep)
+into a room listed "[Invade] " on the relay, joined with the room's invader password (coop/protocol join_password),
+which the host's server takes for one invader at a time and whose progress messages it drops (server/session.cpp
+invader_drops; host_service and HosCoopHostOptions::invaders, coop-options.ini invaders = on). No new message.
 
 oot-remake-multiplayer integrate-0114 (0.11.4 in the making, protocol 12) by daurosk and contributors,
 https://github.com/daurosk/oot-remake-multiplayer (GPL-3.0, LICENSE). From the source zip of the integrate-0114 branch as of

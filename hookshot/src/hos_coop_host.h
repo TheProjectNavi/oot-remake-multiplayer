@@ -59,6 +59,8 @@ typedef struct HosCoopHostOptions {
                                      older caller: it does */
     uint16_t difficulty_boss_life;    /* custom: boss life, percent (25 to 500); 0, every older caller: as enemies */
     uint16_t difficulty_boss_damage;  /* custom: boss damage, percent (25 to 400); 0: as enemies */
+    uint32_t invaders;      /* (Navi) 1: allow invaders (Navi's INVASION.md): needs relay_via and relay_room; one player
+                               at a time may invade through the relay's room list, changing nothing of the progress */
 } HosCoopHostOptions;
 
 typedef struct HosCoopJoinOptions {

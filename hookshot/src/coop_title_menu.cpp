@@ -439,6 +439,7 @@ Options Options::Read(std::string_view coop_ini, std::string_view options_ini, b
     o.original_game = On(IniGet(options_ini, "original_game"));
     o.list_room = On(IniGet(options_ini, "list_room"));
     o.public_game = On(IniGet(options_ini, "public_game"));
+    o.invaders = On(IniGet(options_ini, "invaders"));   // (Navi) INVASION.md
     o.upnp = !Off(IniGet(options_ini, "upnp"));
     if (const auto v = IniGet(options_ini, "server_password"); v && PasswordOk(*v)) {
         o.password = *v;

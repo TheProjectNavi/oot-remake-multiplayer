@@ -7,10 +7,10 @@
 // - InvaderLook: the look an invader wears (near black, red trims and eyes: the possessed enemies' colours,
 //   coop_possess.h). It goes out as our own Customize Link look (PLAYER_LOOK), so every game sees it, also a game
 //   without Navi.
-// - Invasion: one invasion from the invader's side, from the song to the way home, and what it ends with.
+// - Trip: one invasion from the invader's side: to the title, a world from the relay's list, invading, home again.
 // - Victim: what the invaded world's games say and do about an invader.
 //
-// Not here yet (INVASION.md, "Not built"): which world the song takes you to, and leaving your session for it.
+// The game side is coop_invasion_game.* (chat, events, values) and hookshot/src/coop_pause.cpp (the trip's steps).
 #pragma once
 
 #include <array>
@@ -57,38 +57,67 @@ private:
 std::vector<std::pair<std::uint8_t, std::uint32_t>> InvaderLook();
 
 inline constexpr std::uint64_t kInvasionMs = 10 * 60 * 1000;   // an invasion ends after this
-inline constexpr std::uint64_t kJoinWaitMs = 60 * 1000;         // no world reached by then: home again
+inline constexpr std::uint64_t kFindMs = 60 * 1000;             // no world joined by then: home again
+inline constexpr std::uint64_t kTitleMs = 30 * 1000;            // the way to (or back to) the title, at most
 
-// One invasion, from the invader's side.
-class Invasion {
+// A room on the relay's public list, as the game browser heard it (hookshot/src/coop_room_list.h).
+struct RoomSeen {
+    std::string room;    // its name on the relay: what Join takes
+    std::string shown;   // the name shown; a world that allows invaders starts it with "[Invade] "
+    int players = 0, max = 0, protocol = 0;
+};
+inline constexpr std::string_view kInvadePrefix = "[Invade] ";   // coop::protocol::kInvadersListingPrefix
+// The rooms that can be invaded from here: listed as allowing invaders, our version, room for one more, not our own
+// room and not one already tried this trip.
+std::vector<RoomSeen> Invadable(const std::vector<RoomSeen>& rooms, int my_protocol, const std::string& own_room,
+                                const std::vector<std::string>& tried = {});
+
+// One invasion from the invader's side, from the song to the way home (INVASION.md, "The trip"). It never joins
+// with a save loaded: first back to the title, so the world's progress never reaches our own save (the host's save
+// loads from the title as for any join, into co-op's own save folder); and back to the title after, to load ours.
+class Trip {
 public:
-    enum class Phase : std::uint8_t { home, seeking, invading };
+    enum class Step : std::uint8_t { idle, to_title, finding, joining, invading, going_home };
     enum class End : std::uint8_t { none, won, lost, timed_out, host_left, no_world, called_off };
 
     struct In {
         std::uint64_t now_ms = 0;
-        bool song_played = false;            // the invasion song this frame
-        bool call_off = false;               // the player asked to go home (/invade stop)
-        bool in_world = false;               // we are in the invaded world's session now
-        std::optional<bool> host_down;       // the world's host Link at 0 hearts (by PvP)
-        bool we_down = false;                // our own Link at 0 hearts
-        bool host_here = true;               // the world's host is still in its session
+        bool start = false;                  // the invasion song, or /invade
+        bool stop = false;                   // /invade stop
+        bool at_title = false;               // the title's menu is up (no file loaded)
+        bool hosting = false;                // we host a world now
+        bool in_session = false;             // we are in someone's game (not through this trip)
+        std::optional<std::vector<RoomSeen>> rooms;   // the list heard; nothing: not yet
+        int my_protocol = 0;
+        std::string own_room;
+        bool connected = false;              // the join reached the world
+        bool failed = false;                 // the join was refused or failed
+        bool host_down = false;              // the world's host fell to us (PvP)
+        bool we_down = false;                // we fell
+        bool host_here = true;               // the world's host is still in it
+        std::uint64_t random = 0;            // picks the room
     };
     struct Out {
-        bool seek = false;                   // find a world and join it now
-        bool go_home = false;                // leave the world, back to our own
-        bool look_on = false, look_off = false;   // wear the invader look / our own again
+        bool to_title = false;               // go back to the title now
+        bool want_rooms = false;             // ask the relay's list while this is set
+        std::optional<std::string> join;     // join this room with its invader password
+        bool leave = false;                  // leave the world
+        bool look_on = false, look_off = false;    // the invader's look / our own again
+        std::optional<bool> share;           // the "invader" value: invading or not
         End end = End::none;
         std::vector<std::string> lines;
     };
 
-    Out Step(const In& in);
-    Phase Now() const { return phase_; }
+    Out Advance(const In& in);
+    Step Now() const { return step_; }
+    const std::string& Room() const { return room_; }
 
 private:
-    void Finish(Out& out, End end, std::string line);
-    Phase phase_ = Phase::home;
+    void Home(Out& out, End end, std::string line);
+    Step step_ = Step::idle;
     std::uint64_t since_ms_ = 0;
+    std::string room_;
+    std::vector<std::string> tried_;
 };
 
 // The invaded world's side: who invades it, and what to say. One invader at a time.

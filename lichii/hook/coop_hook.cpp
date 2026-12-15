@@ -70,6 +70,7 @@
 #include "coop_teleport_game.h"
 #include "coop_field_boss.h"
 #include "coop_possess.h"
+#include "coop_invasion_game.h"
 #include "coop_rpg_effects.h"
 #include "coop_emote_game.h"
 #include "coop_pvp_game.h"
@@ -1065,6 +1066,7 @@ public:
         CoopHvSideGame::OnEvent(event, client);  // Heroes vs Villains sides and rounds (docs/heroes-villains.md)
         CoopHvGame::OnEvent(event, client);  // Heroes vs Villains possession (step 3)
         CoopPartyWait::OnEvent(event, client);  // wait for the party (docs/party-wait.md)
+        CoopInvasionGame::OnEvent(event, client);  // (Navi) invasion: PvP falls (INVASION.md)
         CoopLiftPlayerGame::OnEvent(event, client);  // native puppets phase 3 (on unless LICHII_COOP_LIFT_PLAYER=0)
         CoopNativePlayerGame::OnEvent(event);  // row 11: the real second Player's input (PLAYER_INPUT)
         CoopPvpNativeGame::OnEvent(event, client);  // native puppets phase 4 (LICHII_COOP_PVP_NATIVE=1)
@@ -2675,6 +2677,10 @@ public:
         for (auto& line : CoopPossess::TakeLines()) {  // (Navi) /possess, /release
             chat_.Add(std::move(line), true);
         }
+        CoopInvasionGame::Frame();  // (Navi) the invaded world's lines (INVASION.md)
+        for (auto& line : CoopInvasionGame::TakeLines()) {
+            chat_.Add(std::move(line), true);
+        }
         // (Navi) Navi RPG's items on our Link: the tonic and the charms worn (coop_rpg_effects.h)
         CoopRpgEffects::Frame(view.game ? view.life : std::nullopt, view.game ? view.max_life : std::nullopt,
                               SteadyMs() * 1000);
@@ -2888,6 +2894,9 @@ public:
         }
         if (CoopPossess::OnChat(text)) {
             return true;  // (Navi) /possess, /release: the same
+        }
+        if (CoopInvasionGame::OnChat(text)) {
+            return true;  // (Navi) /invade: the trip answers (hookshot/src/coop_pause.cpp)
         }
         if (CoopTeleport::OnChat(text, *session_)) {
             return true;  // a command: done here, its answer shows as a notice

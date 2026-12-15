@@ -76,6 +76,11 @@ struct HostServiceConfig {
   // same-network door, and the game port listens on 127.0.0.1 only, so nobody reaches it but through the relay
   // and no player learns the host's address. A private game (false) may not use a password of the public shape.
   bool public_game = false;
+  // (Navi) Allow invaders (Navi's INVASION.md): needs relay_via and relay_room. start() then lets one invader at a
+  // time in with protocol::invader_join_password(relay_room) (SessionConfig::invader_password) and lists the room
+  // with protocol::kInvadersListingPrefix in front of its shown name, so the invasion song can find it. The
+  // host's address stays hidden: invaders come through the relay, as every player listed there does.
+  bool invaders = false;
   // The official game's key (coop_server --official-key-file, docs/official-game.md): with a public game, each
   // listing goes with a fresh signed proof (protocol::official_sign: room, listing version, time), so kits show the
   // room as the official public game. Never logged.

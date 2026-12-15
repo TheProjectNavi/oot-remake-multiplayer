@@ -1,0 +1,48 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// (Navi) Invasion's game side (coop_invasion.h; Navi's INVASION.md): the chat command, what the session tells us
+// (PvP falls), Navi's "invader" value and the invaded world's lines. The trip's steps (title, join, leave) are the
+// pause menu's (hookshot/src/coop_pause.cpp), which reads and sets what is here. Any thread.
+//
+//   /invade          an invasion (the invasion song does the same, once its notes are read: INVASION.md)
+//   /invade stop     call it off, or leave the world invaded
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace coop::net {
+class Client;
+struct Event;
+}  // namespace coop::net
+
+namespace CoopInvasionGame {
+
+inline constexpr const char* kModId = "navi";      // the value's mod id (mod data, coop_mod_data.h)
+inline constexpr const char* kKey = "invader";
+
+// A chat line: true when it was /invade (the answer comes from the trip, as chat notices).
+bool OnChat(std::string_view text);
+// What the player asked since the last call.
+struct Asked {
+    bool start = false;
+    bool stop = false;
+};
+Asked TakeAsked();
+// The network thread: each event. A PvP fall (PVP_RESULT with life 0): the host's to us, or ours.
+void OnEvent(const coop::net::Event& event, coop::net::Client& client);
+// Since the last call: the world's host fell to us; we fell.
+bool TakeHostDown();
+bool TakeWeDown();
+// Whether the world's host is in the session now (Navi's mod data session view).
+bool HostHere();
+// Our "invader" value: invading or not.
+void SetInvading(bool invading);
+// Each frame: the others' "invader" values, for the invaded world's lines (one invader at a time).
+void Frame();
+// Lines for the chat, once each (also the trip's own: Say).
+void Say(std::string line);
+std::vector<std::string> TakeLines();
+
+}  // namespace CoopInvasionGame

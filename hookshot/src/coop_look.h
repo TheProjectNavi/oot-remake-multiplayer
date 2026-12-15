@@ -296,5 +296,9 @@ void PaintOwnLink(const Look& look);
 // puppets' tunics (CoopColors::TunicsShown: their colour, or the shared copy's / preset's); unset before its first
 // round or for a player it has not seen. For their name tag (coop_hookshot NativeTags). Any thread.
 std::optional<std::uint32_t> PuppetTunic(std::uint8_t number);
+// (Navi) Invasion (INVASION.md): wear `look` now, on your own Link and for the others (PLAYER_LOOK), never saved;
+// WearSaved puts the worn look (the settings') back the same way. Any thread.
+void WearForNow(const Look& look);
+void WearSaved();
 
 }  // namespace CoopLook

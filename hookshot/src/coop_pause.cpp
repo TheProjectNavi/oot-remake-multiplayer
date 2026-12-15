@@ -71,6 +71,10 @@
 #include "coop_pvp_game.h"
 #include "coop_party_wait_game.h"
 #include "coop_room_list.h"
+#include "coop/protocol/join_password.hpp"
+#include "coop_invasion.h"
+#include "coop_invasion_game.h"
+#include "coop_mod_data.h"
 #include "coop_runtime.h"
 #include "coop_char_ages.h"
 #include "coop_charsel_names.h"
@@ -165,6 +169,8 @@ bool g_hosted_public = false;  // the game hosting now was started as a public g
 CoopAutoRejoin::Planner g_rejoin;
 bool g_player_acted = false, g_player_left = false, g_auto_join = false;
 bool g_join_planned = false, g_join_keeps = false;
+// (Navi) The join now is an invasion's (InvadeStep): never kept as "Join again" (its line holds the invader password)
+bool g_trip_join = false;
 std::uint64_t g_last_game_ms = 0;   // when coop.ini's last_invite and the setting were last read
 bool g_last_game = false;           // a last game is kept (coop.ini last_invite)
 // Row 281: a restart to play the host's seed is due (RejoinAfterRestart, any thread; coop.ini rejoin_once follows it at
@@ -396,10 +402,12 @@ void Joined() {
             host = row.name;
         }
     }
-    std::string coop = ReadText(CoopIni());
-    coop = CoopTitleMenu::IniSet(coop, "last_invite", g_join_text, true);
-    coop = CoopTitleMenu::IniSet(coop, "last_host", host, true);
-    WriteText(CoopIni(), coop);
+    if (!g_trip_join) {   // (Navi) an invasion's join is never offered again, nor rejoined by itself
+        std::string coop = ReadText(CoopIni());
+        coop = CoopTitleMenu::IniSet(coop, "last_invite", g_join_text, true);
+        coop = CoopTitleMenu::IniSet(coop, "last_host", host, true);
+        WriteText(CoopIni(), coop);
+    }
     // Row 378b: race mode (this session's setting, told with the welcome: what the folder choice reads): its own save,
     // so no save to load at the title, and no way back to the title for one. The title says it (SaveWait's own saves).
     const bool title = CoopTitle::StartSaveWait(host);
@@ -981,6 +989,7 @@ bool Host(const CoopTitleMenu::Options& o, bool test) {
     h.relay_list = o.list_room && !o.relay_room.empty() ? shown.c_str() : nullptr;
     // A public game (the Host page's Game row): anyone joins with no password, relay only, always listed.
     h.public_game = o.public_game ? 1u : 0u;
+    h.invaders = o.invaders && !o.relay.empty() && !o.relay_room.empty() ? 1u : 0u;   // (Navi) INVASION.md
     // The host's kept bans (by player key), beside coop.ini: a player banned once stays out of every game hosted here.
     const std::string bans_file = CoopFiles::Utf8Path(CoopFiles::PlayerDir() / "coop-bans.txt");
     h.bans_file = bans_file.c_str();
@@ -2399,6 +2408,68 @@ void RefreshFound(std::uint64_t now) {
     g_menu.SetFound(std::move(games), std::move(state));
 }
 
+// (Navi) Invasion (INVASION.md, "The trip"): CoopInvasion::Trip decides, this does each step: back to the title,
+// the relay's room list, the join with the room's invader password, the look and the "invader" value, the leave.
+CoopInvasion::Trip g_trip;
+std::uint64_t g_trip_seed = 0x9e3779b97f4a7c15ull;
+
+void InvadeStep(std::uint64_t now) {
+    using Step = CoopInvasion::Trip::Step;
+    const auto asked = CoopInvasionGame::TakeAsked();
+    const HosCoopStatus st = Status();
+    const bool ours = g_trip.Now() == Step::joining || g_trip.Now() == Step::invading;
+    CoopInvasion::Trip::In in;
+    in.now_ms = now;
+    in.start = asked.start;
+    in.stop = asked.stop;
+    in.at_title = CoopTitle::AtTitle() && !CoopPauseTab::GoingToTitle();
+    in.hosting = g_doing == "hosting";
+    in.in_session = g_doing == "joined" && !ours;
+    if (g_trip.Now() == Step::finding) {
+        std::vector<CoopInvasion::RoomSeen> rooms;
+        for (const auto& r : CoopRoomList::Now().rooms) rooms.push_back({r.room, r.host, r.players, r.max, r.protocol});
+        in.rooms = std::move(rooms);
+    }
+    in.my_protocol = coop::protocol::kProtocolVersion;
+    const CoopTitleMenu::Options o = g_menu.options();
+    in.own_room = o.relay_room;
+    in.connected = g_doing == "joined" && CoopModData::Session().in_session;
+    in.failed = st.state == HOS_COOP_FAILED || (ours && g_doing.empty());
+    in.host_down = CoopInvasionGame::TakeHostDown();
+    in.we_down = CoopInvasionGame::TakeWeDown();
+    in.host_here = CoopInvasionGame::HostHere();
+    g_trip_seed = g_trip_seed * 6364136223846793005ull + now;
+    in.random = g_trip_seed >> 17;
+    const auto out = g_trip.Advance(in);
+    for (const auto& line : out.lines) {
+        LOG_INFO(Core, "coop: {}", line);
+        CoopInvasionGame::Say(line);
+    }
+    const std::string relay = o.relay.empty() ? std::string(CoopTitleMenu::kDefaultRelay) : o.relay;
+    CoopRoomList::Look(CoopRoomList::Viewer::kInvade, out.want_rooms || g_trip.Now() == Step::finding, now, o.relay);
+    if (out.share) CoopInvasionGame::SetInvading(*out.share);
+    if (out.look_off) CoopLook::WearSaved();
+    if (out.leave) Leave();
+    if (out.to_title && !CoopPauseTab::GoingToTitle()) CoopPauseTab::ToTitle();
+    if (out.join) {
+        // (the room on our relay, with its invader password: never the player's own password)
+        const std::string line = CoopTitleMenu::RoomJoinLine(*out.join + " " + coop::protocol::invader_join_password(*out.join), relay);
+        g_auto_join = true;   // (not the player's own join)
+        g_trip_join = true;   // (no "Join <host> again" kept for it: Joined)
+        const bool started = Join(line);
+        g_auto_join = false;
+        if (!started) CoopInvasionGame::Say("invasion: the join did not start; trying another world");
+    }
+    if (g_trip.Now() == Step::idle || g_trip.Now() == Step::going_home) g_trip_join = false;
+    if (out.look_on) {
+        CoopLook::Look look;
+        for (const auto& [part, colour] : CoopInvasion::InvaderLook()) {
+            if (part < look.colour.size()) look.colour[part] = colour;
+        }
+        CoopLook::WearForNow(look);
+    }
+}
+
 // The follow-ups of the Multiplayer tab and the session (Tick, the game's main thread).
 // Tick's thread only. What Follow needs from outside is gathered before g_mutex, and the LAN line is said after it.
 static void FollowStep() {
@@ -2427,6 +2498,7 @@ static void FollowStep() {
         now = NowMs();
         VoiceStatusRows();   // (row 229: a microphone found silent while the page shows says so there)
         Follow(Status());
+        InvadeStep(now);   // (Navi) INVASION.md
         RefreshFound(now);
         LocalHostStep();
         LocalStep(now, local);

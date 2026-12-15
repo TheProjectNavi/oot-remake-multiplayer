@@ -739,6 +739,14 @@ void PaintOwnLink(const Look& look) {
     Wear(CoopLookParts::TunicPainting(OwnTunic(look[Part::tunic], g_number.load()), cap, vest), look);
 }
 
+void WearForNow(const Look& look) {
+    CoopHook::SetColor(look[Part::tunic]);
+    CoopLookShare::Set(Share(look));
+    PaintOwnLink(look);
+}
+
+void WearSaved() { WearForNow(Worn()); }
+
 void AgreeStartTunic() {
     const char* set = std::getenv("LICHII_COOP_SELF_TUNIC");
     const std::string hint = set != nullptr ? set : "";

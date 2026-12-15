@@ -75,6 +75,12 @@ bool is_same_network_ipv6(const std::array<std::uint8_t, 16>& address);
 // Players a server takes unless told otherwise (coop_server --max-players).
 inline constexpr std::uint8_t kDefaultMaxPlayers = 16;
 
+// (Navi) Invasion: a message from the world's invader that the server drops, because it would change the world's
+// progress or settings (flags, saves, dungeon events, switches, boss rooms, the host's settings) or could carry such a
+// message (a split-screen seat's envelope). Everything else of theirs (samples, PvP, chat, looks) is relayed as any
+// player's.
+bool invader_drops(const protocol::Message& message);
+
 struct SessionConfig {
   // The game build every player must run. Empty: the first player to join
   // decides it, and it is forgotten again when the session empties.
@@ -151,6 +157,11 @@ struct SessionConfig {
   // How long a held joiner waits for the host's answer: 10 min (kMaxKnockWaitSeconds), so a host in a cutscene, the
   // opening or a load still gets to answer (it was 60 s; design-host-approval-unanswered).
   std::uint64_t approve_wait_us = 600'000'000;
+  // (Navi) Invasion (Navi's INVASION.md): not empty, one player at a time may join with this second password
+  // (protocol::invader_join_password of the relay room) as the world's invader. The server drops every message of
+  // theirs that would change the world's progress (invader_drops), never makes them the host while another player is
+  // in, and never keeps the password for their rejoin. Empty: no invaders, as before.
+  std::string invader_password;
   std::size_t max_held_joins = 8;
   // Seed gate (docs/seed-gate.md): a joiner is let in only when the randomizer seeds its HELLO names
   // are the host's exactly (coop/protocol/mod_world.hpp join_check); any other is refused with wrong_world and what
@@ -599,6 +610,11 @@ struct Stats {
   // ... that matched the same-network key from a private address instead
   // (SessionConfig::same_network_open): let in without the password.
   std::uint64_t same_network_joins = 0;
+  // (Navi) Invasion: invaders let in, invaders turned away (one was already in), and the invaders' messages dropped
+  // because they would change the world's progress (invader_drops).
+  std::uint64_t invader_joins = 0;
+  std::uint64_t invader_refused = 0;
+  std::uint64_t invader_dropped = 0;
   // JOIN_PROOFs nobody asked for: no challenge open on that connection.
   std::uint64_t stray_proof = 0;
   // A HELLO without a key share to a server with a join password (refused
@@ -841,6 +857,8 @@ class Session {
   // How many players' old passwords are kept for their rejoin (tests).
   std::size_t old_password_count() const { return old_passwords_.size(); }
   const std::string& join_password() const { return config_.join_password; }
+  // (Navi) The invader's player number now; 0: none (or still waiting for the host's approval).
+  std::uint8_t invader_number() const;
   // Flags in the server's table.
   std::size_t flag_count() const { return flags_.size(); }
   // Connections from `address` still waiting for HELLO.
@@ -916,6 +934,8 @@ class Session {
     // Once joined: the join password its game proved (the session's, or an old
     // one on a rejoin): what that game tries again when it drops.
     std::string proved_password;
+    // (Navi) It joined with the invader password (SessionConfig::invader_password).
+    bool invader = false;
     std::uint8_t number = 0;  // 1 to max_players once joined
     // When it joined, in order (Session::joins_): the host passes to the
     // earliest joiner still in (a number can be a newer player's, freed).

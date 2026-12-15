@@ -296,12 +296,32 @@ void Session::on_join_proof(ConnectionId id, Connection& c, const JoinProof& pro
     ++stats_.same_network_joins;
     log("a player on this network joins without the join password (same-network key, private address)");
   }
+  // (Navi) Invasion: the invader password, for one player at a time (SessionConfig::invader_password).
+  bool invader = false;
+  bool invader_full = false;
+  if (!right && !config_.invader_password.empty() && proves(config_.invader_password)) {
+    if (invader_number() != 0 || std::any_of(connections_.begin(), connections_.end(), [](const auto& e) {
+          return e.second.invader && e.second.state == State::held;
+        })) {
+      invader_full = true;
+    } else {
+      right = true;
+      invader = true;
+      password = config_.invader_password;
+    }
+  }
   c.nonce = {};  // used once: a second proof on this connection finds no nonce to match
   std::vector<std::uint8_t> hello_packet = std::move(c.hello_packet);
   std::vector<std::uint8_t> challenge_packet = std::move(c.challenge_packet);
   c.key_pair.reset();
   c.hello_packet.clear();
   c.challenge_packet.clear();
+  if (invader_full) {
+    // The right invader password: not a guess, so no wrong-password count (relayed players share one address).
+    ++stats_.invader_refused;
+    refuse(id, c, RefuseReason::server_full, now_us, "an invader is already in this world");
+    return;
+  }
   if (!right) {
     ++stats_.bad_password;
     note_wrong_password(c.address, now_us);
@@ -329,7 +349,13 @@ void Session::on_join_proof(ConnectionId id, Connection& c, const JoinProof& pro
   c.state = State::awaiting_hello;  // admit() moves it on to joined or closing
   // (a same-network join knew no password: none is kept for its rejoin claim, so
   // the key never becomes an "old password" that works from anywhere)
-  c.proved_password = same_network ? std::string() : password;
+  // (an invader's neither: its rejoin must come through the invader password again, one invader at a time)
+  c.proved_password = same_network || invader ? std::string() : password;
+  c.invader = invader;
+  if (invader) {
+    ++stats_.invader_joins;
+    log("an invader joins with the invader password: its progress messages are dropped");
+  }
   admit(id, c, hello, now_us, player_key);
   if (old_token) {
     // Back in with the old password: the token it showed is used up, its new
@@ -343,6 +369,28 @@ void Session::on_join_proof(ConnectionId id, Connection& c, const JoinProof& pro
           " rejoined with the join password from before the host changed it");
     }
   }
+}
+
+std::uint8_t Session::invader_number() const {
+  for (const auto& [id, c] : connections_) {
+    if (c.invader && c.state == State::joined) return c.number;
+  }
+  return 0;
+}
+
+bool invader_drops(const Message& message) {
+  return std::holds_alternative<FlagSet>(message) || std::holds_alternative<FlagState>(message) ||
+         std::holds_alternative<FlagSnapshot>(message) || std::holds_alternative<FlagReset>(message) ||
+         std::holds_alternative<FlagOrigin>(message) || std::holds_alternative<SaveAsk>(message) ||
+         std::holds_alternative<SavePart>(message) || std::holds_alternative<DungeonEvent>(message) ||
+         std::holds_alternative<SwitchState>(message) || std::holds_alternative<BossRoom>(message) ||
+         std::holds_alternative<BossScene>(message) || std::holds_alternative<BossHeart>(message) ||
+         std::holds_alternative<JoinPartner>(message) || std::holds_alternative<TimeOfDay>(message) ||
+         std::holds_alternative<PvpMode>(message) || std::holds_alternative<DbnoMode>(message) ||
+         std::holds_alternative<Difficulty>(message) || std::holds_alternative<ModSettings>(message) ||
+         std::holds_alternative<LobbyAction>(message) || std::holds_alternative<LocalJoin>(message) ||
+         std::holds_alternative<LocalSample>(message) || std::holds_alternative<LocalMessage>(message) ||
+         std::holds_alternative<LocalLeave>(message);
 }
 
 void Session::note_wrong_password(std::optional<std::uint32_t> address, std::uint64_t now_us) {
@@ -757,6 +805,10 @@ void Session::on_player_message(ConnectionId id, Connection& c, std::uint8_t cha
                                 Message& message, std::size_t bytes, std::uint64_t now_us) {
   const std::size_t raw_bytes = bytes;  // its size as it came (the rate's bytes may leave some out)
   if (std::holds_alternative<Pong>(message)) return;  // our PING answered
+  if (c.invader && invader_drops(message)) {
+    ++stats_.invader_dropped;  // (Navi) the invader changes nothing of the world's progress
+    return;
+  }
   if (std::holds_alternative<FlagSnapshot>(message)) bytes = 0;  // see bytes_per_second
   // The host's save: a few hundred KB at once, paced by the host's game (one
   // part a frame, its outbox capped, each guest answered once) and taken from
@@ -5072,11 +5124,15 @@ void Session::remove_player(ConnectionId id, LeaveReason reason, std::uint64_t n
     // any FLAG_SET relayed to it.
     std::optional<ConnectionId> next;
     // The player in the session longest (join order; a game's own seats never host).
+    // (Navi) Never the invader while another player is in: it comes last whatever its join order.
     for (const auto& [other, oc] : connections_) {
-      if (oc.state == State::joined && !oc.parent &&
-          (!next || oc.joined_order < connections_.at(*next).joined_order)) {
+      if (oc.state != State::joined || oc.parent) continue;
+      if (!next) {
         next = other;
+        continue;
       }
+      const Connection& best = connections_.at(*next);
+      if (std::pair(oc.invader, oc.joined_order) < std::pair(best.invader, best.joined_order)) next = other;
     }
     host_ = next;
     const std::uint8_t number = connections_.at(*host_).number;

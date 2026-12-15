@@ -84,51 +84,140 @@ std::vector<std::pair<std::uint8_t, std::uint32_t>> InvaderLook() {
             {14, dark}, {15, dark},  {16, dark}, {17, glow}, {18, glow}, {19, hair}};
 }
 
-void Invasion::Finish(Out& out, End end, std::string line) {
-    out.end = end;
-    out.go_home = phase_ == Phase::invading || phase_ == Phase::seeking;
-    out.look_off = phase_ == Phase::invading;
-    out.lines.push_back(std::move(line));
-    phase_ = Phase::home;
+std::vector<RoomSeen> Invadable(const std::vector<RoomSeen>& rooms, int my_protocol, const std::string& own_room,
+                                const std::vector<std::string>& tried) {
+    const auto lower = [](std::string s) {
+        for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return s;
+    };
+    std::vector<RoomSeen> out;
+    for (const RoomSeen& r : rooms) {
+        if (r.shown.substr(0, kInvadePrefix.size()) != kInvadePrefix) continue;
+        if (r.protocol != my_protocol || r.room.empty() || (r.max > 0 && r.players >= r.max)) continue;
+        if (!own_room.empty() && lower(r.room) == lower(own_room)) continue;
+        if (std::any_of(tried.begin(), tried.end(), [&](const std::string& t) { return lower(t) == lower(r.room); }))
+            continue;
+        out.push_back(r);
+    }
+    return out;
 }
 
-Invasion::Out Invasion::Step(const In& in) {
+void Trip::Home(Out& out, End end, std::string line) {
+    out.end = end;
+    if (step_ == Step::joining || step_ == Step::invading) out.leave = true;
+    if (step_ == Step::invading) {
+        out.look_off = true;
+        out.share = false;
+    }
+    out.lines.push_back(std::move(line));
+    if (step_ == Step::joining || step_ == Step::invading) {
+        // (in the world's save now: back to the title, where our own save is loaded again)
+        step_ = Step::going_home;
+        out.to_title = true;
+        out.lines.push_back("invasion: back to the title; load your own save there");
+    } else {
+        step_ = Step::idle;
+    }
+    room_.clear();
+}
+
+Trip::Out Trip::Advance(const In& in) {
     Out out;
-    switch (phase_) {
-    case Phase::home:
-        if (in.song_played) {
-            phase_ = Phase::seeking;
-            since_ms_ = in.now_ms;
-            out.seek = true;
-            out.lines.push_back("invasion: the song is played; looking for a world to invade");
+    const std::uint64_t waited = in.now_ms - since_ms_;
+    if (in.start && step_ != Step::idle) {
+        out.lines.push_back("invasion: one is under way already (/invade stop ends it)");
+    }
+    switch (step_) {
+    case Step::idle:
+        if (in.stop) {
+            out.lines.push_back("invasion: none is under way");
+        } else if (in.start) {
+            if (in.hosting) {
+                out.lines.push_back("invasion: you host a world; stop hosting first");
+            } else if (in.in_session) {
+                out.lines.push_back("invasion: you are in a friend's game; leave it first");
+            } else {
+                step_ = Step::to_title;
+                since_ms_ = in.now_ms;
+                tried_.clear();
+                out.to_title = !in.at_title;
+                out.lines.push_back("invasion: to the title first, so your own save is never touched; then to a "
+                                    "world to invade");
+            }
         }
         break;
-    case Phase::seeking:
-        if (in.call_off) {
-            Finish(out, End::called_off, "invasion: called off");
-        } else if (in.in_world) {
-            phase_ = Phase::invading;
+    case Step::to_title:
+        if (in.stop) {
+            Home(out, End::called_off, "invasion: called off");
+        } else if (in.at_title) {
+            step_ = Step::finding;
             since_ms_ = in.now_ms;
-            out.look_on = true;
-            out.lines.push_back("invasion: you are invading; defeat the world's host");
-        } else if (in.now_ms - since_ms_ >= kJoinWaitMs) {
-            Finish(out, End::no_world, "invasion: no world to invade was found");
+            out.want_rooms = true;
+            out.lines.push_back("invasion: looking for a world that allows invaders");
+        } else if (waited >= kTitleMs) {
+            Home(out, End::called_off, "invasion: the game did not reach the title; called off");
         }
         break;
-    case Phase::invading:
-        if (in.we_down) {
-            Finish(out, End::lost, "invasion: you were defeated; back to your world");
-        } else if (in.host_down.value_or(false)) {
-            Finish(out, End::won, "invasion: you defeated the world's host; back to your world");
-        } else if (!in.host_here) {
-            Finish(out, End::host_left, "invasion: the host left; back to your world");
-        } else if (in.call_off) {
-            Finish(out, End::called_off, "invasion: you left the world");
-        } else if (in.now_ms - since_ms_ >= kInvasionMs) {
-            Finish(out, End::timed_out, "invasion: time is up; back to your world");
+    case Step::finding: {
+        out.want_rooms = true;
+        if (in.stop) {
+            Home(out, End::called_off, "invasion: called off");
+            break;
+        }
+        const auto rooms = in.rooms ? Invadable(*in.rooms, in.my_protocol, in.own_room, tried_) : std::vector<RoomSeen>{};
+        if (!rooms.empty()) {
+            const RoomSeen& pick = rooms[in.random % rooms.size()];
+            room_ = pick.room;
+            tried_.push_back(pick.room);
+            step_ = Step::joining;
+            out.join = room_;
+            out.want_rooms = false;
+            out.lines.push_back("invasion: invading " + pick.shown.substr(kInvadePrefix.size()) + "...");
+        } else if (waited >= kFindMs) {
+            Home(out, End::no_world, "invasion: no world that allows invaders was found");
         }
         break;
     }
+    case Step::joining:
+        if (in.stop) {
+            Home(out, End::called_off, "invasion: called off");
+        } else if (in.connected) {
+            step_ = Step::invading;
+            since_ms_ = in.now_ms;
+            out.look_on = true;
+            out.share = true;
+            out.lines.push_back("invasion: you are invading " + room_ + "; defeat its host");
+        } else if (in.failed) {
+            // (full, an invader there already, gone): another world, while the time lasts
+            out.leave = true;
+            step_ = Step::finding;
+            room_.clear();
+            out.want_rooms = true;
+            out.lines.push_back("invasion: that world did not take you; trying another");
+        } else if (waited >= kFindMs) {
+            Home(out, End::no_world, "invasion: no world took you in time");
+        }
+        break;
+    case Step::invading:
+        if (in.we_down) {
+            Home(out, End::lost, "invasion: you were defeated");
+        } else if (in.host_down) {
+            Home(out, End::won, "invasion: you defeated the world's host!");
+        } else if (!in.connected || !in.host_here) {
+            Home(out, End::host_left, "invasion: the world closed");
+        } else if (in.stop) {
+            Home(out, End::called_off, "invasion: you left the world");
+        } else if (waited >= kInvasionMs) {
+            Home(out, End::timed_out, "invasion: time is up");
+        }
+        break;
+    case Step::going_home:
+        if (in.at_title || in.now_ms - since_ms_ >= kTitleMs) {
+            step_ = Step::idle;
+        }
+        break;
+    }
+    if (out.to_title && step_ == Step::going_home) since_ms_ = in.now_ms;
     return out;
 }
 

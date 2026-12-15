@@ -137,6 +137,7 @@ private:
         std::uint8_t max_players = 0;  // HostMaxPlayers'
         std::uint32_t pose_upload_kbps = 0;
         bool public_game = false;   // (HosCoopHostOptions::public_game)
+        bool invaders = false;      // (Navi) (HosCoopHostOptions::invaders)
         std::string bans_file;      // (HosCoopHostOptions::bans_file)
         bool loopback = false;      // (LoopbackNextHost: listen on 127.0.0.1 only)
         // (HosCoopHostOptions::difficulty and its custom values, as given: the server's start choice, RunHost)

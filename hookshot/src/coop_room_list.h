@@ -121,8 +121,9 @@ inline constexpr const char* kBadServer =
 
 // Who shows the list: each says each frame whether it does; the list is asked while one of them does, and one
 // leaving never stops the other's asks.
-enum class Viewer { kFindAGame = 0, kLobby = 1, kMenu = 2 };   // the pause tab's browser, the Lobby, co-op's menu
-inline constexpr int kViewers = 3;
+// (Navi) kInvade: an invasion's trip looking for a world (INVASION.md).
+enum class Viewer { kFindAGame = 0, kLobby = 1, kMenu = 2, kInvade = 3 };   // the pause tab's browser, the Lobby, co-op's menu
+inline constexpr int kViewers = 4;
 
 // The module's part (coop_room_list.cpp): `wanted` while that viewer shows the list; `relay` the kit's relay
 // ("host" or "host:port", coop-options.ini relay; "" the kit's own).
