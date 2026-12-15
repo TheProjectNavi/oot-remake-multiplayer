@@ -307,4 +307,18 @@ std::optional<bool> ReadInvaderValue(const std::vector<std::uint8_t>& value) {
     return value[1] == 1;
 }
 
+std::optional<Command> ParseCommand(std::string_view text) {
+    while (!text.empty() && std::isspace(static_cast<unsigned char>(text.front()))) text.remove_prefix(1);
+    while (!text.empty() && std::isspace(static_cast<unsigned char>(text.back()))) text.remove_suffix(1);
+    std::string low(text);
+    for (char& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (low == "/invade") return Command::start;
+    if (low == "/invade stop") return Command::stop;
+    if (low == "/invade song") return Command::song;
+    if (low == "/invade song record") return Command::record;
+    if (low == "/invade song default") return Command::default_song;
+    if (low.rfind("/invade ", 0) == 0) return Command::bad;
+    return std::nullopt;
+}
+
 }  // namespace CoopInvasion

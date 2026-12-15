@@ -62,6 +62,11 @@ private:
 // up A).
 std::string ButtonsOf(const Song& song);
 
+// The /invade chat commands (INVASION.md): which one a line is, or nothing (chat). `bad`: "/invade <something else>",
+// answered with the command's help.
+enum class Command : std::uint8_t { start, stop, song, record, default_song, bad };
+std::optional<Command> ParseCommand(std::string_view text);
+
 // The player's own invasion song, learnt from the Ocarina (INVASION.md, "Your own song"): /invade song record, then
 // the notes played until the Ocarina is put away become the song, if CheckSong takes them. The notes are the buttons
 // pressed (a bent note is its button's), so the song is played again the same way it was played. Not thread safe.

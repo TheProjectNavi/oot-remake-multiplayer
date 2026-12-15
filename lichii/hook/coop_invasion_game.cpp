@@ -32,48 +32,33 @@ Glue& TheGlue() {
     return glue;
 }
 
-std::string Lower(std::string_view s) {
-    std::string out(s);
-    for (char& c : out) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    return out;
-}
-
 }  // namespace
 
 bool OnChat(std::string_view text) {
-    while (!text.empty() && std::isspace(static_cast<unsigned char>(text.front()))) text.remove_prefix(1);
-    while (!text.empty() && std::isspace(static_cast<unsigned char>(text.back()))) text.remove_suffix(1);
-    const std::string low = Lower(text);
+    const auto command = CoopInvasion::ParseCommand(text);
+    if (!command) return false;
     Glue& g = TheGlue();
     std::lock_guard lock(g.mutex);
-    if (low == "/invade") {
-        g.asked.start = true;
-        return true;
-    }
-    if (low == "/invade stop") {
-        g.asked.stop = true;
-        return true;
-    }
-    if (low == "/invade song") {
+    switch (*command) {
+    case CoopInvasion::Command::start: g.asked.start = true; break;
+    case CoopInvasion::Command::stop: g.asked.stop = true; break;
+    case CoopInvasion::Command::song:
         g.lines.push_back("invasion: your invasion song is " + CoopInvasion::ButtonsOf(g.songs.Current()) +
                           " on the Ocarina. /invade song record learns another, /invade song default");
-        return true;
-    }
-    if (low == "/invade song record") {
+        break;
+    case CoopInvasion::Command::record:
         for (auto& line : g.songs.Record().lines) g.lines.push_back(std::move(line));
-        return true;
-    }
-    if (low == "/invade song default") {
+        break;
+    case CoopInvasion::Command::default_song:
         g.songs.Use(CoopInvasion::InvasionSong());
         g.song_save = std::string();
         g.lines.push_back("invasion: your invasion song is " + CoopInvasion::ButtonsOf(g.songs.Current()) + " again");
-        return true;
-    }
-    if (low.rfind("/invade ", 0) == 0) {
+        break;
+    case CoopInvasion::Command::bad:
         g.lines.push_back("invasion: /invade starts one, /invade stop ends it, /invade song shows your song");
-        return true;
+        break;
     }
-    return false;
+    return true;
 }
 
 namespace {

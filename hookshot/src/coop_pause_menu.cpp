@@ -308,6 +308,11 @@ const std::vector<Command>& Commands() {
         {"/fieldboss <enemy>",
          "Makes that enemy in front of you, in your game only (at most 3)."},
         {"/fieldboss clear", "Takes away the enemies /fieldboss made."},
+        // (Navi) Possession (Navi's INVASION.md; lichii/hook/coop_possess.cpp Parse).
+        {"/possess", "You take over the nearest enemy your game owns, within 6 m of your Link, and fight as it. Never "
+                     "a boss. Needs a co-op game."},
+        {"/possess <name>", "The same, only an enemy whose name holds <name> (/possess wolfos)."},
+        {"/release", "Lets the enemy go: it fights on by itself."},
         // (Navi) Invasion (Navi's INVASION.md; lichii/hook/coop_invasion_game.cpp OnChat).
         {"/invade", "Goes into another player's world that allows invaders, as its enemy. Playing your invasion song "
                     "on the Ocarina does the same."},

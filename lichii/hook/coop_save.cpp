@@ -197,7 +197,7 @@ void BackupOwnLocked(const fs::path& own) {
     const fs::path root = solo.parent_path().parent_path() / "save-backups";
     const auto now = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
     std::tm tm{};
-#ifdef _MSC_VER
+#ifdef _WIN32   // (MSVC and MinGW: the Windows argument order)
     localtime_s(&tm, &now);
 #else
     localtime_r(&now, &tm);
