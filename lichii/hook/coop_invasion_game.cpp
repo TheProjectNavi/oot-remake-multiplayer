@@ -22,6 +22,8 @@ struct Glue {
     bool host_down = false;
     bool we_down = false;
     CoopInvasion::Victim victim;
+    CoopInvasion::SongBook songs;
+    std::optional<std::string> song_save;
     std::set<std::uint8_t> invading;   // the players whose value says so now
     std::vector<std::string> lines;
 };
@@ -52,18 +54,64 @@ bool OnChat(std::string_view text) {
         g.asked.stop = true;
         return true;
     }
+    if (low == "/invade song") {
+        g.lines.push_back("invasion: your invasion song is " + CoopInvasion::ButtonsOf(g.songs.Current()) +
+                          " on the Ocarina. /invade song record learns another, /invade song default");
+        return true;
+    }
+    if (low == "/invade song record") {
+        for (auto& line : g.songs.Record().lines) g.lines.push_back(std::move(line));
+        return true;
+    }
+    if (low == "/invade song default") {
+        g.songs.Use(CoopInvasion::InvasionSong());
+        g.song_save = std::string();
+        g.lines.push_back("invasion: your invasion song is " + CoopInvasion::ButtonsOf(g.songs.Current()) + " again");
+        return true;
+    }
     if (low.rfind("/invade ", 0) == 0) {
-        g.lines.push_back("invasion: /invade starts one, /invade stop ends it");
+        g.lines.push_back("invasion: /invade starts one, /invade stop ends it, /invade song shows your song");
         return true;
     }
     return false;
 }
 
-void SongPlayed() {
+namespace {
+void Take(Glue& g, CoopInvasion::SongBook::Heard heard) {
+    for (auto& line : heard.lines) g.lines.push_back(std::move(line));
+    if (heard.learnt) g.song_save = CoopInvasion::LettersOf(*heard.learnt);
+    if (heard.played) {
+        g.asked.start = true;
+        g.lines.push_back("invasion: you played the invasion song");
+    }
+}
+}  // namespace
+
+void OcarinaNote(std::uint8_t note) {
+    const auto n = CoopInvasion::NoteOfOcarina(note);
+    if (!n) return;
     Glue& g = TheGlue();
     std::lock_guard lock(g.mutex);
-    g.asked.start = true;
-    g.lines.push_back("invasion: you played the invasion song");
+    Take(g, g.songs.Note(*n));
+}
+
+void OcarinaAway() {
+    Glue& g = TheGlue();
+    std::lock_guard lock(g.mutex);
+    Take(g, g.songs.Away());
+}
+
+void UseSong(std::string_view letters) {
+    Glue& g = TheGlue();
+    std::lock_guard lock(g.mutex);
+    const auto song = CoopInvasion::SongOf(letters);
+    g.songs.Use(song && !song->empty() && CoopInvasion::CheckSong(*song).empty() ? *song : CoopInvasion::InvasionSong());
+}
+
+std::optional<std::string> TakeSongSave() {
+    Glue& g = TheGlue();
+    std::lock_guard lock(g.mutex);
+    return std::exchange(g.song_save, std::nullopt);
 }
 
 Asked TakeAsked() {

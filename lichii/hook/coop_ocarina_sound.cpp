@@ -481,7 +481,6 @@ void ResetSender() {
 #include "coop/host/session.hpp"
 #include "coop/net/client.hpp"
 #include "coop/protocol/messages.hpp"
-#include "coop_invasion.h"
 #include "coop_invasion_game.h"
 #include "core/core.h"
 #ifdef COOP_HOOKSHOT
@@ -512,13 +511,12 @@ std::uint8_t SongNoteOf(std::uint64_t button) {   // (the OCARINA_NOTE numbers, 
     default: return 0;
     }
 }
-CoopInvasion::SongReader g_song;
 std::uint64_t g_song_held = 0;
 bool g_was_playing = false;
 
 void SongFrame(Core::System& system, const std::optional<std::string>& command) {
     const bool playing = command && Playing(*command);
-    if (g_was_playing && !playing) g_song.Reset();
+    if (g_was_playing && !playing) CoopInvasionGame::OcarinaAway();   // (and ends a song being learnt)
     g_was_playing = playing;
     const std::uint64_t held = playing ? (OwnPadButtons(system) & kSongButtons) : 0;
     const std::uint64_t pressed = held & ~g_song_held;
@@ -527,11 +525,7 @@ void SongFrame(Core::System& system, const std::optional<std::string>& command) 
     for (std::uint64_t bit = 1; bit != 0 && bit <= kSongButtons; bit <<= 1) {
         if ((pressed & bit) != 0 && SongNoteOf(bit) > note) note = SongNoteOf(bit);
     }
-    if (note == 0) return;
-    if (const auto classic = CoopInvasion::NoteOfOcarina(note); classic && g_song.Play(*classic)) {
-        LOG_INFO(Core, "coop: ocarina: the invasion song was played");
-        CoopInvasionGame::SongPlayed();
-    }
+    if (note != 0) CoopInvasionGame::OcarinaNote(note);
 }
 
 std::uint64_t Buttons(Core::System& system) {

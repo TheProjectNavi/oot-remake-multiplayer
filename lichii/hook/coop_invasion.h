@@ -37,8 +37,9 @@ std::string LettersOf(const Song& song);
 
 // The game's own songs (the twelve and nothing else; the scarecrow's is each player's own).
 const std::vector<std::pair<std::string, Song>>& GameSongs();
-// Why `song` cannot be the invasion song ("" when it can): shorter than 5 or longer than 8 notes, or it holds one of
-// the game's songs (the game would play that one first).
+// Why `song` cannot be the invasion song ("" when it can): shorter than 5 or longer than kMaxSongNotes notes, or it
+// holds one of the game's songs (the game would play that one first).
+inline constexpr std::size_t kMaxSongNotes = 12;
 std::string CheckSong(const Song& song);
 
 // The invasion song: Up, Left, Down, Up, Left, Down ("ULDULD").
@@ -55,6 +56,38 @@ public:
 private:
     Song song_;
     std::vector<Note> notes_;
+};
+
+// A song as this game's Ocarina buttons, "A X R A X R" (NoteOfOcarina the other way: a L, down R, right Y, left X,
+// up A).
+std::string ButtonsOf(const Song& song);
+
+// The player's own invasion song, learnt from the Ocarina (INVASION.md, "Your own song"): /invade song record, then
+// the notes played until the Ocarina is put away become the song, if CheckSong takes them. The notes are the buttons
+// pressed (a bent note is its button's), so the song is played again the same way it was played. Not thread safe.
+class SongBook {
+public:
+    explicit SongBook(Song song = InvasionSong()) : song_(song), reader_(std::move(song)) {}
+    struct Heard {
+        bool played = false;             // the invasion song was played: start an invasion
+        std::optional<Song> learnt;      // a new song, to save
+        std::vector<std::string> lines;  // for the chat
+    };
+    // The next notes, until the Ocarina is put away, become the song.
+    Heard Record();
+    // The song given (the settings', at start, or the default).
+    void Use(Song song);
+    Heard Note(CoopInvasion::Note note);
+    // The Ocarina was put away.
+    Heard Away();
+    const Song& Current() const { return song_; }
+    bool Recording() const { return recording_; }
+
+private:
+    Song song_;
+    SongReader reader_;
+    bool recording_ = false;
+    Song taken_;
 };
 
 // The invader's look: (CoopLook part number, 0xRRGGBB) pairs, every Link part (hookshot/src/coop_look.h).

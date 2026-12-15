@@ -5,9 +5,12 @@
 //
 //   /invade          an invasion (the invasion song on the Ocarina does the same: A X R A X R, INVASION.md)
 //   /invade stop     call it off, or leave the world invaded
+//   /invade song     says your invasion song; /invade song record learns a new one from the Ocarina;
+//                    /invade song default the default one again
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -30,8 +33,15 @@ struct Asked {
     bool stop = false;
 };
 Asked TakeAsked();
-// The invasion song was played on our Ocarina (coop_ocarina_sound.cpp): as /invade.
-void SongPlayed();
+// Our Ocarina (coop_ocarina_sound.cpp): a note button pressed (the original game's note, NoteOfOcarina), and the
+// Ocarina put away. The invasion song played starts one, as /invade.
+void OcarinaNote(std::uint8_t note);
+void OcarinaAway();
+inline constexpr const char* kSongIniKey = "invasion_song";   // the settings' song, letters (SongOf), "" the default
+// At the module's start: the settings' song (letters; "" or a bad one: the default).
+void UseSong(std::string_view letters);
+// The song to write to the settings once after a change: its letters ("" the default). Nothing when none changed.
+std::optional<std::string> TakeSongSave();
 // The network thread: each event. A PvP fall (PVP_RESULT with life 0): the host's to us, or ours.
 void OnEvent(const coop::net::Event& event, coop::net::Client& client);
 // Since the last call: the world's host fell to us; we fell.

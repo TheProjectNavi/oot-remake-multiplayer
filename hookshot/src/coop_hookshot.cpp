@@ -98,6 +98,7 @@
 #include "coop_heroes_villains_game.h"
 #include "coop_hv_side_game.h"
 #include "coop_hv_spirit_game.h"
+#include "coop_invasion_game.h"   // (Navi) the invasion song kept (KeepSong)
 #include "coop_rogue_module.h"
 #include "coop_horse_hit.h"
 #include "coop_pvp_stun_game.h"
@@ -3479,6 +3480,7 @@ void NaviGlowFrame();   // (below)
 void EnemyHpFrame();    // (below)
 void LocalLayer(void* ctx);   // (below)
 void DressCharacters(void* ctx);   // (below)
+void KeepSong();                   // (Navi, below)
 
 // A test's view of the menus (LICHII_COOP_TEST_STATE=1 only): coop-test-state.txt in the game's folder, 5 times a
 // second: the pause page, the title, co-op's menu. No lock of ours held (each part takes its own).
@@ -3625,6 +3627,7 @@ void Frame(void* ctx, int site) {
         LocalProbe();
         if (ctx != nullptr) LocalLayer(ctx);
         if (ctx != nullptr) DressCharacters(ctx);
+        KeepSong();
     }
     if (site == HOS_COOP_SITE_PRESENT && !g_present_seen.exchange(true)) {
         LOG_INFO(Core, "coop: Hookshot calls co-op at each present (loads and pause included)");
@@ -5835,6 +5838,26 @@ void LocalLayer(void* ctx) {
     std::optional<std::array<float, 3>> first;
     if (const auto p = CoopLocalGame::FirstLink()) first = std::array<float, 3>{(*p)[0], (*p)[1], (*p)[2]};
     second.Step(first);
+}
+
+// (Navi) The invasion song learnt from the Ocarina (coop_invasion_game.h, INVASION.md "Your own song"): read from the
+// settings at the first frame, saved after a change.
+void KeepSong() {
+    static const bool loaded = [] {
+        CoopInvasionGame::UseSong(
+            CoopTitleMenu::IniGet(CoopFiles::ReadText(CoopTitle::LookFile()), CoopInvasionGame::kSongIniKey).value_or(""));
+        return true;
+    }();
+    (void)loaded;
+    if (const auto song = CoopInvasionGame::TakeSongSave()) {
+        const auto file = CoopTitle::LookFile();
+        const std::string was = CoopFiles::ReadText(file);
+        const std::string now = !song->empty() ? CoopTitleMenu::IniSet(was, CoopInvasionGame::kSongIniKey, *song, true)
+                                               : CoopTitleMenu::IniUnset(was, CoopInvasionGame::kSongIniKey);
+        const bool ok = now == was || CoopFiles::WriteText(file, now);
+        LOG_INFO(Core, "coop: invasion song {} saved to {}{}", song->empty() ? std::string("default") : *song,
+                 file.filename().string(), ok ? "" : " (could not write it)");
+    }
 }
 
 // Split screen's views at the game's scene set-up (patch 0052's wrap 34, coop_local_layer.h SetUp): with

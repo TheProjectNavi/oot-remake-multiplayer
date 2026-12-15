@@ -308,6 +308,15 @@ const std::vector<Command>& Commands() {
         {"/fieldboss <enemy>",
          "Makes that enemy in front of you, in your game only (at most 3)."},
         {"/fieldboss clear", "Takes away the enemies /fieldboss made."},
+        // (Navi) Invasion (Navi's INVASION.md; lichii/hook/coop_invasion_game.cpp OnChat).
+        {"/invade", "Goes into another player's world that allows invaders, as its enemy. Playing your invasion song "
+                    "on the Ocarina does the same."},
+        {"/invade stop", "Calls the invasion off, or leaves the world you invade."},
+        {"/invade song", "Says your invasion song, as the Ocarina's buttons."},
+        {"/invade song record",
+         "Learns a new invasion song: take out the Ocarina, play it (5 to 12 notes), put the Ocarina away. Play it "
+         "the same way to invade. It is kept for the next start."},
+        {"/invade song default", "The default invasion song again: A X R A X R."},
         {"/pvp", "Says whether players can hurt each other (PvP) in this game."},
         {"/pvp on, /pvp off", "The host only: lets players hurt each other, or stops it, for everyone."},
         // Heroes vs Villains (docs/heroes-villains.md; lichii/hook/coop_hv_side.cpp Parse).

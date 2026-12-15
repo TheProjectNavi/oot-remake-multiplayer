@@ -3,6 +3,8 @@
 #include "coop_invasion.h"
 
 #include <algorithm>
+#include <array>
+#include <string>
 #include <cctype>
 
 #include "coop_possess.h"  // the shared colours
@@ -59,7 +61,7 @@ const std::vector<std::pair<std::string, Song>>& GameSongs() {
 
 std::string CheckSong(const Song& song) {
     if (song.size() < 5) return "shorter than 5 notes";
-    if (song.size() > 8) return "longer than 8 notes";
+    if (song.size() > kMaxSongNotes) return "longer than " + std::to_string(kMaxSongNotes) + " notes";
     for (const auto& [name, game] : GameSongs()) {
         if (std::search(song.begin(), song.end(), game.begin(), game.end()) != song.end()) {
             return "it holds " + name;
@@ -71,6 +73,60 @@ std::string CheckSong(const Song& song) {
 const Song& InvasionSong() {
     static const Song song = Must("ULDULD");
     return song;
+}
+
+std::string ButtonsOf(const Song& song) {
+    static constexpr std::array<char, 5> kButtons = {'L', 'R', 'Y', 'X', 'A'};   // Note's order
+    std::string out;
+    for (Note n : song) {
+        if (!out.empty()) out.push_back(' ');
+        out.push_back(kButtons[static_cast<std::size_t>(n)]);
+    }
+    return out;
+}
+
+SongBook::Heard SongBook::Record() {
+    Heard h;
+    recording_ = true;
+    taken_.clear();
+    h.lines.push_back("invasion: take out the Ocarina and play your song (5 to " + std::to_string(kMaxSongNotes) +
+                      " notes), then put it away");
+    return h;
+}
+
+void SongBook::Use(Song song) {
+    song_ = song;
+    reader_ = SongReader(std::move(song));
+    recording_ = false;
+    taken_.clear();
+}
+
+SongBook::Heard SongBook::Note(CoopInvasion::Note note) {
+    Heard h;
+    if (recording_) {
+        if (taken_.size() < kMaxSongNotes + 1) taken_.push_back(note);   // (one over: said too long at the end)
+        return h;
+    }
+    h.played = reader_.Play(note);
+    return h;
+}
+
+SongBook::Heard SongBook::Away() {
+    Heard h;
+    reader_.Reset();
+    if (!recording_) return h;
+    if (taken_.empty()) return h;   // (taken out and put away without a note: still waiting)
+    recording_ = false;
+    const Song song = std::exchange(taken_, {});
+    if (const std::string why = CheckSong(song); !why.empty()) {
+        h.lines.push_back("invasion: that song cannot be used (" + why + "); your song stays " + ButtonsOf(song_) +
+                          ". /invade song record tries again");
+        return h;
+    }
+    Use(song);
+    h.learnt = song;
+    h.lines.push_back("invasion: your invasion song is " + ButtonsOf(song) + " now");
+    return h;
 }
 
 bool SongReader::Play(Note note) {
