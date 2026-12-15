@@ -69,6 +69,7 @@
 #include "coop_boss_scenes.h"
 #include "coop_teleport_game.h"
 #include "coop_field_boss.h"
+#include "coop_possess.h"
 #include "coop_rpg_effects.h"
 #include "coop_emote_game.h"
 #include "coop_pvp_game.h"
@@ -2671,6 +2672,9 @@ public:
         for (auto& line : CoopFieldBoss::TakeLines()) {
             chat_.Add(std::move(line), true);
         }
+        for (auto& line : CoopPossess::TakeLines()) {  // (Navi) /possess, /release
+            chat_.Add(std::move(line), true);
+        }
         // (Navi) Navi RPG's items on our Link: the tonic and the charms worn (coop_rpg_effects.h)
         CoopRpgEffects::Frame(view.game ? view.life : std::nullopt, view.game ? view.max_life : std::nullopt,
                               SteadyMs() * 1000);
@@ -2881,6 +2885,9 @@ public:
     bool SendChat(const std::string& text) {
         if (CoopFieldBoss::OnChat(text)) {
             return true;  // (Navi) /fieldboss: this game only, its answer as notices
+        }
+        if (CoopPossess::OnChat(text)) {
+            return true;  // (Navi) /possess, /release: the same
         }
         if (CoopTeleport::OnChat(text, *session_)) {
             return true;  // a command: done here, its answer shows as a notice

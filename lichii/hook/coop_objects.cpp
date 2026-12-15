@@ -142,6 +142,7 @@
 #include "coop/net/client.hpp"
 #include "coop_objects_sync.h"
 #include "coop_pause_world_mode.h"  // pause-run-v2 phase 3: the host's "World runs" in force
+#include "coop_possess.h"  // (Navi) possession
 #include "coop_follow.h"
 #include "coop_form_copies_game.h"
 #include "coop_rejoin_ease.h"
@@ -3100,6 +3101,9 @@ public:
         }
         if (drive_ && sharing_) {
             Drive(system, server_now_us);
+        }
+        if (sharing_) {
+            Possess(system, server_now_us);  // (Navi) /possess (coop_possess.h)
         }
         if (pose_ && sharing_) {
             Place(system, server_now_us);
@@ -7976,6 +7980,57 @@ private:
         LOG_INFO(Core, "coop: objects: share life {:#x}: {} -> {}", w.address, old, w.life);
     }
 
+    // (Navi) /possess (coop_possess.h): the shared enemies loaded here and our Link, to CoopPossess; the pose it
+    // gives is put in Place with the test drive's (the same Mover wish), so the enemy stands where our Link stands.
+    void Possess(Core::System& system, u64 now_us) {
+        possess_pose_.reset();
+        auto& memory = system.ApplicationMemory();
+        Reader r(memory);
+        CoopPossess::Possessor::In in;
+        in.now_ms = now_us / 1000;
+        in.scene = life_scene_.empty() ? std::nullopt : std::optional<std::string>(life_scene_);  // (set in Share)
+        u64 player = 0;
+        for (const auto& [a, known] : names_) {
+            if (known.first == "Player_Child" || known.first == "Player_Adult") {
+                player = a;
+            } else if (CoopPossess::Possessable(known.first)) {
+                const auto at = r.Get<std::array<float, 3>>(a + kActorPosition);
+                if (!at) {
+                    continue;
+                }
+                CoopPossess::Candidate c;
+                c.address = a;
+                c.name = known.first;
+                c.position = {(*at)[0], (*at)[1], (*at)[2]};
+                const auto value = LifeValue(r, a);
+                const s32 life = value ? r.Get<s32>(value->first + 8).value_or(1) : 1;
+                c.alive = r.Get<u32>(a + kActorState).value_or(0) == kStateAlive && life > 0;
+                c.ours = self_ != 0 && sync_.OwnerAt(a) == self_;
+                in.enemies.push_back(std::move(c));
+            }
+        }
+        if (player != 0) {
+            const auto at = r.Get<std::array<float, 3>>(player + kActorPosition);
+            const auto m = r.Get<std::array<float, 9>>(player + kActorRotation);
+            if (at && m) {
+                in.link = CoopPossess::Vec{(*at)[0], (*at)[1], (*at)[2]};
+                in.link_rotation = *m;
+            }
+            const auto value = LifeValue(r, player);
+            in.link_down = value && r.Get<s32>(value->first + 8).value_or(1) <= 0;
+        }
+        const auto pose = CoopPossess::Frame(in);
+        if (!pose) {
+            return;
+        }
+        Mover::Pose p;
+        p.actor = pose->address;
+        p.rotation = true;
+        p.transform = {pose->position.x, pose->position.y, pose->position.z};
+        std::copy(pose->rotation.begin(), pose->rotation.end(), p.transform.begin() + 3);
+        possess_pose_ = p;
+    }
+
     // LICHII_COOP_OBJECTS_TEST_DRIVE: see the top of this file.
     void Drive(Core::System& system, u64 now_us) {
         u64 player = 0;
@@ -8313,6 +8368,9 @@ private:
         std::vector<Mover::Pose> wish;
         if (drive_pose_) {
             wish.push_back(*drive_pose_);
+        }
+        if (possess_pose_) {
+            wish.push_back(*possess_pose_);  // (Navi) /possess
         }
         // Copies whose own AI wanted another animation (issue 157).
         for (const auto& [a, name] : TheMover().TakeTakeovers()) {
@@ -8932,6 +8990,7 @@ private:
     std::unordered_map<u64, std::string> anim_logged_;
     unsigned anim_lines_ = 0;
     std::optional<Mover::Pose> drive_pose_;
+    std::optional<Mover::Pose> possess_pose_;  // (Navi) /possess, this frame
     // Issue 200 (npc-anim): the log of our event's claim and of NPC copies.
     std::size_t npc_claimed_ = 0;
     u64 event_began_us_ = 0;    // row 97: EventLog
