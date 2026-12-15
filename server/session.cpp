@@ -390,7 +390,9 @@ bool invader_drops(const Message& message) {
          std::holds_alternative<Difficulty>(message) || std::holds_alternative<ModSettings>(message) ||
          std::holds_alternative<LobbyAction>(message) || std::holds_alternative<LocalJoin>(message) ||
          std::holds_alternative<LocalSample>(message) || std::holds_alternative<LocalMessage>(message) ||
-         std::holds_alternative<LocalLeave>(message);
+         std::holds_alternative<LocalLeave>(message) ||
+         // (0.13.0) the party-wait setting, and a kill credited to a player of the world (it unlocks enemy forms)
+         std::holds_alternative<PartyWaitMode>(message) || std::holds_alternative<KillCredit>(message);
 }
 
 void Session::note_wrong_password(std::optional<std::uint32_t> address, std::uint64_t now_us) {

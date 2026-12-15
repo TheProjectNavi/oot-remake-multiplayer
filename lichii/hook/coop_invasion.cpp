@@ -145,10 +145,12 @@ std::vector<std::pair<std::uint8_t, std::uint32_t>> InvaderLook() {
     constexpr std::uint32_t blade = 0x3A0E12;   // a dark red blade
     constexpr std::uint32_t hair = 0x0C0A0C;
     // CoopLook::Part numbers: tunic 0, Goron 1, Zora 2, Hylian frame 3 face 4 emblem 5, Mirror rim 6 face 7, Deku 8,
-    // blades and hilts 9 to 14, boots 15, gauntlets 16, cap trim 17, eyes 18, hair 19.
+    // blades and hilts 9 to 14, boots 15, gauntlets 16, cap trim 17, eyes 18, hair 19; and (co-op 0.13.0) the Navi's
+    // body 30, glow 31 and wings 32: a dark fairy with a red light.
     return {{0, dark},  {1, dark},   {2, dark},  {3, dark},  {4, dark},  {5, glow},  {6, glow},
             {7, dark},  {8, dark},   {9, blade}, {10, dark}, {11, blade}, {12, dark}, {13, blade},
-            {14, dark}, {15, dark},  {16, dark}, {17, glow}, {18, glow}, {19, hair}};
+            {14, dark}, {15, dark},  {16, dark}, {17, glow}, {18, glow}, {19, hair}, {30, dark},
+            {31, glow}, {32, dark}};
 }
 
 std::vector<RoomSeen> Invadable(const std::vector<RoomSeen>& rooms, int my_protocol, const std::string& own_room,
